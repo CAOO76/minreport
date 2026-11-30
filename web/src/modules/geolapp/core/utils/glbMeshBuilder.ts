@@ -34,11 +34,6 @@ export interface Point3DInput {
     z: number;
 }
 
-interface RawSurfaceMesh {
-    positions: number[];
-    indices: number[];
-}
-
 const GLB_MAGIC = 0x46546c67; // "glTF"
 const GLB_VERSION = 2;
 const CHUNK_TYPE_JSON = 0x4e4f534a; // "JSON"
