@@ -262,8 +262,8 @@ function buildFullGridNodalGeometry(
     const { nx, nz, cellSizeM, originX, originZ, heightsM, confidenceMask } = grid;
     const quadRows = nz - 1;
     const quadCols = nx - 1;
-    const centerX = originX + (nx - 1) * cellSizeM * 0.5;
-    const centerZ = originZ + (nz - 1) * cellSizeM * 0.5;
+    const centerX = originX + nx * cellSizeM * 0.5;
+    const centerZ = originZ + nz * cellSizeM * 0.5;
 
     const positions: number[] = [];
     const normals: number[] = [];
@@ -287,8 +287,8 @@ function buildFullGridNodalGeometry(
     const ensureTopVertex = (vx: number, vz: number): number => {
         const vIdx = vz * nx + vx;
         if (topIndex[vIdx] >= 0) return topIndex[vIdx];
-        const wx = originX + vx * cellSizeM - centerX;
-        const wz = originZ + vz * cellSizeM - centerZ;
+        const wx = originX + (vx + 0.5) * cellSizeM - centerX;
+        const wz = originZ + (vz + 0.5) * cellSizeM - centerZ;
         const h = Math.max(0, heightsM[vIdx] || 0);
         const idx = positions.length / 3;
         positions.push(wx, h, wz);
@@ -315,8 +315,8 @@ function buildFullGridNodalGeometry(
     const ensureBotVertex = (vx: number, vz: number): number => {
         const vIdx = vz * nx + vx;
         if (botIndex[vIdx] >= 0) return botIndex[vIdx];
-        const wx = originX + vx * cellSizeM - centerX;
-        const wz = originZ + vz * cellSizeM - centerZ;
+        const wx = originX + (vx + 0.5) * cellSizeM - centerX;
+        const wz = originZ + (vz + 0.5) * cellSizeM - centerZ;
         const idx = positions.length / 3;
         positions.push(wx, 0, wz);
         normals.push(0, -1, 0);
@@ -398,10 +398,10 @@ function buildFullGridNodalGeometry(
         const hQ = Math.max(0, heightsM[qIdx] || 0);
         if (hP <= 1e-4 && hQ <= 1e-4) return;
 
-        const pwx = originX + px * cellSizeM - centerX;
-        const pwz = originZ + pz * cellSizeM - centerZ;
-        const qwx = originX + qx * cellSizeM - centerX;
-        const qwz = originZ + qz * cellSizeM - centerZ;
+        const pwx = originX + (px + 0.5) * cellSizeM - centerX;
+        const pwz = originZ + (pz + 0.5) * cellSizeM - centerZ;
+        const qwx = originX + (qx + 0.5) * cellSizeM - centerX;
+        const qwz = originZ + (qz + 0.5) * cellSizeM - centerZ;
 
         const dx = qwx - pwx;
         const dz = qwz - pwz;
@@ -520,10 +520,10 @@ export function buildThreeGeometryFromDemGridV1(
     }
 
     // Dominio real por celda activa (Dual Grid `(nx+1) x (nz+1)`): CERO expansión exterior "carpa"
-    const rawMinX = originX + (minIx - 0.5) * cellSizeM;
-    const rawMaxX = originX + (maxIx + 0.5) * cellSizeM;
-    const rawMinZ = originZ + (minIz - 0.5) * cellSizeM;
-    const rawMaxZ = originZ + (maxIz + 0.5) * cellSizeM;
+    const rawMinX = originX + minIx * cellSizeM;
+    const rawMaxX = originX + (maxIx + 1) * cellSizeM;
+    const rawMinZ = originZ + minIz * cellSizeM;
+    const rawMaxZ = originZ + (maxIz + 1) * cellSizeM;
     const centerX = (rawMinX + rawMaxX) * 0.5;
     const centerZ = (rawMinZ + rawMaxZ) * 0.5;
 
@@ -576,8 +576,8 @@ export function buildThreeGeometryFromDemGridV1(
     for (let gz = 0; gz < cnz; gz++) {
         for (let gx = 0; gx < cnx; gx++) {
             const cIdx = gz * cnx + gx;
-            const wx = originX + (gx - 0.5) * cellSizeM - centerX;
-            const wz = originZ + (gz - 0.5) * cellSizeM - centerZ;
+            const wx = originX + gx * cellSizeM - centerX;
+            const wz = originZ + gz * cellSizeM - centerZ;
             origCX[cIdx] = wx;
             origCZ[cIdx] = wz;
             cx[cIdx] = wx;
@@ -693,8 +693,8 @@ export function buildThreeGeometryFromDemGridV1(
         for (let iz = 0; iz < nz; iz++) {
             for (let ix = 0; ix < nx; ix++) {
                 if (!activeCell[iz * nx + ix]) continue;
-                const cellX = originX + ix * cellSizeM - centerX;
-                const cellZ = originZ + iz * cellSizeM - centerZ;
+                const cellX = originX + (ix + 0.5) * cellSizeM - centerX;
+                const cellZ = originZ + (iz + 0.5) * cellSizeM - centerZ;
                 const cTL = iz * cnx + ix;
                 const cBL = (iz + 1) * cnx + ix;
                 const cBR = (iz + 1) * cnx + (ix + 1);
@@ -801,8 +801,8 @@ export function buildThreeGeometryFromDemGridV1(
             const vBR = ensureTopCorner(cBR);
             const vTR = ensureTopCorner(cTR);
 
-            const cellX = originX + ix * cellSizeM - centerX;
-            const cellZ = originZ + iz * cellSizeM - centerZ;
+            const cellX = originX + (ix + 0.5) * cellSizeM - centerX;
+            const cellZ = originZ + (iz + 0.5) * cellSizeM - centerZ;
             const hCell = Math.max(0, heightsM[idx] || 0);
 
             const vCenter = positions.length / 3;
@@ -882,8 +882,8 @@ export function buildThreeGeometryFromDemGridV1(
             const bBR = ensureBotCorner(cBR);
             const bTR = ensureBotCorner(cTR);
 
-            const cellX = originX + ix * cellSizeM - centerX;
-            const cellZ = originZ + iz * cellSizeM - centerZ;
+            const cellX = originX + (ix + 0.5) * cellSizeM - centerX;
+            const cellZ = originZ + (iz + 0.5) * cellSizeM - centerZ;
             const bCenter = positions.length / 3;
             positions.push(cellX, 0, cellZ);
             normals.push(0, -1, 0);

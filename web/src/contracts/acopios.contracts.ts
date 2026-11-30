@@ -217,6 +217,22 @@ export const DemGridV1Schema = z.preprocess(
 );
 export type DemGridV1 = z.infer<typeof DemGridV1Schema>;
 
+export const SpatialTargetAnchorSourceSchema = z.enum([
+    'ARCORE_ANCHOR',
+    'RAY_HIT',
+    'WALK_CENTER',
+]);
+export type SpatialTargetAnchorSource = z.infer<typeof SpatialTargetAnchorSourceSchema>;
+
+export const SpatialTargetAnchorSchema = z.object({
+    x: z.number().finite(),
+    y: z.number().finite().optional(),
+    z: z.number().finite(),
+    source: SpatialTargetAnchorSourceSchema.optional(),
+});
+export const targetAnchorSchema = SpatialTargetAnchorSchema;
+export type SpatialTargetAnchor = z.infer<typeof SpatialTargetAnchorSchema>;
+
 export const InSituMetrologySchema = z.object({
     volumeM3: z.number().finite().positive(),
     footprintAreaM2: z.number().finite().nonnegative(),
@@ -246,7 +262,14 @@ export const InSituMetrologySchema = z.object({
     loopClosed: z.boolean().optional(),
     computedAt: z.number().int().positive().optional(),
     zeroCellsInside: z.number().int().nonnegative().optional(),
+    slopeProfile: z.enum(['NATURAL_REPOSE', 'STEEP_ALERT', 'VERTICAL_STRUCTURE']).optional(),
+    sigmaGroundM: z.number().finite().nonnegative().optional(),
+    depthSamplesCount: z.number().int().nonnegative().optional(),
+    wallConfinement: z.enum(['NONE', 'SINGLE_WALL', 'BUNKER_3_WALLS']).optional(),
+    calibrationId: z.string().trim().max(128).optional(),
+    calibrationScaleFactor: z.number().finite().min(0.85).max(1.15).optional(),
     metrologyGrade: MetrologyGradeSchema,
+    targetAnchor: SpatialTargetAnchorSchema.nullable().optional(),
 });
 export type InSituMetrology = z.infer<typeof InSituMetrologySchema>;
 
@@ -357,9 +380,26 @@ export const CaptureSessionPackageV2Schema = z.object({
     metrology_grade: MetrologyGradeSchema,
     reconciliation_status: ReconciliationStatusSchema,
     keyframes: z.array(CaptureKeyframeV2Schema).min(1).max(48),
-    walkRingPoses: z.array(WalkRingPoseSchema).max(2048).optional(),
+    walkRingPoses: z
+        .array(WalkRingPoseSchema)
+        .max(4096)
+        .transform((poses) =>
+            poses.length > 2048
+                ? Array.from({ length: 2048 }, (_, i) =>
+                      poses[Math.min(poses.length - 1, Math.round((i * (poses.length - 1)) / 2047))]
+                  )
+                : poses
+        )
+        .optional(),
     rawSpatialBundle: CasBundleRefSchema.nullable().optional(),
+    wallConfinement: z.enum(['NONE', 'SINGLE_WALL', 'BUNKER_3_WALLS']).optional(),
+    calibrationId: z.string().trim().max(128).optional(),
+    calibrationScaleFactor: z.number().finite().min(0.85).max(1.15).optional(),
+    slopeProfile: z.enum(['NATURAL_REPOSE', 'STEEP_ALERT', 'VERTICAL_STRUCTURE']).optional(),
+    sigmaGroundM: z.number().finite().nonnegative().optional(),
+    depthSamplesCount: z.number().int().nonnegative().optional(),
     inSituMetrology: InSituMetrologySchema,
+    targetAnchor: SpatialTargetAnchorSchema.nullable().optional(),
     localPreviewMesh: DemGridV1Schema.nullable().optional(),
     casIntegrity: CasSessionIntegritySchema,
     reconciliation: ReconciliationSummarySchema.optional(),

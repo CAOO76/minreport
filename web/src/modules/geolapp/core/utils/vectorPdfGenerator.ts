@@ -2437,6 +2437,3 @@ export async function downloadGeolappVectorPdf(
         window.URL.revokeObjectURL(url);
     }, 1000);
 }
-
-export const generateStockpilePdf = generateGeolappVectorPdf;
-export const downloadPDF = downloadGeolappVectorPdf;

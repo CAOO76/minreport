@@ -108,6 +108,16 @@ public class OfflineVioMvsEngineTest {
         assertEquals(res.planeA, res.previewMesh.planeA, 1e-6);
         assertEquals(res.planeB, res.previewMesh.planeB, 1e-6);
         assertEquals(res.planeD, res.previewMesh.planeD, 1e-6);
+
+        assertNotNull("Pure-3D liveOverlay must be built", res.liveOverlay);
+        assertTrue(
+            "Pure-3D liveOverlay must emit contour/wireframe lines without solid blobs",
+            res.liveOverlay.contourLineVerts != null && res.liveOverlay.contourLineVerts.length >= 6
+        );
+        assertTrue(
+            "Pure-3D liveOverlay must emit toe perimeter lines",
+            res.liveOverlay.toeAnchoredLineVerts != null && res.liveOverlay.toeAnchoredLineVerts.length >= 6
+        );
     }
 
     @Test

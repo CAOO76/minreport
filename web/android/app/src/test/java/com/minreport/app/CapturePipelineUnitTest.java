@@ -8,6 +8,10 @@ import static org.junit.Assert.assertTrue;
 
 import java.nio.ByteBuffer;
 import java.nio.FloatBuffer;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 import org.junit.Test;
 
 /**
@@ -263,9 +267,9 @@ public class CapturePipelineUnitTest {
         overlay.updateLivePointCloud(verts);
         assertEquals(7, overlay.getLivePointCount());
 
-        // Verify strict 2048-point GPU cap
-        final FloatBuffer bigBuf = FloatBuffer.allocate(2400 * 4);
-        for (int i = 0; i < 2400; i++) {
+        // Verify strict 8192-point GPU cap
+        final FloatBuffer bigBuf = FloatBuffer.allocate(9000 * 4);
+        for (int i = 0; i < 9000; i++) {
             bigBuf.put(i * 0.01f);
             bigBuf.put(0.2f);
             bigBuf.put(-2.5f);
@@ -277,9 +281,9 @@ public class CapturePipelineUnitTest {
             0.1f,
             Live3DOverlayRenderer.MAX_LIVE_POINTS
         );
-        assertEquals(2048 * 3, cappedVerts.length);
+        assertEquals(8192 * 3, cappedVerts.length);
         overlay.updateLivePointCloud(cappedVerts);
-        assertEquals(2048, overlay.getLivePointCount());
+        assertEquals(8192, overlay.getLivePointCount());
     }
 
     @Test
@@ -585,5 +589,195 @@ public class CapturePipelineUnitTest {
         state.beginBurstIfNeeded(acceptedAtMs + 260L);
         assertFalse(state.shouldBypassGyroForDeadlock(acceptedAtMs + 449L, 450L));
         assertTrue(state.shouldBypassGyroForDeadlock(acceptedAtMs + 450L, 450L));
+    }
+
+    @Test
+    public void testSpatialVoxelCloudAdaptiveCoarseningBoundsMemory() {
+        final CapturePipelineHelper.SpatialVoxelCloud cloud =
+            new CapturePipelineHelper.SpatialVoxelCloud(0.06f, 2000);
+
+        // Insert 35,000 points across a 40 m x 40 m x 6 m volume from x=-20 to x=+20
+        int inserted = 0;
+        for (int ix = 0; ix < 175; ix++) {
+            final float x = -20.0f + (ix * 40.0f) / 174.0f;
+            for (int iz = 0; iz < 200; iz++) {
+                final float z = -20.0f + (iz * 40.0f) / 199.0f;
+                final float y = (float) Math.max(0.0, 6.0 * (1.0 - Math.hypot(x, z) / 22.0));
+                if (cloud.addPoint(x, y, z, 1.5f)) {
+                    inserted++;
+                }
+            }
+        }
+        assertEquals(35_000, inserted);
+        assertTrue("Voxel count must stay <= 2000, got " + cloud.size(), cloud.size() <= 2000);
+        assertTrue(
+            "Voxel size must adaptively coarsen above 0.06 m, got " + cloud.getVoxelSizeM(),
+            cloud.getVoxelSizeM() > 0.06f
+        );
+
+        final List<float[]> pts = cloud.snapshotMetrologyPoints();
+        assertFalse(pts.isEmpty());
+        boolean hasOppositeExtremeX = false;
+        for (float[] p : pts) {
+            if (p[0] >= 18.0f) {
+                hasOppositeExtremeX = true;
+                break;
+            }
+        }
+        assertTrue("Opposite side (x >= +18 m) must still be represented after coarsening", hasOppositeExtremeX);
+
+        final float[] visual = cloud.snapshotVisualVertices(Live3DOverlayRenderer.MAX_LIVE_POINTS);
+        assertNotNull(visual);
+        assertEquals(pts.size() * 3, visual.length);
+    }
+
+    @Test
+    public void testKeyframeReservoirSamplerUniform360OnLongWalk() {
+        final CapturePipelineHelper.KeyframeReservoirSampler<Integer> sampler =
+            new CapturePipelineHelper.KeyframeReservoirSampler<>(36);
+        final float[] centerXZ = new float[] { 0.0f, 0.0f };
+        final float walkRadiusM = 9.55f; // circumference ~60 m
+
+        // Offer 90 candidates: first 45 packed densely inside [1.7, 148.3 deg], remaining 45 across [151.7, 357.0 deg]
+        for (int i = 0; i < 90; i++) {
+            final double deg = (i < 45)
+                ? (1.7 + i * (150.0 / 45.0))
+                : (151.7 + ((i - 45) * (210.0 / 45.0)));
+            final double rad = Math.toRadians(deg);
+            final float x = (float) (Math.cos(rad) * walkRadiusM);
+            final float z = (float) (Math.sin(rad) * walkRadiusM);
+            final double blur = 12.0 + (i % 10);
+            sampler.offer(Integer.valueOf(i), x, z, blur, centerXZ);
+        }
+
+        assertEquals(36, sampler.size());
+        final List<Integer> kept = sampler.snapshotPayloads();
+        final Set<Integer> binsCovered = new HashSet<>();
+        for (int idx : kept) {
+            final double deg = (idx < 45)
+                ? (1.7 + idx * (150.0 / 45.0))
+                : (151.7 + ((idx - 45) * (210.0 / 45.0)));
+            final int bin = Math.min(35, Math.max(0, (int) Math.floor((deg % 360.0) / 10.0)));
+            binsCovered.add(bin);
+        }
+        assertTrue(
+            "Reservoir must cover >= 32/36 angular bins across full 360 deg walk, got " + binsCovered.size(),
+            binsCovered.size() >= 32
+        );
+    }
+
+    @Test
+    public void testContinuous24SectorCoverageReaches100PercentOnWalkRing() {
+        final int sectors = WalkRingToeSolver.SECTOR_COUNT;
+        assertEquals(24, sectors);
+
+        final float[] centerXZ = new float[] { 2.0f, -3.0f };
+        final int[] states = new int[sectors];
+        final List<float[]> walkXZ = new ArrayList<>();
+        final List<float[]> kfXZ = new ArrayList<>();
+
+        // 4 initial keyframes in quadrant 0, plus full 60-pose walk around 360 deg
+        for (int k = 0; k < 4; k++) {
+            final double rad = Math.toRadians(k * 20.0);
+            kfXZ.add(new float[] {
+                centerXZ[0] + (float) (Math.cos(rad) * 8.0),
+                centerXZ[1] + (float) (Math.sin(rad) * 8.0)
+            });
+        }
+        for (int p = 0; p < 60; p++) {
+            final double rad = (2.0 * Math.PI * p) / 60.0;
+            walkXZ.add(new float[] {
+                centerXZ[0] + (float) (Math.cos(rad) * 8.0),
+                centerXZ[1] + (float) (Math.sin(rad) * 8.0)
+            });
+            final int cov = CapturePipelineHelper.computeWalkAndKeyframeCoverage(
+                sectors, walkXZ, kfXZ, centerXZ, states
+            );
+            assertTrue(cov >= 1 && cov <= sectors);
+        }
+
+        final int finalCovered = CapturePipelineHelper.computeWalkAndKeyframeCoverage(
+            sectors, walkXZ, kfXZ, centerXZ, states
+        );
+        assertEquals("Full 360 deg walk must reach 24/24 sectors (100%)", 24, finalCovered);
+        int walkOnly = 0;
+        int kfVerified = 0;
+        for (int st : states) {
+            if (st == 1) walkOnly++;
+            else if (st == 2) kfVerified++;
+        }
+        assertTrue("Expected both walk-only (state 1) and KF-verified (state 2) sectors", walkOnly > 0 && kfVerified >= 4);
+    }
+
+    @Test
+    public void testSpatialVoxelSizeIs3CmAndWalkRingVisualPartition() {
+        // Etapa C: 3 cm default voxel size for crisp local geometry on small/medium targets
+        assertEquals(0.03f, CapturePipelineHelper.SpatialVoxelCloud.DEFAULT_VOXEL_SIZE_M, 1e-6f);
+
+        // Build 24-sector Walk-Ring fence around (0.029, -0.417) with R = 0.752 m,
+        // intentionally leaving 1 sector (index 5) unvisited to verify angular interpolation at >= 270 deg.
+        final float cx = 0.029f;
+        final float cz = -0.417f;
+        final float walkR = 0.752f;
+        final List<WalkRingToeSolver.WalkPose> poses = new ArrayList<>();
+        for (int s = 0; s < WalkRingToeSolver.SECTOR_COUNT; s++) {
+            if (s == 5) continue; // 23/24 = 345 deg >= 270 deg -> interpolated
+            final double rad = Math.toRadians((s + 0.5) * (360.0 / WalkRingToeSolver.SECTOR_COUNT));
+            poses.add(new WalkRingToeSolver.WalkPose(
+                cx + (float) (Math.cos(rad) * walkR),
+                -0.07f,
+                cz + (float) (Math.sin(rad) * walkR),
+                (float) (-Math.cos(rad)), -0.6f, (float) (-Math.sin(rad)),
+                s * 100_000_000L
+            ));
+        }
+        final float[] fence = WalkRingToeSolver.buildWalkRingSectorFence(poses, cx, cz);
+        assertEquals(WalkRingToeSolver.SECTOR_COUNT, fence.length);
+        assertEquals(0.95f * walkR, fence[5], 1e-3f);
+
+        // Partial arc (< 270 deg) must leave unvisited sectors at 0f
+        final List<WalkRingToeSolver.WalkPose> partialPoses = poses.subList(0, 8); // 120 deg
+        final float[] partialFence = WalkRingToeSolver.buildWalkRingSectorFence(partialPoses, cx, cz);
+        assertTrue(partialFence[0] > 0.0f);
+        assertEquals(0.0f, partialFence[16], 1e-6f);
+
+        // Too few poses (< 6) -> all 0f
+        final float[] emptyFence = WalkRingToeSolver.buildWalkRingSectorFence(poses.subList(0, 5), cx, cz);
+        for (float f : emptyFence) {
+            assertEquals(0.0f, f, 1e-6f);
+        }
+
+        // Partition packed XYZ vertices into [0] inside Walk-Ring (#00AEEF) and [1] outside (#5A6072)
+        final float[] packedXyz = new float[] {
+            0.03f, -0.55f, -0.42f,   // inside (r ~ 0.003 <= 0.714)
+            0.50f, -0.90f, -0.42f,   // inside (r ~ 0.471 <= 0.714)
+            1.712f, -0.60f, -1.050f, // outside patio furniture (r ~ 1.79 > 0.714)
+            -1.20f, -0.80f, 0.90f    // outside (r ~ 1.80 > 0.714)
+        };
+        final float[][] split = CapturePipelineHelper.partitionVisualPointsByWalkRing(
+            packedXyz, cx, cz, fence, 1.5f
+        );
+        assertNotNull(split);
+        assertEquals(2, split.length);
+        assertEquals(2 * 3, split[0].length);
+        assertEquals(2 * 3, split[1].length);
+        assertEquals(0.03f, split[0][0], 1e-6f);
+        assertEquals(1.712f, split[1][0], 1e-6f);
+
+        // Partial fence with fallbackMaxRadiusM = 0 excludes points in unvisited sectors
+        final float[][] partialStrict = CapturePipelineHelper.partitionVisualPointsByWalkRing(
+            new float[] {
+                cx + 0.50f, 0.0f, cz + 0.05f, // sector 0 (visited, r ~ 0.50 <= 0.714) -> inside
+                cx - 0.30f, 0.0f, cz - 0.30f  // sector 15 (unvisited, fallback=0) -> outside
+            },
+            cx, cz, partialFence, 0.0f
+        );
+        assertEquals(3, partialStrict[0].length);
+        assertEquals(3, partialStrict[1].length);
+
+        // Empty / null input safety
+        final float[][] emptySplit = CapturePipelineHelper.partitionVisualPointsByWalkRing(null, cx, cz, fence, 1.5f);
+        assertEquals(0, emptySplit[0].length);
+        assertEquals(0, emptySplit[1].length);
     }
 }

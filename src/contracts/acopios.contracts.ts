@@ -319,6 +319,22 @@ export const SpatialPoint3DSchema = z.tuple([
     z.number().finite(),
 ]);
 
+export const SpatialTargetAnchorSourceSchema = z.enum([
+    'ARCORE_ANCHOR',
+    'RAY_HIT',
+    'WALK_CENTER',
+]);
+export type SpatialTargetAnchorSource = z.infer<typeof SpatialTargetAnchorSourceSchema>;
+
+export const SpatialTargetAnchorSchema = z.object({
+    x: z.number().finite(),
+    y: z.number().finite().optional(),
+    z: z.number().finite(),
+    source: SpatialTargetAnchorSourceSchema.optional(),
+});
+export const targetAnchorSchema = SpatialTargetAnchorSchema;
+export type SpatialTargetAnchor = z.infer<typeof SpatialTargetAnchorSchema>;
+
 export const InSituMetrologySchema = z
     .object({
         volumeM3: z.number().finite().nonnegative(),
@@ -367,6 +383,7 @@ export const InSituMetrologySchema = z
         hasScaleAnchor: z.boolean().optional().default(false),
         computedAt: z.number().finite().nonnegative().optional(),
         engineVersion: z.string().trim().min(1).max(64).optional().default('acopios-offline-v2'),
+        targetAnchor: SpatialTargetAnchorSchema.nullable().optional(),
     })
     .transform((m) => {
         const a = m.dimensionsM?.a ?? m.baseLengthM ?? 0;
@@ -414,6 +431,7 @@ export const InSituMetrologySchema = z
             hasScaleAnchor: m.hasScaleAnchor,
             computedAt: m.computedAt ?? Date.now(),
             engineVersion: m.engineVersion,
+            ...(m.targetAnchor !== undefined ? { targetAnchor: m.targetAnchor } : {}),
         };
     });
 export type InSituMetrology = z.infer<typeof InSituMetrologySchema>;
@@ -546,8 +564,8 @@ export const CaptureSessionPackageV2Schema = z
         capturedAt: z.number().finite().nonnegative(),
         locale: z.enum(['es', 'en', 'pt']).optional().default('es'),
         keyframes: z.array(KeyframeCasEntrySchema).max(64).optional().default([]),
-        walkRing: z.array(WalkRingPoseSchema).max(1024).optional(),
-        walkRingPoses: z.array(WalkRingPoseSchema).max(1024).optional(),
+        walkRing: z.array(WalkRingPoseSchema).max(4096).optional(),
+        walkRingPoses: z.array(WalkRingPoseSchema).max(4096).optional(),
         pointsM: z.array(SpatialPoint3DSchema).max(20000).optional(),
         groundSamplesM: z.array(SpatialPoint3DSchema).max(4000).optional(),
         anchorCenter: z
@@ -558,6 +576,7 @@ export const CaptureSessionPackageV2Schema = z
             })
             .nullable()
             .optional(),
+        targetAnchor: SpatialTargetAnchorSchema.nullable().optional(),
         roiRadiusM: z.number().finite().positive().max(100).optional(),
         targetConstraint: z
             .object({
@@ -581,10 +600,21 @@ export const CaptureSessionPackageV2Schema = z
         primaryImageMimeType: z.enum(['image/webp', 'image/jpeg', 'image/png']).optional(),
     })
     .transform((pkg) => {
-        const walkRing =
+        const rawWalkRing =
             pkg.walkRing && pkg.walkRing.length > 0
                 ? pkg.walkRing
                 : pkg.walkRingPoses ?? [];
+        const walkRing =
+            rawWalkRing.length > 2048
+                ? Array.from({ length: 2048 }, (_, i) =>
+                      rawWalkRing[
+                          Math.min(
+                              rawWalkRing.length - 1,
+                              Math.round((i * (rawWalkRing.length - 1)) / 2047)
+                          )
+                      ]
+                  )
+                : rawWalkRing;
         const rawSpatialBundle = pkg.rawSpatialBundle ?? undefined;
         const localPreviewMesh = pkg.localPreviewMesh ?? undefined;
         const rawBundleSha256 = pkg.rawBundleSha256 ?? rawSpatialBundle?.sha256;
@@ -626,6 +656,7 @@ export const CaptureSessionPackageV2Schema = z
             pointsM: pkg.pointsM,
             groundSamplesM: pkg.groundSamplesM,
             anchorCenter: pkg.anchorCenter,
+            ...(pkg.targetAnchor !== undefined ? { targetAnchor: pkg.targetAnchor } : {}),
             roiRadiusM: pkg.roiRadiusM,
             targetConstraint: pkg.targetConstraint ?? undefined,
             visualHullViews: pkg.visualHullViews ?? pkg.inSituMetrology.visualHullViews,

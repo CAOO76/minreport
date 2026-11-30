@@ -10,11 +10,6 @@ import {
 } from '../../../contracts/acopios.contracts';
 import { buildThreeGeometryFromDemGridV1 } from '../core/utils/demGridGeometry';
 import {
-    parseBoundingBox,
-    parseServerReconstructResponse,
-    photogrammetry3dService,
-} from '../core/services/photogrammetry3d.service';
-import {
     LocalCasFilesystemService,
     localCasFilesystem,
 } from '../../../core/offline/LocalCasFilesystemService';
@@ -168,36 +163,11 @@ describe('Acopios V2 Contracts & Unified BoundingBox', () => {
             heightY: 2.3,
             depthZ: 5.8,
         });
-        expect(parseBoundingBox({ lengthM: 7.1, heightM: 2.9, widthM: 6.2 })).toEqual({
+        expect(normalizeUnifiedBoundingBox({ lengthM: 7.1, heightM: 2.9, widthM: 6.2 })).toEqual({
             widthX: 7.1,
             heightY: 2.9,
             depthZ: 6.2,
         });
-
-        const parsed = parseServerReconstructResponse({
-            meshUrl: `/api/media/blob/tenant/t1/${VALID_SHA_A}.glb`,
-            sha256: VALID_SHA_A,
-            tinVolumeM3: 44.1,
-            boundingBoxM: { lengthM: 8.0, heightM: 3.1, widthM: 7.5 },
-            source: 'MAST3R_GPU_SOUTH_AMERICA_WEST1',
-        });
-        expect(parsed?.boundingBoxM).toEqual({ widthX: 8.0, heightY: 3.1, depthZ: 7.5 });
-    });
-
-    it('photogrammetry3dService NO fabrica cono sintético cuando está offline', async () => {
-        const origOnLine = navigator.onLine;
-        Object.defineProperty(navigator, 'onLine', { configurable: true, value: false });
-        try {
-            await expect(
-                photogrammetry3dService.reconstructStockpile3D({
-                    stockpileId: 'asset_1',
-                    geometryType: 'CONO_ELIPTICO',
-                    dimensions: { a: 6, b: 6, h: 2.5 },
-                })
-            ).rejects.toThrow(/RECONSTRUCT_3D_OFFLINE/);
-        } finally {
-            Object.defineProperty(navigator, 'onLine', { configurable: true, value: origOnLine });
-        }
     });
 });
 

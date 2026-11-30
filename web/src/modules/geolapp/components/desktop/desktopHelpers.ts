@@ -42,13 +42,6 @@ export function formatSignedDelta(
     return m3Part;
 }
 
-export function parseNullableNonNegativeNumber(raw: string): number | null {
-    const trimmed = raw.trim().replace(',', '.');
-    if (!trimmed) return null;
-    const parsed = Number(trimmed);
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
-}
-
 export function resolveCanonicalFix(asset?: StockpileAsset | null): CanonicalGeoFix | null {
     if (!asset) return null;
     const lat = asset.geo_point?.latitude ?? asset.location?.lat;

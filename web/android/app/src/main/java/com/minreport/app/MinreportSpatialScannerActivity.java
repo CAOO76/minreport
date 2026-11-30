@@ -62,10 +62,10 @@ import com.google.ar.core.ArCoreApk;
 import com.google.ar.core.Camera;
 import com.google.ar.core.CameraIntrinsics;
 import com.google.ar.core.Config;
-import com.google.ar.core.Coordinates2d;
 import com.google.ar.core.DepthPoint;
 import com.google.ar.core.Frame;
 import com.google.ar.core.HitResult;
+import com.google.ar.core.InstantPlacementPoint;
 import com.google.ar.core.Plane;
 import com.google.ar.core.Point;
 import com.google.ar.core.PointCloud;
@@ -85,6 +85,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
@@ -116,27 +117,21 @@ public class MinreportSpatialScannerActivity
     public static final String PREFS_CALIBRATION_NAME = "minreport_spatial_calibration";
 
     private static final String TAG = "MinreportSpatialScanner";
-    private static final String SCANNER_ENGINE_VERSION = "2.3.1-trimodal-hull-java";
-    private static final String HUD_APP_VERSION = "2.3.1";
+    private static final String SCANNER_ENGINE_VERSION = "3.1.0-target-locked-3d-java";
+    private static final String HUD_APP_VERSION = "3.1.0";
+    private static final String ANCHOR_SOURCE_ARCORE = "ARCORE_ANCHOR";
+    private static final String ANCHOR_SOURCE_RAY_HIT = "RAY_HIT";
+    private static final String ANCHOR_SOURCE_WALK_CENTER = "WALK_CENTER";
     private static final int KEYCODE_XCOVER_KEY = 1015;
     private static final int KEYCODE_XCOVER_TOP_KEY = 1079;
 
-    private static final int SECTOR_COUNT = WalkRingToeSolver.SECTOR_COUNT; // 16 x 22.5 deg
-    private static final int MAX_KEYFRAME_PHOTOS = 32;
-    private static final int MAX_SEGMENTED_VIEWS = 32;
-    private static final int MAX_DEPTH_CLOUD_POINTS = 6000;
-    private static final int TARGET_SEG_BITMAP_MAX_W = 512;
-    private static final float PRE_PLAY_REFRESH_MIN_POS_M = 0.45f;
-    private static final float PRE_PLAY_REFRESH_MIN_YAW_DEG = 20.0f;
-    private static final long WALK_SEG_REFRESH_INTERVAL_MS = 650L;
-    private static final long DIRECT_TAP_WARMUP_RETRY_DELAY_MS = 350L;
-    private static final long WARMUP_RECENT_WINDOW_MS = 4000L;
+    private static final int SECTOR_COUNT = WalkRingToeSolver.SECTOR_COUNT; // 24 x 15 deg
+    private static final int MAX_KEYFRAME_PHOTOS = 36;
     private static final int MAX_PHOTO_DIMENSION_PX = 1280;
     private static final int WEBP_QUALITY = 76;
     private static final int MVS_LUMA_W = 320;
     private static final int MVS_LUMA_H = 240;
     private static final int MAX_GROUND_SAMPLES = 600;
-    private static final int MAX_EXTRA_VIO_POINTS = 2400;
     private static final float MIN_WALK_POSE_STEP_M = 0.25f;
     private static final float MIN_KF_STEP_M = 0.40f;
     private static final float MAX_KF_STEP_M = 1.30f;
@@ -144,8 +139,10 @@ public class MinreportSpatialScannerActivity
     private static final float GYRO_EMA_ALPHA = 0.25f;
     private static final float SPEED_ALERT_GYRO_RAD_S = 0.75f;
     private static final float MAX_CAPTURE_GYRO_RAD_S = 1.85f;
-    private static final float LIVE_VISUAL_POINT_MIN_CONF = 0.55f;
-    private static final int LIVE_VISUAL_POINTS_PER_FRAME = 180;
+    private static final float LIVE_VISUAL_POINT_MIN_CONF = 0.25f;
+    private static final float METROLOGY_VIO_MIN_CONF = 0.30f;
+    private static final int LIVE_VISUAL_POINTS_PER_FRAME = 320;
+    private static final long RAW_DEPTH_POLL_INTERVAL_MS = 250L;
     private static final long CAPTURE_FLASH_DURATION_MS = 120L;
     private static final float LOCAL_GROUND_CLEARANCE_M = 0.55f;
 
@@ -179,12 +176,6 @@ public class MinreportSpatialScannerActivity
         CAL_START,
         CAL_END,
         CAL_RANGE_ERROR
-    }
-
-    private enum TargetEditMode {
-        ANCHOR,
-        POLYGON,
-        PAD_REF
     }
 
     private static final class KeyframeRecord {
@@ -310,7 +301,7 @@ public class MinreportSpatialScannerActivity
             arcBounds.set(cx - r, cy - r, cx + r, cy + r);
 
             final float sweepTotal = 360.0f / SECTOR_COUNT;
-            final float gap = 2.5f;
+            final float gap = 2.0f;
             for (int i = 0; i < SECTOR_COUNT; i++) {
                 final int st = sectorStates[i];
                 if (st == 2) {
@@ -472,16 +463,11 @@ public class MinreportSpatialScannerActivity
     private GLSurfaceView glSurfaceView;
     private ArCoreCameraRenderer renderer;
     private Live3DOverlayRenderer overlayRenderer;
-    private InteractiveObjectSegmenter objectSegmenter;
     private Session session;
     private boolean installRequested = false;
     private boolean hasHardwareDepthSensor = false;
     private boolean depthEnabled = false;
     private long lastDepthTimestampNs = 0L;
-    private float[] lastPrePlayDepthCamPos = null;
-    private float[] lastPrePlayDepthCamFwdXZ = null;
-    private final AtomicBoolean prePlaySegBusy = new AtomicBoolean(false);
-    private final AtomicInteger targetSegGeneration = new AtomicInteger(0);
     private float lastReportedGroundY = Float.NaN;
     private float calibrationScaleFactor = 1.0f;
     private boolean hasActiveCalibration = false;
@@ -506,13 +492,6 @@ public class MinreportSpatialScannerActivity
     private View toeBorderLine;
     private ImageView toeGuardIcon;
     private View captureFlashBorderView;
-    private LinearLayout targetEditToolbar;
-    private ImageButton targetRadiusMinusBtn;
-    private TextView targetRadiusValueText;
-    private ImageButton targetRadiusPlusBtn;
-    private ImageButton targetPolylineBtn;
-    private ImageButton targetPadRefBtn;
-    private ImageButton targetClearBtn;
     private final Runnable hideCaptureFlashRunnable = () -> {
         if (captureFlashBorderView != null) {
             captureFlashBorderView.setVisibility(View.GONE);
@@ -521,6 +500,7 @@ public class MinreportSpatialScannerActivity
 
     // Right rail HUD widgets (zero prose)
     private ImageButton closeButton;
+    private ImageButton targetAnchorButton;
     private TextView trackingCodeText;
     private ImageView trackingIcon;
     private ImageView speedAlertIcon;
@@ -536,9 +516,11 @@ public class MinreportSpatialScannerActivity
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private ExecutorService ioExecutor;
     private ExecutorService visionExecutor;
+    private ExecutorService finalizeExecutor;
     private int rearSensorOrientation = 90;
 
     private final Object stateLock = new Object();
+    private final Object groundAggLock = new Object();
     private String mode = MODE_SCAN;
     private FlowStep currentStep = FlowStep.READY_TRACKING;
     private String scanId;
@@ -550,51 +532,35 @@ public class MinreportSpatialScannerActivity
     private TrackingFailureReason lastTrackingFailureReason = TrackingFailureReason.NONE;
     private final OfflineVioMvsEngine offlineEngine = new OfflineVioMvsEngine();
     private final List<WalkRingToeSolver.WalkPose> walkRingPoses = new ArrayList<>(256);
-    private final List<KeyframeRecord> savedKeyframes = new ArrayList<>(MAX_KEYFRAME_PHOTOS);
+    private final CapturePipelineHelper.KeyframeReservoirSampler<KeyframeRecord> keyframeReservoir =
+        new CapturePipelineHelper.KeyframeReservoirSampler<>(MAX_KEYFRAME_PHOTOS);
+    private int nextKeyframeIndex = 0;
     private final CapturePipelineHelper.GroundCellAggregator groundCellAggregator =
         new CapturePipelineHelper.GroundCellAggregator(MAX_GROUND_SAMPLES);
-    private final List<float[]> extraVioCloud = new ArrayList<>(1024);
-    private final List<float[]> depthCloudPoints = new ArrayList<>(2048);
-    private final List<VisualHullCarver.SegmentedView> segmentedViews = new ArrayList<>(MAX_SEGMENTED_VIEWS);
+    private final CapturePipelineHelper.SpatialVoxelCloud spatialVoxelCloud =
+        new CapturePipelineHelper.SpatialVoxelCloud(
+            CapturePipelineHelper.SpatialVoxelCloud.DEFAULT_VOXEL_SIZE_M,
+            CapturePipelineHelper.SpatialVoxelCloud.DEFAULT_MAX_VOXELS
+        );
     private int depthSamplesCollectedCount = 0;
     private final CapturePipelineHelper.LivePointCloudAccumulator livePointAccumulator =
         new CapturePipelineHelper.LivePointCloudAccumulator(Live3DOverlayRenderer.MAX_LIVE_POINTS);
 
-    // Pre-capture Target Object Selector state (READY_TRACKING only -> MBUX Zero-Layer hidden on PLAY)
-    private Anchor targetAnchor = null;
-    private boolean hasLastAnchorPose = false;
-    private float lastAnchorPoseX = 0.0f;
-    private float lastAnchorPoseY = 0.0f;
-    private float lastAnchorPoseZ = 0.0f;
-    private final List<Anchor> pendingDetachAnchors = new ArrayList<>(4);
-    private TargetVolumeConstraint targetConstraint = TargetVolumeConstraint.inactive();
-    private boolean targetBoundsRefinedFromSeg = false;
-    private float[] latestHullCentroid = null; // { cx, cy, cz } from VisualHullCarver.VisualHullResult
-    private long lastWalkSegRefreshAtMs = 0L;
-    private boolean pendingSegGlFallback = false;
-    private boolean pendingSegIsDirectTap = false;
-    private boolean pendingSegIsAutoRetry = false;
-    private float pendingSegViewTapX = -1.0f;
-    private float pendingSegViewTapY = -1.0f;
-    private int pendingSegGen = 0;
-    private int pendingSegGlWaitFrames = 0;
-    private int consecutiveSegAcquireFails = 0;
-    private boolean pendingDirectSegRetry = false;
-    private float pendingRetryTapX = -1.0f;
-    private float pendingRetryTapY = -1.0f;
-    private int pendingRetryGen = -1;
-    private int lastRetriedSegGen = -1;
-    private String lastSegDiagCode = null;
-    private long lastSegDiagAtMs = 0L;
-    private TargetEditMode targetEditMode = TargetEditMode.ANCHOR;
-    private final List<float[]> targetPolygonVerticesXZ = new ArrayList<>(TargetVolumeConstraint.MAX_POLYGON_VERTICES);
-    private boolean hasPendingPadReferenceY = false;
-    private float pendingPadReferenceY = 0.0f;
-    private volatile boolean pendingViewportTap = false;
-    private volatile float pendingTapX = 0.0f;
-    private volatile float pendingTapY = 0.0f;
     private volatile boolean centerSurfaceDetected = false;
     private long lastCenterHitProbeAtMs = 0L;
+    private float[] lastCenterHitXyz = null;
+
+    // Persistent 3D ARCore Target Anchor (GL thread owns Anchor object; stateLock owns snapshot/flags)
+    private Anchor targetArAnchor = null;
+    private float[] pinnedTargetXyz = null;
+    private String targetAnchorSource = null;
+    private boolean pendingTapPin = false;
+    private float pendingTapX = 0.0f;
+    private float pendingTapY = 0.0f;
+    private boolean pendingCenterPin = false;
+    private boolean pendingClearTargetAnchor = false;
+    private float touchDownX = 0.0f;
+    private float touchDownY = 0.0f;
 
     private volatile long arFrameCounter = 0L;
     private volatile String lastRenderErrorCode = null;
@@ -604,7 +570,6 @@ public class MinreportSpatialScannerActivity
     private long lastTrackingSeenAtMs = 0L;
 
     private final int[] sectorStates = new int[SECTOR_COUNT];
-    private final int[] sectorKfCounts = new int[SECTOR_COUNT];
     private int sectorsCovered = 0;
     private float[] lastSectorCenterXZ = null;
     private float liveHeadingDeg = 0.0f;
@@ -620,6 +585,7 @@ public class MinreportSpatialScannerActivity
     private float[] lastKfFwdXZ = null;
     private long lastSpeedAlertAtMs = 0L;
     private long lastGroundSampleAtMs = 0L;
+    private long lastDepthSampleAtMs = 0L;
     private long lastVioPointCloudAtMs = 0L;
     private long lastUiUpdateAtMs = 0L;
     private long lastLiveOverlaySolveAtMs = 0L;
@@ -653,13 +619,7 @@ public class MinreportSpatialScannerActivity
         this.scanId = "scan-" + System.currentTimeMillis();
         this.ioExecutor = Executors.newSingleThreadExecutor();
         this.visionExecutor = Executors.newSingleThreadExecutor();
-        this.objectSegmenter = new InteractiveObjectSegmenter(getApplicationContext());
-        this.visionExecutor.execute(() -> {
-            final InteractiveObjectSegmenter seg = this.objectSegmenter;
-            if (seg != null) {
-                seg.warmUp();
-            }
-        });
+        this.finalizeExecutor = Executors.newSingleThreadExecutor();
         loadCalibrationAnchorState();
         this.rearSensorOrientation = resolveRearCameraSensorOrientation();
         this.hasHardwareDepthSensor = MinreportDeviceCapabilityPlugin.detectRearHardwareDepthSensor(this);
@@ -786,13 +746,7 @@ public class MinreportSpatialScannerActivity
         if (glSurfaceView != null && renderer != null) {
             glSurfaceView.queueEvent(() -> renderer.releaseGlResources());
         }
-        synchronized (stateLock) {
-            if (targetAnchor != null) {
-                pendingDetachAnchors.add(targetAnchor);
-                targetAnchor = null;
-            }
-            drainPendingDetachAnchorsLocked();
-        }
+        targetArAnchor = null;
         if (session != null) {
             try {
                 session.close();
@@ -808,9 +762,9 @@ public class MinreportSpatialScannerActivity
             visionExecutor.shutdownNow();
             visionExecutor = null;
         }
-        if (objectSegmenter != null) {
-            objectSegmenter.close();
-            objectSegmenter = null;
+        if (finalizeExecutor != null) {
+            finalizeExecutor.shutdownNow();
+            finalizeExecutor = null;
         }
     }
 
@@ -962,21 +916,29 @@ public class MinreportSpatialScannerActivity
 
         this.glSurfaceView = new GLSurfaceView(this);
         this.glSurfaceView.setOnTouchListener((v, event) -> {
-            if (event == null || !MODE_SCAN.equals(mode)) {
+            if (event == null || MODE_CALIBRATE.equals(this.mode)) {
                 return false;
             }
-            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            final int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                final boolean allowTap;
+                synchronized (stateLock) {
+                    allowTap = !finishing && currentStep == FlowStep.READY_TRACKING;
+                }
+                if (!allowTap) {
+                    return false;
+                }
+                touchDownX = event.getX();
+                touchDownY = event.getY();
                 return true;
             }
-            if (event.getActionMasked() == MotionEvent.ACTION_UP) {
-                synchronized (stateLock) {
-                    if (currentStep == FlowStep.READY_TRACKING && !finishing) {
-                        pendingTapX = event.getX();
-                        pendingTapY = event.getY();
-                        pendingViewportTap = true;
-                        return true;
-                    }
+            if (action == MotionEvent.ACTION_UP) {
+                final float dx = event.getX() - touchDownX;
+                final float dy = event.getY() - touchDownY;
+                if (Math.hypot(dx, dy) <= dp(24)) {
+                    requestTapPinAt(event.getX(), event.getY());
                 }
+                return true;
             }
             return false;
         });
@@ -1057,60 +1019,6 @@ public class MinreportSpatialScannerActivity
             )
         );
 
-        // Pre-capture Target Object Selector toolbar (READY_TRACKING only, MBUX Zero-Layer hidden on PLAY)
-        // Flat >= 48dp icon controls, rounded-none 0px, #CC000000 + 1px #12151C border, zero prose.
-        this.targetEditToolbar = new LinearLayout(this);
-        this.targetEditToolbar.setOrientation(LinearLayout.HORIZONTAL);
-        this.targetEditToolbar.setGravity(Gravity.CENTER_VERTICAL);
-        final GradientDrawable toolbarBg = new GradientDrawable();
-        toolbarBg.setShape(GradientDrawable.RECTANGLE);
-        toolbarBg.setCornerRadius(0.0f);
-        toolbarBg.setColor(0xCC000000);
-        toolbarBg.setStroke(dp(1), COLOR_BORDER);
-        this.targetEditToolbar.setBackground(toolbarBg);
-
-        this.targetRadiusMinusBtn = createFlatTargetButton(R.drawable.ic_ms_remove, "RADIUS_DEC", v -> onTargetRadiusAdjust(false));
-        this.targetEditToolbar.addView(this.targetRadiusMinusBtn, new LinearLayout.LayoutParams(dp(48), dp(48)));
-
-        this.targetRadiusValueText = new TextView(this);
-        this.targetRadiusValueText.setTypeface(fontMonoBold);
-        this.targetRadiusValueText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        this.targetRadiusValueText.setTextColor(COLOR_SECONDARY);
-        this.targetRadiusValueText.setGravity(Gravity.CENTER);
-        this.targetRadiusValueText.setMaxLines(1);
-        this.targetRadiusValueText.setSingleLine(true);
-        this.targetRadiusValueText.setPadding(dp(4), 0, dp(4), 0);
-        this.targetRadiusValueText.setText("1.2m");
-        this.targetEditToolbar.addView(
-            this.targetRadiusValueText,
-            new LinearLayout.LayoutParams(dp(48), dp(48))
-        );
-
-        this.targetRadiusPlusBtn = createFlatTargetButton(R.drawable.ic_ms_add, "RADIUS_INC", v -> onTargetRadiusAdjust(true));
-        this.targetEditToolbar.addView(this.targetRadiusPlusBtn, new LinearLayout.LayoutParams(dp(48), dp(48)));
-
-        final View sep1 = new View(this);
-        sep1.setBackgroundColor(COLOR_BORDER);
-        this.targetEditToolbar.addView(sep1, new LinearLayout.LayoutParams(dp(1), dp(32)));
-
-        this.targetPolylineBtn = createFlatTargetButton(R.drawable.ic_ms_polyline, "VALLEY_POLYGON", v -> onTogglePolylineMode());
-        this.targetEditToolbar.addView(this.targetPolylineBtn, new LinearLayout.LayoutParams(dp(48), dp(48)));
-
-        this.targetPadRefBtn = createFlatTargetButton(R.drawable.ic_ms_vertical_align_bottom, "PAD_REFERENCE_Y", v -> onTogglePadRefMode());
-        this.targetEditToolbar.addView(this.targetPadRefBtn, new LinearLayout.LayoutParams(dp(48), dp(48)));
-
-        this.targetClearBtn = createFlatTargetButton(R.drawable.ic_ms_restart_alt, "CLEAR_TARGET", v -> onClearTargetSelection());
-        this.targetEditToolbar.addView(this.targetClearBtn, new LinearLayout.LayoutParams(dp(48), dp(48)));
-
-        final FrameLayout.LayoutParams toolbarParams = new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            dp(48)
-        );
-        toolbarParams.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-        toolbarParams.bottomMargin = dp(8);
-        this.targetEditToolbar.setVisibility(MODE_SCAN.equals(mode) ? View.VISIBLE : View.GONE);
-        this.cameraContainer.addView(this.targetEditToolbar, toolbarParams);
-
         root.addView(
             this.cameraContainer,
             new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 61.8f)
@@ -1158,6 +1066,21 @@ public class MinreportSpatialScannerActivity
             this.trackingCodeText,
             new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         );
+
+        this.targetAnchorButton = new ImageButton(this);
+        this.targetAnchorButton.setImageResource(R.drawable.ic_ms_my_location);
+        this.targetAnchorButton.setColorFilter(COLOR_SECONDARY);
+        this.targetAnchorButton.setBackgroundColor(Color.TRANSPARENT);
+        this.targetAnchorButton.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        this.targetAnchorButton.setPadding(dp(12), dp(12), dp(12), dp(12));
+        this.targetAnchorButton.setStateListAnimator(null);
+        this.targetAnchorButton.setElevation(0.0f);
+        this.targetAnchorButton.setMinimumWidth(dp(48));
+        this.targetAnchorButton.setMinimumHeight(dp(48));
+        this.targetAnchorButton.setContentDescription("RECENTER_TARGET_ANCHOR");
+        this.targetAnchorButton.setVisibility(MODE_CALIBRATE.equals(mode) ? View.GONE : View.VISIBLE);
+        this.targetAnchorButton.setOnClickListener(v -> onTargetAnchorButtonClick());
+        topStrip.addView(this.targetAnchorButton, new LinearLayout.LayoutParams(dp(48), dp(48)));
 
         this.anchorDetectedIcon = createIconView(R.drawable.ic_ms_qr_code_scanner, COLOR_CYAN, dp(6));
         this.anchorDetectedIcon.setVisibility(View.GONE);
@@ -1317,148 +1240,6 @@ public class MinreportSpatialScannerActivity
         return iv;
     }
 
-    private ImageButton createFlatTargetButton(
-        final int resId,
-        final String contentDesc,
-        final View.OnClickListener listener
-    ) {
-        final ImageButton btn = new ImageButton(this);
-        btn.setImageResource(resId);
-        btn.setColorFilter(COLOR_SECONDARY);
-        btn.setBackgroundColor(Color.TRANSPARENT);
-        btn.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        btn.setPadding(dp(12), dp(12), dp(12), dp(12));
-        btn.setStateListAnimator(null);
-        btn.setElevation(0.0f);
-        btn.setMinimumWidth(dp(48));
-        btn.setMinimumHeight(dp(48));
-        btn.setContentDescription(contentDesc);
-        btn.setOnClickListener(listener);
-        return btn;
-    }
-
-    private void onTargetRadiusAdjust(final boolean increase) {
-        boolean updated = false;
-        synchronized (stateLock) {
-            if (currentStep != FlowStep.READY_TRACKING || finishing || !targetConstraint.active || targetConstraint.hasValidPolygon()) {
-                return;
-            }
-            final float step = TargetVolumeConstraint.radiusStepFor(targetConstraint.radiusM, increase);
-            final float nextR = TargetVolumeConstraint.clampRadius(targetConstraint.radiusM + step);
-            if (Math.abs(nextR - targetConstraint.radiusM) > 1e-4f) {
-                targetSegGeneration.incrementAndGet();
-                targetConstraint = targetConstraint.withRadius(nextR);
-                if (overlayRenderer != null) {
-                    overlayRenderer.clearFusedTargetSurface();
-                }
-                if (renderer != null) {
-                    renderer.updateTargetVolumeConstraint(targetConstraint);
-                }
-                updated = true;
-            }
-        }
-        if (updated) {
-            triggerShortHaptic();
-            updateHudFromState(true);
-        } else {
-            triggerRejectHaptic();
-        }
-    }
-
-    private void onTogglePolylineMode() {
-        synchronized (stateLock) {
-            if (currentStep != FlowStep.READY_TRACKING || finishing) {
-                return;
-            }
-            if (targetEditMode == TargetEditMode.POLYGON) {
-                targetEditMode = TargetEditMode.ANCHOR;
-            } else {
-                targetEditMode = TargetEditMode.POLYGON;
-                targetSegGeneration.incrementAndGet();
-                if (overlayRenderer != null) {
-                    overlayRenderer.clearFusedTargetSurface();
-                }
-                if (targetPolygonVerticesXZ.size() >= TargetVolumeConstraint.MAX_POLYGON_VERTICES) {
-                    targetPolygonVerticesXZ.clear();
-                    if (targetConstraint.active) {
-                        targetConstraint = targetConstraint.withPolygon(new float[0]);
-                        if (renderer != null) {
-                            renderer.updateTargetVolumeConstraint(targetConstraint);
-                        }
-                    }
-                }
-            }
-        }
-        triggerShortHaptic();
-        updateHudFromState(true);
-    }
-
-    private void onTogglePadRefMode() {
-        synchronized (stateLock) {
-            if (currentStep != FlowStep.READY_TRACKING || finishing) {
-                return;
-            }
-            targetEditMode = (targetEditMode == TargetEditMode.PAD_REF)
-                ? TargetEditMode.ANCHOR
-                : TargetEditMode.PAD_REF;
-        }
-        triggerShortHaptic();
-        updateHudFromState(true);
-    }
-
-    private void onClearTargetSelection() {
-        synchronized (stateLock) {
-            if (currentStep != FlowStep.READY_TRACKING || finishing) {
-                return;
-            }
-            // Defer Anchor.detach() strictly to the GL thread (onArFrame) to avoid native ARCore Session/Anchor races
-            if (targetAnchor != null) {
-                pendingDetachAnchors.add(targetAnchor);
-                targetAnchor = null;
-            }
-            hasLastAnchorPose = false;
-            targetBoundsRefinedFromSeg = false;
-            latestHullCentroid = null;
-            pendingSegGlFallback = false;
-            pendingSegIsAutoRetry = false;
-            pendingDirectSegRetry = false;
-            consecutiveSegAcquireFails = 0;
-            lastSegDiagCode = null;
-            targetPolygonVerticesXZ.clear();
-            hasPendingPadReferenceY = false;
-            pendingPadReferenceY = 0.0f;
-            targetEditMode = TargetEditMode.ANCHOR;
-            targetSegGeneration.incrementAndGet();
-            lastPrePlayDepthCamPos = null;
-            lastPrePlayDepthCamFwdXZ = null;
-            targetConstraint = TargetVolumeConstraint.inactive();
-            if (overlayRenderer != null) {
-                overlayRenderer.clearFusedTargetSurface();
-            }
-            if (renderer != null) {
-                renderer.updateTargetVolumeConstraint(targetConstraint);
-            }
-        }
-        triggerShortHaptic();
-        updateHudFromState(true);
-    }
-
-    private void drainPendingDetachAnchorsLocked() {
-        if (pendingDetachAnchors.isEmpty()) {
-            return;
-        }
-        for (int i = 0; i < pendingDetachAnchors.size(); i++) {
-            final Anchor a = pendingDetachAnchors.get(i);
-            if (a != null) {
-                try {
-                    a.detach();
-                } catch (Exception ignored) {
-                }
-            }
-        }
-        pendingDetachAnchors.clear();
-    }
-
     private void onPrimaryActionClick() {
         boolean shouldFinishScan = false;
         boolean shouldFinishCalibration = false;
@@ -1476,20 +1257,21 @@ public class MinreportSpatialScannerActivity
             final long nowMs = SystemClock.elapsedRealtime();
 
             if (currentStep == FlowStep.READY_TRACKING) {
-                if (lastTrackingState == TrackingState.TRACKING) {
+                if (lastTrackingState == TrackingState.TRACKING && pinnedTargetXyz != null) {
                     pendingStartCapture = false;
                     currentStep = FlowStep.CAPTURING_WALK;
                     resetWalkCaptureStateLocked(nowMs);
                     hapticSuccess = true;
                 } else {
-                    // Arm capture so it starts the exact millisecond ARCore locks TRACKING (zero lost taps)
+                    // Arm capture so Aim-to-Lock runs on next TRACKING GL frame before CAPTURING_WALK starts
                     pendingStartCapture = true;
                     hapticSuccess = true;
                 }
             } else if (currentStep == FlowStep.CAPTURING_WALK) {
+                final int kfCount = keyframeReservoir.size();
                 final boolean canFinish =
-                    (savedKeyframes.size() >= 6 && sectorsCovered >= 4) ||
-                    (savedKeyframes.size() >= 4 && sectorsCovered >= 3);
+                    (kfCount >= 6 && sectorsCovered >= 6) ||
+                    (kfCount >= 4 && sectorsCovered >= 4);
                 if (canFinish) {
                     finishing = true;
                     currentStep = FlowStep.FINALIZING;
@@ -1568,27 +1350,18 @@ public class MinreportSpatialScannerActivity
     private void resetWalkCaptureStateLocked(final long nowMs) {
         offlineEngine.reset();
         walkRingPoses.clear();
-        savedKeyframes.clear();
-        groundCellAggregator.clear();
-        extraVioCloud.clear();
-        depthCloudPoints.clear();
-        segmentedViews.clear();
+        keyframeReservoir.clear();
+        nextKeyframeIndex = 0;
+        synchronized (groundAggLock) {
+            groundCellAggregator.clear();
+        }
+        spatialVoxelCloud.clear();
         depthSamplesCollectedCount = 0;
         lastDepthTimestampNs = 0L;
-        lastPrePlayDepthCamPos = null;
-        lastPrePlayDepthCamFwdXZ = null;
-        latestHullCentroid = null;
-        lastWalkSegRefreshAtMs = 0L;
-        pendingDirectSegRetry = false;
-        consecutiveSegAcquireFails = 0;
-        // Preserve in-flight targetSegGeneration from READY_TRACKING tap so pressing PLAY during warmUp() never drops the first mask!
         hasScaleAnchor = hasActiveCalibration || Math.abs(calibrationScaleFactor - 1.0f) > 1e-4f;
         Arrays.fill(sectorStates, 0);
-        Arrays.fill(sectorKfCounts, 0);
         sectorsCovered = 0;
-        lastSectorCenterXZ = targetConstraint.active ? targetConstraint.getEffectiveCenterXZ() : null;
-        targetEditMode = TargetEditMode.ANCHOR;
-        pendingViewportTap = false;
+        lastSectorCenterXZ = null;
         liveEstDiameterM = 0.0f;
         liveEstHeightM = 0.0f;
         liveEstVolumeM3 = 0.0f;
@@ -1603,23 +1376,75 @@ public class MinreportSpatialScannerActivity
         lastMinKfHintAtMs = 0L;
         lastVioPointCloudAtMs = 0L;
         lastGroundSampleAtMs = 0L;
+        lastDepthSampleAtMs = 0L;
         lastLiveOverlaySolveAtMs = 0L;
         livePointAccumulator.clear();
         burstState.resetAll(nowMs);
         if (renderer != null) {
             renderer.clearLiveOverlay();
-            if (!pendingSegGlFallback) {
-                renderer.clearGlFallbackRequest();
-            }
+            renderer.updateWalkRingPolyline(null);
+            renderer.clearGlFallbackRequest();
             renderer.setCaptureActive(true);
-            renderer.updateTargetVolumeConstraint(targetConstraint);
+        }
+    }
+
+    private void requestTapPinAt(final float tapX, final float tapY) {
+        synchronized (stateLock) {
+            if (finishing || MODE_CALIBRATE.equals(mode) || currentStep != FlowStep.READY_TRACKING) {
+                return;
+            }
+            pendingClearTargetAnchor = false;
+            pendingCenterPin = false;
+            pendingTapX = tapX;
+            pendingTapY = tapY;
+            pendingTapPin = true;
+        }
+    }
+
+    private void onTargetAnchorButtonClick() {
+        boolean cleared = false;
+        boolean requestedCenterPin = false;
+        synchronized (stateLock) {
+            if (finishing || MODE_CALIBRATE.equals(mode) || currentStep != FlowStep.READY_TRACKING) {
+                return;
+            }
+            if (pinnedTargetXyz != null) {
+                pinnedTargetXyz = null;
+                targetAnchorSource = null;
+                pendingTapPin = false;
+                pendingCenterPin = false;
+                pendingClearTargetAnchor = true;
+                cleared = true;
+            } else {
+                pendingClearTargetAnchor = false;
+                pendingTapPin = false;
+                pendingCenterPin = true;
+                requestedCenterPin = true;
+            }
+        }
+        if (cleared) {
+            if (renderer != null) {
+                renderer.updateTargetBeacon(null, Float.NaN);
+            }
+            triggerShortHaptic();
+            updateHudFromState(true);
+        } else if (requestedCenterPin) {
+            triggerShortHaptic();
         }
     }
 
     private void cancelAndExit() {
         synchronized (stateLock) {
             pendingStartCapture = false;
+            pendingTapPin = false;
+            pendingCenterPin = false;
+            pendingClearTargetAnchor = true;
+            pinnedTargetXyz = null;
+            targetAnchorSource = null;
             finishing = true;
+        }
+        if (renderer != null) {
+            renderer.updateTargetBeacon(null, Float.NaN);
         }
         setResult(RESULT_CANCELED);
         finish();
@@ -1628,7 +1453,15 @@ public class MinreportSpatialScannerActivity
     private void finishWithError(final String errorCode, final String errorMessage) {
         synchronized (stateLock) {
             pendingStartCapture = false;
+            pendingTapPin = false;
+            pendingCenterPin = false;
+            pendingClearTargetAnchor = true;
+            pinnedTargetXyz = null;
+            targetAnchorSource = null;
             finishing = true;
+        }
+        if (renderer != null) {
+            renderer.updateTargetBeacon(null, Float.NaN);
         }
         final Intent errorIntent = new Intent();
         errorIntent.putExtra(EXTRA_ERROR_CODE, errorCode);
@@ -1655,21 +1488,41 @@ public class MinreportSpatialScannerActivity
         final TrackingFailureReason failureReason = trackingState == TrackingState.TRACKING
             ? TrackingFailureReason.NONE
             : camera.getTrackingFailureReason();
+        final long nowMs = SystemClock.elapsedRealtime();
 
         boolean fireShortPulse = false;
         boolean fireDoubleReadyPulse = false;
+        boolean fireRejectPulse = false;
         boolean fireCaptureFlash = false;
         boolean forceHud = false;
 
+        final FlowStep stepSnapshot;
+        final float[] centerSnap;
+        final float[] lastWalkSnap;
+        final float[] lastKfPosSnap;
+        final float[] lastKfFwdSnap;
+        final boolean shouldPollDepth;
+        final boolean shouldSampleVio;
+        final boolean shouldSampleGround;
+        final boolean shouldProbeCenter;
+        final boolean burstAlreadyActive;
+        final boolean canEvaluateGyroBurst;
+        final boolean shouldClearAnchor;
+        final boolean shouldRunTapPin;
+        final float tapPinX;
+        final float tapPinY;
+        final boolean shouldRunCenterPin;
+        final boolean shouldStartWithAimLock;
+        final boolean hasPinnedTargetBefore;
+        final float[] lastCenterHitSnap;
+
+        // Phase A: Short lock snapshot (microseconds only; zero ARCore/YUV/Depth work under stateLock)
         synchronized (stateLock) {
-            final long nowMs = SystemClock.elapsedRealtime();
-            drainPendingDetachAnchorsLocked();
             lastTrackingState = trackingState;
             lastTrackingFailureReason = failureReason;
             if (finishing) {
                 return;
             }
-
             if (trackingState != TrackingState.TRACKING) {
                 latestCalHit = null;
                 liveCalDistanceM = -1.0f;
@@ -1684,8 +1537,307 @@ public class MinreportSpatialScannerActivity
             }
             lastTrackingSeenAtMs = nowMs;
 
-            // Auto-transition immediately if operator pre-armed capture before ARCore locked TRACKING
-            if (currentStep == FlowStep.READY_TRACKING && pendingStartCapture) {
+            shouldClearAnchor = pendingClearTargetAnchor;
+            if (shouldClearAnchor) {
+                pendingClearTargetAnchor = false;
+            }
+            shouldStartWithAimLock = currentStep == FlowStep.READY_TRACKING && pendingStartCapture;
+            hasPinnedTargetBefore = pinnedTargetXyz != null;
+            shouldRunTapPin = currentStep == FlowStep.READY_TRACKING && pendingTapPin;
+            tapPinX = pendingTapX;
+            tapPinY = pendingTapY;
+            if (shouldRunTapPin) {
+                pendingTapPin = false;
+            }
+            shouldRunCenterPin = currentStep == FlowStep.READY_TRACKING && pendingCenterPin;
+            if (shouldRunCenterPin) {
+                pendingCenterPin = false;
+            }
+            lastCenterHitSnap = lastCenterHitXyz != null ? Arrays.copyOf(lastCenterHitXyz, 3) : null;
+
+            stepSnapshot = currentStep;
+            centerSnap = lastSectorCenterXZ != null
+                ? new float[] { lastSectorCenterXZ[0], lastSectorCenterXZ[1] }
+                : null;
+            lastWalkSnap = lastWalkPosePos != null ? Arrays.copyOf(lastWalkPosePos, 3) : null;
+            lastKfPosSnap = lastKfPos != null ? Arrays.copyOf(lastKfPos, 3) : null;
+            lastKfFwdSnap = lastKfFwdXZ != null ? Arrays.copyOf(lastKfFwdXZ, 2) : null;
+            shouldPollDepth = stepSnapshot == FlowStep.CAPTURING_WALK &&
+                depthEnabled &&
+                (nowMs - lastDepthSampleAtMs) >= RAW_DEPTH_POLL_INTERVAL_MS;
+            shouldSampleVio = stepSnapshot == FlowStep.CAPTURING_WALK &&
+                (nowMs - lastVioPointCloudAtMs) >= 200L;
+            shouldSampleGround = stepSnapshot == FlowStep.CAPTURING_WALK &&
+                (nowMs - lastGroundSampleAtMs) >= 300L;
+            shouldProbeCenter = stepSnapshot == FlowStep.READY_TRACKING &&
+                (nowMs - lastCenterHitProbeAtMs) >= 150L;
+            burstAlreadyActive = burstState.isActive();
+            canEvaluateGyroBurst = liveGyroNormRadS <= MAX_CAPTURE_GYRO_RAD_S ||
+                burstState.shouldBypassGyroForDeadlock(nowMs, 450L);
+        }
+
+        // Consume any GL fallback frame once per onArFrame outside stateLock
+        final ArCoreCameraRenderer.GlFallbackFrame frameGlFallback =
+            renderer != null ? renderer.consumeGlFallbackFrame() : null;
+
+        // Phase B: Heavy ARCore / YUV / Raw Depth extraction strictly OFF stateLock
+        final Pose camPose = camera.getPose();
+        final float[] camPos = camPose.getTranslation();
+        final float[] zAxis = camPose.getZAxis();
+        final float fwdX = -zAxis[0];
+        final float fwdY = -zAxis[1];
+        final float fwdZ = -zAxis[2];
+
+        if (shouldClearAnchor && targetArAnchor != null) {
+            try {
+                targetArAnchor.detach();
+            } catch (Throwable ignored) {
+            }
+            targetArAnchor = null;
+        }
+
+        float estFloorY = Float.NaN;
+        float[] planeLinesOut = null;
+        float[] centerHitPos = null;
+        boolean centerSurfaceRes = centerSurfaceDetected;
+        List<float[]> vioToIngest = null;
+        float[] prePlayVisualVerts = null;
+
+        if (stepSnapshot == FlowStep.READY_TRACKING || stepSnapshot == FlowStep.CAPTURING_WALK) {
+            estFloorY = estimateCurrentGroundYOffLock(activeSession, camPos[1]);
+            vioToIngest = sampleLivePointCloudOffLock(
+                frame,
+                shouldSampleVio,
+                stepSnapshot == FlowStep.READY_TRACKING
+            );
+            if (stepSnapshot == FlowStep.READY_TRACKING) {
+                prePlayVisualVerts = livePointAccumulator.snapshot();
+            }
+            planeLinesOut = collectLivePlaneOutlinesOffLock(activeSession);
+            if (planeLinesOut != null || renderer != null) {
+                if (renderer != null) {
+                    renderer.updateLivePlaneOutlines(planeLinesOut);
+                }
+            }
+        }
+
+        if (stepSnapshot == FlowStep.READY_TRACKING && (shouldProbeCenter || shouldStartWithAimLock || shouldRunCenterPin)) {
+            centerHitPos = probeCenterSurfaceHit(frame);
+            centerSurfaceRes = centerHitPos != null;
+        }
+
+        // Target Anchor pinning / Aim-to-Lock / drift-compensated tracking strictly on GL thread
+        PinOutcome pinOutcome = null;
+        boolean pinRejected = false;
+        float[] syncedAnchorPos = null;
+        final int vw = renderer != null ? renderer.getViewportWidth() : 0;
+        final int vh = renderer != null ? renderer.getViewportHeight() : 0;
+
+        if (!MODE_CALIBRATE.equals(mode)) {
+            if (shouldStartWithAimLock && !hasPinnedTargetBefore) {
+                final float aimX = vw > 0 ? vw * 0.5f : 0.0f;
+                final float aimY = vh > 0 ? vh * 0.5f : 0.0f;
+                final float[] hitFallback = centerHitPos != null ? centerHitPos : lastCenterHitSnap;
+                pinOutcome = pinTargetAnchorOffLock(
+                    activeSession,
+                    frame,
+                    camPose,
+                    aimX,
+                    aimY,
+                    true,
+                    estFloorY,
+                    hitFallback
+                );
+            } else if (shouldRunTapPin) {
+                pinOutcome = pinTargetAnchorOffLock(
+                    activeSession,
+                    frame,
+                    camPose,
+                    tapPinX,
+                    tapPinY,
+                    false,
+                    estFloorY,
+                    null
+                );
+                if (pinOutcome == null) {
+                    pinRejected = true;
+                }
+            } else if (shouldRunCenterPin) {
+                final float aimX = vw > 0 ? vw * 0.5f : 0.0f;
+                final float aimY = vh > 0 ? vh * 0.5f : 0.0f;
+                final float[] hitFallback = centerHitPos != null ? centerHitPos : lastCenterHitSnap;
+                pinOutcome = pinTargetAnchorOffLock(
+                    activeSession,
+                    frame,
+                    camPose,
+                    aimX,
+                    aimY,
+                    true,
+                    estFloorY,
+                    hitFallback
+                );
+            } else if (targetArAnchor != null) {
+                try {
+                    final TrackingState anchorState = targetArAnchor.getTrackingState();
+                    if (anchorState == TrackingState.TRACKING) {
+                        syncedAnchorPos = targetArAnchor.getPose().getTranslation();
+                    } else if (anchorState == TrackingState.STOPPED) {
+                        targetArAnchor.detach();
+                        targetArAnchor = null;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
+        // Calibration off-lock sampling
+        List<float[]> calSamplesBatch = null;
+        float[] calHitResult = null;
+        if (stepSnapshot == FlowStep.CAL_FLOOR) {
+            calSamplesBatch = collectCalibrationFloorSamplesOffLock(activeSession, frame);
+        } else if (stepSnapshot == FlowStep.CAL_START || stepSnapshot == FlowStep.CAL_END) {
+            calHitResult = resolveCalibrationFloorHit(frame, camera);
+        }
+
+        // CAPTURING_WALK off-lock work (ground plane batch, Raw Depth unprojection dispatch, burst candidate)
+        List<float[]> groundBatch = null;
+        BurstEvalOutcome burstOutcome = null;
+        DepthPollDispatch depthDispatch = null;
+        boolean depthPollAttempted = false;
+
+        if (stepSnapshot == FlowStep.CAPTURING_WALK) {
+            if (shouldSampleGround) {
+                groundBatch = collectFilteredGroundPlanesOffLock(activeSession, camPos[1] - LOCAL_GROUND_CLEARANCE_M);
+            }
+
+            // Continuous Raw Depth 3D unprojection (0.3-6.5 m without any 2D mask)
+            if (shouldPollDepth && !isThermallyThrottled()) {
+                depthPollAttempted = true;
+                final DepthSnapshot rawDepthSnap = acquireDepthSnapshotOnDemand(frame, true, false);
+                if (rawDepthSnap != null) {
+                    final float[] depthCamToWorld16 = new float[16];
+                    camPose.toMatrix(depthCamToWorld16, 0);
+                    final float[] depthIntr = resolveCameraIntrinsics(
+                        camera,
+                        rawDepthSnap.width,
+                        rawDepthSnap.height,
+                        false
+                    );
+                    if (depthIntr != null) {
+                        depthDispatch = new DepthPollDispatch(rawDepthSnap, depthCamToWorld16, depthIntr);
+                    }
+                }
+            }
+
+            if (vioToIngest != null && !vioToIngest.isEmpty()) {
+                spatialVoxelCloud.addAll(vioToIngest, 0.35f);
+            }
+
+            final float[] refCenter = centerSnap != null ? centerSnap : new float[] { camPos[0], camPos[2] };
+            final float stepThreshM = CapturePipelineHelper.computeAdaptiveKeyframeStepM(
+                camPos, refCenter, MIN_KF_STEP_M, MAX_KF_STEP_M
+            );
+            final boolean kfTriggered = shouldTriggerKeyframe(
+                lastKfPosSnap, lastKfFwdSnap, camPos, fwdX, fwdZ, stepThreshM
+            );
+            if (kfTriggered || burstAlreadyActive) {
+                if (canEvaluateGyroBurst) {
+                    burstOutcome = evaluateBurstCandidateOffLock(
+                        frame,
+                        camera,
+                        camPose,
+                        frameGlFallback,
+                        nowMs,
+                        burstState.getBestCandidate() == null,
+                        burstState.getBestBlur()
+                    );
+                } else {
+                    burstOutcome = BurstEvalOutcome.gyroBlocked();
+                }
+            }
+        }
+
+        // Dispatch Raw Depth 3D unprojection to visionExecutor -> SpatialVoxelCloud (never blocks stateLock)
+        if (depthDispatch != null && visionExecutor != null && !visionExecutor.isShutdown()) {
+            final DepthPollDispatch d = depthDispatch;
+            visionExecutor.execute(() -> {
+                try {
+                    final List<float[]> pts = extractRawDepthPoints3D(
+                        d.snap.depthMm,
+                        d.snap.depthConf,
+                        d.snap.width,
+                        d.snap.height,
+                        d.intr[0],
+                        d.intr[1],
+                        d.intr[2],
+                        d.intr[3],
+                        d.camToWorld16,
+                        4,
+                        360
+                    );
+                    if (!pts.isEmpty()) {
+                        final int added = spatialVoxelCloud.addAll(pts, 2.0f);
+                        if (added > 0) {
+                            synchronized (stateLock) {
+                                depthSamplesCollectedCount += added;
+                            }
+                        }
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "Raw Depth voxel ingest failed", t);
+                }
+            });
+        }
+
+        // Commit ground batch into thread-safe aggregator lock
+        if (groundBatch != null && !groundBatch.isEmpty()) {
+            final float maxAllowedGroundY = camPos[1] - LOCAL_GROUND_CLEARANCE_M;
+            synchronized (groundAggLock) {
+                for (int i = 0; i < groundBatch.size(); i++) {
+                    groundCellAggregator.addSample(groundBatch.get(i), maxAllowedGroundY);
+                }
+            }
+        }
+
+        // Phase C: Short commit under stateLock (microseconds)
+        float[] liveVisualVertsToRender = prePlayVisualVerts;
+        float[] walkPolylineToRender = null;
+        boolean pushWalkPolyline = false;
+        float groundYForRenderer = Float.NaN;
+        boolean beaconDirtyForRenderer = false;
+        float[] activeBeaconXyzSnap = null;
+        List<WalkRingToeSolver.WalkPose> walkSnapForFence = Collections.emptyList();
+
+        synchronized (stateLock) {
+            if (finishing) {
+                return;
+            }
+
+            if (
+                (currentStep == FlowStep.READY_TRACKING || currentStep == FlowStep.CAPTURING_WALK) &&
+                Float.isFinite(estFloorY) &&
+                (!Float.isFinite(lastReportedGroundY) || Math.abs(estFloorY - lastReportedGroundY) >= 0.01f)
+            ) {
+                lastReportedGroundY = estFloorY;
+                groundYForRenderer = estFloorY;
+            }
+
+            if (pinOutcome != null) {
+                pinnedTargetXyz = Arrays.copyOf(pinOutcome.xyz, 3);
+                targetAnchorSource = pinOutcome.source;
+                beaconDirtyForRenderer = true;
+                fireShortPulse = true;
+                forceHud = true;
+            } else if (pinRejected) {
+                fireRejectPulse = true;
+            } else if (syncedAnchorPos != null) {
+                if (pinnedTargetXyz == null || dist3D(pinnedTargetXyz, syncedAnchorPos) >= 0.002f) {
+                    beaconDirtyForRenderer = true;
+                }
+                pinnedTargetXyz = Arrays.copyOf(syncedAnchorPos, 3);
+            }
+
+            if (shouldStartWithAimLock && currentStep == FlowStep.READY_TRACKING && pendingStartCapture) {
                 pendingStartCapture = false;
                 currentStep = FlowStep.CAPTURING_WALK;
                 resetWalkCaptureStateLocked(nowMs);
@@ -1693,77 +1845,23 @@ public class MinreportSpatialScannerActivity
                 forceHud = true;
             }
 
-            // Consume any GL fallback frame once per onArFrame so MagicTouch & burst never contend for it
-            final ArCoreCameraRenderer.GlFallbackFrame frameGlFallback =
-                renderer != null ? renderer.consumeGlFallbackFrame() : null;
-
-            // Immediate 3D visual feedback from Frame 1 (both READY_TRACKING & CAPTURING_WALK, even at 0 KF)
-            if (currentStep == FlowStep.READY_TRACKING || currentStep == FlowStep.CAPTURING_WALK) {
-                syncTargetAnchorPoseLocked();
-                final float estFloorY = estimateCurrentGroundYLocked(activeSession, camera.getPose().getTranslation()[1]);
-                if (
-                    overlayRenderer != null &&
-                    Float.isFinite(estFloorY) &&
-                    (!Float.isFinite(lastReportedGroundY) || Math.abs(estFloorY - lastReportedGroundY) >= 0.01f)
-                ) {
-                    lastReportedGroundY = estFloorY;
-                    overlayRenderer.setGroundY(estFloorY);
-                }
-                updateLivePointCloudAndVioLocked(frame, nowMs, currentStep == FlowStep.CAPTURING_WALK);
-                updateLivePlaneOutlines(activeSession);
-                if (pendingSegGlFallback) {
-                    handlePendingSegGlFallbackLocked(activeSession, frame, camera, frameGlFallback, nowMs);
-                }
-            }
-
             if (currentStep == FlowStep.READY_TRACKING) {
                 if (renderer != null) {
                     renderer.setCaptureActive(false);
                 }
-                if ((nowMs - lastCenterHitProbeAtMs) >= 150L) {
+                if (shouldProbeCenter) {
                     lastCenterHitProbeAtMs = nowMs;
-                    centerSurfaceDetected = probeCenterSurfaceHit(frame);
-                }
-                if (pendingViewportTap) {
-                    pendingViewportTap = false;
-                    pendingDirectSegRetry = false;
-                    final float tx = pendingTapX;
-                    final float ty = pendingTapY;
-                    if (handleTargetViewportTapLocked(activeSession, frame, tx, ty)) {
-                        fireShortPulse = true;
-                        forceHud = true;
+                    centerSurfaceDetected = centerSurfaceRes;
+                    if (centerHitPos != null) {
+                        lastCenterHitXyz = Arrays.copyOf(centerHitPos, 3);
                     }
-                } else if (pendingDirectSegRetry) {
-                    pendingDirectSegRetry = false;
-                    if (
-                        pendingRetryGen == targetSegGeneration.get() &&
-                        targetConstraint.active &&
-                        !targetConstraint.hasValidPolygon()
-                    ) {
-                        final float rx = pendingRetryTapX;
-                        final float ry = pendingRetryTapY;
-                        final float[] retryImgNorm = resolveTapImageNormalized(frame, rx, ry);
-                        scheduleTargetSegmentationLocked(
-                            activeSession,
-                            frame,
-                            retryImgNorm[0],
-                            retryImgNorm[1],
-                            rx,
-                            ry,
-                            true,
-                            null,
-                            true
-                        );
-                    }
-                } else if (targetConstraint.active && !targetConstraint.hasValidPolygon()) {
-                    maybeSchedulePrePlayTargetRefreshLocked(activeSession, frame, camera);
                 }
-            }
-
-            if (currentStep == FlowStep.CAL_FLOOR) {
+            } else if (currentStep == FlowStep.CAL_FLOOR) {
                 if (calFloorStartedAtMs == 0L) calFloorStartedAtMs = nowMs;
-                if (nowMs - lastCalSampleAtMs >= 120L) {
-                    collectCalibrationFloorSamples(activeSession, frame, camera);
+                if (nowMs - lastCalSampleAtMs >= 120L && calSamplesBatch != null) {
+                    for (int i = 0; i < calSamplesBatch.size() && calFloorSamples.size() < 300; i++) {
+                        calFloorSamples.add(calSamplesBatch.get(i));
+                    }
                     lastCalSampleAtMs = nowMs;
                 }
                 if (nowMs - calFloorStartedAtMs >= CAL_FLOOR_DURATION_MS) {
@@ -1776,21 +1874,31 @@ public class MinreportSpatialScannerActivity
                     forceHud = true;
                 }
             } else if (currentStep == FlowStep.CAL_START || currentStep == FlowStep.CAL_END) {
-                latestCalHit = resolveCalibrationFloorHit(frame, camera);
+                latestCalHit = calHitResult;
                 if (currentStep == FlowStep.CAL_END && calPointA != null && latestCalHit != null) {
                     liveCalDistanceM = dist3D(calPointA, latestCalHit);
                 } else {
                     liveCalDistanceM = -1.0f;
                 }
             } else if (currentStep == FlowStep.CAPTURING_WALK) {
-                final Pose camPose = camera.getPose();
-                final float[] camPos = camPose.getTranslation();
-                final float[] zAxis = camPose.getZAxis();
-                final float fwdX = -zAxis[0];
-                final float fwdY = -zAxis[1];
-                final float fwdZ = -zAxis[2];
+                if (shouldSampleVio) {
+                    lastVioPointCloudAtMs = nowMs;
+                }
+                if (shouldSampleGround) {
+                    lastGroundSampleAtMs = nowMs;
+                }
+                if (depthPollAttempted) {
+                    lastDepthSampleAtMs = nowMs;
+                }
+
+                // Always keep live voxelized 3D point cloud visible from t = 0
+                final float[] voxelVisuals = spatialVoxelCloud.snapshotVisualVertices(Live3DOverlayRenderer.MAX_LIVE_POINTS);
+                liveVisualVertsToRender = (voxelVisuals != null && voxelVisuals.length >= 96)
+                    ? voxelVisuals
+                    : livePointAccumulator.snapshot();
 
                 // 1. Record walk-ring trajectory every >= 0.25 m
+                boolean walkAdded = false;
                 if (lastWalkPosePos == null || dist3D(camPos, lastWalkPosePos) >= MIN_WALK_POSE_STEP_M) {
                     if (lastWalkPosePos != null) {
                         walkDistanceM += dist3D(camPos, lastWalkPosePos);
@@ -1799,29 +1907,28 @@ public class MinreportSpatialScannerActivity
                         camPos[0], camPos[1], camPos[2], fwdX, fwdY, fwdZ, frame.getTimestamp()
                     ));
                     lastWalkPosePos = Arrays.copyOf(camPos, 3);
+                    walkAdded = true;
+                    final float floorYForWalk = Float.isFinite(lastReportedGroundY)
+                        ? lastReportedGroundY
+                        : (camPos[1] - 1.35f);
+                    walkPolylineToRender = buildWalkRingPolylineVerts(walkRingPoses, floorYForWalk);
+                    pushWalkPolyline = true;
                 }
 
-                // 2. Collect horizontal ground planes below local camera height (y <= y_cam - 0.55f)
-                if (nowMs - lastGroundSampleAtMs >= 300L) {
-                    lastGroundSampleAtMs = nowMs;
-                    collectFilteredGroundPlanes(activeSession, camPos[1] - LOCAL_GROUND_CLEARANCE_M);
-                }
-
-                // 3. Update live heading & recompute sector coverage (locked to Target Anchor when active)
-                final float[] autoCenter = targetConstraint.active
-                    ? targetConstraint.getEffectiveCenterXZ()
-                    : WalkRingToeSolver.estimateAutoCenterXZ(walkRingPoses, extraVioCloud);
-                if (
-                    !savedKeyframes.isEmpty() &&
-                    (lastSectorCenterXZ == null ||
-                        Math.hypot(
-                            autoCenter[0] - lastSectorCenterXZ[0],
-                            autoCenter[1] - lastSectorCenterXZ[1]
-                        ) >= 0.35)
-                ) {
-                    recomputeSectorsFromKeyframesLocked(autoCenter);
-                    lastSectorCenterXZ = new float[] { autoCenter[0], autoCenter[1] };
-                } else if (lastSectorCenterXZ == null) {
+                // 2. Continuous Walk-Ring + Keyframe 24-sector coverage (0% -> 100%, anchored to targetAnchor when pinned)
+                final List<float[]> quickPoints = walkRingPoses.size() < 3
+                    ? spatialVoxelCloud.snapshotMetrologyPoints()
+                    : Collections.emptyList();
+                final float[] autoCenter = pinnedTargetXyz != null
+                    ? new float[] { pinnedTargetXyz[0], pinnedTargetXyz[2] }
+                    : WalkRingToeSolver.estimateAutoCenterXZ(walkRingPoses, quickPoints);
+                final boolean centerShifted = lastSectorCenterXZ == null ||
+                    Math.hypot(
+                        autoCenter[0] - lastSectorCenterXZ[0],
+                        autoCenter[1] - lastSectorCenterXZ[1]
+                    ) >= 0.25;
+                if (walkAdded || centerShifted) {
+                    recomputeSectorsFromWalkAndKeyframesLocked(autoCenter);
                     lastSectorCenterXZ = new float[] { autoCenter[0], autoCenter[1] };
                 }
 
@@ -1831,15 +1938,36 @@ public class MinreportSpatialScannerActivity
                     Math.max(0, (int) Math.floor(liveHeadingDeg / (360.0f / SECTOR_COUNT)))
                 );
 
-                // 4. Adaptive keyframe trigger: Δd = clamp(0.14 * R_est, 0.40, 1.30) OR Δyaw >= 12° (cap 32)
-                final float stepThreshM = CapturePipelineHelper.computeAdaptiveKeyframeStepM(
-                    camPos, autoCenter, MIN_KF_STEP_M, MAX_KF_STEP_M
-                );
-                final boolean kfTriggered = shouldTriggerKeyframe(camPos, fwdX, fwdZ, stepThreshM);
-
-                if (savedKeyframes.size() < MAX_KEYFRAME_PHOTOS && (kfTriggered || burstState.isActive())) {
-                    burstState.beginBurstIfNeeded(nowMs);
-                    evaluateBurstCandidateLocked(frame, camera, camPose, frameGlFallback, nowMs);
+                // 3. Apply burst evaluation + reservoir keyframe commit
+                if (burstOutcome != null) {
+                    if (burstOutcome.gyroBlocked) {
+                        lastSpeedAlertAtMs = nowMs;
+                        burstState.recordNonAcquireDiag(CapturePipelineHelper.DIAG_GYR);
+                    } else {
+                        burstState.beginBurstIfNeeded(nowMs);
+                        if (burstOutcome.diagIntMissing) {
+                            burstState.recordNonAcquireDiag(CapturePipelineHelper.DIAG_INT);
+                        }
+                        if (burstOutcome.acquireSuccess) {
+                            if (burstOutcome.blurScore < CapturePipelineHelper.BLUR_VARIANCE_THRESHOLD) {
+                                rejectedBlurCount++;
+                                if (burstOutcome.blurScore < CapturePipelineHelper.BLUR_LOW_THRESHOLD) {
+                                    lastSpeedAlertAtMs = nowMs;
+                                }
+                            }
+                            if (burstOutcome.candidate != null) {
+                                burstState.commitExtractedCandidate(burstOutcome.candidate, nowMs);
+                            } else {
+                                burstState.recordAcquireSuccess();
+                            }
+                        } else if (burstOutcome.diagCode != null) {
+                            if (burstOutcome.wasPrimaryAttempt) {
+                                burstState.recordAcquireFailure(burstOutcome.diagCode, nowMs);
+                            } else {
+                                burstState.recordNonAcquireDiag(burstOutcome.diagCode);
+                            }
+                        }
+                    }
 
                     if (burstState.shouldRequestGlFallback() && renderer != null) {
                         burstState.markGlFallbackRequested(nowMs);
@@ -1848,29 +1976,23 @@ public class MinreportSpatialScannerActivity
 
                     if (burstState.isBurstFinished(nowMs, liveGyroNormRadS, SPEED_ALERT_GYRO_RAD_S)) {
                         final boolean committed = commitBestBurstKeyframeLocked(
-                            activeSession,
-                            frame,
-                            camera,
                             curSector,
                             liveHeadingDeg,
-                            nowMs
+                            autoCenter,
+                            depthDispatch
                         );
                         if (committed) {
                             fireShortPulse = true;
                             fireCaptureFlash = true;
                             forceHud = true;
+                            recomputeSectorsFromWalkAndKeyframesLocked(autoCenter);
                             maybeScheduleLiveOverlayRefreshLocked(nowMs);
                         }
                     }
                 }
 
-                // 4b. Keep blue target silhouette live & pose-accurate during CAPTURING_WALK (~650 ms)
-                if (targetConstraint.active && !targetConstraint.hasValidPolygon()) {
-                    maybeScheduleWalkTargetRefreshLocked(activeSession, frame, camera, nowMs);
-                }
-
-                // 5. Periodic 3D DEM + Visual Hull overlay refresh every 650 ms even on textureless objects
-                if (extraVioCloud.size() >= 20 || depthCloudPoints.size() >= 20 || segmentedViews.size() >= 2) {
+                // 4. Periodic 3D DEM overlay refresh every 650 ms
+                if (spatialVoxelCloud.size() >= 20) {
                     maybeScheduleLiveOverlayRefreshLocked(nowMs);
                 }
 
@@ -1879,11 +2001,83 @@ public class MinreportSpatialScannerActivity
                 }
 
                 final double covPct = (sectorsCovered / (double) SECTOR_COUNT) * 100.0;
-                if (covPct >= 75.0 && savedKeyframes.size() >= 12 && !readyHapticFired) {
+                if (covPct >= 75.0 && keyframeReservoir.size() >= 12 && !readyHapticFired) {
                     readyHapticFired = true;
                     fireDoubleReadyPulse = true;
                 }
             }
+
+            if (pinnedTargetXyz != null) {
+                activeBeaconXyzSnap = Arrays.copyOf(pinnedTargetXyz, 3);
+            }
+            if (!walkRingPoses.isEmpty() && liveVisualVertsToRender != null && liveVisualVertsToRender.length >= 3) {
+                walkSnapForFence = new ArrayList<>(walkRingPoses);
+            }
+        }
+
+        // Push lightweight GPU updates outside stateLock
+        if (overlayRenderer != null && Float.isFinite(groundYForRenderer)) {
+            overlayRenderer.setGroundY(groundYForRenderer);
+        }
+        if (renderer != null) {
+            if (activeBeaconXyzSnap != null && (beaconDirtyForRenderer || Float.isFinite(groundYForRenderer))) {
+                final float beaconGroundY = Float.isFinite(groundYForRenderer)
+                    ? groundYForRenderer
+                    : (Float.isFinite(estFloorY) ? estFloorY : lastReportedGroundY);
+                renderer.updateTargetBeacon(activeBeaconXyzSnap, beaconGroundY);
+            } else if (shouldClearAnchor && activeBeaconXyzSnap == null) {
+                renderer.updateTargetBeacon(null, Float.NaN);
+            }
+        }
+        if (renderer != null && liveVisualVertsToRender != null && liveVisualVertsToRender.length >= 3) {
+            final float[] partitionCenterXZ;
+            final float[] sectorFenceR;
+            final float fallbackRadiusM;
+            if (walkSnapForFence.size() >= 6) {
+                final float[] walkCtr = WalkRingToeSolver.estimateAutoCenterXZ(
+                    walkSnapForFence,
+                    Collections.emptyList()
+                );
+                partitionCenterXZ = walkCtr;
+                sectorFenceR = WalkRingToeSolver.buildWalkRingSectorFence(
+                    walkSnapForFence,
+                    walkCtr[0],
+                    walkCtr[1]
+                );
+                fallbackRadiusM = 6.0f;
+            } else if (activeBeaconXyzSnap != null) {
+                partitionCenterXZ = new float[] { activeBeaconXyzSnap[0], activeBeaconXyzSnap[2] };
+                sectorFenceR = null;
+                final float camToTargetDist = (float) Math.hypot(
+                    camPos[0] - activeBeaconXyzSnap[0],
+                    camPos[2] - activeBeaconXyzSnap[2]
+                );
+                fallbackRadiusM = Math.max(2.0f, camToTargetDist * 1.15f);
+            } else {
+                partitionCenterXZ = null;
+                sectorFenceR = null;
+                fallbackRadiusM = 0.0f;
+            }
+
+            if (partitionCenterXZ != null) {
+                final float[][] partitioned = CapturePipelineHelper.partitionVisualPointsByWalkRing(
+                    liveVisualVertsToRender,
+                    partitionCenterXZ[0],
+                    partitionCenterXZ[1],
+                    sectorFenceR,
+                    fallbackRadiusM
+                );
+                final float[] insideVerts = partitioned != null && partitioned.length > 0 ? partitioned[0] : null;
+                final float[] outsideVerts = partitioned != null && partitioned.length > 1 ? partitioned[1] : null;
+                renderer.updateLivePointCloud(insideVerts);
+                renderer.updateExcludedPointCloud(outsideVerts);
+            } else {
+                renderer.updateLivePointCloud(liveVisualVertsToRender);
+                renderer.updateExcludedPointCloud(null);
+            }
+        }
+        if (renderer != null && pushWalkPolyline) {
+            renderer.updateWalkRingPolyline(walkPolylineToRender);
         }
 
         if (fireCaptureFlash) {
@@ -1895,6 +2089,9 @@ public class MinreportSpatialScannerActivity
         if (fireDoubleReadyPulse) {
             mainHandler.post(this::triggerDoubleHaptic);
         }
+        if (fireRejectPulse) {
+            mainHandler.post(this::triggerRejectHaptic);
+        }
         if (forceHud) {
             mainHandler.post(() -> updateHudFromState(true));
         } else {
@@ -1902,874 +2099,156 @@ public class MinreportSpatialScannerActivity
         }
     }
 
-    private boolean probeCenterSurfaceHit(final Frame frame) {
+    private static final class PinOutcome {
+        final float[] xyz;
+        final String source;
+
+        PinOutcome(final float[] xyz, final String source) {
+            this.xyz = xyz;
+            this.source = source;
+        }
+    }
+
+    private float[] probeCenterSurfaceHit(final Frame frame) {
         final int vw = renderer != null ? renderer.getViewportWidth() : 0;
         final int vh = renderer != null ? renderer.getViewportHeight() : 0;
         if (vw <= 0 || vh <= 0) {
-            return false;
+            return null;
+        }
+        final HitResult best = findBestHitForPin(frame, vw * 0.5f, vh * 0.5f, false);
+        if (best != null) {
+            try {
+                return best.getHitPose().getTranslation();
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static HitResult findBestHitForPin(
+        final Frame frame,
+        final float screenX,
+        final float screenY,
+        final boolean allowInstantPlacement
+    ) {
+        if (frame == null) {
+            return null;
         }
         try {
-            final List<HitResult> hits = frame.hitTest(vw * 0.5f, vh * 0.5f);
+            final List<HitResult> hits = frame.hitTest(screenX, screenY);
+            HitResult instantFallback = null;
             for (HitResult hit : hits) {
                 final Trackable t = hit.getTrackable();
                 final float dist = hit.getDistance();
                 if (dist < MIN_DEPTH_M || dist > MAX_DEPTH_M) {
                     continue;
                 }
-                if (t instanceof Point || t instanceof DepthPoint) {
-                    return true;
+                if (t instanceof DepthPoint || t instanceof Point) {
+                    return hit;
                 }
                 if (t instanceof Plane && ((Plane) t).isPoseInPolygon(hit.getHitPose())) {
-                    return true;
+                    return hit;
+                }
+                if (allowInstantPlacement && instantFallback == null && t instanceof InstantPlacementPoint) {
+                    instantFallback = hit;
                 }
             }
+            return instantFallback;
         } catch (Throwable ignored) {
+            return null;
         }
-        return false;
     }
 
-    /**
-     * Resolves a user viewport tap in READY_TRACKING with strict hitTest priority:
-     * 1) Point / DepthPoint -> 2) Plane -> 3) hitTestInstantPlacement(x, y, 2.0f).
-     */
-    private Pose resolveTargetTapPose(final Frame frame, final float tapX, final float tapY) {
-        try {
-            final List<HitResult> hits = frame.hitTest(tapX, tapY);
-            // Priority 1: Feature Point / DepthPoint (surface of target object)
-            for (HitResult hit : hits) {
-                final Trackable t = hit.getTrackable();
-                final float dist = hit.getDistance();
-                if (dist >= MIN_DEPTH_M && dist <= MAX_DEPTH_M && (t instanceof Point || t instanceof DepthPoint)) {
-                    return hit.getHitPose();
-                }
-            }
-            // Priority 2: Tracked Plane (preferring hit inside polygon)
-            HitResult fallbackPlaneHit = null;
-            for (HitResult hit : hits) {
-                final Trackable t = hit.getTrackable();
-                final float dist = hit.getDistance();
-                if (dist >= MIN_DEPTH_M && dist <= MAX_DEPTH_M && t instanceof Plane) {
-                    if (((Plane) t).isPoseInPolygon(hit.getHitPose())) {
-                        return hit.getHitPose();
-                    }
-                    if (fallbackPlaneHit == null) {
-                        fallbackPlaneHit = hit;
-                    }
-                }
-            }
-            if (fallbackPlaneHit != null) {
-                return fallbackPlaneHit.getHitPose();
-            }
-        } catch (Throwable t) {
-            Log.w(TAG, "Primary hitTest failed on target tap", t);
-        }
-
-        // Priority 3: Instant Placement at 2.0 m approximate distance
-        try {
-            final List<HitResult> instantHits = frame.hitTestInstantPlacement(tapX, tapY, 2.0f);
-            if (instantHits != null && !instantHits.isEmpty()) {
-                return instantHits.get(0).getHitPose();
-            }
-        } catch (Throwable t) {
-            Log.w(TAG, "InstantPlacement hitTest unavailable on target tap", t);
-        }
-        return null;
-    }
-
-    private boolean handleTargetViewportTapLocked(
+    private PinOutcome pinTargetAnchorOffLock(
         final Session activeSession,
         final Frame frame,
-        final float tapX,
-        final float tapY
+        final Pose camPose,
+        final float screenX,
+        final float screenY,
+        final boolean allowFrontalFallback,
+        final float estFloorY,
+        final float[] fallbackCenterHit
     ) {
-        final Pose hitPose = resolveTargetTapPose(frame, tapX, tapY);
-        if (hitPose == null) {
-            return false;
-        }
-        final float[] tr = hitPose.getTranslation();
-        if (
-            tr == null || tr.length < 3 ||
-            !Float.isFinite(tr[0]) || !Float.isFinite(tr[1]) || !Float.isFinite(tr[2])
-        ) {
-            return false;
-        }
-
-        if (targetEditMode == TargetEditMode.PAD_REF) {
-            hasPendingPadReferenceY = true;
-            pendingPadReferenceY = tr[1];
-            targetEditMode = TargetEditMode.ANCHOR;
-            // Apply padReferenceY even if !targetConstraint.active so pressing PLAY directly still honors patio Y
-            targetConstraint = targetConstraint.withPadReferenceY(tr[1]);
-            lastReportedGroundY = tr[1];
-            if (overlayRenderer != null) {
-                overlayRenderer.setGroundY(tr[1]);
+        final HitResult hit = findBestHitForPin(frame, screenX, screenY, true);
+        if (hit != null) {
+            Anchor createdAnchor = null;
+            try {
+                createdAnchor = hit.createAnchor();
+            } catch (Throwable ignored) {
             }
-            if (renderer != null && targetConstraint.active) {
-                renderer.updateTargetVolumeConstraint(targetConstraint);
-            }
-            return true;
-        }
-
-        if (targetEditMode == TargetEditMode.POLYGON) {
-            if (targetPolygonVerticesXZ.size() < TargetVolumeConstraint.MAX_POLYGON_VERTICES) {
-                targetPolygonVerticesXZ.add(new float[] { tr[0], tr[2] });
-            }
-            if (targetPolygonVerticesXZ.size() >= TargetVolumeConstraint.MIN_POLYGON_VERTICES) {
-                final float[] poly = new float[targetPolygonVerticesXZ.size() * 2];
-                for (int i = 0; i < targetPolygonVerticesXZ.size(); i++) {
-                    poly[i * 2] = targetPolygonVerticesXZ.get(i)[0];
-                    poly[i * 2 + 1] = targetPolygonVerticesXZ.get(i)[1];
-                }
-                final float[] centroid = TargetVolumeConstraint.computePolygonCentroidXZ(poly);
-                if (!targetConstraint.active) {
-                    replaceTargetAnchorLocked(activeSession, hitPose);
-                    targetConstraint = TargetVolumeConstraint.fromAnchorWithPolygon(
-                        centroid[0],
-                        tr[1],
-                        centroid[1],
-                        targetConstraint.radiusM,
-                        poly,
-                        hasPendingPadReferenceY,
-                        pendingPadReferenceY
-                    );
-                } else {
-                    targetConstraint = targetConstraint.withPolygon(poly);
-                }
-                if (renderer != null) {
-                    renderer.updateTargetVolumeConstraint(targetConstraint);
-                }
-            } else if (!targetConstraint.active) {
-                // Anchor immediately on first vertex tap so user sees target lock right away
-                replaceTargetAnchorLocked(activeSession, hitPose);
-                targetConstraint = new TargetVolumeConstraint(
-                    true,
-                    tr[0],
-                    tr[1],
-                    tr[2],
-                    targetConstraint.radiusM,
-                    new float[0],
-                    hasPendingPadReferenceY,
-                    pendingPadReferenceY
-                );
-                if (renderer != null) {
-                    renderer.updateTargetVolumeConstraint(targetConstraint);
+            if (createdAnchor == null && activeSession != null) {
+                try {
+                    createdAnchor = activeSession.createAnchor(hit.getHitPose());
+                } catch (Throwable ignored) {
                 }
             }
-            return true;
-        }
-
-        // Default ANCHOR mode: create ARCore Anchor at hitPose & run real MagicTouch + Depth fusion off-thread
-        replaceTargetAnchorLocked(activeSession, hitPose);
-        targetPolygonVerticesXZ.clear();
-        targetBoundsRefinedFromSeg = false;
-        latestHullCentroid = null;
-        pendingSegGlFallback = false;
-        pendingSegIsAutoRetry = false;
-        pendingDirectSegRetry = false;
-        consecutiveSegAcquireFails = 0;
-        lastSegDiagCode = null;
-        final float prevRadius = targetConstraint.active
-            ? targetConstraint.radiusM
-            : TargetVolumeConstraint.DEFAULT_RADIUS_M;
-        final boolean keepPad = targetConstraint.hasPadReferenceY || hasPendingPadReferenceY;
-        final float padY = targetConstraint.hasPadReferenceY ? targetConstraint.padReferenceY : pendingPadReferenceY;
-        targetConstraint = new TargetVolumeConstraint(
-            true,
-            tr[0],
-            tr[1],
-            tr[2],
-            prevRadius,
-            new float[0],
-            keepPad,
-            padY
-        );
-        if (overlayRenderer != null) {
-            overlayRenderer.setTargetSegmenting(true);
-        }
-        if (renderer != null) {
-            renderer.updateTargetVolumeConstraint(targetConstraint);
-        }
-
-        // Convert viewport tap coordinates to unrotated CPU camera IMAGE_NORMALIZED [0..1] (handles ROTATION_90/270)
-        final float[] tapImgNorm = resolveTapImageNormalized(frame, tapX, tapY);
-        scheduleTargetSegmentationLocked(activeSession, frame, tapImgNorm[0], tapImgNorm[1], tapX, tapY, true, null);
-        return true;
-    }
-
-    private boolean isCpuImageRotated180() {
-        final int displayRotDeg = renderer != null ? renderer.getDisplayRotationDegrees() : 90;
-        final int relDeg = (rearSensorOrientation - displayRotDeg + 360) % 360;
-        return relDeg == 180;
-    }
-
-    private float[] resolveTapImageNormalized(final Frame frame, final float tapX, final float tapY) {
-        final float[] tapView = new float[] { tapX, tapY };
-        final float[] tapImgNorm = new float[] { 0.5f, 0.5f };
-        try {
-            frame.transformCoordinates2d(
-                Coordinates2d.VIEW,
-                tapView,
-                Coordinates2d.IMAGE_NORMALIZED,
-                tapImgNorm
-            );
-            if (Float.isFinite(tapImgNorm[0]) && Float.isFinite(tapImgNorm[1])) {
-                tapImgNorm[0] = clamp(tapImgNorm[0], 0.01f, 0.99f);
-                tapImgNorm[1] = clamp(tapImgNorm[1], 0.01f, 0.99f);
-                return tapImgNorm;
+            if (createdAnchor != null) {
+                replaceTargetArAnchor(createdAnchor);
+                return new PinOutcome(createdAnchor.getPose().getTranslation(), ANCHOR_SOURCE_ARCORE);
             }
-        } catch (Throwable t) {
-            Log.w(TAG, "transformCoordinates2d VIEW->IMAGE_NORMALIZED failed; using orientation-aware fallback", t);
+            replaceTargetArAnchor(null);
+            return new PinOutcome(hit.getHitPose().getTranslation(), ANCHOR_SOURCE_RAY_HIT);
         }
-        final int vw = Math.max(1, renderer != null ? renderer.getViewportWidth() : 1);
-        final int vh = Math.max(1, renderer != null ? renderer.getViewportHeight() : 1);
-        float nx = clamp(tapX / vw, 0.01f, 0.99f);
-        float ny = clamp(tapY / vh, 0.01f, 0.99f);
-        if (isCpuImageRotated180()) {
-            nx = 1.0f - nx;
-            ny = 1.0f - ny;
-        }
-        return new float[] { nx, ny };
-    }
 
-    private float[] resolveTargetPromptWorld3DLocked(final float estGroundY) {
-        if (
-            latestHullCentroid != null &&
-            latestHullCentroid.length >= 3 &&
-            Float.isFinite(latestHullCentroid[0]) &&
-            Float.isFinite(latestHullCentroid[1]) &&
-            Float.isFinite(latestHullCentroid[2])
-        ) {
-            return new float[] { latestHullCentroid[0], latestHullCentroid[1], latestHullCentroid[2] };
-        }
-        final float midY = estGroundY + 0.5f * Math.max(targetConstraint.heightEstM, 0.30f);
-        return new float[] { targetConstraint.anchorX, midY, targetConstraint.anchorZ };
-    }
-
-    private float[] projectWorldPointToViewportPx(final Camera camera, final float wx, final float wy, final float wz) {
-        final int vw = renderer != null ? renderer.getViewportWidth() : 0;
-        final int vh = renderer != null ? renderer.getViewportHeight() : 0;
-        if (camera == null || vw <= 0 || vh <= 0) {
+        if (!allowFrontalFallback) {
             return null;
         }
-        final float[] vpIntr = ArCoreCameraRenderer.deriveIntrinsicsFromCamera(camera, vw, vh);
-        if (vpIntr == null) {
-            return null;
-        }
-        final Pose dispPose = camera.getDisplayOrientedPose() != null
-            ? camera.getDisplayOrientedPose()
-            : camera.getPose();
-        final float[] worldToDispCam16 = new float[16];
-        dispPose.inverse().toMatrix(worldToDispCam16, 0);
-        final float[] norm = projectWorldPointToNormalizedImage(
-            wx, wy, wz,
-            worldToDispCam16,
-            vpIntr[0], vpIntr[1], vpIntr[2], vpIntr[3],
-            vw, vh
-        );
-        if (norm == null) {
-            return null;
-        }
-        return new float[] { norm[0] * vw, norm[1] * vh };
-    }
 
-    private void maybeSchedulePrePlayTargetRefreshLocked(
-        final Session activeSession,
-        final Frame frame,
-        final Camera camera
-    ) {
-        if (isThermallyThrottled() || prePlaySegBusy.get() || pendingSegGlFallback || objectSegmenter == null) {
-            return;
+        if (fallbackCenterHit != null && fallbackCenterHit.length >= 3) {
+            Anchor createdAnchor = null;
+            if (activeSession != null) {
+                try {
+                    createdAnchor = activeSession.createAnchor(Pose.makeTranslation(fallbackCenterHit));
+                } catch (Throwable ignored) {
+                }
+            }
+            if (createdAnchor != null) {
+                replaceTargetArAnchor(createdAnchor);
+                return new PinOutcome(createdAnchor.getPose().getTranslation(), ANCHOR_SOURCE_ARCORE);
+            }
+            replaceTargetArAnchor(null);
+            return new PinOutcome(Arrays.copyOf(fallbackCenterHit, 3), ANCHOR_SOURCE_RAY_HIT);
         }
-        final Pose camPose = camera.getPose();
+
         final float[] camPos = camPose.getTranslation();
         final float[] zAxis = camPose.getZAxis();
-        final float fx = -zAxis[0];
-        final float fz = -zAxis[2];
-        final float fLen = (float) Math.hypot(fx, fz);
-        final float nxFwd = fLen > 1e-4f ? fx / fLen : 0.0f;
-        final float nzFwd = fLen > 1e-4f ? fz / fLen : -1.0f;
-
-        boolean shouldRefresh = false;
-        if (lastPrePlayDepthCamPos == null || lastPrePlayDepthCamFwdXZ == null) {
-            shouldRefresh = true;
+        float hfx = -zAxis[0];
+        float hfz = -zAxis[2];
+        final float hLen = (float) Math.hypot(hfx, hfz);
+        if (hLen > 1e-4f) {
+            hfx /= hLen;
+            hfz /= hLen;
         } else {
-            final float movedM = dist3D(camPos, lastPrePlayDepthCamPos);
-            final float dot = clamp(
-                nxFwd * lastPrePlayDepthCamFwdXZ[0] + nzFwd * lastPrePlayDepthCamFwdXZ[1],
-                -1.0f,
-                1.0f
-            );
-            final double yawDeg = Math.toDegrees(Math.acos(dot));
-            if (movedM >= PRE_PLAY_REFRESH_MIN_POS_M || yawDeg >= PRE_PLAY_REFRESH_MIN_YAW_DEG) {
-                shouldRefresh = true;
-            }
+            hfx = 0.0f;
+            hfz = -1.0f;
         }
-        if (!shouldRefresh) {
-            return;
-        }
+        final float fx = camPos[0] + hfx * 2.5f;
+        final float fz = camPos[2] + hfz * 2.5f;
+        final float fy = Float.isFinite(estFloorY) ? estFloorY : (camPos[1] - 1.15f);
+        final float[] synthXyz = new float[] { fx, fy, fz };
 
-        final float estGroundY = estimateCurrentGroundYLocked(activeSession, camPos[1]);
-        final float[] targetW3 = resolveTargetPromptWorld3DLocked(estGroundY);
-        final float[] worldToCam16 = new float[16];
-        camPose.inverse().toMatrix(worldToCam16, 0);
-        final float[] intr = resolveCameraIntrinsicsLocked(camera, TARGET_SEG_BITMAP_MAX_W, 384, false);
-        final float[] normPt = projectWorldPointToNormalizedImage(
-            targetW3[0],
-            targetW3[1],
-            targetW3[2],
-            worldToCam16,
-            intr[0],
-            intr[1],
-            intr[2],
-            intr[3],
-            TARGET_SEG_BITMAP_MAX_W,
-            384
-        );
-        if (normPt == null) {
-            return;
-        }
-        final float[] vpPx = projectWorldPointToViewportPx(camera, targetW3[0], targetW3[1], targetW3[2]);
-        final float vx = vpPx != null ? vpPx[0] : -1.0f;
-        final float vy = vpPx != null ? vpPx[1] : -1.0f;
-        scheduleTargetSegmentationLocked(activeSession, frame, normPt[0], normPt[1], vx, vy, false, null);
-    }
-
-    private void maybeScheduleWalkTargetRefreshLocked(
-        final Session activeSession,
-        final Frame frame,
-        final Camera camera,
-        final long nowMs
-    ) {
-        if (
-            (nowMs - lastWalkSegRefreshAtMs) < WALK_SEG_REFRESH_INTERVAL_MS ||
-            isThermallyThrottled() ||
-            prePlaySegBusy.get() ||
-            pendingSegGlFallback ||
-            objectSegmenter == null
-        ) {
-            return;
-        }
-        final Pose camPose = camera.getPose();
-        final float[] camPos = camPose.getTranslation();
-        final float estGroundY = estimateCurrentGroundYLocked(activeSession, camPos[1]);
-        final float[] targetW3 = resolveTargetPromptWorld3DLocked(estGroundY);
-        final float[] worldToCam16 = new float[16];
-        camPose.inverse().toMatrix(worldToCam16, 0);
-        final float[] intr = resolveCameraIntrinsicsLocked(camera, TARGET_SEG_BITMAP_MAX_W, 384, false);
-        final float[] normPt = projectWorldPointToNormalizedImage(
-            targetW3[0],
-            targetW3[1],
-            targetW3[2],
-            worldToCam16,
-            intr[0],
-            intr[1],
-            intr[2],
-            intr[3],
-            TARGET_SEG_BITMAP_MAX_W,
-            384
-        );
-        if (normPt == null) {
-            return;
-        }
-        lastWalkSegRefreshAtMs = nowMs;
-        final float[] vpPx = projectWorldPointToViewportPx(camera, targetW3[0], targetW3[1], targetW3[2]);
-        final float vx = vpPx != null ? vpPx[0] : -1.0f;
-        final float vy = vpPx != null ? vpPx[1] : -1.0f;
-        scheduleTargetSegmentationLocked(activeSession, frame, normPt[0], normPt[1], vx, vy, false, null);
-    }
-
-    private void handlePendingSegGlFallbackLocked(
-        final Session activeSession,
-        final Frame frame,
-        final Camera camera,
-        final ArCoreCameraRenderer.GlFallbackFrame glFallback,
-        final long nowMs
-    ) {
-        if (!pendingSegGlFallback) {
-            return;
-        }
-        if (glFallback != null && glFallback.rgbaBytes != null && glFallback.width > 0 && glFallback.height > 0) {
-            final boolean isDirect = pendingSegIsDirectTap;
-            final boolean isRetry = pendingSegIsAutoRetry;
-            final float vx = pendingSegViewTapX;
-            final float vy = pendingSegViewTapY;
-            pendingSegGlFallback = false;
-            pendingSegIsAutoRetry = false;
-            pendingSegGlWaitFrames = 0;
-            scheduleTargetSegmentationLocked(activeSession, frame, 0.5f, 0.5f, vx, vy, isDirect, glFallback, isRetry);
-            return;
-        }
-        pendingSegGlWaitFrames++;
-        if (pendingSegGlWaitFrames >= 3) {
-            final boolean wasDirect = pendingSegIsDirectTap;
-            pendingSegGlFallback = false;
-            pendingSegIsAutoRetry = false;
-            pendingSegGlWaitFrames = 0;
-            if (wasDirect) {
-                lastSegDiagCode = "SEG · NYA";
-                lastSegDiagAtMs = nowMs;
-                if (overlayRenderer != null) {
-                    overlayRenderer.setTargetSegmenting(false);
-                }
-            }
-        } else if (renderer != null) {
-            renderer.requestGlFallbackFrame();
-        }
-    }
-
-    private void scheduleTargetSegmentationLocked(
-        final Session activeSession,
-        final Frame frame,
-        final float tapImgNormX,
-        final float tapImgNormY,
-        final float viewTapX,
-        final float viewTapY,
-        final boolean isDirectTap,
-        final ArCoreCameraRenderer.GlFallbackFrame glFallbackOverride
-    ) {
-        scheduleTargetSegmentationLocked(
-            activeSession,
-            frame,
-            tapImgNormX,
-            tapImgNormY,
-            viewTapX,
-            viewTapY,
-            isDirectTap,
-            glFallbackOverride,
-            false
-        );
-    }
-
-    private void scheduleTargetSegmentationLocked(
-        final Session activeSession,
-        final Frame frame,
-        final float tapImgNormX,
-        final float tapImgNormY,
-        final float viewTapX,
-        final float viewTapY,
-        final boolean isDirectTap,
-        final ArCoreCameraRenderer.GlFallbackFrame glFallbackOverride,
-        final boolean isAutoRetry
-    ) {
-        if (visionExecutor == null || visionExecutor.isShutdown() || objectSegmenter == null) {
-            if (isDirectTap && overlayRenderer != null) {
-                overlayRenderer.setTargetSegmenting(false);
-            }
-            return;
-        }
-        if (!isDirectTap && !prePlaySegBusy.compareAndSet(false, true)) {
-            return;
-        }
-
-        final Camera camera = frame.getCamera();
-        final boolean fromGlFallback =
-            glFallbackOverride != null &&
-            glFallbackOverride.rgbaBytes != null &&
-            glFallbackOverride.width > 0 &&
-            glFallbackOverride.height > 0;
-
-        byte[] nv21Snap = null;
-        byte[] glRgbaSnap = null;
-        int srcW = 0;
-        int srcH = 0;
-        boolean acquireWasNya = false;
-
-        if (fromGlFallback) {
-            glRgbaSnap = glFallbackOverride.rgbaBytes;
-            srcW = glFallbackOverride.width;
-            srcH = glFallbackOverride.height;
-            consecutiveSegAcquireFails = 0;
-        } else {
-            try (Image camImg = frame.acquireCameraImage()) {
-                if (camImg.getFormat() == ImageFormat.YUV_420_888) {
-                    final int w = camImg.getWidth();
-                    final int h = camImg.getHeight();
-                    final Image.Plane[] planes = camImg.getPlanes();
-                    if (
-                        w >= 4 && h >= 4 &&
-                        planes != null && planes.length >= 3 &&
-                        planes[0] != null && planes[1] != null && planes[2] != null
-                    ) {
-                        final byte[] bulkNv21 = CapturePipelineHelper.extractNv21FromPlanes(
-                            planes[0].getBuffer(),
-                            planes[0].getRowStride(),
-                            planes[0].getPixelStride(),
-                            planes[1].getBuffer(),
-                            planes[1].getRowStride(),
-                            planes[1].getPixelStride(),
-                            planes[2].getBuffer(),
-                            planes[2].getRowStride(),
-                            planes[2].getPixelStride(),
-                            w,
-                            h
-                        );
-                        if (bulkNv21 != null && bulkNv21.length >= w * h + (w * h) / 2) {
-                            nv21Snap = bulkNv21;
-                            srcW = w;
-                            srcH = h;
-                            consecutiveSegAcquireFails = 0;
-                        }
-                    }
-                }
-            } catch (NotYetAvailableException ignored) {
-                acquireWasNya = true;
-            } catch (Throwable t) {
-                Log.w(TAG, "Failed to acquire camera snapshot for MagicTouch", t);
-            }
-        }
-
-        if (!fromGlFallback && nv21Snap == null) {
-            consecutiveSegAcquireFails++;
-            if (renderer != null && (isDirectTap || consecutiveSegAcquireFails >= 2)) {
-                final int genForFallback = isDirectTap
-                    ? targetSegGeneration.incrementAndGet()
-                    : targetSegGeneration.get();
-                pendingSegGlFallback = true;
-                pendingSegIsDirectTap = isDirectTap;
-                pendingSegIsAutoRetry = isAutoRetry;
-                pendingSegViewTapX = viewTapX;
-                pendingSegViewTapY = viewTapY;
-                pendingSegGen = genForFallback;
-                pendingSegGlWaitFrames = 0;
-                renderer.requestGlFallbackFrame();
-                if (!isDirectTap) {
-                    prePlaySegBusy.set(false);
-                }
-                return;
-            }
-            if (!isDirectTap) {
-                prePlaySegBusy.set(false);
-            }
-            if (isDirectTap) {
-                lastSegDiagCode = acquireWasNya ? "SEG · NYA" : "SEG · ERR";
-                lastSegDiagAtMs = SystemClock.elapsedRealtime();
-                if (overlayRenderer != null) {
-                    overlayRenderer.setTargetSegmenting(false);
-                }
-            }
-            return;
-        }
-
-        final Pose effectivePose = fromGlFallback && camera.getDisplayOrientedPose() != null
-            ? camera.getDisplayOrientedPose()
-            : camera.getPose();
-        final float[] camPos = effectivePose.getTranslation();
-        final float[] zAxis = effectivePose.getZAxis();
-        final float fxDir = -zAxis[0];
-        final float fzDir = -zAxis[2];
-        final float fLen = (float) Math.hypot(fxDir, fzDir);
-        lastPrePlayDepthCamPos = Arrays.copyOf(camPos, 3);
-        lastPrePlayDepthCamFwdXZ = fLen > 1e-4f
-            ? new float[] { fxDir / fLen, fzDir / fLen }
-            : new float[] { 0.0f, -1.0f };
-
-        final float[] camToWorld16 = new float[16];
-        effectivePose.toMatrix(camToWorld16, 0);
-        final float estGroundY = estimateCurrentGroundYLocked(activeSession, camPos[1]);
-
-        final float[] srcIntr;
-        if (fromGlFallback) {
-            final float[] projIntr = ArCoreCameraRenderer.deriveIntrinsicsForGlFallback(camera, glFallbackOverride);
-            srcIntr = projIntr != null ? projIntr : resolveCameraIntrinsicsLocked(camera, srcW, srcH, true);
-        } else {
-            srcIntr = resolveCameraIntrinsicsLocked(camera, srcW, srcH, false);
-        }
-
-        // Resolve exact normalized prompt (promptNormX, promptNormY) in the snapshot coordinate space
-        float resolvedPromptX = tapImgNormX;
-        float resolvedPromptY = tapImgNormY;
-        if (fromGlFallback) {
-            if (viewTapX >= 0.0f && viewTapY >= 0.0f) {
-                if (glFallbackOverride.fromDefaultFbo) {
-                    resolvedPromptX = clamp(
-                        (viewTapX - glFallbackOverride.cropLeftPx) / Math.max(1.0f, (float) srcW),
-                        0.01f, 0.99f
-                    );
-                    resolvedPromptY = clamp(
-                        (viewTapY - glFallbackOverride.cropTopPx) / Math.max(1.0f, (float) srcH),
-                        0.01f, 0.99f
-                    );
-                } else {
-                    final float vpW = Math.max(1.0f, (float) glFallbackOverride.viewportWidth);
-                    final float vpH = Math.max(1.0f, (float) glFallbackOverride.viewportHeight);
-                    resolvedPromptX = clamp(viewTapX / vpW, 0.01f, 0.99f);
-                    resolvedPromptY = clamp(viewTapY / vpH, 0.01f, 0.99f);
-                }
-            } else {
-                final float[] targetW3 = resolveTargetPromptWorld3DLocked(estGroundY);
-                final float[] worldToCam16 = new float[16];
-                effectivePose.inverse().toMatrix(worldToCam16, 0);
-                final float[] projPt = projectWorldPointToNormalizedImage(
-                    targetW3[0], targetW3[1], targetW3[2],
-                    worldToCam16,
-                    srcIntr[0], srcIntr[1], srcIntr[2], srcIntr[3],
-                    srcW, srcH
-                );
-                if (projPt != null) {
-                    resolvedPromptX = projPt[0];
-                    resolvedPromptY = projPt[1];
-                }
-            }
-        }
-
-        // On-demand ARCore Depth snapshot: prioritize Raw Depth (sharp object edges) FIRST,
-        // falling back to Smooth Depth ONLY if Raw Depth is null (prevents BFS leaking into floor shadows).
-        DepthSnapshot depthSnap = null;
-        if (!fromGlFallback) {
-            depthSnap = acquireDepthSnapshotOnDemand(frame, true, isDirectTap);
-            if (depthSnap == null) {
-                depthSnap = acquireDepthSnapshotOnDemand(frame, false, isDirectTap);
-            }
-        }
-
-        final TargetVolumeConstraint existingSnap = targetConstraint;
-        final float[] hullCentroidSnap = latestHullCentroid != null ? Arrays.copyOf(latestHullCentroid, 3) : null;
-        final float anchorX = existingSnap.anchorX;
-        final float anchorY = existingSnap.anchorY;
-        final float anchorZ = existingSnap.anchorZ;
-        final int gen = fromGlFallback
-            ? pendingSegGen
-            : (isDirectTap ? targetSegGeneration.incrementAndGet() : targetSegGeneration.get());
-        final boolean rotate180ForInference = !fromGlFallback && isCpuImageRotated180();
-        final byte[] nv21ForBg = nv21Snap;
-        final byte[] rgbaForBg = glRgbaSnap;
-        final int imgSrcW = srcW;
-        final int imgSrcH = srcH;
-        final float promptNormX = resolvedPromptX;
-        final float promptNormY = resolvedPromptY;
-        final DepthSnapshot depthForBg = depthSnap;
-
-        visionExecutor.execute(() -> {
-            Bitmap bmpForBg = null;
+        Anchor createdAnchor = null;
+        if (activeSession != null) {
             try {
-                final InteractiveObjectSegmenter seg = objectSegmenter;
-                if (seg == null) {
-                    return;
-                }
-                if (fromGlFallback) {
-                    bmpForBg = InteractiveObjectSegmenter.rgbaBottomUpToScaledRgbBitmap(
-                        rgbaForBg, imgSrcW, imgSrcH, TARGET_SEG_BITMAP_MAX_W
-                    );
-                } else {
-                    bmpForBg = InteractiveObjectSegmenter.nv21ToScaledRgbBitmapRotated(
-                        nv21ForBg, imgSrcW, imgSrcH, TARGET_SEG_BITMAP_MAX_W, rotate180ForInference
-                    );
-                }
-                if (bmpForBg == null) {
-                    if (isDirectTap && gen == targetSegGeneration.get()) {
-                        synchronized (stateLock) {
-                            lastSegDiagCode = "SEG · ERR";
-                            lastSegDiagAtMs = SystemClock.elapsedRealtime();
-                        }
-                        if (overlayRenderer != null) {
-                            overlayRenderer.setTargetSegmenting(false);
-                        }
-                    }
-                    return;
-                }
-
-                final float inferTapX = rotate180ForInference ? (1.0f - promptNormX) : promptNormX;
-                final float inferTapY = rotate180ForInference ? (1.0f - promptNormY) : promptNormY;
-                final InteractiveObjectSegmenter.ObjectMask rawMask =
-                    seg.segmentAtNormalizedPoint(bmpForBg, inferTapX, inferTapY);
-                if (!rawMask.valid) {
-                    if (isDirectTap && gen == targetSegGeneration.get()) {
-                        final long nowMs = SystemClock.elapsedRealtime();
-                        final long warmUpAt = seg.getWarmUpCompletedAtMs();
-                        final boolean recentlyWarmedUp =
-                            warmUpAt > 0L && (nowMs - warmUpAt) <= WARMUP_RECENT_WINDOW_MS;
-                        boolean scheduledRetry = false;
-                        if (!isAutoRetry && recentlyWarmedUp && viewTapX >= 0.0f && viewTapY >= 0.0f) {
-                            synchronized (stateLock) {
-                                if (
-                                    !finishing &&
-                                    currentStep == FlowStep.READY_TRACKING &&
-                                    gen == targetSegGeneration.get() &&
-                                    targetConstraint.active &&
-                                    !targetConstraint.hasValidPolygon() &&
-                                    lastRetriedSegGen != gen
-                                ) {
-                                    lastRetriedSegGen = gen;
-                                    scheduledRetry = true;
-                                    if (rawMask.lowLight) {
-                                        lastSegDiagCode = "SEG · LOW_LIGHT";
-                                        lastSegDiagAtMs = nowMs;
-                                    }
-                                }
-                            }
-                        }
-                        if (scheduledRetry) {
-                            final float retryX = viewTapX;
-                            final float retryY = viewTapY;
-                            final int retryBaseGen = gen;
-                            mainHandler.postDelayed(() -> {
-                                synchronized (stateLock) {
-                                    if (
-                                        !finishing &&
-                                        currentStep == FlowStep.READY_TRACKING &&
-                                        retryBaseGen == targetSegGeneration.get() &&
-                                        targetConstraint.active &&
-                                        !targetConstraint.hasValidPolygon()
-                                    ) {
-                                        pendingRetryTapX = retryX;
-                                        pendingRetryTapY = retryY;
-                                        pendingRetryGen = retryBaseGen;
-                                        pendingDirectSegRetry = true;
-                                    }
-                                }
-                            }, DIRECT_TAP_WARMUP_RETRY_DELAY_MS);
-                            mainHandler.post(() -> updateHudFromState(true));
-                        } else {
-                            synchronized (stateLock) {
-                                lastSegDiagCode = rawMask.lowLight ? "SEG · LOW_LIGHT" : "SEG · ERR";
-                                lastSegDiagAtMs = nowMs;
-                            }
-                            if (overlayRenderer != null) {
-                                overlayRenderer.setTargetSegmenting(false);
-                            }
-                            mainHandler.post(() -> updateHudFromState(true));
-                        }
-                    }
-                    return;
-                }
-
-                final byte[] alignedMaskConf = rotate180ForInference
-                    ? InteractiveObjectSegmenter.rotateMask180(rawMask.conf, rawMask.width, rawMask.height)
-                    : rawMask.conf;
-
-                final float sx = rawMask.width / (float) Math.max(1, imgSrcW);
-                final float sy = rawMask.height / (float) Math.max(1, imgSrcH);
-                final float fxM = srcIntr[0] * sx;
-                final float fyM = srcIntr[1] * sy;
-                final float cxM = srcIntr[2] * sx;
-                final float cyM = srcIntr[3] * sy;
-
-                final DepthMaskFuser.FusedTargetSurface fused = DepthMaskFuser.fuse(
-                    alignedMaskConf,
-                    rawMask.width,
-                    rawMask.height,
-                    depthForBg != null ? depthForBg.depthMm : null,
-                    depthForBg != null ? depthForBg.depthConf : null,
-                    depthForBg != null ? depthForBg.width : 0,
-                    depthForBg != null ? depthForBg.height : 0,
-                    fxM,
-                    fyM,
-                    cxM,
-                    cyM,
-                    camToWorld16,
-                    estGroundY,
-                    anchorX,
-                    anchorY,
-                    anchorZ,
-                    promptNormX,
-                    promptNormY,
-                    existingSnap
-                );
-                if (fused == null || fused.constraint == null) {
-                    if (isDirectTap && gen == targetSegGeneration.get()) {
-                        synchronized (stateLock) {
-                            lastSegDiagCode = "SEG · ERR";
-                            lastSegDiagAtMs = SystemClock.elapsedRealtime();
-                        }
-                        if (overlayRenderer != null) {
-                            overlayRenderer.setTargetSegmenting(false);
-                        }
-                    }
-                    return;
-                }
-
-                boolean applied = false;
-                synchronized (stateLock) {
-                    final boolean validStep =
-                        currentStep == FlowStep.READY_TRACKING || currentStep == FlowStep.CAPTURING_WALK;
-                    if (
-                        gen == targetSegGeneration.get() &&
-                        !finishing &&
-                        validStep &&
-                        targetConstraint.active &&
-                        !targetConstraint.hasValidPolygon()
-                    ) {
-                        lastSegDiagCode = null;
-                        // Apply refined target bounds in READY_TRACKING OR on first in-flight tap finishing after PLAY
-                        if (currentStep == FlowStep.READY_TRACKING || !targetBoundsRefinedFromSeg) {
-                            targetConstraint = fused.constraint;
-                            targetBoundsRefinedFromSeg = true;
-                            if (currentStep == FlowStep.CAPTURING_WALK) {
-                                lastSectorCenterXZ = targetConstraint.getEffectiveCenterXZ();
-                            }
-                            if (renderer != null) {
-                                renderer.updateTargetVolumeConstraint(targetConstraint);
-                            }
-                        }
-                        if (overlayRenderer != null) {
-                            overlayRenderer.setGroundY(estGroundY);
-                            if (fused.usedDepth && fused.triVerticesXyz != null && fused.triVerticesXyz.length >= 9) {
-                                overlayRenderer.setFusedTargetSurface(fused.triVerticesXyz, fused.contourSegmentsXyz);
-                            } else {
-                                // Use optical depth -zc along camera forward axis (not Euclidean distance)
-                                final float refX = hullCentroidSnap != null ? hullCentroidSnap[0] : fused.constraint.anchorX;
-                                final float refY = hullCentroidSnap != null ? hullCentroidSnap[1] : fused.constraint.anchorY;
-                                final float refZ = hullCentroidSnap != null ? hullCentroidSnap[2] : fused.constraint.anchorZ;
-                                final float relX = refX - camToWorld16[12];
-                                final float relY = refY - camToWorld16[13];
-                                final float relZ = refZ - camToWorld16[14];
-                                final float opticalDepthM = -(
-                                    camToWorld16[8] * relX +
-                                    camToWorld16[9] * relY +
-                                    camToWorld16[10] * relZ
-                                );
-                                final float fallbackDepthM =
-                                    (Float.isFinite(opticalDepthM) && opticalDepthM > 0.25f)
-                                        ? clamp(opticalDepthM, 0.35f, 15.0f)
-                                        : clamp(
-                                            (float) Math.sqrt(relX * relX + relY * relY + relZ * relZ),
-                                            0.35f,
-                                            15.0f
-                                        );
-                                final float[] quadWorld12 = computeFallbackMaskQuadCornersWorld(
-                                    camToWorld16,
-                                    fxM,
-                                    fyM,
-                                    cxM,
-                                    cyM,
-                                    rawMask.width,
-                                    rawMask.height,
-                                    fallbackDepthM
-                                );
-                                overlayRenderer.setFallbackMaskQuad(
-                                    alignedMaskConf,
-                                    rawMask.width,
-                                    rawMask.height,
-                                    quadWorld12
-                                );
-                            }
-                        }
-                        applied = true;
-                    }
-                }
-                if (applied) {
-                    mainHandler.post(() -> updateHudFromState(true));
-                }
-            } catch (Throwable t) {
-                Log.w(TAG, "Background MagicTouch + DepthMaskFuser failed", t);
-                if (isDirectTap && gen == targetSegGeneration.get()) {
-                    synchronized (stateLock) {
-                        lastSegDiagCode = "SEG · ERR";
-                        lastSegDiagAtMs = SystemClock.elapsedRealtime();
-                    }
-                    if (overlayRenderer != null) {
-                        overlayRenderer.setTargetSegmenting(false);
-                    }
-                }
-            } finally {
-                if (bmpForBg != null && !bmpForBg.isRecycled()) {
-                    bmpForBg.recycle();
-                }
-                if (!isDirectTap) {
-                    prePlaySegBusy.set(false);
-                }
+                createdAnchor = activeSession.createAnchor(Pose.makeTranslation(synthXyz));
+            } catch (Throwable ignored) {
             }
-        });
+        }
+        replaceTargetArAnchor(createdAnchor);
+        return new PinOutcome(
+            createdAnchor != null ? createdAnchor.getPose().getTranslation() : synthXyz,
+            ANCHOR_SOURCE_WALK_CENTER
+        );
+    }
+
+    private void replaceTargetArAnchor(final Anchor newAnchor) {
+        if (targetArAnchor != null && targetArAnchor != newAnchor) {
+            try {
+                targetArAnchor.detach();
+            } catch (Throwable ignored) {
+            }
+        }
+        targetArAnchor = newAnchor;
     }
 
     /**
@@ -2853,25 +2332,12 @@ public class MinreportSpatialScannerActivity
         }
     }
 
-    private float estimateCurrentGroundYLocked(final Session activeSession, final float camY) {
-        // Priority 1: Explicit operator-tapped patio floor elevation
-        if (targetConstraint != null && targetConstraint.hasPadReferenceY) {
-            return targetConstraint.padReferenceY;
-        }
-        if (hasPendingPadReferenceY) {
-            return pendingPadReferenceY;
-        }
-        final boolean hasActiveAnchorY =
-            targetConstraint != null && targetConstraint.active && Float.isFinite(targetConstraint.anchorY);
-        final float maxAllowedFloorY = hasActiveAnchorY
-            ? (targetConstraint.anchorY - 0.05f)
-            : (Float.isFinite(camY) ? (camY - 0.35f) : Float.POSITIVE_INFINITY);
+    private float estimateCurrentGroundYOffLock(final Session activeSession, final float camY) {
+        final float maxAllowedFloorY = Float.isFinite(camY) ? (camY - 0.35f) : Float.POSITIVE_INFINITY;
 
-        // Priority 2a: Nearest tracked horizontal upward Plane strictly below anchorY - 0.05 m
+        // Priority 1: Median tracked horizontal upward Plane below camera
         if (activeSession != null) {
             try {
-                float nearestPlaneY = Float.NaN;
-                float nearestDistSq = Float.POSITIVE_INFINITY;
                 final List<Float> planeYs = new ArrayList<>(8);
                 for (Plane plane : activeSession.getAllTrackables(Plane.class)) {
                     if (
@@ -2881,29 +2347,16 @@ public class MinreportSpatialScannerActivity
                     ) {
                         final Pose cp = plane.getCenterPose();
                         if (cp != null) {
-                            final float[] pTr = cp.getTranslation();
-                            final float py = pTr[1];
+                            final float py = cp.getTranslation()[1];
                             if (
                                 Float.isFinite(py) &&
                                 py <= maxAllowedFloorY &&
                                 (!Float.isFinite(camY) || py <= camY - 0.25f)
                             ) {
                                 planeYs.add(py);
-                                if (hasActiveAnchorY) {
-                                    final float dx = pTr[0] - targetConstraint.anchorX;
-                                    final float dz = pTr[2] - targetConstraint.anchorZ;
-                                    final float d2 = dx * dx + dz * dz;
-                                    if (d2 < nearestDistSq) {
-                                        nearestDistSq = d2;
-                                        nearestPlaneY = py;
-                                    }
-                                }
                             }
                         }
                     }
-                }
-                if (hasActiveAnchorY && Float.isFinite(nearestPlaneY)) {
-                    return nearestPlaneY;
                 }
                 if (!planeYs.isEmpty()) {
                     final float[] arr = new float[planeYs.size()];
@@ -2917,8 +2370,11 @@ public class MinreportSpatialScannerActivity
             }
         }
 
-        // Priority 2b: Aggregated trimmed-median ground cells strictly below anchorY - 0.05 m
-        final List<float[]> medGround = groundCellAggregator.snapshotTrimmedMedians();
+        // Priority 2: Aggregated trimmed-median ground cells
+        final List<float[]> medGround;
+        synchronized (groundAggLock) {
+            medGround = groundCellAggregator.snapshotTrimmedMedians();
+        }
         if (!medGround.isEmpty()) {
             final float[] ys = new float[medGround.size()];
             int count = 0;
@@ -2934,215 +2390,111 @@ public class MinreportSpatialScannerActivity
             }
         }
 
-        // Priority 3: NEVER return targetConstraint.anchorY as floor (tap may hit mid-height/crown)
-        if (hasActiveAnchorY) {
-            final float belowAnchor = targetConstraint.anchorY - 0.25f;
-            return Float.isFinite(camY) ? Math.min(belowAnchor, camY - 1.15f) : belowAnchor;
-        }
         return Float.isFinite(camY) ? (camY - 1.15f) : 0.0f;
     }
 
-    private static float[] computeFallbackMaskQuadCornersWorld(
+    /**
+     * Unprojects ARCore Raw/Smooth Depth 16-bit millimeter pixels (0.3-6.5 m) into world 3D points
+     * WITHOUT any 2D mask or flood-fill crop.
+     */
+    private static List<float[]> extractRawDepthPoints3D(
+        final short[] depthMm,
+        final byte[] depthConf,
+        final int width,
+        final int height,
+        final float fx,
+        final float fy,
+        final float cx,
+        final float cy,
         final float[] camToWorld16,
-        final float fx,
-        final float fy,
-        final float cx,
-        final float cy,
-        final int maskW,
-        final int maskH,
-        final float depthM
+        final int stride,
+        final int maxPoints
     ) {
-        final float safeFx = Math.max(1.0f, fx);
-        final float safeFy = Math.max(1.0f, fy);
-        final float[] uvCorners = new float[] {
-            0.0f, 0.0f,
-            (float) maskW, 0.0f,
-            0.0f, (float) maskH,
-            (float) maskW, (float) maskH
-        };
-        final float[] out12 = new float[12];
-        for (int i = 0; i < 4; i++) {
-            final float u = uvCorners[i * 2];
-            final float v = uvCorners[i * 2 + 1];
-            final float xc = ((u - cx) / safeFx) * depthM;
-            final float yc = -((v - cy) / safeFy) * depthM;
-            final float zc = -depthM;
-            out12[i * 3] = camToWorld16[0] * xc + camToWorld16[4] * yc + camToWorld16[8] * zc + camToWorld16[12];
-            out12[i * 3 + 1] = camToWorld16[1] * xc + camToWorld16[5] * yc + camToWorld16[9] * zc + camToWorld16[13];
-            out12[i * 3 + 2] = camToWorld16[2] * xc + camToWorld16[6] * yc + camToWorld16[10] * zc + camToWorld16[14];
+        final List<float[]> out = new ArrayList<>(Math.min(maxPoints, 512));
+        if (
+            depthMm == null ||
+            width <= 0 ||
+            height <= 0 ||
+            depthMm.length < width * height ||
+            camToWorld16 == null ||
+            camToWorld16.length < 16 ||
+            fx <= 1.0f ||
+            fy <= 1.0f
+        ) {
+            return out;
         }
-        return out12;
-    }
-
-    private static float[] buildCamToWorldColMajor16(final float[] rWcRowMajor9, final float[] tWc3) {
-        return new float[] {
-            rWcRowMajor9[0], rWcRowMajor9[3], rWcRowMajor9[6], 0.0f,
-            rWcRowMajor9[1], rWcRowMajor9[4], rWcRowMajor9[7], 0.0f,
-            rWcRowMajor9[2], rWcRowMajor9[5], rWcRowMajor9[8], 0.0f,
-            tWc3[0], tWc3[1], tWc3[2], 1.0f
-        };
-    }
-
-    private static float[] buildWorldToCamColMajor16(final float[] rWcRowMajor9, final float[] tWc3) {
-        final float tx = -(rWcRowMajor9[0] * tWc3[0] + rWcRowMajor9[3] * tWc3[1] + rWcRowMajor9[6] * tWc3[2]);
-        final float ty = -(rWcRowMajor9[1] * tWc3[0] + rWcRowMajor9[4] * tWc3[1] + rWcRowMajor9[7] * tWc3[2]);
-        final float tz = -(rWcRowMajor9[2] * tWc3[0] + rWcRowMajor9[5] * tWc3[1] + rWcRowMajor9[8] * tWc3[2]);
-        return new float[] {
-            rWcRowMajor9[0], rWcRowMajor9[1], rWcRowMajor9[2], 0.0f,
-            rWcRowMajor9[3], rWcRowMajor9[4], rWcRowMajor9[5], 0.0f,
-            rWcRowMajor9[6], rWcRowMajor9[7], rWcRowMajor9[8], 0.0f,
-            tx, ty, tz, 1.0f
-        };
-    }
-
-    private static float[] projectWorldPointToNormalizedImage(
-        final float wx,
-        final float wy,
-        final float wz,
-        final float[] worldToCam16,
-        final float fx,
-        final float fy,
-        final float cx,
-        final float cy,
-        final int imgW,
-        final int imgH
-    ) {
-        final float xc = worldToCam16[0] * wx + worldToCam16[4] * wy + worldToCam16[8] * wz + worldToCam16[12];
-        final float yc = worldToCam16[1] * wx + worldToCam16[5] * wy + worldToCam16[9] * wz + worldToCam16[13];
-        final float zc = worldToCam16[2] * wx + worldToCam16[6] * wy + worldToCam16[10] * wz + worldToCam16[14];
-        if (!Float.isFinite(zc) || zc >= -0.15f) {
-            return null;
-        }
-        final float invNegZ = 1.0f / (-zc);
-        final float u = fx * (xc * invNegZ) + cx;
-        final float v = cy - fy * (yc * invNegZ);
-        final float nx = u / Math.max(1, imgW);
-        final float ny = v / Math.max(1, imgH);
-        if (!Float.isFinite(nx) || !Float.isFinite(ny) || nx < 0.04f || nx > 0.96f || ny < 0.04f || ny > 0.96f) {
-            return null;
-        }
-        return new float[] { nx, ny };
-    }
-
-    private void replaceTargetAnchorLocked(final Session activeSession, final Pose hitPose) {
-        if (targetAnchor != null) {
-            try {
-                targetAnchor.detach();
-            } catch (Exception ignored) {
-            }
-            targetAnchor = null;
-        }
-        hasLastAnchorPose = false;
-        try {
-            targetAnchor = activeSession.createAnchor(hitPose);
-            final float[] tr = targetAnchor != null && targetAnchor.getPose() != null
-                ? targetAnchor.getPose().getTranslation()
-                : (hitPose != null ? hitPose.getTranslation() : null);
-            if (
-                tr != null && tr.length >= 3 &&
-                Float.isFinite(tr[0]) && Float.isFinite(tr[1]) && Float.isFinite(tr[2])
-            ) {
-                lastAnchorPoseX = tr[0];
-                lastAnchorPoseY = tr[1];
-                lastAnchorPoseZ = tr[2];
-                hasLastAnchorPose = true;
-            }
-        } catch (Throwable t) {
-            Log.w(TAG, "Failed to create ARCore Anchor for target object; keeping world-pose fallback", t);
-            targetAnchor = null;
-            hasLastAnchorPose = false;
-        }
-    }
-
-    private void syncTargetAnchorPoseLocked() {
-        if (targetAnchor == null || !targetConstraint.active) {
-            return;
-        }
-        try {
-            if (targetAnchor.getTrackingState() != TrackingState.TRACKING) {
-                return;
-            }
-            final float[] tr = targetAnchor.getPose().getTranslation();
-            if (
-                tr != null && tr.length >= 3 &&
-                Float.isFinite(tr[0]) && Float.isFinite(tr[1]) && Float.isFinite(tr[2])
-            ) {
-                if (!hasLastAnchorPose) {
-                    lastAnchorPoseX = tr[0];
-                    lastAnchorPoseY = tr[1];
-                    lastAnchorPoseZ = tr[2];
-                    hasLastAnchorPose = true;
-                    return;
+        final int safeStride = Math.max(1, stride);
+        for (int v = 0; v < height && out.size() < maxPoints; v += safeStride) {
+            final int rowOff = v * width;
+            for (int u = 0; u < width && out.size() < maxPoints; u += safeStride) {
+                final int idx = rowOff + u;
+                final int mm = depthMm[idx] & 0xFFFF;
+                if (mm < 300 || mm > 6500) {
+                    continue;
                 }
-                final float dx = tr[0] - lastAnchorPoseX;
-                final float dy = tr[1] - lastAnchorPoseY;
-                final float dz = tr[2] - lastAnchorPoseZ;
-                if ((dx * dx + dy * dy + dz * dz) > 0.0001f) {
-                    lastAnchorPoseX = tr[0];
-                    lastAnchorPoseY = tr[1];
-                    lastAnchorPoseZ = tr[2];
-                    // Apply ONLY the VIO anchor drift delta — NEVER overwrite refined volumetric centroid!
-                    targetConstraint = targetConstraint.translateByDelta(dx, dy, dz);
-                    if (renderer != null) {
-                        renderer.updateTargetVolumeConstraint(targetConstraint);
+                if (depthConf != null && idx < depthConf.length) {
+                    final int conf = depthConf[idx] & 0xFF;
+                    if (conf < 64) {
+                        continue;
                     }
                 }
+                final float dM = mm * 0.001f;
+                final float xc = ((u - cx) / fx) * dM;
+                final float yc = -((v - cy) / fy) * dM;
+                final float zc = -dM;
+                final float wx = camToWorld16[0] * xc + camToWorld16[4] * yc + camToWorld16[8] * zc + camToWorld16[12];
+                final float wy = camToWorld16[1] * xc + camToWorld16[5] * yc + camToWorld16[9] * zc + camToWorld16[13];
+                final float wz = camToWorld16[2] * xc + camToWorld16[6] * yc + camToWorld16[10] * zc + camToWorld16[14];
+                if (Float.isFinite(wx) && Float.isFinite(wy) && Float.isFinite(wz)) {
+                    out.add(new float[] { wx, wy, wz, 2.0f });
+                }
             }
-        } catch (Throwable ignored) {
         }
+        return out;
     }
 
-    private void updateLivePointCloudAndVioLocked(
+    private List<float[]> sampleLivePointCloudOffLock(
         final Frame frame,
-        final long nowMs,
-        final boolean collectMetrologicalVio
+        final boolean collectMetrologyVio,
+        final boolean updateRingAccumulator
     ) {
         try (PointCloud pc = frame.acquirePointCloud()) {
             final FloatBuffer pts = pc.getPoints();
             if (pts == null) {
-                return;
+                return null;
             }
-            // Immediate persistent 3D visual feedback (conf >= 0.1f, ring buffer 2048 pts, never wipes on empty frame)
-            if (renderer != null) {
-                livePointAccumulator.appendFromPointCloud(
-                    pts,
-                    LIVE_VISUAL_POINT_MIN_CONF,
-                    LIVE_VISUAL_POINTS_PER_FRAME
-                );
-                final float[] visualVerts = livePointAccumulator.snapshot();
-                if (visualVerts != null && visualVerts.length >= 3) {
-                    renderer.updateLivePointCloud(visualVerts);
-                }
+            // Pre-PLAY and fallback ring buffer (conf >= 0.25f, up to 320 pts/frame)
+            livePointAccumulator.appendFromPointCloud(
+                pts,
+                LIVE_VISUAL_POINT_MIN_CONF,
+                LIVE_VISUAL_POINTS_PER_FRAME
+            );
+            if (!collectMetrologyVio) {
+                return null;
             }
-
-            // High-confidence VIO points (conf >= 0.5f) reserved strictly for metrology
-            if (
-                collectMetrologicalVio &&
-                extraVioCloud.size() < MAX_EXTRA_VIO_POINTS &&
-                (nowMs - lastVioPointCloudAtMs) >= 250L
-            ) {
-                final int limit = pts.limit();
-                for (int i = 0; i + 3 < limit && extraVioCloud.size() < MAX_EXTRA_VIO_POINTS; i += 4) {
-                    final float conf = pts.get(i + 3);
-                    if (conf >= 0.5f) {
-                        final float px = pts.get(i);
-                        final float py = pts.get(i + 1);
-                        final float pz = pts.get(i + 2);
-                        if (Float.isFinite(px) && Float.isFinite(py) && Float.isFinite(pz)) {
-                            extraVioCloud.add(new float[] { px, py, pz, conf });
-                        }
+            final int limit = pts.limit();
+            final List<float[]> out = new ArrayList<>(Math.min(512, limit / 4));
+            for (int i = 0; i + 3 < limit; i += 4) {
+                final float conf = pts.get(i + 3);
+                if (conf >= METROLOGY_VIO_MIN_CONF) {
+                    final float px = pts.get(i);
+                    final float py = pts.get(i + 1);
+                    final float pz = pts.get(i + 2);
+                    if (Float.isFinite(px) && Float.isFinite(py) && Float.isFinite(pz)) {
+                        out.add(new float[] { px, py, pz, conf });
                     }
                 }
-                lastVioPointCloudAtMs = nowMs;
             }
+            return out;
         } catch (Throwable t) {
             Log.w(TAG, "Failed to sample ARCore VIO point cloud", t);
+            return null;
         }
     }
 
-    private void updateLivePlaneOutlines(final Session activeSession) {
-        if (renderer == null) {
-            return;
+    private float[] collectLivePlaneOutlinesOffLock(final Session activeSession) {
+        if (activeSession == null) {
+            return null;
         }
         try {
             final List<Float> segs = new ArrayList<>(128);
@@ -3201,47 +2553,76 @@ public class MinreportSpatialScannerActivity
                 }
             }
             if (segs.isEmpty()) {
-                renderer.updateLivePlaneOutlines(null);
-            } else {
-                final float[] out = new float[segs.size()];
-                for (int i = 0; i < segs.size(); i++) {
-                    out[i] = segs.get(i);
-                }
-                renderer.updateLivePlaneOutlines(out);
+                return null;
             }
+            final float[] out = new float[segs.size()];
+            for (int i = 0; i < segs.size(); i++) {
+                out[i] = segs.get(i);
+            }
+            return out;
         } catch (Throwable t) {
-            Log.w(TAG, "Failed to update live plane outline overlay", t);
+            Log.w(TAG, "Failed to collect live plane outline overlay", t);
+            return null;
         }
     }
 
-    private void recomputeSectorsFromKeyframesLocked(final float[] centerXZ) {
-        Arrays.fill(sectorKfCounts, 0);
-        Arrays.fill(sectorStates, 0);
-        sectorsCovered = 0;
-        for (KeyframeRecord kf : savedKeyframes) {
-            final double deg = computeSectorAngleDeg(kf.tWc, centerXZ);
-            final int s = Math.min(
-                SECTOR_COUNT - 1,
-                Math.max(0, (int) Math.floor(deg / (360.0 / SECTOR_COUNT)))
-            );
-            if (sectorKfCounts[s] == 0) {
-                sectorsCovered++;
-            }
-            sectorKfCounts[s]++;
-            sectorStates[s] = sectorKfCounts[s] >= 2 ? 2 : 1;
+    private void recomputeSectorsFromWalkAndKeyframesLocked(final float[] centerXZ) {
+        final List<float[]> walkXZ = new ArrayList<>(walkRingPoses.size());
+        for (int i = 0; i < walkRingPoses.size(); i++) {
+            final WalkRingToeSolver.WalkPose wp = walkRingPoses.get(i);
+            walkXZ.add(new float[] { wp.x, wp.z });
         }
+        final List<KeyframeRecord> kfs = keyframeReservoir.snapshotPayloads();
+        final List<float[]> kfXZ = new ArrayList<>(kfs.size());
+        for (int i = 0; i < kfs.size(); i++) {
+            final KeyframeRecord kf = kfs.get(i);
+            kfXZ.add(new float[] { kf.tWc[0], kf.tWc[2] });
+        }
+        sectorsCovered = CapturePipelineHelper.computeWalkAndKeyframeCoverage(
+            SECTOR_COUNT,
+            walkXZ,
+            kfXZ,
+            centerXZ,
+            sectorStates
+        );
     }
 
-    private boolean shouldTriggerKeyframe(
+    private static float[] buildWalkRingPolylineVerts(
+        final List<WalkRingToeSolver.WalkPose> poses,
+        final float groundY
+    ) {
+        if (poses == null || poses.size() < 2) {
+            return null;
+        }
+        final float yLevel = (Float.isFinite(groundY) ? groundY : 0.0f) + 0.03f;
+        final int segCount = poses.size() - 1;
+        final float[] verts = new float[segCount * 6];
+        int p = 0;
+        for (int i = 0; i < segCount; i++) {
+            final WalkRingToeSolver.WalkPose a = poses.get(i);
+            final WalkRingToeSolver.WalkPose b = poses.get(i + 1);
+            verts[p++] = a.x;
+            verts[p++] = yLevel;
+            verts[p++] = a.z;
+            verts[p++] = b.x;
+            verts[p++] = yLevel;
+            verts[p++] = b.z;
+        }
+        return verts;
+    }
+
+    private static boolean shouldTriggerKeyframe(
+        final float[] lastPos,
+        final float[] lastFwdXZ,
         final float[] camPos,
         final float fwdX,
         final float fwdZ,
         final float stepThreshM
     ) {
-        if (lastKfPos == null || lastKfFwdXZ == null) {
+        if (lastPos == null || lastFwdXZ == null) {
             return true;
         }
-        final float distMoved = dist3D(camPos, lastKfPos);
+        final float distMoved = dist3D(camPos, lastPos);
         if (distMoved >= stepThreshM) {
             return true;
         }
@@ -3249,7 +2630,7 @@ public class MinreportSpatialScannerActivity
         if (len > 0.1f) {
             final float nx = fwdX / len;
             final float nz = fwdZ / len;
-            final float dot = clamp(nx * lastKfFwdXZ[0] + nz * lastKfFwdXZ[1], -1.0f, 1.0f);
+            final float dot = clamp(nx * lastFwdXZ[0] + nz * lastFwdXZ[1], -1.0f, 1.0f);
             final double yawDeltaDeg = Math.toDegrees(Math.acos(dot));
             if (yawDeltaDeg >= MIN_KF_YAW_DEG && distMoved >= 0.18f) {
                 return true;
@@ -3258,26 +2639,68 @@ public class MinreportSpatialScannerActivity
         return false;
     }
 
-    private void evaluateBurstCandidateLocked(
+    private static final class DepthPollDispatch {
+        final DepthSnapshot snap;
+        final float[] camToWorld16;
+        final float[] intr;
+
+        DepthPollDispatch(final DepthSnapshot snap, final float[] camToWorld16, final float[] intr) {
+            this.snap = snap;
+            this.camToWorld16 = camToWorld16;
+            this.intr = intr;
+        }
+    }
+
+    private static final class BurstEvalOutcome {
+        final boolean gyroBlocked;
+        final boolean acquireSuccess;
+        final boolean wasPrimaryAttempt;
+        final double blurScore;
+        final CapturePipelineHelper.BurstCandidate candidate;
+        final String diagCode;
+        final boolean diagIntMissing;
+
+        BurstEvalOutcome(
+            final boolean gyroBlocked,
+            final boolean acquireSuccess,
+            final boolean wasPrimaryAttempt,
+            final double blurScore,
+            final CapturePipelineHelper.BurstCandidate candidate,
+            final String diagCode,
+            final boolean diagIntMissing
+        ) {
+            this.gyroBlocked = gyroBlocked;
+            this.acquireSuccess = acquireSuccess;
+            this.wasPrimaryAttempt = wasPrimaryAttempt;
+            this.blurScore = blurScore;
+            this.candidate = candidate;
+            this.diagCode = diagCode;
+            this.diagIntMissing = diagIntMissing;
+        }
+
+        static BurstEvalOutcome gyroBlocked() {
+            return new BurstEvalOutcome(true, false, false, -1.0, null, CapturePipelineHelper.DIAG_GYR, false);
+        }
+    }
+
+    private BurstEvalOutcome evaluateBurstCandidateOffLock(
         final Frame frame,
         final Camera camera,
         final Pose camPose,
         final ArCoreCameraRenderer.GlFallbackFrame glFallback,
-        final long nowMs
+        final long nowMs,
+        final boolean noBestCandidateYet,
+        final double currentBestBlur
     ) {
-        if (
-            liveGyroNormRadS > MAX_CAPTURE_GYRO_RAD_S &&
-            !burstState.shouldBypassGyroForDeadlock(nowMs, 450L)
-        ) {
-            lastSpeedAlertAtMs = nowMs;
-            burstState.recordNonAcquireDiag(CapturePipelineHelper.DIAG_GYR);
-            return;
-        }
-
         boolean acquiredPrimary = false;
+        boolean primaryFailed = false;
+        String failDiag = null;
+        boolean diagIntMissing = false;
+
         try (Image camImg = frame.acquireCameraImage()) {
             if (camImg.getFormat() != ImageFormat.YUV_420_888) {
-                burstState.recordAcquireFailure(CapturePipelineHelper.DIAG_FMT, nowMs);
+                primaryFailed = true;
+                failDiag = CapturePipelineHelper.DIAG_FMT;
             } else {
                 final int w = camImg.getWidth();
                 final int h = camImg.getHeight();
@@ -3286,7 +2709,8 @@ public class MinreportSpatialScannerActivity
                     planes == null || planes.length < 3 ||
                     planes[0] == null || planes[1] == null || planes[2] == null
                 ) {
-                    burstState.recordAcquireFailure(CapturePipelineHelper.DIAG_ERR, nowMs);
+                    primaryFailed = true;
+                    failDiag = CapturePipelineHelper.DIAG_ERR;
                 } else {
                     final byte[] nv21 = CapturePipelineHelper.extractNv21FromPlanes(
                         planes[0].getBuffer(),
@@ -3302,61 +2726,49 @@ public class MinreportSpatialScannerActivity
                         h
                     );
                     if (nv21 == null || nv21.length == 0) {
-                        burstState.recordAcquireFailure(CapturePipelineHelper.DIAG_ERR, nowMs);
+                        primaryFailed = true;
+                        failDiag = CapturePipelineHelper.DIAG_ERR;
                     } else {
                         final double blurScore = CapturePipelineHelper.computeLaplacianVarianceFromY(nv21, w, h);
                         if (!Double.isFinite(blurScore) || blurScore < 0.0) {
-                            burstState.recordAcquireFailure(CapturePipelineHelper.DIAG_ERR, nowMs);
+                            primaryFailed = true;
+                            failDiag = CapturePipelineHelper.DIAG_ERR;
                         } else {
                             acquiredPrimary = true;
-                            if (blurScore < CapturePipelineHelper.BLUR_VARIANCE_THRESHOLD) {
-                                rejectedBlurCount++;
-                                if (blurScore < CapturePipelineHelper.BLUR_LOW_THRESHOLD) {
-                                    lastSpeedAlertAtMs = nowMs;
-                                }
-                            }
-                            if (burstState.shouldEvaluateScore(blurScore)) {
-                                burstState.tryAcceptCandidate(blurScore, nowMs, () -> {
-                                    final byte[] lumaSmall = CapturePipelineHelper.downscaleLumaFromNv21(
-                                        nv21,
-                                        w,
-                                        h,
-                                        MVS_LUMA_W,
-                                        MVS_LUMA_H
+                            if (noBestCandidateYet || blurScore > currentBestBlur) {
+                                final byte[] lumaSmall = CapturePipelineHelper.downscaleLumaFromNv21(
+                                    nv21, w, h, MVS_LUMA_W, MVS_LUMA_H
+                                );
+                                final float[] rWc = poseToRowMajorRotation3x3(camPose);
+                                final float[] tWc = camPose.getTranslation();
+                                final float[][] intrOut = new float[1][];
+                                diagIntMissing = resolveCameraIntrinsicsWithFlag(camera, w, h, false, intrOut);
+                                final CapturePipelineHelper.BurstCandidate cand =
+                                    new CapturePipelineHelper.BurstCandidate(
+                                        blurScore, nv21, lumaSmall, w, h,
+                                        rWc, tWc, intrOut[0], frame.getTimestamp(),
+                                        liveImuPitchDeg, liveImuRollDeg, false
                                     );
-                                    final float[] rWc = poseToRowMajorRotation3x3(camPose);
-                                    final float[] tWc = camPose.getTranslation();
-                                    final float[] intr = resolveCameraIntrinsicsLocked(camera, w, h, false);
-                                    return new CapturePipelineHelper.BurstCandidate(
-                                        blurScore,
-                                        nv21,
-                                        lumaSmall,
-                                        w,
-                                        h,
-                                        rWc,
-                                        tWc,
-                                        intr,
-                                        frame.getTimestamp(),
-                                        liveImuPitchDeg,
-                                        liveImuRollDeg,
-                                        false
-                                    );
-                                });
-                            } else if (burstState.getBestCandidate() != null) {
-                                burstState.recordAcquireSuccess();
+                                return new BurstEvalOutcome(
+                                    false, true, true, blurScore,
+                                    cand.isComplete() ? cand : null, null, diagIntMissing
+                                );
                             }
+                            return new BurstEvalOutcome(false, true, true, blurScore, null, null, false);
                         }
                     }
                 }
             }
         } catch (NotYetAvailableException ignored) {
-            burstState.recordAcquireFailure(CapturePipelineHelper.DIAG_NYA, nowMs);
+            primaryFailed = true;
+            failDiag = CapturePipelineHelper.DIAG_NYA;
         } catch (Throwable t) {
             Log.w(TAG, "Failed to evaluate keyframe burst candidate", t);
-            burstState.recordAcquireFailure(CapturePipelineHelper.DIAG_ERR, nowMs);
+            primaryFailed = true;
+            failDiag = CapturePipelineHelper.DIAG_ERR;
         }
 
-        // Anti-HAL MediaTek GL Readback fallback: guarantees commit even if acquireCameraImage() fails 100%
+        // Anti-HAL MediaTek GL Readback fallback
         if (
             !acquiredPrimary &&
             glFallback != null &&
@@ -3368,60 +2780,63 @@ public class MinreportSpatialScannerActivity
                 final int w = glFallback.width;
                 final int h = glFallback.height;
                 final byte[] nv21 = CapturePipelineHelper.rgbToNv21(glFallback.rgbaBytes, w, h);
-                if (nv21 == null || nv21.length == 0) {
-                    burstState.recordNonAcquireDiag(CapturePipelineHelper.DIAG_ERR);
-                    return;
-                }
-                final double blurScore = CapturePipelineHelper.computeLaplacianVarianceFromY(nv21, w, h);
-                if (!Double.isFinite(blurScore) || blurScore < 0.0) {
-                    burstState.recordNonAcquireDiag(CapturePipelineHelper.DIAG_ERR);
-                    return;
-                }
-                if (burstState.shouldEvaluateScore(blurScore)) {
-                    burstState.tryAcceptCandidate(blurScore, nowMs, () -> {
+                if (nv21 != null && nv21.length > 0) {
+                    final double blurScore = CapturePipelineHelper.computeLaplacianVarianceFromY(nv21, w, h);
+                    if (Double.isFinite(blurScore) && blurScore >= 0.0 && (noBestCandidateYet || blurScore > currentBestBlur)) {
                         final byte[] lumaSmall = CapturePipelineHelper.downscaleLumaFromNv21(
-                            nv21,
-                            w,
-                            h,
-                            MVS_LUMA_W,
-                            MVS_LUMA_H
+                            nv21, w, h, MVS_LUMA_W, MVS_LUMA_H
                         );
                         final Pose rawGlPose = camera.getDisplayOrientedPose();
                         final Pose glPose = rawGlPose != null ? rawGlPose : camPose;
                         final float[] rWc = poseToRowMajorRotation3x3(glPose);
                         final float[] tWc = glPose.getTranslation();
                         final float[] projIntr = ArCoreCameraRenderer.deriveIntrinsicsForGlFallback(camera, glFallback);
-                        final float[] intr = projIntr != null
-                            ? projIntr
-                            : resolveCameraIntrinsicsLocked(camera, w, h, true);
-                        return new CapturePipelineHelper.BurstCandidate(
-                            blurScore,
-                            nv21,
-                            lumaSmall,
-                            w,
-                            h,
-                            rWc,
-                            tWc,
-                            intr,
-                            frame.getTimestamp(),
-                            liveImuPitchDeg,
-                            liveImuRollDeg,
-                            true
-                        );
-                    });
+                        final float[] intr;
+                        if (projIntr != null) {
+                            intr = projIntr;
+                        } else {
+                            final float[][] intrOut = new float[1][];
+                            diagIntMissing = resolveCameraIntrinsicsWithFlag(camera, w, h, true, intrOut);
+                            intr = intrOut[0];
+                        }
+                        final CapturePipelineHelper.BurstCandidate cand =
+                            new CapturePipelineHelper.BurstCandidate(
+                                blurScore, nv21, lumaSmall, w, h,
+                                rWc, tWc, intr, frame.getTimestamp(),
+                                liveImuPitchDeg, liveImuRollDeg, true
+                            );
+                        if (cand.isComplete()) {
+                            return new BurstEvalOutcome(
+                                false, true, false, blurScore, cand, CapturePipelineHelper.DIAG_GLF, diagIntMissing
+                            );
+                        }
+                    }
                 }
             } catch (Throwable t) {
                 Log.w(TAG, "Failed to process GL fallback keyframe candidate", t);
-                burstState.recordNonAcquireDiag(CapturePipelineHelper.DIAG_ERR);
             }
         }
+
+        return new BurstEvalOutcome(false, false, primaryFailed, -1.0, null, failDiag, diagIntMissing);
     }
 
-    private float[] resolveCameraIntrinsicsLocked(
+    private float[] resolveCameraIntrinsics(
         final Camera camera,
         final int targetW,
         final int targetH,
         final boolean preferTexture
+    ) {
+        final float[][] out = new float[1][];
+        resolveCameraIntrinsicsWithFlag(camera, targetW, targetH, preferTexture, out);
+        return out[0];
+    }
+
+    private boolean resolveCameraIntrinsicsWithFlag(
+        final Camera camera,
+        final int targetW,
+        final int targetH,
+        final boolean preferTexture,
+        final float[][] outIntrinsics
     ) {
         float[] imgFocal = null;
         float[] imgPrincipal = null;
@@ -3450,11 +2865,10 @@ public class MinreportSpatialScannerActivity
         }
 
         final int[] primaryDims = preferTexture ? texDims : imgDims;
-        if (primaryDims == null || primaryDims.length < 2 || primaryDims[0] <= 0 || primaryDims[1] <= 0) {
-            burstState.recordNonAcquireDiag(CapturePipelineHelper.DIAG_INT);
-        }
+        final boolean missingPrimary =
+            primaryDims == null || primaryDims.length < 2 || primaryDims[0] <= 0 || primaryDims[1] <= 0;
 
-        return preferTexture
+        outIntrinsics[0] = preferTexture
             ? CapturePipelineHelper.resolveSafeIntrinsics(
                 texFocal, texPrincipal, texDims,
                 imgFocal, imgPrincipal, imgDims,
@@ -3465,25 +2879,24 @@ public class MinreportSpatialScannerActivity
                 texFocal, texPrincipal, texDims,
                 targetW, targetH
             );
+        return missingPrimary;
     }
 
     private boolean commitBestBurstKeyframeLocked(
-        final Session activeSession,
-        final Frame frame,
-        final Camera camera,
         final int sector,
         final double angleDeg,
-        final long nowMs
+        final float[] centerXZ,
+        final DepthPollDispatch alreadyPolledDepth
     ) {
         final CapturePipelineHelper.BurstCandidate winner = burstState.consumeCommittedCandidate();
         if (winner == null || !winner.isComplete()) {
             return false;
         }
 
-        final int kfIndex = savedKeyframes.size();
+        final int kfIndex = nextKeyframeIndex++;
         final File photoFile = new File(
             getCacheDir(),
-            String.format(Locale.US, "minreport_%s_kf_%02d.webp", scanId, kfIndex)
+            String.format(Locale.US, "minreport_%s_kf_%03d.webp", scanId, kfIndex)
         );
 
         // Compute scaled intrinsics matching the saved unrotated WebP dimensions
@@ -3514,7 +2927,12 @@ public class MinreportSpatialScannerActivity
             outW, outH,
             winner.nv21.length
         );
-        savedKeyframes.add(rec);
+
+        final CapturePipelineHelper.KeyframeReservoirSampler.OfferResult<KeyframeRecord> offer =
+            keyframeReservoir.offer(rec, rec.tWc[0], rec.tWc[2], rec.blurScore, centerXZ);
+        if (!offer.accepted) {
+            return false;
+        }
 
         lastKfPos = Arrays.copyOf(winner.tWc, 3);
         final float fxDir = -winner.rWc[2];
@@ -3522,41 +2940,28 @@ public class MinreportSpatialScannerActivity
         final float fLen = (float) Math.hypot(fxDir, fzDir);
         lastKfFwdXZ = fLen > 1e-4f ? new float[] { fxDir / fLen, fzDir / fLen } : new float[] { 0.0f, -1.0f };
 
-        if (sectorKfCounts[sector] == 0) {
-            sectorsCovered++;
-        }
-        sectorKfCounts[sector]++;
-        sectorStates[sector] = sectorKfCounts[sector] >= 2 ? 2 : 1;
-
-        // 1. Save UNROTATED WebP off-thread + compute CAS sha256 & savingsPct
-        final byte[] nv21Copy = winner.nv21;
-        final int srcW = winner.width;
-        final int srcH = winner.height;
+        // 1. Delete evicted WebP off-thread if reservoir replaced an older redundant slot
+        final KeyframeRecord evictedRec = offer.evicted;
         if (ioExecutor != null && !ioExecutor.isShutdown()) {
+            if (evictedRec != null) {
+                final File evictedFile = new File(evictedRec.photoPath);
+                ioExecutor.execute(() -> {
+                    try {
+                        if (evictedFile.exists()) {
+                            evictedFile.delete();
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                });
+            }
+            // Save UNROTATED WebP off-thread + compute CAS sha256 & savingsPct
+            final byte[] nv21Copy = winner.nv21;
+            final int srcW = winner.width;
+            final int srcH = winner.height;
             ioExecutor.execute(() -> saveUnrotatedWebpWithCasStats(nv21Copy, srcW, srcH, outW, outH, photoFile, rec));
         }
 
-        // 2. Capture on-demand Raw Depth snapshot aligned strictly with CURRENT frame pose & sensor intrinsics
-        final DepthSnapshot rawDepthSnap = acquireDepthSnapshotOnDemand(frame, true, false);
-        final float[] depthCamToWorld16 = new float[16];
-        final float[] depthIntr;
-        final boolean depthMatchesWinnerFrame;
-        if (rawDepthSnap != null && camera != null) {
-            camera.getPose().toMatrix(depthCamToWorld16, 0);
-            depthIntr = resolveCameraIntrinsicsLocked(camera, rawDepthSnap.width, rawDepthSnap.height, false);
-            depthMatchesWinnerFrame = !winner.fromGlFallback && winner.timestampNs == frame.getTimestamp();
-        } else {
-            depthIntr = null;
-            depthMatchesWinnerFrame = false;
-        }
-        final TargetVolumeConstraint targetSnap = targetConstraint;
-        final float[] hullCentroidSnap = latestHullCentroid != null ? Arrays.copyOf(latestHullCentroid, 3) : null;
-        final boolean rotate180ForKfSeg = (displayRotDeg == 180);
-        final float estGroundY = estimateCurrentGroundYLocked(activeSession, winner.tWc[1]);
-        final float[] worldToCam16 = buildWorldToCamColMajor16(winner.rWc, winner.tWc);
-        final float[] winnerIntr = Arrays.copyOf(winner.intr, 4);
-
-        // 3. Feed 4:3 luma into incremental FAST+rBRIEF VIO triangulation + Auto-Prompt MagicTouch + Depth extraction
+        // 2. Evict stale MVS keyframe if replaced + feed 4:3 luma into incremental FAST+rBRIEF VIO triangulation
         final float mvsScaleX = MVS_LUMA_W / (float) winner.width;
         final float mvsScaleY = MVS_LUMA_H / (float) winner.height;
         final OfflineVioMvsEngine.KeyframeFrame mvsKf = new OfflineVioMvsEngine.KeyframeFrame(
@@ -3574,126 +2979,13 @@ public class MinreportSpatialScannerActivity
         );
         if (visionExecutor != null && !visionExecutor.isShutdown()) {
             visionExecutor.execute(() -> {
+                if (evictedRec != null) {
+                    offlineEngine.evictKeyframeByIndex(evictedRec.index);
+                }
                 try {
                     offlineEngine.ingestKeyframeIncremental(mvsKf);
                 } catch (Throwable t) {
                     Log.e(TAG, "Incremental VIO keyframe ingest failed for kf=" + kfIndex, t);
-                }
-
-                // Auto-prompting MagicTouch for Visual Hull + Raw Depth extraction on target object
-                try {
-                    InteractiveObjectSegmenter.ObjectMask kfMask = null;
-                    byte[] alignedKfMaskConf = null;
-                    if (targetSnap != null && targetSnap.active && objectSegmenter != null) {
-                        final float promptWx = hullCentroidSnap != null ? hullCentroidSnap[0] : targetSnap.anchorX;
-                        final float promptWy = hullCentroidSnap != null
-                            ? hullCentroidSnap[1]
-                            : (estGroundY + 0.5f * Math.max(targetSnap.heightEstM, 0.30f));
-                        final float promptWz = hullCentroidSnap != null ? hullCentroidSnap[2] : targetSnap.anchorZ;
-                        final float[] promptNorm = projectWorldPointToNormalizedImage(
-                            promptWx,
-                            promptWy,
-                            promptWz,
-                            worldToCam16,
-                            winnerIntr[0],
-                            winnerIntr[1],
-                            winnerIntr[2],
-                            winnerIntr[3],
-                            srcW,
-                            srcH
-                        );
-                        if (promptNorm != null) {
-                            final Bitmap kfBmp = InteractiveObjectSegmenter.nv21ToScaledRgbBitmapRotated(
-                                nv21Copy,
-                                srcW,
-                                srcH,
-                                TARGET_SEG_BITMAP_MAX_W,
-                                rotate180ForKfSeg
-                            );
-                            if (kfBmp != null) {
-                                try {
-                                    final float inferX = rotate180ForKfSeg ? (1.0f - promptNorm[0]) : promptNorm[0];
-                                    final float inferY = rotate180ForKfSeg ? (1.0f - promptNorm[1]) : promptNorm[1];
-                                    kfMask = objectSegmenter.segmentAtNormalizedPoint(
-                                        kfBmp,
-                                        inferX,
-                                        inferY
-                                    );
-                                } finally {
-                                    if (!kfBmp.isRecycled()) {
-                                        kfBmp.recycle();
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if (kfMask != null && kfMask.valid) {
-                        alignedKfMaskConf = rotate180ForKfSeg
-                            ? InteractiveObjectSegmenter.rotateMask180(kfMask.conf, kfMask.width, kfMask.height)
-                            : kfMask.conf;
-                        final float fxM = winnerIntr[0] * (kfMask.width / (float) Math.max(1, srcW));
-                        final float fyM = winnerIntr[1] * (kfMask.height / (float) Math.max(1, srcH));
-                        final float cxM = winnerIntr[2] * (kfMask.width / (float) Math.max(1, srcW));
-                        final float cyM = winnerIntr[3] * (kfMask.height / (float) Math.max(1, srcH));
-                        final VisualHullCarver.SegmentedView segView = new VisualHullCarver.SegmentedView(
-                            alignedKfMaskConf,
-                            kfMask.width,
-                            kfMask.height,
-                            fxM,
-                            fyM,
-                            cxM,
-                            cyM,
-                            worldToCam16,
-                            estGroundY
-                        );
-                        synchronized (stateLock) {
-                            if (segmentedViews.size() < MAX_SEGMENTED_VIEWS) {
-                                segmentedViews.add(segView);
-                            }
-                        }
-                    }
-
-                    if (rawDepthSnap != null && depthIntr != null) {
-                        final boolean useKfMaskForDepth =
-                            depthMatchesWinnerFrame && kfMask != null && kfMask.valid && alignedKfMaskConf != null;
-                        final int maskW = useKfMaskForDepth ? kfMask.width : 0;
-                        final int maskH = useKfMaskForDepth ? kfMask.height : 0;
-                        final boolean targetActive = targetSnap != null && targetSnap.active;
-                        // extractFilteredDepthPoints expects intrinsics strictly in depthW x depthH coordinates
-                        final List<float[]> depthPts = DepthMaskFuser.extractFilteredDepthPoints(
-                            useKfMaskForDepth ? alignedKfMaskConf : null,
-                            maskW,
-                            maskH,
-                            rawDepthSnap.depthMm,
-                            rawDepthSnap.depthConf,
-                            rawDepthSnap.width,
-                            rawDepthSnap.height,
-                            depthIntr[0],
-                            depthIntr[1],
-                            depthIntr[2],
-                            depthIntr[3],
-                            depthCamToWorld16,
-                            estGroundY,
-                            targetSnap,
-                            (useKfMaskForDepth || targetActive) ? 2 : 4,
-                            (useKfMaskForDepth || targetActive) ? 600 : 400
-                        );
-                        if (depthPts != null && !depthPts.isEmpty()) {
-                            synchronized (stateLock) {
-                                depthSamplesCollectedCount += depthPts.size();
-                                final int remaining = MAX_DEPTH_CLOUD_POINTS - depthCloudPoints.size();
-                                if (remaining > 0) {
-                                    final int toAdd = Math.min(remaining, depthPts.size());
-                                    for (int i = 0; i < toAdd; i++) {
-                                        depthCloudPoints.add(depthPts.get(i));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } catch (Throwable t) {
-                    Log.w(TAG, "Keyframe auto-prompt MagicTouch / Depth extraction failed for kf=" + kfIndex, t);
                 }
             });
         }
@@ -3706,52 +2998,29 @@ public class MinreportSpatialScannerActivity
         }
         lastLiveOverlaySolveAtMs = nowMs;
         final List<WalkRingToeSolver.WalkPose> walkSnap = new ArrayList<>(walkRingPoses);
-        final List<float[]> groundSnap = groundCellAggregator.snapshotTrimmedMedians();
-        final List<float[]> extraSnap = new ArrayList<>(extraVioCloud);
-        final List<float[]> depthSnap = new ArrayList<>(depthCloudPoints);
-        final List<VisualHullCarver.SegmentedView> viewsSnap = new ArrayList<>(segmentedViews);
-        final TargetVolumeConstraint targetSnap = targetConstraint;
+        final List<float[]> groundSnap;
+        synchronized (groundAggLock) {
+            groundSnap = groundCellAggregator.snapshotTrimmedMedians();
+        }
         final boolean anchorSnap = hasScaleAnchor;
-        final float camY = lastWalkPosePos != null ? lastWalkPosePos[1] : Float.NaN;
-        final float estGroundY = estimateCurrentGroundYLocked(session, camY);
-        final int hullGridRes = isThermallyThrottled() ? 40 : 48;
+        final float[] targetAnchorXZSnap = pinnedTargetXyz != null
+            ? new float[] { pinnedTargetXyz[0], pinnedTargetXyz[2] }
+            : null;
 
         if (visionExecutor != null && !visionExecutor.isShutdown()) {
             visionExecutor.execute(() -> {
                 try {
                     final List<float[]> pts = offlineEngine.getIncrementalPointsSnapshot();
-                    pts.addAll(extraSnap);
-                    pts.addAll(depthSnap);
+                    pts.addAll(spatialVoxelCloud.snapshotMetrologyPoints());
 
-                    VisualHullCarver.VisualHullResult liveHull = null;
-                    if (targetSnap != null && targetSnap.active && viewsSnap.size() >= 2) {
-                        liveHull = VisualHullCarver.carve(viewsSnap, targetSnap, estGroundY, hullGridRes);
-                        if (
-                            liveHull != null &&
-                            liveHull.isValid() &&
-                            Float.isFinite(liveHull.centroidX) &&
-                            Float.isFinite(liveHull.centroidY) &&
-                            Float.isFinite(liveHull.centroidZ)
-                        ) {
-                            synchronized (stateLock) {
-                                latestHullCentroid = new float[] {
-                                    liveHull.centroidX,
-                                    liveHull.centroidY,
-                                    liveHull.centroidZ
-                                };
-                            }
-                        }
-                    }
-
-                    if (pts.size() >= 20 || (liveHull != null && liveHull.isValid())) {
+                    if (pts.size() >= 20) {
                         final WalkRingToeSolver.MetrologyResult liveRes = WalkRingToeSolver.solve(
                             pts,
                             walkSnap,
                             groundSnap,
                             anchorSnap,
                             -1.0,
-                            targetSnap,
-                            liveHull
+                            targetAnchorXZSnap
                         );
                         if (liveRes.liveOverlay != null && renderer != null) {
                             renderer.updateLiveOverlay(liveRes.liveOverlay);
@@ -3773,11 +3042,12 @@ public class MinreportSpatialScannerActivity
         }
     }
 
-    private void collectFilteredGroundPlanes(final Session activeSession, final float maxAllowedY) {
+    private List<float[]> collectFilteredGroundPlanesOffLock(final Session activeSession, final float maxAllowedY) {
         if (activeSession == null) {
-            return;
+            return null;
         }
         try {
+            final List<float[]> out = new ArrayList<>(32);
             final float[] localPt = new float[3];
             final float[] worldPt = new float[3];
             for (Plane plane : activeSession.getAllTrackables(Plane.class)) {
@@ -3792,8 +3062,10 @@ public class MinreportSpatialScannerActivity
                 if (centerPose == null) {
                     continue;
                 }
-                addFilteredGroundSample(centerPose.getTranslation(), maxAllowedY);
-
+                final float[] cp = centerPose.getTranslation();
+                if (cp[1] <= maxAllowedY) {
+                    out.add(new float[] { cp[0], cp[1], cp[2] });
+                }
                 final FloatBuffer poly = plane.getPolygon();
                 final int limit = poly != null ? poly.limit() : 0;
                 for (int i = 0; i + 1 < limit; i += 2) {
@@ -3801,27 +3073,22 @@ public class MinreportSpatialScannerActivity
                     localPt[1] = 0.0f;
                     localPt[2] = poly.get(i + 1);
                     centerPose.transformPoint(localPt, 0, worldPt, 0);
-                    addFilteredGroundSample(worldPt, maxAllowedY);
+                    if (worldPt[1] <= maxAllowedY) {
+                        out.add(new float[] { worldPt[0], worldPt[1], worldPt[2] });
+                    }
                 }
             }
+            return out;
         } catch (Throwable t) {
             Log.w(TAG, "Ground plane sample failed", t);
+            return null;
         }
     }
 
-    /**
-     * Enforces y <= y_cam - 0.55f and aggregates per 0.25 m cell using a trimmed median
-     * (replaces legacy biased min(y) retention that caused -3*sigma floor sinking).
-     */
-    private void addFilteredGroundSample(final float[] pt, final float maxAllowedY) {
-        groundCellAggregator.addSample(pt, maxAllowedY);
-    }
-
     private void finalizeAndReturnScanAsync() {
-        final ExecutorService bg = Executors.newSingleThreadExecutor();
-        bg.execute(() -> {
+        final Runnable finalizeTask = () -> {
             try {
-                // Wait for pending keyframe WebP writes and Stage 0 triangulations off Main Thread
+                // Wait for pending keyframe WebP writes and incremental triangulations off Main Thread
                 if (ioExecutor != null && !ioExecutor.isShutdown()) {
                     ioExecutor.shutdown();
                     ioExecutor.awaitTermination(6, TimeUnit.SECONDS);
@@ -3833,101 +3100,41 @@ public class MinreportSpatialScannerActivity
 
                 final List<WalkRingToeSolver.WalkPose> walkSnap;
                 final List<float[]> groundSnap;
-                final List<float[]> extraSnap;
-                final List<float[]> depthSnap;
-                final List<VisualHullCarver.SegmentedView> viewsSnap;
+                final List<float[]> voxelSnap;
                 final List<KeyframeRecord> kfSnap;
-                final TargetVolumeConstraint targetSnap;
                 final int coveredSnap;
                 final int blurSnap;
                 final boolean anchorSnap;
                 final int depthCountSnap;
+                final float[] pinnedTargetSnap;
+                final String targetAnchorSourceSnap;
+                synchronized (groundAggLock) {
+                    groundSnap = groundCellAggregator.snapshotTrimmedMedians();
+                }
+                voxelSnap = spatialVoxelCloud.snapshotMetrologyPoints();
                 synchronized (stateLock) {
                     walkSnap = new ArrayList<>(walkRingPoses);
-                    groundSnap = groundCellAggregator.snapshotTrimmedMedians();
-                    extraSnap = new ArrayList<>(extraVioCloud);
-                    depthSnap = new ArrayList<>(depthCloudPoints);
-                    viewsSnap = new ArrayList<>(segmentedViews);
-                    kfSnap = new ArrayList<>(savedKeyframes);
-                    targetSnap = targetConstraint;
+                    kfSnap = keyframeReservoir.snapshotPayloads();
                     coveredSnap = sectorsCovered;
                     blurSnap = rejectedBlurCount;
                     anchorSnap = hasScaleAnchor;
                     depthCountSnap = depthSamplesCollectedCount;
+                    pinnedTargetSnap = pinnedTargetXyz != null ? Arrays.copyOf(pinnedTargetXyz, 3) : null;
+                    targetAnchorSourceSnap = targetAnchorSource;
                 }
+                final float[] targetAnchorXZSnap = pinnedTargetSnap != null
+                    ? new float[] { pinnedTargetSnap[0], pinnedTargetSnap[2] }
+                    : null;
 
-                final long finalizeStartMs = System.currentTimeMillis();
                 final boolean thermalDegraded = isThermallyThrottled();
-                final List<float[]> extraPlusDepth = new ArrayList<>(extraSnap.size() + depthSnap.size());
-                extraPlusDepth.addAll(extraSnap);
-                extraPlusDepth.addAll(depthSnap);
-
-                OfflineVioMvsEngine.EngineOutput engineOut = offlineEngine.solveFullOffline(
+                final OfflineVioMvsEngine.EngineOutput engineOut = offlineEngine.solveFullOffline(
                     walkSnap,
                     groundSnap,
-                    extraPlusDepth,
+                    voxelSnap,
                     anchorSnap,
                     thermalDegraded,
-                    targetSnap
+                    targetAnchorXZSnap
                 );
-
-                int visualHullViewsUsed = 0;
-                if (targetSnap != null && targetSnap.active && viewsSnap.size() >= 2) {
-                    float estGroundY = targetSnap.hasPadReferenceY ? targetSnap.padReferenceY : Float.NaN;
-                    if (!Float.isFinite(estGroundY) && !groundSnap.isEmpty()) {
-                        final float[] gYs = new float[groundSnap.size()];
-                        for (int i = 0; i < groundSnap.size(); i++) {
-                            gYs[i] = groundSnap.get(i)[1];
-                        }
-                        Arrays.sort(gYs);
-                        estGroundY = gYs[gYs.length / 2];
-                    }
-                    if (!Float.isFinite(estGroundY) && engineOut.metrology != null) {
-                        estGroundY = (float) (
-                            engineOut.metrology.planeA * targetSnap.anchorX +
-                            engineOut.metrology.planeB * targetSnap.anchorZ +
-                            engineOut.metrology.planeD
-                        );
-                    }
-                    if (!Float.isFinite(estGroundY)) {
-                        estGroundY = targetSnap.anchorY - 0.25f;
-                    }
-
-                    final int gridRes = thermalDegraded ? 48 : 64;
-                    final VisualHullCarver.VisualHullResult finalHull = VisualHullCarver.carve(
-                        viewsSnap,
-                        targetSnap,
-                        estGroundY,
-                        gridRes
-                    );
-                    if (finalHull != null && finalHull.isValid()) {
-                        visualHullViewsUsed = finalHull.viewsUsed;
-                        // Pass ONLY clean raw observations (incremental VIO + extra VIO + filtered Depth) —
-                        // NEVER re-inject engineOut.metrology.stratifiedPointsM (avoids poisoned double-pass)!
-                        final List<float[]> triModalPts = offlineEngine.getIncrementalPointsSnapshot();
-                        triModalPts.addAll(extraPlusDepth);
-                        final WalkRingToeSolver.MetrologyResult triModalRes = WalkRingToeSolver.solve(
-                            triModalPts,
-                            walkSnap,
-                            groundSnap,
-                            anchorSnap,
-                            -1.0,
-                            targetSnap,
-                            finalHull
-                        );
-                        final long totalComputeMs = Math.max(
-                            engineOut.computeMs,
-                            System.currentTimeMillis() - finalizeStartMs
-                        );
-                        engineOut = new OfflineVioMvsEngine.EngineOutput(
-                            triModalRes,
-                            totalComputeMs,
-                            thermalDegraded,
-                            engineOut.sparseTriangulatedCount,
-                            engineOut.denseMvsCount
-                        );
-                    }
-                }
 
                 // Sample 3x3 median RGB per active cell of previewMesh from the most frontal keyframe (dem_grid_v2)
                 final String previewRgbB64 = (engineOut.metrology != null && engineOut.metrology.previewMesh != null)
@@ -3940,10 +3147,10 @@ public class MinreportSpatialScannerActivity
                     kfSnap,
                     coveredSnap,
                     blurSnap,
-                    targetSnap,
-                    visualHullViewsUsed,
                     depthCountSnap,
-                    previewRgbB64
+                    previewRgbB64,
+                    pinnedTargetSnap,
+                    targetAnchorSourceSnap
                 );
 
                 final File resultFile = new File(getCacheDir(), scanId + "_result.json");
@@ -3962,10 +3169,14 @@ public class MinreportSpatialScannerActivity
                 Log.e(TAG, "Failed to finalize spatial scan", t);
                 final String msg = t.getMessage() != null ? t.getMessage() : "Spatial scan finalization failed";
                 mainHandler.post(() -> finishWithError("SCAN_FINALIZE_FAILED", msg));
-            } finally {
-                bg.shutdown();
             }
-        });
+        };
+
+        if (finalizeExecutor != null && !finalizeExecutor.isShutdown()) {
+            finalizeExecutor.execute(finalizeTask);
+        } else {
+            new Thread(finalizeTask, "minreport-finalize").start();
+        }
     }
 
     private boolean isThermallyThrottled() {
@@ -3987,10 +3198,10 @@ public class MinreportSpatialScannerActivity
         final List<KeyframeRecord> kfSnap,
         final int covered,
         final int blurRejected,
-        final TargetVolumeConstraint targetSnap,
-        final int visualHullViews,
         final int depthSamplesCount,
-        final String previewRgbB64
+        final String previewRgbB64,
+        final float[] pinnedTargetSnap,
+        final String targetAnchorSourceSnap
     ) throws Exception {
         final WalkRingToeSolver.MetrologyResult m = engineOut.metrology;
         final JSONObject root = new JSONObject();
@@ -4034,6 +3245,17 @@ public class MinreportSpatialScannerActivity
         anchorJson.put("y", round3(m.anchorY));
         anchorJson.put("z", round3(m.anchorZ));
         root.put("anchorCenter", anchorJson);
+
+        if (pinnedTargetSnap != null && pinnedTargetSnap.length >= 3) {
+            final JSONObject targetAnchorJson = new JSONObject();
+            targetAnchorJson.put("x", round3(pinnedTargetSnap[0]));
+            targetAnchorJson.put("y", round3(pinnedTargetSnap[1]));
+            targetAnchorJson.put("z", round3(pinnedTargetSnap[2]));
+            if (targetAnchorSourceSnap != null && !targetAnchorSourceSnap.isEmpty()) {
+                targetAnchorJson.put("source", targetAnchorSourceSnap);
+            }
+            root.put("targetAnchor", targetAnchorJson);
+        }
 
         final JSONArray pointsArr = new JSONArray();
         for (float[] p : m.stratifiedPointsM) {
@@ -4189,30 +3411,13 @@ public class MinreportSpatialScannerActivity
         metObj.put("densePointsCount", m.densePointsCount);
         metObj.put("sparseTriangulatedCount", engineOut.sparseTriangulatedCount);
         metObj.put("denseMvsCount", engineOut.denseMvsCount);
-        metObj.put("visualHullViews", visualHullViews);
         metObj.put("depthSamplesCount", depthSamplesCount);
         metObj.put("computeMs", engineOut.computeMs);
         metObj.put("thermalDegraded", engineOut.thermalDegraded);
         root.put("inSituMetrology", metObj);
         root.put("slopeProfile", m.slopeProfile);
         root.put("sigmaGroundM", round4(m.sigmaGroundM));
-        root.put("visualHullViews", visualHullViews);
         root.put("depthSamplesCount", depthSamplesCount);
-
-        if (targetSnap != null && (targetSnap.active || targetSnap.hasPadReferenceY)) {
-            final JSONObject tgtObj = new JSONObject();
-            tgtObj.put("active", targetSnap.active);
-            tgtObj.put("anchorX", round3(targetSnap.anchorX));
-            tgtObj.put("anchorY", round3(targetSnap.anchorY));
-            tgtObj.put("anchorZ", round3(targetSnap.anchorZ));
-            tgtObj.put("radiusM", round2(targetSnap.radiusM));
-            tgtObj.put("polygonVertexCount", targetSnap.getPolygonVertexCount());
-            tgtObj.put("hasPadReferenceY", targetSnap.hasPadReferenceY);
-            if (targetSnap.hasPadReferenceY) {
-                tgtObj.put("padReferenceY", round3(targetSnap.padReferenceY));
-            }
-            root.put("targetConstraint", tgtObj);
-        }
 
         // V2 Compact Local Preview Mesh (< 60 KB dem_grid_v1 or photorealistic dem_grid_v2 with rgbB64)
         if (m.previewMesh != null) {
@@ -4258,6 +3463,18 @@ public class MinreportSpatialScannerActivity
         }
 
         return root;
+    }
+
+    private static float[] buildWorldToCamColMajor16(final float[] rWcRowMajor9, final float[] tWc3) {
+        final float tx = -(rWcRowMajor9[0] * tWc3[0] + rWcRowMajor9[3] * tWc3[1] + rWcRowMajor9[6] * tWc3[2]);
+        final float ty = -(rWcRowMajor9[1] * tWc3[0] + rWcRowMajor9[4] * tWc3[1] + rWcRowMajor9[7] * tWc3[2]);
+        final float tz = -(rWcRowMajor9[2] * tWc3[0] + rWcRowMajor9[5] * tWc3[1] + rWcRowMajor9[8] * tWc3[2]);
+        return new float[] {
+            rWcRowMajor9[0], rWcRowMajor9[1], rWcRowMajor9[2], 0.0f,
+            rWcRowMajor9[3], rWcRowMajor9[4], rWcRowMajor9[5], 0.0f,
+            rWcRowMajor9[6], rWcRowMajor9[7], rWcRowMajor9[8], 0.0f,
+            tx, ty, tz, 1.0f
+        };
     }
 
     /**
@@ -4531,6 +3748,7 @@ public class MinreportSpatialScannerActivity
         final float vol;
         final boolean showSpeed;
         final boolean showAnchor;
+        final boolean hasPinnedTarget;
         final float calDist;
         final boolean hasCalHit;
         final String captureDiagCode;
@@ -4540,10 +3758,6 @@ public class MinreportSpatialScannerActivity
         final float distM;
         final int livePtsCount;
         final long frameCount;
-        final TargetVolumeConstraint tgtSnap;
-        final TargetEditMode editModeSnap;
-        final int polyVertCount;
-        final boolean hasPadSnap;
         final boolean centerSurfaceSnap = centerSurfaceDetected;
         final long nowMs = SystemClock.elapsedRealtime();
 
@@ -4557,20 +3771,18 @@ public class MinreportSpatialScannerActivity
             isArmedStart = pendingStartCapture;
             System.arraycopy(sectorStates, 0, statesSnap, 0, SECTOR_COUNT);
             covered = sectorsCovered;
-            kfCount = savedKeyframes.size();
+            kfCount = keyframeReservoir.size();
             heading = liveHeadingDeg;
             diam = liveEstDiameterM;
             height = liveEstHeightM;
             vol = liveEstVolumeM3;
             showSpeed = (nowMs - lastSpeedAlertAtMs) < 1400L;
             showAnchor = hasScaleAnchor;
+            hasPinnedTarget = pinnedTargetXyz != null;
             calDist = liveCalDistanceM;
             hasCalHit = latestCalHit != null;
             captureDiagCode = (step == FlowStep.CAPTURING_WALK && burstState.shouldShowDiagCode(nowMs))
                 ? burstState.getLastDiagCode()
-                : null;
-            segDiagCode = (lastSegDiagCode != null && (nowMs - lastSegDiagAtMs) < 2500L)
-                ? lastSegDiagCode
                 : null;
             renderErrCode = (lastRenderErrorCode != null && (nowMs - lastRenderErrorAtMs) < 4000L)
                 ? lastRenderErrorCode
@@ -4579,12 +3791,8 @@ public class MinreportSpatialScannerActivity
                 lastMinKfHintAtMs > 0L &&
                 (nowMs - lastMinKfHintAtMs) < 1600L;
             distM = walkDistanceM;
-            livePtsCount = livePointAccumulator.size();
+            livePtsCount = Math.max(livePointAccumulator.size(), spatialVoxelCloud.size());
             frameCount = arFrameCounter;
-            tgtSnap = targetConstraint;
-            editModeSnap = targetEditMode;
-            polyVertCount = targetPolygonVerticesXZ.size();
-            hasPadSnap = tgtSnap.hasPadReferenceY || hasPendingPadReferenceY;
         }
 
         imuHorizonView.updateImu(liveImuPitchDeg, liveImuRollDeg);
@@ -4605,15 +3813,17 @@ public class MinreportSpatialScannerActivity
             trackingCodeText.setText(captureDiagCode);
             trackingCodeText.setTextColor(COLOR_COPPER);
             trackingCodeText.setVisibility(View.VISIBLE);
-        } else if (segDiagCode != null) {
-            trackingCodeText.setText(segDiagCode);
-            trackingCodeText.setTextColor(COLOR_COPPER);
-            trackingCodeText.setVisibility(View.VISIBLE);
         } else {
             trackingCodeText.setVisibility(View.GONE);
         }
         speedAlertIcon.setVisibility(showSpeed ? View.VISIBLE : View.GONE);
         anchorDetectedIcon.setVisibility(showAnchor ? View.VISIBLE : View.GONE);
+        if (targetAnchorButton != null) {
+            final boolean showTargetAnchorBtn = !MODE_CALIBRATE.equals(mode) && step == FlowStep.READY_TRACKING;
+            targetAnchorButton.setVisibility(showTargetAnchorBtn ? View.VISIBLE : View.GONE);
+            targetAnchorButton.setColorFilter(hasPinnedTarget ? COLOR_CYAN : COLOR_SECONDARY);
+            targetAnchorButton.setContentDescription(hasPinnedTarget ? "CLEAR_TARGET_ANCHOR" : "LOCK_TARGET_ANCHOR");
+        }
 
         final Live3DOverlayRenderer.FramingStatus framing = renderer != null
             ? renderer.getLastFramingStatus()
@@ -4634,33 +3844,6 @@ public class MinreportSpatialScannerActivity
             calCrosshairView.setVisibility(View.VISIBLE);
             calCrosshairView.setAccentColor((isTracking && centerSurfaceSnap) ? COLOR_CYAN : COLOR_SECONDARY);
 
-            // MBUX Zero-Layer: target controls shown EXCLUSIVELY in READY_TRACKING (SCAN mode)
-            targetEditToolbar.setVisibility(MODE_SCAN.equals(mode) ? View.VISIBLE : View.GONE);
-            final boolean radiusAdjustable = tgtSnap.active && !tgtSnap.hasValidPolygon();
-            targetRadiusMinusBtn.setEnabled(radiusAdjustable);
-            targetRadiusPlusBtn.setEnabled(radiusAdjustable);
-            targetRadiusMinusBtn.setColorFilter(radiusAdjustable ? COLOR_PRIMARY : COLOR_DISABLED);
-            targetRadiusPlusBtn.setColorFilter(radiusAdjustable ? COLOR_PRIMARY : COLOR_DISABLED);
-            if (tgtSnap.hasValidPolygon()) {
-                targetRadiusValueText.setText(String.format(Locale.US, "P%d", tgtSnap.getPolygonVertexCount()));
-                targetRadiusValueText.setTextColor(COLOR_CYAN);
-            } else if (polyVertCount > 0 && editModeSnap == TargetEditMode.POLYGON) {
-                targetRadiusValueText.setText(String.format(Locale.US, "P%d", polyVertCount));
-                targetRadiusValueText.setTextColor(COLOR_CYAN);
-            } else {
-                targetRadiusValueText.setText(String.format(Locale.US, "%.1fm", tgtSnap.radiusM));
-                targetRadiusValueText.setTextColor(tgtSnap.active ? COLOR_CYAN : COLOR_DISABLED);
-            }
-            targetPolylineBtn.setColorFilter(
-                (editModeSnap == TargetEditMode.POLYGON || tgtSnap.hasValidPolygon()) ? COLOR_CYAN : COLOR_SECONDARY
-            );
-            targetPadRefBtn.setColorFilter(
-                (editModeSnap == TargetEditMode.PAD_REF || hasPadSnap) ? COLOR_CYAN : COLOR_SECONDARY
-            );
-            final boolean hasAnyTargetEdit = tgtSnap.active || polyVertCount > 0 || hasPadSnap;
-            targetClearBtn.setEnabled(hasAnyTargetEdit);
-            targetClearBtn.setColorFilter(hasAnyTargetEdit ? COLOR_COPPER : COLOR_DISABLED);
-
             liveVolumeText.setText("--.- m³");
             liveVolumeText.setTextColor(COLOR_DISABLED);
             liveDimsText.setText("Ø --.- m · H --.- m");
@@ -4679,19 +3862,18 @@ public class MinreportSpatialScannerActivity
                 applyPrimaryButtonStyle(COLOR_BTN_WAITING_BG, COLOR_DISABLED, 1, R.drawable.ic_ms_play_arrow, COLOR_SECONDARY);
             }
         } else if (step == FlowStep.CAPTURING_WALK) {
-            // MBUX Zero-Layer: hide all target edit controls and center reticle immediately on PLAY
-            targetEditToolbar.setVisibility(View.GONE);
+            // MBUX Zero-Layer: hide center reticle immediately on PLAY
             calCrosshairView.setVisibility(View.GONE);
             finalizingBar.setVisibility(View.GONE);
             final int pctInt = (int) Math.round((covered / (double) SECTOR_COUNT) * 100.0);
             final boolean optimalReady = pctInt >= 75 && kfCount >= 12;
-            final boolean minReady = (kfCount >= 6 && covered >= 4) || (kfCount >= 4 && covered >= 3);
+            final boolean minReady = (kfCount >= 6 && covered >= 6) || (kfCount >= 4 && covered >= 4);
 
             perimeterRingView.setVisibility(View.VISIBLE);
             perimeterRingView.updateState(statesSnap, heading, true, pctInt, optimalReady, null);
 
-            // Live volume unlocked from 25% coverage (covered >= 4) when vol > 0.003 m³ (3 decimals < 1 m³)
-            if (covered >= 4 && vol > 0.003f) {
+            // Live volume unlocked from ~20% coverage (covered >= 5 / 24 sectors) when vol > 0.003 m³
+            if (covered >= 5 && vol > 0.003f) {
                 final String prefix = pctInt >= 75 ? "" : "~";
                 if (vol < 1.0f) {
                     liveVolumeText.setText(String.format(Locale.US, "%s%.3f m³", prefix, vol));
@@ -4704,7 +3886,7 @@ public class MinreportSpatialScannerActivity
                 liveVolumeText.setTextColor(COLOR_DISABLED);
             }
 
-            if (covered >= 3 && diam > 0.05f) {
+            if (covered >= 4 && diam > 0.05f) {
                 final String dFmt = diam < 1.0f ? "%.2f" : "%.1f";
                 final String hFmt = height < 1.0f ? "%.2f" : "%.1f";
                 liveDimsText.setText(String.format(Locale.US, "Ø " + dFmt + " m · H " + hFmt + " m", diam, height));
@@ -4725,14 +3907,12 @@ public class MinreportSpatialScannerActivity
                 applyPrimaryButtonStyle(COLOR_BTN_RECORDING_BG, COLOR_COPPER, 2, R.drawable.ic_ms_stop, COLOR_COPPER);
             }
         } else if (step == FlowStep.FINALIZING) {
-            targetEditToolbar.setVisibility(View.GONE);
             calCrosshairView.setVisibility(View.GONE);
             finalizingBar.setVisibility(View.VISIBLE);
             primaryActionButton.setEnabled(false);
             applyPrimaryButtonStyle(COLOR_BTN_WAITING_BG, COLOR_DISABLED, 1, R.drawable.ic_ms_check, COLOR_SECONDARY);
         } else {
             // Optional diagnostic calibration mode (2.00 m)
-            targetEditToolbar.setVisibility(View.GONE);
             perimeterRingView.setVisibility(View.GONE);
             calCrosshairView.setVisibility(View.VISIBLE);
             calCrosshairView.setAccentColor(hasCalHit ? COLOR_CYAN : COLOR_COPPER);
@@ -4798,8 +3978,8 @@ public class MinreportSpatialScannerActivity
         return null;
     }
 
-    private void collectCalibrationFloorSamples(final Session activeSession, final Frame frame, final Camera camera) {
-        if (calFloorSamples.size() >= 300) return;
+    private List<float[]> collectCalibrationFloorSamplesOffLock(final Session activeSession, final Frame frame) {
+        final List<float[]> out = new ArrayList<>(64);
         for (Plane plane : activeSession.getAllTrackables(Plane.class)) {
             if (
                 plane.getTrackingState() == TrackingState.TRACKING &&
@@ -4807,30 +3987,31 @@ public class MinreportSpatialScannerActivity
                 plane.getType() == Plane.Type.HORIZONTAL_UPWARD_FACING
             ) {
                 final Pose cp = plane.getCenterPose();
-                calFloorSamples.add(cp.getTranslation());
+                out.add(cp.getTranslation());
                 final FloatBuffer poly = plane.getPolygon();
                 final float[] lp = new float[3];
                 final float[] wp = new float[3];
-                for (int i = 0; i + 1 < poly.limit() && calFloorSamples.size() < 300; i += 2) {
+                for (int i = 0; i + 1 < poly.limit() && out.size() < 300; i += 2) {
                     lp[0] = poly.get(i);
                     lp[1] = 0.0f;
                     lp[2] = poly.get(i + 1);
                     cp.transformPoint(lp, 0, wp, 0);
-                    calFloorSamples.add(new float[] { wp[0], wp[1], wp[2] });
+                    out.add(new float[] { wp[0], wp[1], wp[2] });
                 }
             }
         }
-        if (calFloorSamples.size() < 12) {
+        if (out.size() < 12) {
             try (PointCloud pc = frame.acquirePointCloud()) {
                 final FloatBuffer pts = pc.getPoints();
-                for (int i = 0; i + 3 < pts.limit() && calFloorSamples.size() < 300; i += 4) {
+                for (int i = 0; i + 3 < pts.limit() && out.size() < 300; i += 4) {
                     if (pts.get(i + 3) >= 0.5f) {
-                        calFloorSamples.add(new float[] { pts.get(i), pts.get(i + 1), pts.get(i + 2) });
+                        out.add(new float[] { pts.get(i), pts.get(i + 1), pts.get(i + 2) });
                     }
                 }
             } catch (Exception ignored) {
             }
         }
+        return out;
     }
 
     private boolean evaluateCalibrationFloorNoise() {

@@ -12,13 +12,6 @@ export type MetrologyGrade = 'VALID_IN_SITU' | 'LOW_CONFIDENCE_RECAPTURE' | 'REJ
 
 export type SlopeProfile = 'NATURAL_REPOSE' | 'STEEP_ALERT' | 'VERTICAL_STRUCTURE';
 
-export interface TargetVolumeConstraint {
-    anchorXZ?: [number, number];
-    radiusM?: number;
-    polygonXZ?: Array<[number, number]>;
-    padReferenceY?: number;
-}
-
 export interface WalkRingPose {
     x: number;
     y: number;
@@ -65,6 +58,13 @@ export interface SpatialSurfaceGrid {
     };
 }
 
+export interface SpatialTargetAnchor {
+    x: number;
+    y?: number;
+    z: number;
+    source?: 'ARCORE_ANCHOR' | 'RAY_HIT' | 'WALK_CENTER';
+}
+
 export interface SpatialVolumeInput {
     pointsM: ReadonlyArray<SpatialPoint3D>;
     groundSamplesM?: ReadonlyArray<SpatialPoint3D>;
@@ -72,6 +72,7 @@ export interface SpatialVolumeInput {
     wallConfinement?: WallConfinementMode;
     operatorHeightM?: number;
     anchorCenter?: { x: number; y: number; z: number } | null;
+    targetAnchor?: SpatialTargetAnchor | null;
     coveragePct?: number;
     sectorsCovered?: number;
     sectorsTotal?: number;
@@ -85,7 +86,6 @@ export interface SpatialVolumeInput {
     hasScaleAnchor?: boolean;
     crestClippedRatio?: number;
     depthMode?: 'RAW_DEPTH_ONLY' | 'AUTOMATIC' | 'VIO_POINTCLOUD' | 'KNOWN_POSE_MVS_OFFLINE' | string;
-    targetConstraint?: TargetVolumeConstraint | null;
 }
 
 export interface SpatialVolumeResult {
@@ -116,6 +116,9 @@ export interface SpatialVolumeResult {
     };
     groundPlane: InclinedGroundPlaneResult;
     surfaceGrid: SpatialSurfaceGrid;
+    effectiveAnchorXZ?: [number, number] | null;
+    walkFenceApplied?: boolean;
+    walkRingCenterXZ?: [number, number] | null;
 }
 
 export type SpatialRejectionCode =
@@ -140,7 +143,151 @@ const MAX_WALK_RING_MISMATCH_DEG = 3.5;
 const RANSAC_INLIER_TOL_M = 0.06;
 const RANSAC_ITERATIONS = 120;
 const RADIAL_SECTORS = 16;
+export const WALK_RING_FENCE_SECTORS = 24;
 const DEFAULT_OPERATOR_HEIGHT_M = 1.45;
+
+export function walkSectorIndex(dx: number, dz: number, sectors = WALK_RING_FENCE_SECTORS): number {
+    const angle = Math.atan2(dz, dx);
+    const raw = Math.floor(((angle + Math.PI) / (2 * Math.PI)) * sectors);
+    return ((raw % sectors) + sectors) % sectors;
+}
+
+/**
+ * Calcula el centro horizontal (x, z) balanceado angularmente a partir de la trayectoria Walk-Ring.
+ * Inmune a acumulación de poses en un solo flanco cuando la caminata rodea el acopio.
+ */
+export function computeWalkCenterXZ(walkPoses: ReadonlyArray<WalkRingPose>): [number, number] | null {
+    if (!Array.isArray(walkPoses) || walkPoses.length === 0) return null;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    let validCount = 0;
+
+    for (const p of walkPoses) {
+        if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.z)) continue;
+        if (p.x < minX) minX = p.x;
+        if (p.x > maxX) maxX = p.x;
+        if (p.z < minZ) minZ = p.z;
+        if (p.z > maxZ) maxZ = p.z;
+        validCount++;
+    }
+    if (validCount === 0) return null;
+
+    const midX = 0.5 * (minX + maxX);
+    const midZ = 0.5 * (minZ + maxZ);
+
+    const sectorSumX = new Array<number>(WALK_RING_FENCE_SECTORS).fill(0);
+    const sectorSumZ = new Array<number>(WALK_RING_FENCE_SECTORS).fill(0);
+    const sectorCounts = new Array<number>(WALK_RING_FENCE_SECTORS).fill(0);
+
+    for (const p of walkPoses) {
+        if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.z)) continue;
+        const s = walkSectorIndex(p.x - midX, p.z - midZ, WALK_RING_FENCE_SECTORS);
+        sectorSumX[s] += p.x;
+        sectorSumZ[s] += p.z;
+        sectorCounts[s] += 1;
+    }
+
+    let covered = 0;
+    let avgX = 0;
+    let avgZ = 0;
+    for (let s = 0; s < WALK_RING_FENCE_SECTORS; s++) {
+        if (sectorCounts[s] > 0) {
+            covered += 1;
+            avgX += sectorSumX[s] / sectorCounts[s];
+            avgZ += sectorSumZ[s] / sectorCounts[s];
+        }
+    }
+
+    if (covered >= 12) {
+        return [avgX / covered, avgZ / covered];
+    }
+    return [midX, midZ];
+}
+
+/**
+ * Construye la barrera física estricta de 24 sectores del Walk-Ring (`0.95 * R_walk[sector]`).
+ * - Con cobertura >= 270° (>= 18/24 sectores): interpola angularmente sectores faltantes.
+ * - Con arco parcial (< 270°): devuelve `0.95 * R_walk[sector]` en sectores cubiertos y `0` en no cubiertos.
+ * - Con < 6 poses: devuelve 24 ceros.
+ */
+export function buildWalkRingSectorFence(
+    walkPoses: ReadonlyArray<WalkRingPose>,
+    centerX: number,
+    centerZ: number
+): number[] {
+    const fence = new Array<number>(WALK_RING_FENCE_SECTORS).fill(0);
+    if (!Array.isArray(walkPoses) || walkPoses.length < 6) {
+        return fence;
+    }
+
+    const sectorRadii: number[][] = Array.from({ length: WALK_RING_FENCE_SECTORS }, () => []);
+    const covered = new Array<boolean>(WALK_RING_FENCE_SECTORS).fill(false);
+    let coveredCount = 0;
+
+    for (const p of walkPoses) {
+        if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.z)) continue;
+        const dx = p.x - centerX;
+        const dz = p.z - centerZ;
+        const r = Math.hypot(dx, dz);
+        if (!Number.isFinite(r) || r <= 1e-4) continue;
+        const sector = walkSectorIndex(dx, dz, WALK_RING_FENCE_SECTORS);
+        if (!covered[sector]) {
+            covered[sector] = true;
+            coveredCount += 1;
+        }
+        sectorRadii[sector].push(r);
+    }
+
+    if (coveredCount === 0) {
+        return fence;
+    }
+
+    const rawSectorR = new Array<number>(WALK_RING_FENCE_SECTORS).fill(0);
+    for (let s = 0; s < WALK_RING_FENCE_SECTORS; s++) {
+        if (covered[s]) {
+            rawSectorR[s] = median(sectorRadii[s]);
+        }
+    }
+
+    if (coveredCount >= 18) {
+        for (let s = 0; s < WALK_RING_FENCE_SECTORS; s++) {
+            if (covered[s]) {
+                fence[s] = Number((0.95 * rawSectorR[s]).toFixed(5));
+                continue;
+            }
+            let prevDist = 1;
+            while (
+                prevDist < WALK_RING_FENCE_SECTORS &&
+                !covered[(s - prevDist + WALK_RING_FENCE_SECTORS) % WALK_RING_FENCE_SECTORS]
+            ) {
+                prevDist++;
+            }
+            let nextDist = 1;
+            while (
+                nextDist < WALK_RING_FENCE_SECTORS &&
+                !covered[(s + nextDist) % WALK_RING_FENCE_SECTORS]
+            ) {
+                nextDist++;
+            }
+            const prevIdx = (s - prevDist + WALK_RING_FENCE_SECTORS) % WALK_RING_FENCE_SECTORS;
+            const nextIdx = (s + nextDist) % WALK_RING_FENCE_SECTORS;
+            const totalSpan = prevDist + nextDist;
+            const t = totalSpan > 0 ? prevDist / totalSpan : 0.5;
+            const interpR = rawSectorR[prevIdx] * (1 - t) + rawSectorR[nextIdx] * t;
+            fence[s] = Number((0.95 * interpR).toFixed(5));
+        }
+        return fence;
+    }
+
+    for (let s = 0; s < WALK_RING_FENCE_SECTORS; s++) {
+        if (covered[s]) {
+            fence[s] = Number((0.95 * rawSectorR[s]).toFixed(5));
+        }
+    }
+    return fence;
+}
 
 function round4(n: number): number {
     if (!Number.isFinite(n)) return 0;
@@ -456,93 +603,6 @@ function computeEmpiricalGroundSigma(residuals: ReadonlyArray<number>, fallbackR
     return clamp(1.4826 * mad, 0.012, 0.06);
 }
 
-function sanitizeTargetConstraint(
-    constraint?: TargetVolumeConstraint | null,
-    scaleFactor = 1.0
-): TargetVolumeConstraint | null {
-    if (!constraint || typeof constraint !== 'object') return null;
-
-    let anchorXZ: [number, number] | undefined;
-    if (
-        Array.isArray(constraint.anchorXZ) &&
-        constraint.anchorXZ.length >= 2 &&
-        Number.isFinite(constraint.anchorXZ[0]) &&
-        Number.isFinite(constraint.anchorXZ[1])
-    ) {
-        anchorXZ = [constraint.anchorXZ[0] * scaleFactor, constraint.anchorXZ[1] * scaleFactor];
-    }
-
-    const radiusM =
-        typeof constraint.radiusM === 'number' &&
-        Number.isFinite(constraint.radiusM) &&
-        constraint.radiusM > 0
-            ? constraint.radiusM * scaleFactor
-            : undefined;
-
-    let polygonXZ: Array<[number, number]> | undefined;
-    if (Array.isArray(constraint.polygonXZ)) {
-        const cleanVerts: Array<[number, number]> = [];
-        for (const v of constraint.polygonXZ) {
-            if (
-                Array.isArray(v) &&
-                v.length >= 2 &&
-                Number.isFinite(v[0]) &&
-                Number.isFinite(v[1])
-            ) {
-                cleanVerts.push([v[0] * scaleFactor, v[1] * scaleFactor]);
-            }
-        }
-        if (cleanVerts.length >= 3 && cleanVerts.length <= 8) {
-            polygonXZ = cleanVerts;
-        }
-    }
-
-    const padReferenceY =
-        typeof constraint.padReferenceY === 'number' && Number.isFinite(constraint.padReferenceY)
-            ? constraint.padReferenceY * scaleFactor
-            : undefined;
-
-    if (!anchorXZ && radiusM === undefined && !polygonXZ && padReferenceY === undefined) {
-        return null;
-    }
-
-    return { anchorXZ, radiusM, polygonXZ, padReferenceY };
-}
-
-function pointInPolygonXZ(
-    px: number,
-    pz: number,
-    polygon: ReadonlyArray<[number, number]>
-): boolean {
-    const n = polygon.length;
-    if (n < 3) return true;
-
-    let inside = false;
-    for (let i = 0, j = n - 1; i < n; j = i++) {
-        const xi = polygon[i][0];
-        const zi = polygon[i][1];
-        const xj = polygon[j][0];
-        const zj = polygon[j][1];
-
-        // Inclusión exacta sobre aristas
-        const cross = (pz - zi) * (xj - xi) - (px - xi) * (zj - zi);
-        if (Math.abs(cross) <= 1e-9) {
-            const minX = Math.min(xi, xj) - 1e-9;
-            const maxX = Math.max(xi, xj) + 1e-9;
-            const minZ = Math.min(zi, zj) - 1e-9;
-            const maxZ = Math.max(zi, zj) + 1e-9;
-            if (px >= minX && px <= maxX && pz >= minZ && pz <= maxZ) {
-                return true;
-            }
-        }
-
-        const intersects =
-            zi > pz !== zj > pz && px < ((xj - xi) * (pz - zi)) / (zj - zi + 0.0) + xi;
-        if (intersects) inside = !inside;
-    }
-    return inside;
-}
-
 function fitPlaneThroughThreePoints(
     p0: SpatialPoint3D,
     p1: SpatialPoint3D,
@@ -819,12 +879,11 @@ export interface FitGroundPlaneOptions {
     walkRingPoses?: ReadonlyArray<WalkRingPose>;
     wallConfinement?: WallConfinementMode;
     operatorHeightM?: number;
-    targetConstraint?: TargetVolumeConstraint | null;
 }
 
 /**
  * Walk-Ring Toe Solver RANSAC determinista (`120` iteraciones) + IRLS Huber + mediana p50:
- * ajusta plano de cancha `y = a*x + b*z + d` sin sesgo negativo, respeta `padReferenceY`,
+ * ajusta plano de cancha `y = a*x + b*z + d` sin sesgo negativo,
  * calcula ruido empírico `sigmaGround = clamp(1.4826 * MAD, 0.012, 0.06)` y soporta muro confinado.
  */
 export function fitInclinedGroundPlane(
@@ -837,7 +896,6 @@ export function fitInclinedGroundPlane(
     const groundSamples = sanitizePoints(groundSamplesM);
     const walkRingPoses = sanitizeWalkRingPoses(options?.walkRingPoses);
     const wallConfinement: WallConfinementMode = options?.wallConfinement || 'NONE';
-    const constraint = sanitizeTargetConstraint(options?.targetConstraint, 1.0);
     const operatorHeightM =
         typeof options?.operatorHeightM === 'number' &&
         Number.isFinite(options.operatorHeightM) &&
@@ -848,11 +906,7 @@ export function fitInclinedGroundPlane(
     const refPoints = points.length > 0 ? points : groundSamples;
     if (refPoints.length === 0) {
         const dFallback =
-            constraint?.padReferenceY !== undefined
-                ? constraint.padReferenceY
-                : anchorCenter && Number.isFinite(anchorCenter.y)
-                  ? anchorCenter.y
-                  : 0;
+            anchorCenter && Number.isFinite(anchorCenter.y) ? anchorCenter.y : 0;
         return {
             a: 0,
             b: 0,
@@ -869,70 +923,24 @@ export function fitInclinedGroundPlane(
 
     const walkPlane = fitWalkRingGroundPlane(walkRingPoses, operatorHeightM);
 
-    const cx = constraint?.anchorXZ
-        ? constraint.anchorXZ[0]
-        : anchorCenter && Number.isFinite(anchorCenter.x) && walkRingPoses.length === 0 && points.length === 0
-          ? anchorCenter.x
-          : walkRingPoses.length >= 4
-            ? median(walkRingPoses.map((p) => p.x))
-            : points.length > 0
-              ? median(points.map((p) => p[0]))
-              : median(refPoints.map((p) => p[0]));
-    const cz = constraint?.anchorXZ
-        ? constraint.anchorXZ[1]
-        : anchorCenter && Number.isFinite(anchorCenter.z) && walkRingPoses.length === 0 && points.length === 0
-          ? anchorCenter.z
-          : walkRingPoses.length >= 4
-            ? median(walkRingPoses.map((p) => p.z))
-            : points.length > 0
-              ? median(points.map((p) => p[2]))
-              : median(refPoints.map((p) => p[2]));
+    const cx =
+        anchorCenter && Number.isFinite(anchorCenter.x) && walkRingPoses.length === 0 && points.length === 0
+            ? anchorCenter.x
+            : walkRingPoses.length >= 4
+              ? median(walkRingPoses.map((p) => p.x))
+              : points.length > 0
+                ? median(points.map((p) => p[0]))
+                : median(refPoints.map((p) => p[0]));
+    const cz =
+        anchorCenter && Number.isFinite(anchorCenter.z) && walkRingPoses.length === 0 && points.length === 0
+            ? anchorCenter.z
+            : walkRingPoses.length >= 4
+              ? median(walkRingPoses.map((p) => p.z))
+              : points.length > 0
+                ? median(points.map((p) => p[2]))
+                : median(refPoints.map((p) => p[2]));
 
     const candidates = selectGroundCandidates(points, groundSamples, cx, cz, walkPlane);
-
-    // Si el operador fijó explícitamente una cota de patio (`padReferenceY`), respetarla como datum soberano.
-    if (constraint?.padReferenceY !== undefined) {
-        const baseA = walkPlane ? walkPlane.a : 0;
-        const baseB = walkPlane ? walkPlane.b : 0;
-        const d = constraint.padReferenceY - baseA * cx - baseB * cz;
-        const residPool = groundSamples.length >= 4 ? groundSamples : candidates;
-        const residuals = residPool
-            .map((p) => p[1] - (baseA * p[0] + baseB * p[2] + d))
-            .filter((r) => Math.abs(r) <= 0.12);
-        const rms =
-            residuals.length > 0
-                ? Math.sqrt(residuals.reduce((acc, r) => acc + r * r, 0) / residuals.length)
-                : 0.02;
-        const sigmaGroundM = computeEmpiricalGroundSigma(residuals, rms);
-        const slopeDeg = (Math.atan(Math.hypot(baseA, baseB)) * 180) / Math.PI;
-        const toeScore = computeToeCoverageScore(
-            points,
-            groundSamples,
-            baseA,
-            baseB,
-            d,
-            cx,
-            cz,
-            rms,
-            wallConfinement
-        );
-        return {
-            a: Number(baseA.toFixed(6)),
-            b: Number(baseB.toFixed(6)),
-            d: Number(d.toFixed(5)),
-            residualRmsM: Number(rms.toFixed(4)),
-            sigmaGroundM: Number(sigmaGroundM.toFixed(4)),
-            groundSlopeDeg: round2(slopeDeg),
-            toeScore,
-            walkRingSlopeDeg: walkPlane ? round2(walkPlane.slopeDeg) : undefined,
-            planeMismatchDeg: 0,
-            usedWalkRingRegularization: Boolean(walkPlane),
-            wallPlane:
-                wallConfinement !== 'NONE'
-                    ? detectVerticalWallPlane(points, { a: baseA, b: baseB, d })
-                    : null,
-        };
-    }
 
     const horizontalFallback = (): InclinedGroundPlaneResult => {
         const baseA = walkPlane ? walkPlane.a : 0;
@@ -1332,34 +1340,6 @@ function buildWatershedTargetMask(
         return null;
     }
 
-    // Elegir pico objetivo: más cercano a anchorXZ si existe, o pico más alto en caso contrario
-    let targetPeak = localMaxIndices[0];
-    if (anchorXZ) {
-        let bestDistSq = Infinity;
-        for (const pIdx of localMaxIndices) {
-            const px = originX + (pIdx % nx) * cellSizeM;
-            const pz = originZ + Math.floor(pIdx / nx) * cellSizeM;
-            const dSq = (px - anchorXZ[0]) ** 2 + (pz - anchorXZ[1]) ** 2;
-            if (
-                dSq < bestDistSq - 1e-6 ||
-                (Math.abs(dSq - bestDistSq) <= 1e-6 && smoothH[pIdx] > smoothH[targetPeak])
-            ) {
-                bestDistSq = dSq;
-                targetPeak = pIdx;
-            }
-        }
-    } else {
-        for (const pIdx of localMaxIndices) {
-            if (smoothH[pIdx] > smoothH[targetPeak]) {
-                targetPeak = pIdx;
-            }
-        }
-    }
-
-    const hTarget = smoothH[targetPeak];
-    const minCompetitorH = Math.max(0.2, 0.25 * hTarget);
-    const competingPeaks: number[] = [];
-
     const bfsVisited = new Uint8Array(total);
     const bfsQueue = new Int32Array(total);
 
@@ -1394,13 +1374,110 @@ function buildWatershedTargetMask(
         return false;
     };
 
-    for (const pIdx of localMaxIndices) {
-        if (pIdx === targetPeak) continue;
+    // Consolidar picos secundarios en el flanco de un pico mayor sin silla >= 15%
+    const sortedLocalMax = [...localMaxIndices].sort((a, b) => smoothH[b] - smoothH[a]);
+    const acceptedPeaks: number[] = [];
+    for (const pIdx of sortedLocalMax) {
         const hp = smoothH[pIdx];
-        if (hp < minCompetitorH) continue;
-        // Verificar silla/valle real (>= 15% de caída respecto al menor de los dos picos)
-        const saddleLimit = 0.85 * Math.min(hTarget, hp);
-        if (!isConnectedAbove(targetPeak, pIdx, saddleLimit)) {
+        let absorbedByTaller = false;
+        for (const tallerIdx of acceptedPeaks) {
+            if (isConnectedAbove(pIdx, tallerIdx, 0.85 * hp)) {
+                absorbedByTaller = true;
+                break;
+            }
+        }
+        if (!absorbedByTaller) {
+            acceptedPeaks.push(pIdx);
+        }
+    }
+
+    if (acceptedPeaks.length < 2) {
+        return null;
+    }
+
+    const runPriorityFlood = (peaks: ReadonlyArray<number>): Int32Array => {
+        const label = new Int32Array(total);
+        const pq = new MinPriorityQueue();
+
+        for (let i = 0; i < peaks.length; i++) {
+            const pIdx = peaks[i];
+            label[pIdx] = i + 1;
+            pq.push(-smoothH[pIdx], pIdx);
+        }
+
+        while (pq.size > 0) {
+            const curr = pq.pop();
+            const currLabel = label[curr];
+            const cx = curr % nx;
+            const cz = Math.floor(curr / nx);
+
+            for (let dz = -1; dz <= 1; dz++) {
+                const nzC = cz + dz;
+                if (nzC <= 0 || nzC >= nz - 1) continue;
+                for (let dx = -1; dx <= 1; dx++) {
+                    if (dx === 0 && dz === 0) continue;
+                    const nxC = cx + dx;
+                    if (nxC <= 0 || nxC >= nx - 1) continue;
+                    const nIdx = nzC * nx + nxC;
+                    if (label[nIdx] !== 0 || !allowedMask[nIdx] || !smoothValid[nIdx]) continue;
+                    label[nIdx] = currLabel;
+                    pq.push(-smoothH[nIdx], nIdx);
+                }
+            }
+        }
+        return label;
+    };
+
+    const initialLabels = runPriorityFlood(acceptedPeaks);
+
+    // Elegir Peak 1 anclado al objeto en anchorXZ (cuenca que contiene anchorXZ o pico más cercano)
+    let targetLabel = 1;
+    if (anchorXZ) {
+        const axIx = Math.floor((anchorXZ[0] - originX) / cellSizeM);
+        const axIz = Math.floor((anchorXZ[1] - originZ) / cellSizeM);
+        let resolvedFromBasin = 0;
+        if (axIx >= 0 && axIx < nx && axIz >= 0 && axIz < nz) {
+            resolvedFromBasin = initialLabels[axIz * nx + axIx];
+        }
+        if (resolvedFromBasin === 0) {
+            let bestCellDistSq = Infinity;
+            for (let idx = 0; idx < total; idx++) {
+                if (initialLabels[idx] === 0) continue;
+                const wx = originX + ((idx % nx) + 0.5) * cellSizeM;
+                const wz = originZ + (Math.floor(idx / nx) + 0.5) * cellSizeM;
+                const dSq = (wx - anchorXZ[0]) ** 2 + (wz - anchorXZ[1]) ** 2;
+                if (dSq < bestCellDistSq) {
+                    bestCellDistSq = dSq;
+                    resolvedFromBasin = initialLabels[idx];
+                }
+            }
+        }
+        if (resolvedFromBasin > 0) {
+            targetLabel = resolvedFromBasin;
+        } else {
+            let bestPeakDistSq = Infinity;
+            for (let i = 0; i < acceptedPeaks.length; i++) {
+                const pIdx = acceptedPeaks[i];
+                const px = originX + ((pIdx % nx) + 0.5) * cellSizeM;
+                const pz = originZ + (Math.floor(pIdx / nx) + 0.5) * cellSizeM;
+                const dSq = (px - anchorXZ[0]) ** 2 + (pz - anchorXZ[1]) ** 2;
+                if (dSq < bestPeakDistSq) {
+                    bestPeakDistSq = dSq;
+                    targetLabel = i + 1;
+                }
+            }
+        }
+    }
+
+    const targetPeak = acceptedPeaks[targetLabel - 1];
+    const hTarget = smoothH[targetPeak];
+    const minCompetitorH = Math.max(0.2, 0.25 * hTarget);
+    const competingPeaks: number[] = [];
+
+    for (let i = 0; i < acceptedPeaks.length; i++) {
+        if (i === targetLabel - 1) continue;
+        const pIdx = acceptedPeaks[i];
+        if (smoothH[pIdx] >= minCompetitorH) {
             competingPeaks.push(pIdx);
         }
     }
@@ -1409,43 +1486,15 @@ function buildWatershedTargetMask(
         return null;
     }
 
-    // Priority-Flood Watershed 3D sobre `-h(x, z)`
-    const label = new Int32Array(total);
-    const pq = new MinPriorityQueue();
-
-    label[targetPeak] = 1;
-    pq.push(-smoothH[targetPeak], targetPeak);
-
-    for (let i = 0; i < competingPeaks.length; i++) {
-        const cIdx = competingPeaks[i];
-        label[cIdx] = i + 2;
-        pq.push(-smoothH[cIdx], cIdx);
-    }
-
-    while (pq.size > 0) {
-        const curr = pq.pop();
-        const currLabel = label[curr];
-        const cx = curr % nx;
-        const cz = Math.floor(curr / nx);
-
-        for (let dz = -1; dz <= 1; dz++) {
-            const nzC = cz + dz;
-            if (nzC <= 0 || nzC >= nz - 1) continue;
-            for (let dx = -1; dx <= 1; dx++) {
-                if (dx === 0 && dz === 0) continue;
-                const nxC = cx + dx;
-                if (nxC <= 0 || nxC >= nx - 1) continue;
-                const nIdx = nzC * nx + nxC;
-                if (label[nIdx] !== 0 || !allowedMask[nIdx] || !smoothValid[nIdx]) continue;
-                label[nIdx] = currLabel;
-                pq.push(-smoothH[nIdx], nIdx);
-            }
-        }
-    }
+    const finalLabels =
+        competingPeaks.length === acceptedPeaks.length - 1
+            ? initialLabels
+            : runPriorityFlood([targetPeak, ...competingPeaks]);
+    const keepLabel = competingPeaks.length === acceptedPeaks.length - 1 ? targetLabel : 1;
 
     const targetBasin = new Uint8Array(total);
     for (let i = 0; i < total; i++) {
-        if (label[i] === 1) {
+        if (finalLabels[i] === keepLabel) {
             targetBasin[i] = 1;
         }
     }
@@ -1466,8 +1515,7 @@ function segmentTargetObjectMask(params: {
     cellSizeM: number;
     sigmaGroundM: number;
     anchorXZ: [number, number] | null;
-    targetRadiusM?: number;
-    polygonXZ?: ReadonlyArray<[number, number]>;
+    isExplicitAnchor?: boolean;
 }): {
     objectObservedMask: Uint8Array;
     allowedMask: Uint8Array;
@@ -1485,52 +1533,27 @@ function segmentTargetObjectMask(params: {
         cellSizeM,
         sigmaGroundM,
         anchorXZ,
-        targetRadiusM,
-        polygonXZ,
+        isExplicitAnchor = true,
     } = params;
 
     const total = nx * nz;
     const allowedMask = new Uint8Array(total);
     allowedMask.fill(1);
 
-    const hasPoly = Boolean(polygonXZ && polygonXZ.length >= 3);
-    const hasRadius = targetRadiusM !== undefined && targetRadiusM > 0 && anchorXZ !== null;
-
-    if (hasPoly || hasRadius) {
-        const maxR = hasRadius ? targetRadiusM! * 1.02 : Infinity;
-        for (let iz = 0; iz < nz; iz++) {
-            const wz = originZ + iz * cellSizeM;
-            for (let ix = 0; ix < nx; ix++) {
-                const wx = originX + ix * cellSizeM;
-                const idx = iz * nx + ix;
-                if (hasPoly && !pointInPolygonXZ(wx, wz, polygonXZ!)) {
-                    allowedMask[idx] = 0;
-                    continue;
-                }
-                if (hasRadius) {
-                    const dist = Math.hypot(wx - anchorXZ![0], wz - anchorXZ![1]);
-                    if (dist > maxR) {
-                        allowedMask[idx] = 0;
-                    }
-                }
-            }
-        }
-    }
-
     // Estimar hPeak en la región objetivo (priorizando proximidad al anchorXZ si existe)
     let hPeakLocal = 0;
     let hPeakGlobal = 0;
-    const localProbeR = targetRadiusM !== undefined ? Math.max(0.5, targetRadiusM) : 1.5;
+    const localProbeR = 1.5;
 
     for (let iz = 1; iz < nz - 1; iz++) {
-        const wz = originZ + iz * cellSizeM;
+        const wz = originZ + (iz + 0.5) * cellSizeM;
         for (let ix = 1; ix < nx - 1; ix++) {
             const idx = iz * nx + ix;
             if (!observed[idx] || !allowedMask[idx]) continue;
             const h = heightsM[idx];
             if (h > hPeakGlobal) hPeakGlobal = h;
             if (anchorXZ) {
-                const wx = originX + ix * cellSizeM;
+                const wx = originX + (ix + 0.5) * cellSizeM;
                 if (Math.hypot(wx - anchorXZ[0], wz - anchorXZ[1]) <= localProbeR && h > hPeakLocal) {
                     hPeakLocal = h;
                 }
@@ -1601,8 +1624,8 @@ function segmentTargetObjectMask(params: {
                 if (heightsM[curr] > maxClusterH) maxClusterH = heightsM[curr];
                 const cxCell = curr % nx;
                 const czCell = Math.floor(curr / nx);
-                const wx = originX + cxCell * cellSizeM;
-                const wz = originZ + czCell * cellSizeM;
+                const wx = originX + (cxCell + 0.5) * cellSizeM;
+                const wz = originZ + (czCell + 0.5) * cellSizeM;
                 sumX += wx;
                 sumZ += wz;
                 if (anchorXZ) {
@@ -1658,19 +1681,90 @@ function segmentTargetObjectMask(params: {
         };
     }
 
-    // Selección del núcleo principal: alrededor de anchorXZ o núcleo más alto sin anchor
+    // Selección del núcleo principal: anclado a anchorXZ
     let selectedCluster: CoreCluster;
     if (anchorXZ) {
+        const nearbyLimitM = Math.max(0.35, cellSizeM * 5);
+        // Celdas conectadas a anchorXZ por encima de hToe (para aceptar anclas pinchadas en falda/talud de acopio grande)
+        const toeConnectedToAnchor = new Uint8Array(total);
+        if (isExplicitAnchor) {
+            const ax = Math.floor((anchorXZ[0] - originX) / cellSizeM);
+            const az = Math.floor((anchorXZ[1] - originZ) / cellSizeM);
+            const toeQ: number[] = [];
+            for (let dz = -1; dz <= 1; dz++) {
+                const nzC = az + dz;
+                if (nzC <= 0 || nzC >= nz - 1) continue;
+                for (let dx = -1; dx <= 1; dx++) {
+                    const nxC = ax + dx;
+                    if (nxC <= 0 || nxC >= nx - 1) continue;
+                    const idx = nzC * nx + nxC;
+                    if (observed[idx] && effectiveAllowed[idx] && heightsM[idx] >= hToe) {
+                        toeConnectedToAnchor[idx] = 1;
+                        toeQ.push(idx);
+                    }
+                }
+            }
+            let tHead = 0;
+            while (tHead < toeQ.length) {
+                const cur = toeQ[tHead++];
+                const cxC = cur % nx;
+                const czC = Math.floor(cur / nx);
+                for (let dz = -1; dz <= 1; dz++) {
+                    const nzC = czC + dz;
+                    if (nzC <= 0 || nzC >= nz - 1) continue;
+                    for (let dx = -1; dx <= 1; dx++) {
+                        if (dx === 0 && dz === 0) continue;
+                        const nxC = cxC + dx;
+                        if (nxC <= 0 || nxC >= nx - 1) continue;
+                        const nIdx = nzC * nx + nxC;
+                        if (
+                            !toeConnectedToAnchor[nIdx] &&
+                            observed[nIdx] &&
+                            effectiveAllowed[nIdx] &&
+                            heightsM[nIdx] >= hToe
+                        ) {
+                            toeConnectedToAnchor[nIdx] = 1;
+                            toeQ.push(nIdx);
+                        }
+                    }
+                }
+            }
+        }
+
         const nearbyMulti = clusters.filter(
-            (c) => c.cells.length >= 2 && Math.sqrt(c.minDistSq) <= Math.max(0.35, cellSizeM * 5)
+            (c) =>
+                c.cells.length >= 2 &&
+                (Math.sqrt(c.minDistSq) <= nearbyLimitM ||
+                    c.cells.some((idx) => toeConnectedToAnchor[idx] === 1))
         );
-        const pool = nearbyMulti.length > 0 ? nearbyMulti : clusters;
+
+        let pool: CoreCluster[];
+        if (isExplicitAnchor) {
+            if (nearbyMulti.length === 0) {
+                return {
+                    objectObservedMask,
+                    allowedMask: effectiveAllowed,
+                    hSeed,
+                    hToe,
+                    usedWatershed: Boolean(watershedBasin),
+                };
+            }
+            pool = nearbyMulti;
+        } else {
+            const substantialFallback = clusters.filter((c) => c.cells.length >= 4);
+            pool =
+                nearbyMulti.length > 0
+                    ? nearbyMulti
+                    : substantialFallback.length > 0
+                      ? substantialFallback
+                      : clusters;
+        }
         const distTieTolSq = (cellSizeM * 1.5) ** 2;
 
         pool.sort((a, b) => {
             const aSubstantial = a.cells.length >= 4;
             const bSubstantial = b.cells.length >= 4;
-            if (aSubstantial !== bSubstantial && nearbyMulti.length > 1) {
+            if (aSubstantial !== bSubstantial && pool.length > 1) {
                 return aSubstantial ? -1 : 1;
             }
             if (Math.abs(a.minDistSq - b.minDistSq) > distTieTolSq) {
@@ -2246,8 +2340,8 @@ function computeStrictObjectSlope(params: {
             }
             if (touchesObject) {
                 outsideEdgeCoords.push({
-                    x: originX + ix * cellSizeM,
-                    z: originZ + iz * cellSizeM,
+                    x: originX + (ix + 0.5) * cellSizeM,
+                    z: originZ + (iz + 0.5) * cellSizeM,
                 });
             }
         }
@@ -2275,8 +2369,8 @@ function computeStrictObjectSlope(params: {
 
         for (const pt of relativePoints) {
             if (pt.h < hMinFlank || pt.h > hMaxFlank) continue;
-            const ix = Math.round((pt.x - originX) / cellSizeM);
-            const iz = Math.round((pt.z - originZ) / cellSizeM);
+            const ix = Math.floor((pt.x - originX) / cellSizeM);
+            const iz = Math.floor((pt.z - originZ) / cellSizeM);
             if (ix <= 0 || ix >= nx - 1 || iz <= 0 || iz >= nz - 1) continue;
             const idx = iz * nx + ix;
             if (!objectMask[idx] || !objectObservedMask[idx] || interpolatedMask[idx] === 1) {
@@ -2422,8 +2516,8 @@ function computeStrictObjectSlope(params: {
             if (!inFlankBelt && !isVerticalCliffBorder) continue;
 
             secondaryAnglesAll.push(angleDeg);
-            const wx = originX + ix * cellSizeM - objectCenterX;
-            const wz = originZ + iz * cellSizeM - objectCenterZ;
+            const wx = originX + (ix + 0.5) * cellSizeM - objectCenterX;
+            const wz = originZ + (iz + 0.5) * cellSizeM - objectCenterZ;
             const sideProj = wx * axisV[0] + wz * axisV[1];
             if (sideProj < 0) secondaryAnglesLeft.push(angleDeg);
             else secondaryAnglesRight.push(angleDeg);
@@ -2539,7 +2633,21 @@ export function computeSpatialStockpileVolume(input: SpatialVolumeInput): Spatia
               }
             : null;
 
-    const scaledConstraint = sanitizeTargetConstraint(input.targetConstraint, scaleFactor);
+    const scaledTargetAnchor =
+        input.targetAnchor &&
+        Number.isFinite(input.targetAnchor.x) &&
+        Number.isFinite(input.targetAnchor.z)
+            ? {
+                  x: input.targetAnchor.x * scaleFactor,
+                  y:
+                      typeof input.targetAnchor.y === 'number' &&
+                      Number.isFinite(input.targetAnchor.y)
+                          ? input.targetAnchor.y * scaleFactor
+                          : undefined,
+                  z: input.targetAnchor.z * scaleFactor,
+                  source: input.targetAnchor.source,
+              }
+            : null;
 
     const effectiveRoiRadiusM =
         typeof input.roiRadiusM === 'number' &&
@@ -2548,36 +2656,68 @@ export function computeSpatialStockpileVolume(input: SpatialVolumeInput): Spatia
             ? input.roiRadiusM * scaleFactor
             : undefined;
 
-    const effectiveAnchorXZ: [number, number] | null =
-        scaledConstraint?.anchorXZ ??
-        (scaledAnchorCenter ? [scaledAnchorCenter.x, scaledAnchorCenter.z] : null);
+    const walkCenterXZ =
+        scaledWalkRing.length >= 6 ? computeWalkCenterXZ(scaledWalkRing) : null;
 
-    const roiCenterX = effectiveAnchorXZ
-        ? effectiveAnchorXZ[0]
-        : median(scaledPoints.map((p) => p[0]));
-    const roiCenterZ = effectiveAnchorXZ
-        ? effectiveAnchorXZ[1]
-        : median(scaledPoints.map((p) => p[2]));
+    const effectiveAnchorXZ: [number, number] | null = scaledTargetAnchor
+        ? [scaledTargetAnchor.x, scaledTargetAnchor.z]
+        : scaledAnchorCenter
+          ? [scaledAnchorCenter.x, scaledAnchorCenter.z]
+          : walkCenterXZ;
 
-    // Si existe targetConstraint, priorizarlo sobre el recorte legacy roiCenter/roiRadiusM
-    // para evitar doble recorte y preservar suelo circundante para el ajuste del plano base.
-    const applyLegacyRoiFilter = !scaledConstraint && effectiveRoiRadiusM !== undefined;
+    let walkFenceApplied = false;
+    let points: SpatialPoint3D[] = scaledPoints;
+    let groundSamples: SpatialPoint3D[] = scaledGroundSamples;
 
-    const points = applyLegacyRoiFilter
-        ? scaledPoints.filter(
-              ([x, , z]) => Math.hypot(x - roiCenterX, z - roiCenterZ) <= effectiveRoiRadiusM * 1.15
-          )
-        : scaledPoints;
-
-    const groundSamples = applyLegacyRoiFilter
-        ? scaledGroundSamples.filter(
-              ([x, , z]) => Math.hypot(x - roiCenterX, z - roiCenterZ) <= effectiveRoiRadiusM * 1.35
-          )
-        : scaledGroundSamples;
+    if (scaledWalkRing.length >= 6 && walkCenterXZ) {
+        const probeFence = buildWalkRingSectorFence(
+            scaledWalkRing,
+            walkCenterXZ[0],
+            walkCenterXZ[1]
+        );
+        const probeCovered = probeFence.filter((r) => r > 0).length;
+        const fenceCenter: [number, number] =
+            probeCovered >= 18 || !effectiveAnchorXZ ? walkCenterXZ : effectiveAnchorXZ;
+        const sectorFence =
+            fenceCenter === walkCenterXZ
+                ? probeFence
+                : buildWalkRingSectorFence(scaledWalkRing, fenceCenter[0], fenceCenter[1]);
+        const positiveRadii = sectorFence.filter((r) => r > 0);
+        if (positiveRadii.length > 0) {
+            walkFenceApplied = true;
+            const conservativeFallbackR = median(positiveRadii);
+            const isInsideWalkFence = (x: number, z: number, marginScale = 1.0): boolean => {
+                const dx = x - fenceCenter[0];
+                const dz = z - fenceCenter[1];
+                const r = Math.hypot(dx, dz);
+                const s = walkSectorIndex(dx, dz, WALK_RING_FENCE_SECTORS);
+                const limit = sectorFence[s] > 0 ? sectorFence[s] : conservativeFallbackR;
+                return r <= limit * marginScale;
+            };
+            points = scaledPoints.filter(([x, , z]) => isInsideWalkFence(x, z, 1.0));
+            // Muestras de suelo permitidas hasta el corredor de caminata (1.0 * R_walk)
+            groundSamples = scaledGroundSamples.filter(([x, , z]) =>
+                isInsideWalkFence(x, z, 1.0 / 0.95)
+            );
+        }
+    } else if (effectiveRoiRadiusM !== undefined) {
+        const roiCenterX = effectiveAnchorXZ
+            ? effectiveAnchorXZ[0]
+            : median(scaledPoints.map((p) => p[0]));
+        const roiCenterZ = effectiveAnchorXZ
+            ? effectiveAnchorXZ[1]
+            : median(scaledPoints.map((p) => p[2]));
+        points = scaledPoints.filter(
+            ([x, , z]) => Math.hypot(x - roiCenterX, z - roiCenterZ) <= effectiveRoiRadiusM
+        );
+        groundSamples = scaledGroundSamples.filter(
+            ([x, , z]) => Math.hypot(x - roiCenterX, z - roiCenterZ) <= effectiveRoiRadiusM
+        );
+    }
 
     if (points.length < 10) {
         throw new SpatialVolumeValidationError(
-            'Los puntos dentro del radio seleccionado son insuficientes para medir.',
+            'Los puntos dentro del recinto Walk-Ring o radio seleccionado son insuficientes para medir.',
             'INVALID_POINT_CLOUD'
         );
     }
@@ -2588,7 +2728,6 @@ export function computeSpatialStockpileVolume(input: SpatialVolumeInput): Spatia
         walkRingPoses: scaledWalkRing,
         wallConfinement,
         operatorHeightM: input.operatorHeightM,
-        targetConstraint: scaledConstraint,
     });
 
     const sigmaGroundM =
@@ -2610,30 +2749,13 @@ export function computeSpatialStockpileVolume(input: SpatialVolumeInput): Spatia
         );
     }
 
-    // Restricción espacial opcional para delimitar la grilla al objeto objetivo
-    const targetRelativePoints = relativePoints.filter((pt) => {
-        if (
-            scaledConstraint?.polygonXZ &&
-            !pointInPolygonXZ(pt.x, pt.z, scaledConstraint.polygonXZ)
-        ) {
-            return false;
-        }
-        if (scaledConstraint?.radiusM !== undefined && effectiveAnchorXZ) {
-            const dist = Math.hypot(pt.x - effectiveAnchorXZ[0], pt.z - effectiveAnchorXZ[1]);
-            if (dist > scaledConstraint.radiusM * 1.05) {
-                return false;
-            }
-        }
-        return true;
-    });
+    const activeRelPoints = relativePoints;
 
-    const activeRelPoints =
-        targetRelativePoints.length >= 6 ? targetRelativePoints : relativePoints;
-
-    let hPeakPre = 0;
-    for (const pt of activeRelPoints) {
-        if (pt.h > hPeakPre) hPeakPre = pt.h;
-    }
+    const posHeightsTmp = activeRelPoints.filter((pt) => pt.h > 0).map((pt) => pt.h).sort((a, b) => a - b);
+    const hPeakPre =
+        posHeightsTmp.length > 0
+            ? posHeightsTmp[Math.min(posHeightsTmp.length - 1, Math.floor(posHeightsTmp.length * 0.995))]
+            : 0;
     const hSeedPre = Math.max(0.08, 3.5 * sigmaGroundM, 0.15 * hPeakPre);
     const hToePre = Math.max(0.03, 2.0 * sigmaGroundM, 0.04 * hPeakPre);
 
@@ -2678,41 +2800,24 @@ export function computeSpatialStockpileVolume(input: SpatialVolumeInput): Spatia
     const spanZ = Math.max(0.04, maxZ - minZ);
     const maxSpan = Math.max(spanX, spanZ);
 
-    // Grilla adaptativa:
-    // - Retrocompatibilidad miniatura con roiRadiusM <= 1.0 y maxSpan < 1.0 -> 0.04 m exacto.
-    // - Objetos pequeños (< 1.5 m, ej. cilindro 54x33 cm) -> [0.03..0.04 m] para preservar paredes y volumen.
-    // - Acopios mineros reales (>= 1.5 m) -> [0.08..0.25 m].
-    const isLegacyMiniatureRoi =
-        maxSpan < 1.0 &&
-        effectiveRoiRadiusM !== undefined &&
-        effectiveRoiRadiusM <= 1.0 &&
-        !scaledConstraint;
-    const isSmallObject = maxSpan < 1.5;
-    const densityCellSize = Math.sqrt((spanX * spanZ) / Math.max(40, boundSource.length * 0.95));
-    const cellSizeM = isLegacyMiniatureRoi
-        ? 0.04
-        : isSmallObject
-          ? Number(clamp(Math.max(maxSpan / 56, densityCellSize * 0.9), 0.02, 0.04).toFixed(4))
-          : Number(
-                Math.max(
-                    clamp(Math.max(maxSpan / 64, densityCellSize * 1.15), 0.08, 0.25),
-                    maxSpan / 120
-                ).toFixed(4)
-            );
+    // Grilla escalable unificada 1:1 con Java WalkRingToeSolver (MAX_DEM_DIM = 128, sin regimenes duales)
+    const densityCellSize = Math.sqrt((spanX * spanZ) / Math.max(36, boundSource.length * 0.9));
+    const baseCell = Math.max(maxSpan / 64, densityCellSize * 1.15);
+    const cellSizeM = round4(Math.max(clamp(baseCell, 0.02, 0.75), maxSpan / 122));
 
-    const nx = Math.min(128, Math.max(8, Math.ceil(spanX / cellSizeM) + 4));
-    const nz = Math.min(128, Math.max(8, Math.ceil(spanZ / cellSizeM) + 4));
+    const nx = Math.min(128, Math.max(9, Math.ceil(spanX / cellSizeM) + 5));
+    const nz = Math.min(128, Math.max(9, Math.ceil(spanZ / cellSizeM) + 5));
     const centerX = (minX + maxX) * 0.5;
     const centerZ = (minZ + maxZ) * 0.5;
-    const originX = centerX - ((nx - 1) * cellSizeM) * 0.5;
-    const originZ = centerZ - ((nz - 1) * cellSizeM) * 0.5;
+    const originX = centerX - nx * cellSizeM * 0.5;
+    const originZ = centerZ - nz * cellSizeM * 0.5;
 
     const totalCells = nx * nz;
     const cellBuckets: number[][] = Array.from({ length: totalCells }, () => []);
 
     for (const pt of activeRelPoints) {
-        const ix = Math.round((pt.x - originX) / cellSizeM);
-        const iz = Math.round((pt.z - originZ) / cellSizeM);
+        const ix = Math.floor((pt.x - originX) / cellSizeM);
+        const iz = Math.floor((pt.z - originZ) / cellSizeM);
         if (ix < 0 || ix >= nx || iz < 0 || iz >= nz) continue;
         cellBuckets[iz * nx + ix].push(pt.h);
     }
@@ -2736,7 +2841,7 @@ export function computeSpatialStockpileVolume(input: SpatialVolumeInput): Spatia
         }
     }
 
-    // Segmentación Pie-Objeto por Histéresis Dual + Clustering 8-vecinos + Watershed 3D + Polígono
+    // Segmentación Pie-Objeto por Histéresis Dual + Clustering 8-vecinos + Watershed 3D
     const {
         objectObservedMask,
         allowedMask,
@@ -2751,8 +2856,7 @@ export function computeSpatialStockpileVolume(input: SpatialVolumeInput): Spatia
         cellSizeM,
         sigmaGroundM,
         anchorXZ: effectiveAnchorXZ,
-        targetRadiusM: scaledConstraint?.radiusM,
-        polygonXZ: scaledConstraint?.polygonXZ,
+        isExplicitAnchor: Boolean(scaledTargetAnchor || scaledAnchorCenter),
     });
 
     for (let idx = 0; idx < totalCells; idx++) {
@@ -2802,17 +2906,17 @@ export function computeSpatialStockpileVolume(input: SpatialVolumeInput): Spatia
             if (h > 0.02) {
                 activeHeights.push(h);
                 activeFootprintCells.push({
-                    x: originX + ix * cellSizeM,
-                    z: originZ + iz * cellSizeM,
+                    x: originX + (ix + 0.5) * cellSizeM,
+                    z: originZ + (iz + 0.5) * cellSizeM,
                     h,
                 });
             }
         }
     }
 
-    if (maxH < 0.25) {
+    if (maxH < 0.05) {
         throw new SpatialVolumeValidationError(
-            'Objeto muy bajo para medir con cámara (mínimo 25 cm de altura)',
+            'Objeto muy bajo para medir con cámara (mínimo 5 cm de altura)',
             'OBJECT_TOO_SMALL'
         );
     }
@@ -2990,6 +3094,9 @@ export function computeSpatialStockpileVolume(input: SpatialVolumeInput): Spatia
             h: heightM,
         },
         groundPlane,
+        effectiveAnchorXZ,
+        walkFenceApplied,
+        walkRingCenterXZ: walkCenterXZ,
         surfaceGrid: {
             originX: Number(originX.toFixed(4)),
             originZ: Number(originZ.toFixed(4)),

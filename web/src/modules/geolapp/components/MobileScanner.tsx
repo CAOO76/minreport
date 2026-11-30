@@ -2,7 +2,10 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next';
 import { Capacitor } from '@capacitor/core';
 import { Camera, CameraResultType, CameraSource } from '@capacitor/camera';
-import { mediaDigestorClient } from '../../../core/media/MediaDigestorClient';
+import {
+    mediaDigestorClient,
+    type ClientDigestedMedia,
+} from '../../../core/media/MediaDigestorClient';
 import {
     syncQueueEngine,
     type GeolappSpatialSyncPayload,
@@ -357,6 +360,11 @@ export const MobileScanner: React.FC<MobileScannerProps> = ({
         draftAssetRef.current = draftAsset;
     }, [draftAsset]);
 
+    const primaryDigestCacheRef = useRef<{
+        sourceBlob: Blob;
+        promise: Promise<ClientDigestedMedia | null>;
+    } | null>(null);
+
     const [editableDraftName, setEditableDraftName] = useState<string>(
         () => draftAsset?.name?.trim() || assetName?.trim() || ''
     );
@@ -489,7 +497,10 @@ export const MobileScanner: React.FC<MobileScannerProps> = ({
         });
         setStatusMessage(null);
         void triggerFieldImpact('MEDIUM');
-        void mediaDigestorClient.digestFile(rawBlob, 'IMAGE_FIELD_EVIDENCE').catch(() => null);
+        primaryDigestCacheRef.current = {
+            sourceBlob: rawBlob,
+            promise: mediaDigestorClient.digestFile(rawBlob, 'IMAGE_FIELD_EVIDENCE').catch(() => null),
+        };
     }, []);
 
     const runSpatialAnalysis = useCallback(
@@ -800,12 +811,21 @@ export const MobileScanner: React.FC<MobileScannerProps> = ({
             const captureSessionId =
                 spatialScan?.scanId?.trim() || `sess_${now}_${Math.random().toString(36).slice(2, 8)}`;
 
+            const cachedPrimaryDigest =
+                photoBlob && primaryDigestCacheRef.current?.sourceBlob === photoBlob
+                    ? await primaryDigestCacheRef.current.promise
+                    : null;
+
             let primaryUpload: UploadResult | null = null;
             if (photoBlob) {
                 primaryUpload = await storageService.uploadStockpileImage(
                     photoBlob,
                     targetAssetId,
-                    { filename: `capture_${now}.webp`, tenantId: activeTenantId },
+                    {
+                        filename: `capture_${now}.webp`,
+                        tenantId: activeTenantId,
+                        ...(cachedPrimaryDigest ? { preDigested: cachedPrimaryDigest } : {}),
+                    },
                     (pct) => setUploadProgress(15 + Math.round(pct * 0.3))
                 );
             }
@@ -1076,6 +1096,14 @@ export const MobileScanner: React.FC<MobileScannerProps> = ({
                         pairedKeyframes: pairedKeyframes.length > 0 ? pairedKeyframes : undefined,
                         inSituMetrology,
                         localPreviewMesh,
+                        ...(photoBlob && cachedPrimaryDigest
+                            ? {
+                                  preDigestedPrimary: {
+                                      sourceBlob: photoBlob,
+                                      digested: cachedPrimaryDigest,
+                                  },
+                              }
+                            : {}),
                         locale: resolvedLocale,
                     });
                 } else {
@@ -1399,7 +1427,7 @@ export const MobileScanner: React.FC<MobileScannerProps> = ({
                             {rejectedDiagnosticTokens.length > 0 && (
                                 <div
                                     data-testid="rejected-diagnostics-strip"
-                                    className="pt-fib-13 font-mono tabular-nums text-[12px] rounded-none shadow-none border-t border-[#E2E8F0] dark:border-[#12151C] flex flex-wrap items-center gap-x-fib-8 gap-y-1 text-[#475569] dark:text-[#8A93A6]"
+                                    className="pt-fib-13 font-mono tabular-nums text-[13px] rounded-none shadow-none border-t border-[#E2E8F0] dark:border-[#12151C] flex flex-wrap items-center gap-x-fib-8 gap-y-1 text-[#475569] dark:text-[#8A93A6]"
                                 >
                                     {rejectedDiagnosticTokens.map((token, idx) => (
                                         <React.Fragment key={token.key}>

@@ -286,10 +286,6 @@ public class ArCoreCameraRenderer implements GLSurfaceView.Renderer {
         overlayRenderer.updateSnapshot(snapshot);
     }
 
-    public void updateTargetVolumeConstraint(final TargetVolumeConstraint constraint) {
-        overlayRenderer.updateTargetVolumeConstraint(constraint);
-    }
-
     public void setCaptureActive(final boolean active) {
         overlayRenderer.setCaptureActive(active);
     }
@@ -298,8 +294,20 @@ public class ArCoreCameraRenderer implements GLSurfaceView.Renderer {
         overlayRenderer.updateLivePointCloud(pointVertsXyz);
     }
 
+    public void updateExcludedPointCloud(final float[] pointVertsXyz) {
+        overlayRenderer.updateExcludedPointCloud(pointVertsXyz);
+    }
+
+    public void updateTargetBeacon(final float[] anchorXyz, final float groundY) {
+        overlayRenderer.updateTargetBeacon(anchorXyz, groundY);
+    }
+
     public void updateLivePlaneOutlines(final float[] lineVertsXyz) {
         overlayRenderer.updateLivePlaneOutlines(lineVertsXyz);
+    }
+
+    public void updateWalkRingPolyline(final float[] lineVertsXyz) {
+        overlayRenderer.updateWalkRingPolyline(lineVertsXyz);
     }
 
     public void clearLiveTrackingVisuals() {

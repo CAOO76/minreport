@@ -9,14 +9,19 @@ import {
     CaptureSessionPackageV2Schema,
     DemGridV1Schema,
     InSituMetrologySchema,
+    SpatialTargetAnchorSchema,
     WalkRingPoseSchema,
     type CaptureKeyframeV2,
     type CaptureSessionPackageV2,
     type DemGridV1,
     type InSituMetrology,
+    type SpatialTargetAnchor,
     type WalkRingPose,
 } from '../../../../contracts/acopios.contracts';
-import { mediaDigestorClient } from '../../../../core/media/MediaDigestorClient';
+import {
+    mediaDigestorClient,
+    type ClientDigestedMedia,
+} from '../../../../core/media/MediaDigestorClient';
 import { coreAuthFetch } from '../../../../core/network/coreAuthFetch';
 import { localCasFilesystem } from '../../../../core/offline/LocalCasFilesystemService';
 import { offlineStorage } from '../../../../core/offline/OfflineStorage';
@@ -158,6 +163,7 @@ export interface SpatialScanNativeResult {
     keyframeCount?: number;
     loopClosed?: boolean;
     anchorCenter?: { x: number; y: number; z: number };
+    targetAnchor?: SpatialTargetAnchor | null;
     pointsM?: Array<[number, number, number]>;
     groundSamplesM?: Array<[number, number, number]>;
     walkRingPoses?: WalkRingPose[];
@@ -188,6 +194,7 @@ export interface SpatialOfflineStoredPayload {
     keyframeCount: number;
     loopClosed: boolean;
     anchorCenter?: { x: number; y: number; z: number };
+    targetAnchor?: SpatialTargetAnchor | null;
     pointsM: Array<[number, number, number]>;
     groundSamplesM?: Array<[number, number, number]>;
     rejectedBlurCount?: number;
@@ -554,6 +561,7 @@ function buildStoredPayload(
         ),
         loopClosed: Boolean(scan.loopClosed),
         anchorCenter: scan.anchorCenter,
+        ...(scan.targetAnchor !== undefined ? { targetAnchor: scan.targetAnchor } : {}),
         pointsM,
         groundSamplesM,
         rejectedBlurCount: scan.rejectedBlurCount,
@@ -901,6 +909,34 @@ export function normalizeNativeSpatialScan(rawInput: unknown): SpatialScanNative
         }
     }
 
+    // 4b. Normalizar targetAnchor desde JSON nativo V2 (ARCORE_ANCHOR | RAY_HIT | WALK_CENTER)
+    let normalizedTargetAnchor: SpatialTargetAnchor | null | undefined;
+    if (raw.targetAnchor && typeof raw.targetAnchor === 'object') {
+        const ta = raw.targetAnchor as Record<string, unknown>;
+        const x = toFinite(ta.x);
+        const y = toFinite(ta.y);
+        const z = toFinite(ta.z);
+        const source =
+            ta.source === 'ARCORE_ANCHOR' ||
+            ta.source === 'RAY_HIT' ||
+            ta.source === 'WALK_CENTER'
+                ? ta.source
+                : undefined;
+        if (x !== undefined && z !== undefined) {
+            const parsedTarget = SpatialTargetAnchorSchema.safeParse({
+                x,
+                ...(y !== undefined ? { y } : {}),
+                z,
+                ...(source ? { source } : {}),
+            });
+            if (parsedTarget.success) {
+                normalizedTargetAnchor = parsedTarget.data;
+            }
+        }
+    } else if (raw.targetAnchor === null) {
+        normalizedTargetAnchor = null;
+    }
+
     // 5. Normalizar inSituMetrology (Android dimensionsM/groundSlopeDeg -> baseLengthM/baseWidthM/heightMaxM/groundPlane)
     //    y preservar campos opcionales Android 2.2.0 (slopeProfile, sigmaGroundM, visualHullViews, depthSamplesCount)
     const rawMetObj =
@@ -1106,6 +1142,7 @@ export function normalizeNativeSpatialScan(rawInput: unknown): SpatialScanNative
         sigmaGroundM: _rawSigmaGroundM,
         visualHullViews: _rawVisualHullViews,
         depthSamplesCount: _rawDepthSamplesCount,
+        targetAnchor: _rawTargetAnchor,
         ...restRaw
     } = raw;
 
@@ -1115,6 +1152,7 @@ export function normalizeNativeSpatialScan(rawInput: unknown): SpatialScanNative
         ...(normalizedWalkRingPoses ? { walkRingPoses: normalizedWalkRingPoses } : {}),
         inSituMetrology: normalizedMetrology,
         localPreviewMesh: normalizedPreviewMesh,
+        ...(normalizedTargetAnchor !== undefined ? { targetAnchor: normalizedTargetAnchor } : {}),
         ...(captureImuPitchDeg !== undefined ? { captureImuPitchDeg } : {}),
         ...(topSlopeProfile !== undefined ? { slopeProfile: topSlopeProfile } : {}),
         ...(topSigmaGroundM !== undefined ? { sigmaGroundM: topSigmaGroundM } : {}),
@@ -1336,6 +1374,7 @@ export async function persistCaptureSessionOffline(params: {
     pairedKeyframes?: PairedSpatialKeyframe[];
     inSituMetrology: InSituMetrology;
     localPreviewMesh?: DemGridV1 | null;
+    preDigestedPrimary?: { sourceBlob: Blob; digested: ClientDigestedMedia } | null;
     locale?: 'es' | 'en' | 'pt';
 }): Promise<CaptureSessionPackageV2> {
     const {
@@ -1349,6 +1388,7 @@ export async function persistCaptureSessionOffline(params: {
         pairedKeyframes,
         inSituMetrology,
         localPreviewMesh = null,
+        preDigestedPrimary = null,
         locale = 'es',
     } = params;
 
@@ -1375,7 +1415,13 @@ export async function persistCaptureSessionOffline(params: {
         let sha256 = '';
 
         try {
-            const digested = await mediaDigestorClient.digestFile(rawBlob, 'IMAGE_FIELD_EVIDENCE');
+            const digested =
+                i === 0 &&
+                preDigestedPrimary &&
+                (rawBlob === preDigestedPrimary.sourceBlob ||
+                    rawBlob === preDigestedPrimary.digested.blob)
+                    ? preDigestedPrimary.digested
+                    : await mediaDigestorClient.digestFile(rawBlob, 'IMAGE_FIELD_EVIDENCE');
             digestedBlob = digested.blob;
             mimeType = digested.mimeType || 'image/webp';
             extension = digested.extension || 'webp';
@@ -1454,6 +1500,7 @@ export async function persistCaptureSessionOffline(params: {
             groundSamplesM: scan.groundSamplesM || [],
             walkRingPoses: scan.walkRingPoses || [],
             anchorCenter: scan.anchorCenter || null,
+            targetAnchor: scan.targetAnchor || null,
             roiRadiusM: scan.roiRadiusM,
             coveragePct: scan.coveragePct,
             sectorsCovered: scan.sectorsCovered,
@@ -1521,6 +1568,7 @@ export async function persistCaptureSessionOffline(params: {
         walkRingPoses: scan.walkRingPoses,
         rawSpatialBundle,
         inSituMetrology,
+        ...(scan.targetAnchor !== undefined ? { targetAnchor: scan.targetAnchor } : {}),
         localPreviewMesh,
         casIntegrity: {
             manifestSha256,

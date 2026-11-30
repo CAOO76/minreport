@@ -9,40 +9,38 @@ import java.nio.FloatBuffer;
 import java.util.Arrays;
 
 /**
- * GLES 2.0 Real-Time 3D Volume Recognition & Real Object Silhouette Overlay Renderer (MINREPORT ANSI/ISA-101 HMI):
- * - Real 3D Fused Target Surface (Depth + MagicTouch): Cyan #00AEEF 24% fill + 85% 3D contour loop
- * - Fallback Anchored Mask Quad (MagicTouch without Depth): pre-allocated 256x192 GL_ALPHA texture
- *   updated via glTexSubImage2D, #00AEEF 24% interior fill + 85% 4-neighbor contour edge
- * - Small Anchor Reticle while MagicTouch runs (0-300 ms); NO blind 1.20 m cone/pyramid by default
- * - Optional manual valley POLYGON mode extruded in #00AEEF
- * - Attenuated horizontal ground planes (#8A93A6 12%), omitted whenever targetConstraint.active == true
- * - Dual-Color Live Point Cloud (ISA-101, filtered with groundY):
- *   - Inside TargetVolumeConstraint above floor: Cyan #00AEEF at 90% alpha, 10 px
- *   - Outside / floor / neighbors: Neutral Gray #8A93A6 at 18% alpha, 5 px
- * - Progressive Verified Surface Mesh (CAPTURING_WALK): translucent Cyan #00AEEF at 19% alpha
- * - Elevation contours (0.5 m): Cyan #00AEEF at 72% alpha
- * - Gaps / low-density wireframe: Copper #C68346 at 65% alpha
- * - Perimeter Toe loop: Cyan #00AEEF (anchored) vs Copper #C68346 (open/unanchored)
+ * GLES 2.0 Real-Time 3D Topography Overlay Renderer (MINREPORT ANSI/ISA-101 HMI):
+ * - Always renders live voxelized 3D Point Cloud (#00AEEF 92%) from t = 0 with distance attenuation
+ * - Renders steep-slope (> 38 deg) exception points (#C68346 95%)
+ * - Renders scale-adaptive topographic DEM contour + wireframe lines (#00AEEF 60%) and gap wireframes (#C68346 65%)
+ * - Renders Perimeter Toe loop: Cyan #00AEEF (anchored) vs Copper #C68346 (open/unanchored)
+ * - Renders ground plane outlines + Walk-Ring trajectory polyline (#8A93A6 24%)
  * - Crown / Toe 8% NDC border framing check (Dark Cockpit exception-only)
  *
- * Strictly zero heap allocations inside draw() (<= 3 ms/frame on Mali-G57 MC2).
+ * Strictly zero solid/translucent polygon blobs and zero heap allocations inside draw().
  */
 public final class Live3DOverlayRenderer {
 
     private static final String TAG = "Live3DOverlayRenderer";
-    public static final int MAX_LIVE_POINTS = 2048;
-    public static final int MAX_TARGET_VOLUME_VERTICES = 384;
-    public static final int MASK_TEX_WIDTH = 256;
-    public static final int MASK_TEX_HEIGHT = 192;
-    private static final int MAX_VERTICES_PER_BUFFER = 4096;
+    public static final int MAX_LIVE_POINTS = 8192;
+    private static final int MAX_VERTICES_PER_BUFFER = 8192;
     private static final int FLOATS_PER_VERTEX = 3;
-    private static final int TARGET_RING_SEGMENTS = 24;
-    private static final float ANCHOR_RETICLE_RADIUS_M = 0.08f;
 
-    private static final float POINT_SIZE_TARGET_PX = 5.0f;
-    private static final float POINT_SIZE_ENV_PX = 5.0f;
+    private static final float POINT_SIZE_BASE_PX = 14.0f;
+    private static final float POINT_SIZE_EXCLUDED_PX = 8.0f;
     private static final float PRE_PLAY_FLOOR_CLEARANCE_M = 0.045f;
-    private static final int MIN_DENSE_VERIFIED_MESH_VERTS = 36; // 12 real triangles
+
+    // VBO indices (9 VBOs: 7 core topography + excluded points + persistent target beacon)
+    private static final int VBO_LIVE_POINTS_NOMINAL = 0;
+    private static final int VBO_STEEP_POINTS = 1;
+    private static final int VBO_DEM_CONTOURS = 2;
+    private static final int VBO_GAP_WIREFRAME = 3;
+    private static final int VBO_TOE_ANCHORED = 4;
+    private static final int VBO_TOE_OPEN = 5;
+    private static final int VBO_GROUND_AND_WALK = 6;
+    private static final int VBO_EXCLUDED_POINTS = 7;
+    private static final int VBO_TARGET_BEACON = 8;
+    private static final int VBO_COUNT = 9;
 
     private static final String VERT_SHADER =
         "uniform mat4 u_MvpMatrix;\n" +
@@ -50,7 +48,8 @@ public final class Live3DOverlayRenderer {
         "attribute vec3 a_Position;\n" +
         "void main() {\n" +
         "    gl_Position = u_MvpMatrix * vec4(a_Position, 1.0);\n" +
-        "    gl_PointSize = u_PointSize;\n" +
+        "    float dist = max(0.6, gl_Position.w);\n" +
+        "    gl_PointSize = clamp(u_PointSize / dist, 2.0, 9.0);\n" +
         "}\n";
 
     private static final String FRAG_SHADER =
@@ -67,52 +66,16 @@ public final class Live3DOverlayRenderer {
         "    gl_FragColor = u_Color;\n" +
         "}\n";
 
-    private static final String MASK_QUAD_VERT_SHADER =
-        "uniform mat4 u_MvpMatrix;\n" +
-        "attribute vec3 a_Position;\n" +
-        "attribute vec2 a_TexCoord;\n" +
-        "varying vec2 v_TexCoord;\n" +
-        "void main() {\n" +
-        "    gl_Position = u_MvpMatrix * vec4(a_Position, 1.0);\n" +
-        "    v_TexCoord = a_TexCoord;\n" +
-        "}\n";
-
-    private static final String MASK_QUAD_FRAG_SHADER =
-        "precision mediump float;\n" +
-        "uniform sampler2D u_MaskTex;\n" +
-        "uniform vec3 u_Color;\n" +
-        "uniform vec2 u_TexelSize;\n" +
-        "varying vec2 v_TexCoord;\n" +
-        "void main() {\n" +
-        "    float a = texture2D(u_MaskTex, v_TexCoord).a;\n" +
-        "    float mask = smoothstep(0.42, 0.58, a);\n" +
-        "    if (mask <= 0.005) {\n" +
-        "        discard;\n" +
-        "    }\n" +
-        "    float l = smoothstep(0.42, 0.58, texture2D(u_MaskTex, v_TexCoord - vec2(u_TexelSize.x * 1.5, 0.0)).a);\n" +
-        "    float r = smoothstep(0.42, 0.58, texture2D(u_MaskTex, v_TexCoord + vec2(u_TexelSize.x * 1.5, 0.0)).a);\n" +
-        "    float u = smoothstep(0.42, 0.58, texture2D(u_MaskTex, v_TexCoord - vec2(0.0, u_TexelSize.y * 1.5)).a);\n" +
-        "    float d = smoothstep(0.42, 0.58, texture2D(u_MaskTex, v_TexCoord + vec2(0.0, u_TexelSize.y * 1.5)).a);\n" +
-        "    float minN = min(min(l, r), min(u, d));\n" +
-        "    float edge = clamp(mask - minN, 0.0, 1.0);\n" +
-        "    float alpha = mix(0.38 * mask, 0.95, edge);\n" +
-        "    gl_FragColor = vec4(u_Color, alpha);\n" +
-        "}\n";
-
-    // ANSI/ISA-101 MINREPORT palette (crisp #00AEEF 38% fill + 95% contour readable on white surfaces)
-    private static final float[] COLOR_CYAN_MESH = { 0.0f, 0.682f, 0.937f, 0.38f };          // #00AEEF 38%
-    private static final float[] COLOR_CYAN_FUSED_FILL = { 0.0f, 0.682f, 0.937f, 0.38f };    // #00AEEF 38%
-    private static final float[] COLOR_CYAN_FUSED_CONTOUR = { 0.0f, 0.682f, 0.937f, 0.95f }; // #00AEEF 95%
-    private static final float[] COLOR_CYAN_TARGET_FILL = { 0.0f, 0.682f, 0.937f, 0.38f };   // #00AEEF 38%
-    private static final float[] COLOR_CYAN_TARGET_RING = { 0.0f, 0.682f, 0.937f, 0.95f };   // #00AEEF 95%
-    private static final float[] COLOR_CYAN_CONTOUR = { 0.0f, 0.682f, 0.937f, 0.72f };       // #00AEEF 72%
-    private static final float[] COLOR_CYAN_TOE = { 0.0f, 0.682f, 0.937f, 0.95f };           // #00AEEF 95%
-    private static final float[] COLOR_CYAN_TARGET_POINTS = { 0.0f, 0.682f, 0.937f, 0.90f }; // #00AEEF 90%
-    private static final float[] COLOR_GRAY_ENV_POINTS = { 0.541f, 0.576f, 0.651f, 0.18f };  // #8A93A6 18%
-    private static final float[] COLOR_GROUND_PLANE = { 0.54f, 0.58f, 0.65f, 0.12f };        // #8A93A6 12%
+    // ANSI/ISA-101 Color-by-Exception MINREPORT palette
+    private static final float[] COLOR_CYAN_POINTS = { 0.0f, 0.682f, 0.937f, 0.92f };       // #00AEEF 92%
+    private static final float[] COLOR_COPPER_STEEP = { 0.776f, 0.514f, 0.275f, 0.95f };     // #C68346 95%
+    private static final float[] COLOR_CYAN_DEM_CONTOUR = { 0.0f, 0.682f, 0.937f, 0.60f };  // #00AEEF 60%
     private static final float[] COLOR_COPPER_GAP = { 0.776f, 0.514f, 0.275f, 0.65f };       // #C68346 65%
+    private static final float[] COLOR_CYAN_TOE = { 0.0f, 0.682f, 0.937f, 0.95f };           // #00AEEF 95%
     private static final float[] COLOR_COPPER_TOE = { 0.776f, 0.514f, 0.275f, 0.95f };       // #C68346 95%
-    private static final float[] COLOR_CYAN_RGB = { 0.0f, 0.682f, 0.937f };                  // #00AEEF RGB
+    private static final float[] COLOR_GROUND_AND_WALK = { 0.541f, 0.576f, 0.651f, 0.24f };  // #8A93A6 24%
+    private static final float[] COLOR_EXCLUDED_POINTS = { 0.353f, 0.376f, 0.447f, 0.18f };  // #5A6072 18%
+    private static final float[] COLOR_CYAN_BEACON = { 0.0f, 0.682f, 0.937f, 0.95f };        // #00AEEF 95%
 
     private static volatile Live3DOverlayRenderer latestInstance = null;
 
@@ -140,37 +103,6 @@ public final class Live3DOverlayRenderer {
     private static final FramingStatus FRAMING_TOE = new FramingStatus(false, true);
     private static final FramingStatus FRAMING_BOTH = new FramingStatus(true, true);
 
-    /**
-     * Pure-Java geometry bundle for target volume overlay (<= 384 total vertices).
-     */
-    public static final class TargetVolumeGeometry {
-        public final float[] fillTriVerts;
-        public final float[] baseRingLineVerts;
-        public final int totalVertexCount;
-
-        public TargetVolumeGeometry(final float[] fillTriVerts, final float[] baseRingLineVerts) {
-            this.fillTriVerts = fillTriVerts;
-            this.baseRingLineVerts = baseRingLineVerts;
-            final int fillV = fillTriVerts != null ? fillTriVerts.length / FLOATS_PER_VERTEX : 0;
-            final int ringV = baseRingLineVerts != null ? baseRingLineVerts.length / FLOATS_PER_VERTEX : 0;
-            this.totalVertexCount = fillV + ringV;
-        }
-    }
-
-    /**
-     * Pure-Java dual point cloud partition (inside target vs outside floor/environment).
-     */
-    public static final class PartitionedPoints {
-        public final float[] targetPointsXyz;
-        public final float[] envPointsXyz;
-
-        public PartitionedPoints(final float[] targetPointsXyz, final float[] envPointsXyz) {
-            this.targetPointsXyz = targetPointsXyz;
-            this.envPointsXyz = envPointsXyz;
-        }
-    }
-
-    // Primary color shader
     private int programId = 0;
     private int mvpUniform = -1;
     private int pointSizeUniform = -1;
@@ -178,25 +110,8 @@ public final class Live3DOverlayRenderer {
     private int isPointUniform = -1;
     private int posAttrib = -1;
 
-    // Fallback GL_ALPHA silhouette quad shader
-    private int maskProgramId = 0;
-    private int maskMvpUniform = -1;
-    private int maskTexUniform = -1;
-    private int maskColorUniform = -1;
-    private int maskTexelSizeUniform = -1;
-    private int maskPosAttrib = -1;
-    private int maskTexCoordAttrib = -1;
-    private int maskTextureId = 0;
-
-    // 13 dynamic VBOs:
-    // 0=verifiedTris, 1=gapLines, 2=contours, 3=toeAnchored, 4=toeOpen,
-    // 5=targetLivePoints (GL_POINTS #00AEEF 90% 10px), 6=livePlaneLines (GL_LINES #8A93A6 12%),
-    // 7=envLivePoints (GL_POINTS #8A93A6 18% 5px),
-    // 8=targetPolygonFill (GL_TRIANGLES #00AEEF 20%), 9=targetReticleOrRing (GL_LINES #00AEEF 72%),
-    // 10=fusedTargetTris (GL_TRIANGLES #00AEEF 24%), 11=fusedTargetContour (GL_LINE_LOOP #00AEEF 85%),
-    // 12=fallbackMaskQuad (GL_TRIANGLE_STRIP xyzuv)
-    private final int[] vboIds = new int[13];
-    private final int[] vboVertCounts = new int[13];
+    private final int[] vboIds = new int[VBO_COUNT];
+    private final int[] vboVertCounts = new int[VBO_COUNT];
     private boolean glInitialized = false;
 
     private final Object snapshotLock = new Object();
@@ -205,32 +120,22 @@ public final class Live3DOverlayRenderer {
     private boolean snapshotDirty = false;
     private float[] rawLivePoints = null;
     private float[] pendingTargetLivePoints = null;
-    private float[] pendingEnvLivePoints = null;
     private boolean livePointsDirty = false;
+    private float[] pendingExcludedPoints = null;
+    private boolean excludedPointsDirty = false;
+    private float[] pendingTargetBeaconLines = null;
+    private boolean targetBeaconDirty = false;
     private float[] pendingLivePlaneLines = null;
-    private boolean livePlanesDirty = false;
+    private float[] pendingWalkRingLines = null;
+    private boolean groundAndWalkDirty = false;
 
-    private TargetVolumeConstraint targetConstraint = TargetVolumeConstraint.inactive();
     private float currentGroundY = Float.NaN;
-    private boolean targetSegmenting = false;
-    private float[] pendingTargetFillVerts = null;
-    private float[] pendingTargetRingVerts = null;
-    private boolean targetVolumeDirty = false;
-    private float[] pendingFusedTriVerts = null;
-    private float[] pendingFusedContourVerts = null;
-    private boolean fusedSurfaceDirty = false;
-    private byte[] pendingMaskTexBytes = null;
-    private float[] pendingMaskQuadVerts = null;
-    private boolean pendingFallbackQuadActive = false;
-    private boolean fallbackMaskDirty = false;
-    private boolean fallbackQuadActiveGl = false;
     private boolean captureActive = false;
 
     private final float[] vpMatrix = new float[16];
     private final float[] tmpVecIn = new float[4];
     private final float[] tmpVecOut = new float[4];
     private FloatBuffer uploadBuffer = null;
-    private ByteBuffer maskTexUploadBuffer = null;
 
     public void onSurfaceCreated() {
         final int vs = compileShader(GLES20.GL_VERTEX_SHADER, VERT_SHADER);
@@ -265,18 +170,12 @@ public final class Live3DOverlayRenderer {
         isPointUniform = GLES20.glGetUniformLocation(programId, "u_IsPoint");
         posAttrib = GLES20.glGetAttribLocation(programId, "a_Position");
 
-        initMaskQuadPipeline();
-
         GLES20.glGenBuffers(vboIds.length, vboIds, 0);
         Arrays.fill(vboVertCounts, 0);
         uploadBuffer = ByteBuffer
             .allocateDirect(MAX_VERTICES_PER_BUFFER * FLOATS_PER_VERTEX * 4)
             .order(ByteOrder.nativeOrder())
             .asFloatBuffer();
-        maskTexUploadBuffer = ByteBuffer
-            .allocateDirect(MASK_TEX_WIDTH * MASK_TEX_HEIGHT)
-            .order(ByteOrder.nativeOrder());
-        fallbackQuadActiveGl = false;
         glInitialized = true;
 
         synchronized (snapshotLock) {
@@ -284,79 +183,18 @@ public final class Live3DOverlayRenderer {
                 pendingSnapshot = activeSnapshot;
                 snapshotDirty = true;
             }
-            if (pendingTargetLivePoints != null || pendingEnvLivePoints != null) {
+            if (pendingTargetLivePoints != null) {
                 livePointsDirty = true;
             }
-            if (pendingLivePlaneLines != null) {
-                livePlanesDirty = true;
+            if (pendingExcludedPoints != null) {
+                excludedPointsDirty = true;
             }
-            if (pendingTargetFillVerts != null || pendingTargetRingVerts != null) {
-                targetVolumeDirty = true;
+            if (pendingTargetBeaconLines != null) {
+                targetBeaconDirty = true;
             }
-            if (pendingFusedTriVerts != null || pendingFusedContourVerts != null) {
-                fusedSurfaceDirty = true;
+            if (pendingLivePlaneLines != null || pendingWalkRingLines != null) {
+                groundAndWalkDirty = true;
             }
-            if (pendingFallbackQuadActive && pendingMaskTexBytes != null && pendingMaskQuadVerts != null) {
-                fallbackMaskDirty = true;
-            }
-        }
-    }
-
-    private void initMaskQuadPipeline() {
-        final int vs = compileShader(GLES20.GL_VERTEX_SHADER, MASK_QUAD_VERT_SHADER);
-        final int fs = compileShader(GLES20.GL_FRAGMENT_SHADER, MASK_QUAD_FRAG_SHADER);
-        if (vs == 0 || fs == 0) {
-            if (vs != 0) GLES20.glDeleteShader(vs);
-            if (fs != 0) GLES20.glDeleteShader(fs);
-            maskProgramId = 0;
-            return;
-        }
-        maskProgramId = GLES20.glCreateProgram();
-        GLES20.glAttachShader(maskProgramId, vs);
-        GLES20.glAttachShader(maskProgramId, fs);
-        GLES20.glLinkProgram(maskProgramId);
-
-        final int[] link = new int[1];
-        GLES20.glGetProgramiv(maskProgramId, GLES20.GL_LINK_STATUS, link, 0);
-        GLES20.glDeleteShader(vs);
-        GLES20.glDeleteShader(fs);
-        if (link[0] == 0) {
-            Log.e(TAG, "Failed to link mask quad GLES 2.0 program: " + GLES20.glGetProgramInfoLog(maskProgramId));
-            GLES20.glDeleteProgram(maskProgramId);
-            maskProgramId = 0;
-            return;
-        }
-
-        maskMvpUniform = GLES20.glGetUniformLocation(maskProgramId, "u_MvpMatrix");
-        maskTexUniform = GLES20.glGetUniformLocation(maskProgramId, "u_MaskTex");
-        maskColorUniform = GLES20.glGetUniformLocation(maskProgramId, "u_Color");
-        maskTexelSizeUniform = GLES20.glGetUniformLocation(maskProgramId, "u_TexelSize");
-        maskPosAttrib = GLES20.glGetAttribLocation(maskProgramId, "a_Position");
-        maskTexCoordAttrib = GLES20.glGetAttribLocation(maskProgramId, "a_TexCoord");
-
-        final int[] tex = new int[1];
-        GLES20.glGenTextures(1, tex, 0);
-        maskTextureId = tex[0];
-        if (maskTextureId != 0) {
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTextureId);
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
-            GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
-            // Pre-allocate 256x192 GL_ALPHA texture once; all updates use glTexSubImage2D
-            GLES20.glTexImage2D(
-                GLES20.GL_TEXTURE_2D,
-                0,
-                GLES20.GL_ALPHA,
-                MASK_TEX_WIDTH,
-                MASK_TEX_HEIGHT,
-                0,
-                GLES20.GL_ALPHA,
-                GLES20.GL_UNSIGNED_BYTE,
-                null
-            );
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0);
         }
     }
 
@@ -367,22 +205,18 @@ public final class Live3DOverlayRenderer {
             }
             this.captureActive = active;
             if (rawLivePoints != null) {
-                final PartitionedPoints partitioned = partitionPointsByTarget(
-                    rawLivePoints,
-                    this.targetConstraint,
-                    this.currentGroundY,
-                    this.captureActive
-                );
-                this.pendingTargetLivePoints = partitioned.targetPointsXyz;
-                this.pendingEnvLivePoints = partitioned.envPointsXyz;
+                this.pendingTargetLivePoints = filterLivePointsByFloor(rawLivePoints, this.currentGroundY, active);
                 this.livePointsDirty = true;
+            }
+            if (!active) {
+                this.pendingWalkRingLines = null;
+                this.groundAndWalkDirty = true;
             }
         }
     }
 
     /**
-     * Updates the estimated floor Y elevation so live point cloud partitioning strictly separates
-     * floor pixels (gray #8A93A6 18% 5px) from target object points (cyan #00AEEF 90% 10px).
+     * Updates the estimated floor Y elevation so live point cloud stays above floor before PLAY.
      */
     public void setGroundY(final float groundY) {
         if (!Float.isFinite(groundY)) {
@@ -394,192 +228,7 @@ public final class Live3DOverlayRenderer {
             }
             this.currentGroundY = groundY;
             if (rawLivePoints != null) {
-                final PartitionedPoints partitioned = partitionPointsByTarget(
-                    rawLivePoints,
-                    this.targetConstraint,
-                    this.currentGroundY,
-                    this.captureActive
-                );
-                this.pendingTargetLivePoints = partitioned.targetPointsXyz;
-                this.pendingEnvLivePoints = partitioned.envPointsXyz;
-                this.livePointsDirty = true;
-            }
-        }
-    }
-
-    /**
-     * Signals whether MagicTouch segmentation is currently in flight (0-300 ms).
-     * While active, clears stale fused geometry/mask quad and displays only a compact #00AEEF reticle at anchor.
-     */
-    public void setTargetSegmenting(final boolean segmenting) {
-        synchronized (snapshotLock) {
-            this.targetSegmenting = segmenting;
-            if (segmenting) {
-                this.pendingFusedTriVerts = null;
-                this.pendingFusedContourVerts = null;
-                this.fusedSurfaceDirty = true;
-                this.pendingFallbackQuadActive = false;
-                this.fallbackMaskDirty = true;
-                if (this.targetConstraint != null && this.targetConstraint.active && !this.targetConstraint.hasValidPolygon()) {
-                    this.pendingTargetFillVerts = null;
-                    this.pendingTargetRingVerts = buildAnchorReticleLines(this.targetConstraint);
-                    this.targetVolumeDirty = true;
-                }
-            } else {
-                refreshNonPolygonRingLocked();
-            }
-        }
-    }
-
-    private void refreshNonPolygonRingLocked() {
-        if (this.targetConstraint != null && this.targetConstraint.active && !this.targetConstraint.hasValidPolygon()) {
-            final TargetVolumeGeometry geom = buildTargetVolumeGeometry(this.targetConstraint);
-            this.pendingTargetFillVerts = null;
-            this.pendingTargetRingVerts = geom != null ? geom.baseRingLineVerts : null;
-            this.targetVolumeDirty = true;
-        }
-    }
-
-    /**
-     * Uploads real 3D target surface triangles + filtered 3D contour segments (GL_LINES pairs,
-     * never GL_LINE_LOOP) fused from Depth + MagicTouch. Accepts null contourSegmentsXyz cleanly.
-     */
-    public void setFusedTargetSurface(final float[] triVerticesXyz, final float[] contourSegmentsXyz) {
-        final float[] triCopy = (triVerticesXyz != null && triVerticesXyz.length >= FLOATS_PER_VERTEX * 3)
-            ? Arrays.copyOf(triVerticesXyz, Math.min(triVerticesXyz.length, MAX_VERTICES_PER_BUFFER * FLOATS_PER_VERTEX))
-            : null;
-        final float[] contourCopy;
-        if (contourSegmentsXyz != null && contourSegmentsXyz.length >= FLOATS_PER_VERTEX * 2) {
-            final int maxLen = Math.min(contourSegmentsXyz.length, MAX_VERTICES_PER_BUFFER * FLOATS_PER_VERTEX);
-            final int pairAligned = maxLen - (maxLen % (FLOATS_PER_VERTEX * 2));
-            contourCopy = pairAligned >= FLOATS_PER_VERTEX * 2
-                ? Arrays.copyOf(contourSegmentsXyz, pairAligned)
-                : null;
-        } else {
-            contourCopy = null;
-        }
-        synchronized (snapshotLock) {
-            this.targetSegmenting = false;
-            this.pendingFusedTriVerts = triCopy;
-            this.pendingFusedContourVerts = contourCopy;
-            this.fusedSurfaceDirty = true;
-            if (triCopy != null) {
-                this.pendingFallbackQuadActive = false;
-                this.fallbackMaskDirty = true;
-            }
-            refreshNonPolygonRingLocked();
-        }
-    }
-
-    /**
-     * Uploads a real MagicTouch object silhouette mask onto a world-space 3D quad anchored to the
-     * object when ARCore Depth is unavailable (usedDepth == false).
-     * Resamples maskConf into 256x192 off the GL thread; GL thread only runs glTexSubImage2D (0 allocs).
-     *
-     * @param quadCornersWorld12 12 floats: TL(u=0,v=0), TR(u=1,v=0), BL(u=0,v=1), BR(u=1,v=1)
-     */
-    public void setFallbackMaskQuad(
-        final byte[] maskConf,
-        final int maskW,
-        final int maskH,
-        final float[] quadCornersWorld12
-    ) {
-        if (
-            maskConf == null ||
-            maskW <= 0 ||
-            maskH <= 0 ||
-            maskConf.length < maskW * maskH ||
-            quadCornersWorld12 == null ||
-            quadCornersWorld12.length < 12
-        ) {
-            synchronized (snapshotLock) {
-                this.pendingFallbackQuadActive = false;
-                this.fallbackMaskDirty = true;
-            }
-            return;
-        }
-
-        // Resample maskConf into fixed 256x192 GL_ALPHA buffer outside draw()
-        final byte[] resampled = new byte[MASK_TEX_WIDTH * MASK_TEX_HEIGHT];
-        int outIdx = 0;
-        for (int y = 0; y < MASK_TEX_HEIGHT; y++) {
-            final int sy = Math.min(maskH - 1, (y * maskH) / MASK_TEX_HEIGHT);
-            final int srcRow = sy * maskW;
-            for (int x = 0; x < MASK_TEX_WIDTH; x++) {
-                final int sx = Math.min(maskW - 1, (x * maskW) / MASK_TEX_WIDTH);
-                resampled[outIdx++] = maskConf[srcRow + sx];
-            }
-        }
-
-        // Interleaved 4 vertices for GL_TRIANGLE_STRIP: (x, y, z, u, v)
-        final float[] quadVerts = new float[] {
-            quadCornersWorld12[0], quadCornersWorld12[1], quadCornersWorld12[2], 0.0f, 0.0f,
-            quadCornersWorld12[3], quadCornersWorld12[4], quadCornersWorld12[5], 1.0f, 0.0f,
-            quadCornersWorld12[6], quadCornersWorld12[7], quadCornersWorld12[8], 0.0f, 1.0f,
-            quadCornersWorld12[9], quadCornersWorld12[10], quadCornersWorld12[11], 1.0f, 1.0f
-        };
-
-        synchronized (snapshotLock) {
-            this.targetSegmenting = false;
-            this.pendingFusedTriVerts = null;
-            this.pendingFusedContourVerts = null;
-            this.fusedSurfaceDirty = true;
-            this.pendingMaskTexBytes = resampled;
-            this.pendingMaskQuadVerts = quadVerts;
-            this.pendingFallbackQuadActive = true;
-            this.fallbackMaskDirty = true;
-            refreshNonPolygonRingLocked();
-        }
-    }
-
-    public void clearFusedTargetSurface() {
-        synchronized (snapshotLock) {
-            this.targetSegmenting = false;
-            this.pendingFusedTriVerts = null;
-            this.pendingFusedContourVerts = null;
-            this.fusedSurfaceDirty = true;
-            this.pendingFallbackQuadActive = false;
-            this.fallbackMaskDirty = true;
-            refreshNonPolygonRingLocked();
-        }
-    }
-
-    public void updateTargetVolumeConstraint(final TargetVolumeConstraint constraint) {
-        final TargetVolumeConstraint safe = constraint != null ? constraint : TargetVolumeConstraint.inactive();
-        final TargetVolumeGeometry geom = buildTargetVolumeGeometry(safe);
-        synchronized (snapshotLock) {
-            this.targetConstraint = safe;
-            if (!safe.active) {
-                this.targetSegmenting = false;
-                this.pendingFusedTriVerts = null;
-                this.pendingFusedContourVerts = null;
-                this.fusedSurfaceDirty = true;
-                this.pendingFallbackQuadActive = false;
-                this.fallbackMaskDirty = true;
-                this.pendingTargetFillVerts = null;
-                this.pendingTargetRingVerts = null;
-            } else if (safe.hasValidPolygon()) {
-                this.pendingTargetFillVerts = geom != null ? geom.fillTriVerts : null;
-                this.pendingTargetRingVerts = geom != null ? geom.baseRingLineVerts : null;
-            } else if (this.targetSegmenting) {
-                this.pendingTargetFillVerts = null;
-                this.pendingTargetRingVerts = buildAnchorReticleLines(safe);
-            } else {
-                // Non-polygon: never draw a giant blind cone; only subtle base footprint ring
-                this.pendingTargetFillVerts = null;
-                this.pendingTargetRingVerts = geom != null ? geom.baseRingLineVerts : null;
-            }
-            this.targetVolumeDirty = true;
-
-            if (rawLivePoints != null) {
-                final PartitionedPoints partitioned = partitionPointsByTarget(
-                    rawLivePoints,
-                    safe,
-                    this.currentGroundY,
-                    this.captureActive
-                );
-                this.pendingTargetLivePoints = partitioned.targetPointsXyz;
-                this.pendingEnvLivePoints = partitioned.envPointsXyz;
+                this.pendingTargetLivePoints = filterLivePointsByFloor(rawLivePoints, groundY, this.captureActive);
                 this.livePointsDirty = true;
             }
         }
@@ -607,46 +256,168 @@ public final class Live3DOverlayRenderer {
             this.rawLivePoints = capped;
             if (capped == null) {
                 this.pendingTargetLivePoints = null;
-                this.pendingEnvLivePoints = null;
             } else {
-                final PartitionedPoints partitioned = partitionPointsByTarget(
-                    capped,
-                    this.targetConstraint,
-                    this.currentGroundY,
-                    this.captureActive
-                );
-                this.pendingTargetLivePoints = partitioned.targetPointsXyz;
-                this.pendingEnvLivePoints = partitioned.envPointsXyz;
+                this.pendingTargetLivePoints = filterLivePointsByFloor(capped, this.currentGroundY, this.captureActive);
             }
             this.livePointsDirty = true;
         }
     }
 
-    public void updateLivePlaneOutlines(final float[] lineVertsXyz) {
+    public void updateExcludedPointCloud(final float[] pointVertsXyz) {
         final float[] capped;
-        if (lineVertsXyz == null || lineVertsXyz.length < FLOATS_PER_VERTEX * 2) {
+        if (pointVertsXyz == null || pointVertsXyz.length < FLOATS_PER_VERTEX) {
             capped = null;
         } else {
-            final int maxFloats = MAX_VERTICES_PER_BUFFER * FLOATS_PER_VERTEX;
-            final int len = Math.min(lineVertsXyz.length, maxFloats);
-            final int alignedLen = len - (len % (FLOATS_PER_VERTEX * 2));
+            final int maxFloats = MAX_LIVE_POINTS * FLOATS_PER_VERTEX;
+            final int len = Math.min(pointVertsXyz.length, maxFloats);
+            final int alignedLen = len - (len % FLOATS_PER_VERTEX);
             capped = new float[alignedLen];
-            System.arraycopy(lineVertsXyz, 0, capped, 0, alignedLen);
+            System.arraycopy(pointVertsXyz, 0, capped, 0, alignedLen);
         }
         synchronized (snapshotLock) {
-            this.pendingLivePlaneLines = capped;
-            this.livePlanesDirty = true;
+            this.pendingExcludedPoints = capped;
+            this.excludedPointsDirty = true;
         }
+    }
+
+    public void updateTargetBeacon(final float[] anchorXyz, final float groundY) {
+        final float[] beaconLines = buildTargetBeaconLines(anchorXyz, groundY);
+        synchronized (snapshotLock) {
+            this.pendingTargetBeaconLines = beaconLines;
+            this.targetBeaconDirty = true;
+        }
+    }
+
+    private static float[] buildTargetBeaconLines(final float[] anchorXyz, final float groundY) {
+        if (
+            anchorXyz == null ||
+            anchorXyz.length < FLOATS_PER_VERTEX ||
+            !Float.isFinite(anchorXyz[0]) ||
+            !Float.isFinite(anchorXyz[1]) ||
+            !Float.isFinite(anchorXyz[2])
+        ) {
+            return null;
+        }
+        final float ax = anchorXyz[0];
+        final float ay = anchorXyz[1];
+        final float az = anchorXyz[2];
+        final float baseY = Float.isFinite(groundY) ? groundY : ay;
+        final float topY = Math.max(baseY + 0.35f, ay + 1.20f);
+        final float reticleY = Math.max(baseY + 0.14f, ay);
+        final float ringY = baseY + 0.015f;
+
+        final float rDiamond = 0.14f;
+        final float hDiamond = 0.16f;
+        final float rCross = 0.22f;
+        final float rRing = 0.28f;
+        final int ringSegs = 16;
+
+        // 1 plumb + 4 equator + 4 top ribs + 4 bottom ribs + 2 crosshairs + 16 ring + 4 radial ticks = 35 segments
+        final int segCount = 1 + 4 + 4 + 4 + 2 + ringSegs + 4;
+        final float[] verts = new float[segCount * 6];
+        int p = 0;
+
+        // 1. Vertical plumb line from groundY to anchorY + 1.2m
+        p = putSeg(verts, p, ax, baseY, az, ax, topY, az);
+
+        // 2. 3D diamond / reticle at stockpile height
+        p = putSeg(verts, p, ax + rDiamond, reticleY, az, ax, reticleY, az + rDiamond);
+        p = putSeg(verts, p, ax, reticleY, az + rDiamond, ax - rDiamond, reticleY, az);
+        p = putSeg(verts, p, ax - rDiamond, reticleY, az, ax, reticleY, az - rDiamond);
+        p = putSeg(verts, p, ax, reticleY, az - rDiamond, ax + rDiamond, reticleY, az);
+
+        p = putSeg(verts, p, ax + rDiamond, reticleY, az, ax, reticleY + hDiamond, az);
+        p = putSeg(verts, p, ax, reticleY, az + rDiamond, ax, reticleY + hDiamond, az);
+        p = putSeg(verts, p, ax - rDiamond, reticleY, az, ax, reticleY + hDiamond, az);
+        p = putSeg(verts, p, ax, reticleY, az - rDiamond, ax, reticleY + hDiamond, az);
+
+        p = putSeg(verts, p, ax + rDiamond, reticleY, az, ax, reticleY - hDiamond, az);
+        p = putSeg(verts, p, ax, reticleY, az + rDiamond, ax, reticleY - hDiamond, az);
+        p = putSeg(verts, p, ax - rDiamond, reticleY, az, ax, reticleY - hDiamond, az);
+        p = putSeg(verts, p, ax, reticleY, az - rDiamond, ax, reticleY - hDiamond, az);
+
+        p = putSeg(verts, p, ax - rCross, reticleY, az, ax + rCross, reticleY, az);
+        p = putSeg(verts, p, ax, reticleY, az - rCross, ax, reticleY, az + rCross);
+
+        // 3. Base ring on groundY
+        for (int i = 0; i < ringSegs; i++) {
+            final double a0 = (2.0 * Math.PI * i) / ringSegs;
+            final double a1 = (2.0 * Math.PI * (i + 1)) / ringSegs;
+            final float x0 = ax + (float) (Math.cos(a0) * rRing);
+            final float z0 = az + (float) (Math.sin(a0) * rRing);
+            final float x1 = ax + (float) (Math.cos(a1) * rRing);
+            final float z1 = az + (float) (Math.sin(a1) * rRing);
+            p = putSeg(verts, p, x0, ringY, z0, x1, ringY, z1);
+        }
+        // 4 cardinal base ticks on groundY
+        p = putSeg(verts, p, ax + 0.14f, ringY, az, ax + 0.34f, ringY, az);
+        p = putSeg(verts, p, ax - 0.14f, ringY, az, ax - 0.34f, ringY, az);
+        p = putSeg(verts, p, ax, ringY, az + 0.14f, ax, ringY, az + 0.34f);
+        p = putSeg(verts, p, ax, ringY, az - 0.14f, ax, ringY, az - 0.34f);
+
+        return verts;
+    }
+
+    private static int putSeg(
+        final float[] out,
+        int idx,
+        final float x0,
+        final float y0,
+        final float z0,
+        final float x1,
+        final float y1,
+        final float z1
+    ) {
+        out[idx++] = x0;
+        out[idx++] = y0;
+        out[idx++] = z0;
+        out[idx++] = x1;
+        out[idx++] = y1;
+        out[idx++] = z1;
+        return idx;
+    }
+
+    public void updateLivePlaneOutlines(final float[] lineVertsXyz) {
+        final float[] capped = copyLineVerts(lineVertsXyz);
+        synchronized (snapshotLock) {
+            this.pendingLivePlaneLines = capped;
+            this.groundAndWalkDirty = true;
+        }
+    }
+
+    public void updateWalkRingPolyline(final float[] lineVertsXyz) {
+        final float[] capped = copyLineVerts(lineVertsXyz);
+        synchronized (snapshotLock) {
+            this.pendingWalkRingLines = capped;
+            this.groundAndWalkDirty = true;
+        }
+    }
+
+    private static float[] copyLineVerts(final float[] lineVertsXyz) {
+        if (lineVertsXyz == null || lineVertsXyz.length < FLOATS_PER_VERTEX * 2) {
+            return null;
+        }
+        final int maxFloats = MAX_VERTICES_PER_BUFFER * FLOATS_PER_VERTEX;
+        final int len = Math.min(lineVertsXyz.length, maxFloats);
+        final int alignedLen = len - (len % (FLOATS_PER_VERTEX * 2));
+        if (alignedLen < FLOATS_PER_VERTEX * 2) {
+            return null;
+        }
+        final float[] capped = new float[alignedLen];
+        System.arraycopy(lineVertsXyz, 0, capped, 0, alignedLen);
+        return capped;
     }
 
     public void clearLiveTrackingVisuals() {
         synchronized (snapshotLock) {
             this.rawLivePoints = null;
             this.pendingTargetLivePoints = null;
-            this.pendingEnvLivePoints = null;
             this.livePointsDirty = true;
+            this.pendingExcludedPoints = null;
+            this.excludedPointsDirty = true;
             this.pendingLivePlaneLines = null;
-            this.livePlanesDirty = true;
+            this.pendingWalkRingLines = null;
+            this.groundAndWalkDirty = true;
         }
     }
 
@@ -655,6 +426,8 @@ public final class Live3DOverlayRenderer {
             this.pendingSnapshot = null;
             this.activeSnapshot = null;
             this.snapshotDirty = true;
+            this.pendingWalkRingLines = null;
+            this.groundAndWalkDirty = true;
         }
     }
 
@@ -663,7 +436,25 @@ public final class Live3DOverlayRenderer {
             if (rawLivePoints != null) {
                 return rawLivePoints.length / FLOATS_PER_VERTEX;
             }
-            return vboVertCounts[5] + vboVertCounts[7];
+            return vboVertCounts[VBO_LIVE_POINTS_NOMINAL];
+        }
+    }
+
+    int getExcludedPointCount() {
+        synchronized (snapshotLock) {
+            if (pendingExcludedPoints != null) {
+                return pendingExcludedPoints.length / FLOATS_PER_VERTEX;
+            }
+            return vboVertCounts[VBO_EXCLUDED_POINTS];
+        }
+    }
+
+    int getTargetBeaconVertexCount() {
+        synchronized (snapshotLock) {
+            if (pendingTargetBeaconLines != null) {
+                return pendingTargetBeaconLines.length / FLOATS_PER_VERTEX;
+            }
+            return vboVertCounts[VBO_TARGET_BEACON];
         }
     }
 
@@ -672,221 +463,54 @@ public final class Live3DOverlayRenderer {
             if (pendingTargetLivePoints != null) {
                 return pendingTargetLivePoints.length / FLOATS_PER_VERTEX;
             }
-            return vboVertCounts[5];
-        }
-    }
-
-    int getEnvLivePointCount() {
-        synchronized (snapshotLock) {
-            if (pendingEnvLivePoints != null) {
-                return pendingEnvLivePoints.length / FLOATS_PER_VERTEX;
-            }
-            return vboVertCounts[7];
+            return vboVertCounts[VBO_LIVE_POINTS_NOMINAL];
         }
     }
 
     int getLivePlaneLineVertexCount() {
         synchronized (snapshotLock) {
+            int total = 0;
             if (pendingLivePlaneLines != null) {
-                return pendingLivePlaneLines.length / FLOATS_PER_VERTEX;
+                total += pendingLivePlaneLines.length / FLOATS_PER_VERTEX;
             }
-            return vboVertCounts[6];
-        }
-    }
-
-    /**
-     * Pure-Java geometry builder for target volume indicator (<= 384 total vertices):
-     * - Manual POLYGON mode: extruded valley prism + base perimeter ring (<= 82 verts)
-     * - Default ANCHOR mode: NO blind 1.20 m cone/pyramid; lightweight horizontal base ring only (48 verts)
-     *   while real 3D fused surface or GL_ALPHA silhouette quad represents the actual object geometry.
-     */
-    public static TargetVolumeGeometry buildTargetVolumeGeometry(final TargetVolumeConstraint c) {
-        if (c == null || !c.active) {
-            return null;
-        }
-        final float baseY = (c.hasPadReferenceY ? c.padReferenceY : c.anchorY) + 0.01f;
-
-        if (c.hasValidPolygon()) {
-            final float effR = c.getEffectiveRadiusM();
-            final float volumeHeight = Math.max(0.45f, Math.min(3.0f, effR * 0.85f));
-            final float topY = baseY + volumeHeight;
-            final int k = c.getPolygonVertexCount();
-            final float[] poly = c.polygonXZ;
-            final float[] ring = new float[k * 2 * FLOATS_PER_VERTEX];
-            final int sideTris = k * 2;
-            final int capTris = Math.max(0, k - 2);
-            final float[] fill = new float[(sideTris + capTris) * 3 * FLOATS_PER_VERTEX];
-
-            int rOff = 0;
-            int fOff = 0;
-            for (int i = 0; i < k; i++) {
-                final int next = (i + 1) % k;
-                final float x0 = poly[i * 2];
-                final float z0 = poly[i * 2 + 1];
-                final float x1 = poly[next * 2];
-                final float z1 = poly[next * 2 + 1];
-
-                // Base ring segment
-                ring[rOff++] = x0; ring[rOff++] = baseY; ring[rOff++] = z0;
-                ring[rOff++] = x1; ring[rOff++] = baseY; ring[rOff++] = z1;
-
-                // Side quad -> 2 triangles
-                fill[fOff++] = x0; fill[fOff++] = baseY; fill[fOff++] = z0;
-                fill[fOff++] = x1; fill[fOff++] = baseY; fill[fOff++] = z1;
-                fill[fOff++] = x1; fill[fOff++] = topY;  fill[fOff++] = z1;
-
-                fill[fOff++] = x0; fill[fOff++] = baseY; fill[fOff++] = z0;
-                fill[fOff++] = x1; fill[fOff++] = topY;  fill[fOff++] = z1;
-                fill[fOff++] = x0; fill[fOff++] = topY;  fill[fOff++] = z0;
+            if (pendingWalkRingLines != null) {
+                total += pendingWalkRingLines.length / FLOATS_PER_VERTEX;
             }
-            // Top cap triangle fan
-            final float xA = poly[0];
-            final float zA = poly[1];
-            for (int i = 1; i + 1 < k; i++) {
-                fill[fOff++] = xA;             fill[fOff++] = topY; fill[fOff++] = zA;
-                fill[fOff++] = poly[i * 2];    fill[fOff++] = topY; fill[fOff++] = poly[i * 2 + 1];
-                fill[fOff++] = poly[(i+1)*2];  fill[fOff++] = topY; fill[fOff++] = poly[(i+1)*2 + 1];
-            }
-            return new TargetVolumeGeometry(fill, ring);
+            return total > 0 ? total : vboVertCounts[VBO_GROUND_AND_WALK];
         }
-
-        // Non-polygon: horizontal base footprint ring only (48 verts <= 384; zero opaque blind cone)
-        final int seg = TARGET_RING_SEGMENTS;
-        final float r = c.radiusM;
-        final float[] ring = new float[seg * 2 * FLOATS_PER_VERTEX];
-        int rOff = 0;
-        for (int i = 0; i < seg; i++) {
-            final double a0 = (2.0 * Math.PI * i) / seg;
-            final double a1 = (2.0 * Math.PI * ((i + 1) % seg)) / seg;
-            final float bx0 = c.anchorX + r * (float) Math.cos(a0);
-            final float bz0 = c.anchorZ + r * (float) Math.sin(a0);
-            final float bx1 = c.anchorX + r * (float) Math.cos(a1);
-            final float bz1 = c.anchorZ + r * (float) Math.sin(a1);
-            ring[rOff++] = bx0; ring[rOff++] = baseY; ring[rOff++] = bz0;
-            ring[rOff++] = bx1; ring[rOff++] = baseY; ring[rOff++] = bz1;
-        }
-        return new TargetVolumeGeometry(new float[0], ring);
     }
 
     /**
-     * Compact #00AEEF reticle/ring at the ARCore Anchor shown during the 0-300 ms MagicTouch window.
+     * Filters packed XYZ points by floor clearance before capture starts; keeps all 3D points during capture.
      */
-    private static float[] buildAnchorReticleLines(final TargetVolumeConstraint c) {
-        final int seg = 16;
-        final float r = ANCHOR_RETICLE_RADIUS_M;
-        final float cross = r * 0.55f;
-        final float y = c.anchorY + 0.01f;
-        final float[] lines = new float[(seg * 2 + 4) * FLOATS_PER_VERTEX];
-        int off = 0;
-        for (int i = 0; i < seg; i++) {
-            final double a0 = (2.0 * Math.PI * i) / seg;
-            final double a1 = (2.0 * Math.PI * ((i + 1) % seg)) / seg;
-            lines[off++] = c.anchorX + r * (float) Math.cos(a0);
-            lines[off++] = y;
-            lines[off++] = c.anchorZ + r * (float) Math.sin(a0);
-            lines[off++] = c.anchorX + r * (float) Math.cos(a1);
-            lines[off++] = y;
-            lines[off++] = c.anchorZ + r * (float) Math.sin(a1);
-        }
-        // Subtle center cross
-        lines[off++] = c.anchorX - cross; lines[off++] = y; lines[off++] = c.anchorZ;
-        lines[off++] = c.anchorX + cross; lines[off++] = y; lines[off++] = c.anchorZ;
-        lines[off++] = c.anchorX; lines[off++] = y; lines[off++] = c.anchorZ - cross;
-        lines[off++] = c.anchorX; lines[off++] = y; lines[off++] = c.anchorZ + cross;
-        return lines;
-    }
-
-    /**
-     * Partitions packed XYZ points into target-volume points (Cyan 90% 10px) and environment/floor
-     * points (Neutral Gray 18% 5px). Backwards-compatible overload without explicit groundY.
-     */
-    public static PartitionedPoints partitionPointsByTarget(
+    private static float[] filterLivePointsByFloor(
         final float[] allXyz,
-        final TargetVolumeConstraint c
-    ) {
-        return partitionPointsByTarget(allXyz, c, Float.NaN, true);
-    }
-
-    /**
-     * Partitions packed XYZ points using groundY so floor points stay 100% neutral gray (#8A93A6,
-     * 18%, 5px) and only points strictly above the floor inside the target appear Cyan (#00AEEF, 90%, 10px).
-     */
-    public static PartitionedPoints partitionPointsByTarget(
-        final float[] allXyz,
-        final TargetVolumeConstraint c,
-        final float groundY
-    ) {
-        return partitionPointsByTarget(allXyz, c, groundY, true);
-    }
-
-    /**
-     * Partitions packed XYZ points with capture-state awareness: while pre-capture (!captureActive)
-     * and ground elevation is known, strictly discards floor points (wy <= floorY + 0.045 m) from
-     * targetPointsXyz and hides envPointsXyz when targetConstraint is active so pavement stays clean.
-     */
-    public static PartitionedPoints partitionPointsByTarget(
-        final float[] allXyz,
-        final TargetVolumeConstraint c,
         final float groundY,
         final boolean captureActive
     ) {
         if (allXyz == null || allXyz.length < FLOATS_PER_VERTEX) {
-            return new PartitionedPoints(null, null);
+            return null;
         }
-        final boolean hasActiveTarget = c != null && c.active;
-        final boolean hasExplicitGround = Float.isFinite(groundY);
-        final float prePlayFloorY = (hasActiveTarget && c.hasPadReferenceY)
-            ? c.padReferenceY
-            : groundY;
-        final boolean filterPrePlayFloor = !captureActive && Float.isFinite(prePlayFloorY);
-        final float prePlayMinY = prePlayFloorY + PRE_PLAY_FLOOR_CLEARANCE_M;
-
-        if (!hasActiveTarget) {
-            if (!filterPrePlayFloor) {
-                return new PartitionedPoints(allXyz, null);
-            }
-            final int nPts = allXyz.length / FLOATS_PER_VERTEX;
-            final float[] aboveFloorTmp = new float[nPts * FLOATS_PER_VERTEX];
-            int tLen = 0;
-            for (int i = 0; i + 2 < allXyz.length; i += FLOATS_PER_VERTEX) {
-                final float py = allXyz[i + 1];
-                if (Float.isFinite(py) && py > prePlayMinY) {
-                    aboveFloorTmp[tLen++] = allXyz[i];
-                    aboveFloorTmp[tLen++] = py;
-                    aboveFloorTmp[tLen++] = allXyz[i + 2];
-                }
-            }
-            return new PartitionedPoints(tLen > 0 ? Arrays.copyOf(aboveFloorTmp, tLen) : null, null);
+        if (captureActive || !Float.isFinite(groundY)) {
+            return allXyz;
         }
-
-        final boolean hideEnvPrePlay = !captureActive && hasExplicitGround;
+        final float minY = groundY + PRE_PLAY_FLOOR_CLEARANCE_M;
         final int nPts = allXyz.length / FLOATS_PER_VERTEX;
-        final float[] targetTmp = new float[nPts * FLOATS_PER_VERTEX];
-        final float[] envTmp = hideEnvPrePlay ? null : new float[nPts * FLOATS_PER_VERTEX];
-        int tLen = 0;
-        int eLen = 0;
+        final float[] outTmp = new float[nPts * FLOATS_PER_VERTEX];
+        int len = 0;
         for (int i = 0; i + 2 < allXyz.length; i += FLOATS_PER_VERTEX) {
-            final float px = allXyz[i];
             final float py = allXyz[i + 1];
-            final float pz = allXyz[i + 2];
-            final boolean abovePrePlayFloor = !filterPrePlayFloor || (Float.isFinite(py) && py > prePlayMinY);
-            if (abovePrePlayFloor && c.contains3DForVisual(px, py, pz, groundY)) {
-                targetTmp[tLen++] = px;
-                targetTmp[tLen++] = py;
-                targetTmp[tLen++] = pz;
-            } else if (envTmp != null) {
-                envTmp[eLen++] = px;
-                envTmp[eLen++] = py;
-                envTmp[eLen++] = pz;
+            if (Float.isFinite(py) && py > minY) {
+                outTmp[len++] = allXyz[i];
+                outTmp[len++] = py;
+                outTmp[len++] = allXyz[i + 2];
             }
         }
-        final float[] targetOut = tLen > 0 ? Arrays.copyOf(targetTmp, tLen) : null;
-        final float[] envOut = (envTmp != null && eLen > 0) ? Arrays.copyOf(envTmp, eLen) : null;
-        return new PartitionedPoints(targetOut, envOut);
+        return len > 0 ? Arrays.copyOf(outTmp, len) : null;
     }
 
     /**
-     * Draws all active 3D overlays with ZERO heap allocations per frame.
+     * Draws all active pure-3D topographic overlays with ZERO heap allocations per frame.
      */
     public FramingStatus draw(final float[] viewMatrix, final float[] projectionMatrix) {
         if (!glInitialized || programId == 0) {
@@ -896,28 +520,16 @@ public final class Live3DOverlayRenderer {
         WalkRingToeSolver.LiveOverlaySnapshot toUpload = null;
         boolean needsClearSnapshot = false;
         float[] targetPtsToUpload = null;
-        float[] envPtsToUpload = null;
         boolean updatePoints = false;
+        float[] excludedPtsToUpload = null;
+        boolean updateExcludedPoints = false;
+        float[] targetBeaconToUpload = null;
+        boolean updateTargetBeacon = false;
         float[] planesToUpload = null;
-        boolean updatePlanes = false;
-        float[] targetFillToUpload = null;
-        float[] targetRingToUpload = null;
-        boolean updateTargetVol = false;
-        float[] fusedTrisToUpload = null;
-        float[] fusedContourToUpload = null;
-        boolean updateFused = false;
-        byte[] maskTexToUpload = null;
-        float[] maskQuadToUpload = null;
-        boolean nextFallbackQuadActive = false;
-        boolean updateFallbackMask = false;
-        boolean isCapturing;
-        boolean hasActiveTarget;
-        boolean hasPolygonTarget;
+        float[] walkToUpload = null;
+        boolean updateGroundAndWalk = false;
 
         synchronized (snapshotLock) {
-            isCapturing = captureActive;
-            hasActiveTarget = targetConstraint != null && targetConstraint.active;
-            hasPolygonTarget = hasActiveTarget && targetConstraint.hasValidPolygon();
             if (snapshotDirty) {
                 toUpload = pendingSnapshot;
                 activeSnapshot = pendingSnapshot;
@@ -926,236 +538,111 @@ public final class Live3DOverlayRenderer {
             }
             if (livePointsDirty) {
                 targetPtsToUpload = pendingTargetLivePoints;
-                envPtsToUpload = pendingEnvLivePoints;
                 updatePoints = true;
                 livePointsDirty = false;
             }
-            if (livePlanesDirty) {
+            if (excludedPointsDirty) {
+                excludedPtsToUpload = pendingExcludedPoints;
+                updateExcludedPoints = true;
+                excludedPointsDirty = false;
+            }
+            if (targetBeaconDirty) {
+                targetBeaconToUpload = pendingTargetBeaconLines;
+                updateTargetBeacon = true;
+                targetBeaconDirty = false;
+            }
+            if (groundAndWalkDirty) {
                 planesToUpload = pendingLivePlaneLines;
-                updatePlanes = true;
-                livePlanesDirty = false;
-            }
-            if (targetVolumeDirty) {
-                targetFillToUpload = pendingTargetFillVerts;
-                targetRingToUpload = pendingTargetRingVerts;
-                updateTargetVol = true;
-                targetVolumeDirty = false;
-            }
-            if (fusedSurfaceDirty) {
-                fusedTrisToUpload = pendingFusedTriVerts;
-                fusedContourToUpload = pendingFusedContourVerts;
-                updateFused = true;
-                fusedSurfaceDirty = false;
-            }
-            if (fallbackMaskDirty) {
-                maskTexToUpload = pendingMaskTexBytes;
-                maskQuadToUpload = pendingMaskQuadVerts;
-                nextFallbackQuadActive = pendingFallbackQuadActive;
-                updateFallbackMask = true;
-                fallbackMaskDirty = false;
+                walkToUpload = pendingWalkRingLines;
+                updateGroundAndWalk = true;
+                groundAndWalkDirty = false;
             }
         }
 
         if (needsClearSnapshot) {
-            for (int i = 0; i < 5; i++) {
-                vboVertCounts[i] = 0;
-            }
+            vboVertCounts[VBO_STEEP_POINTS] = 0;
+            vboVertCounts[VBO_DEM_CONTOURS] = 0;
+            vboVertCounts[VBO_GAP_WIREFRAME] = 0;
+            vboVertCounts[VBO_TOE_ANCHORED] = 0;
+            vboVertCounts[VBO_TOE_OPEN] = 0;
         } else if (toUpload != null) {
-            uploadVbo(0, toUpload.verifiedTriVerts, MAX_VERTICES_PER_BUFFER);
-            uploadVbo(1, toUpload.gapLineVerts, MAX_VERTICES_PER_BUFFER);
-            uploadVbo(2, toUpload.contourLineVerts, MAX_VERTICES_PER_BUFFER);
-            uploadVbo(3, toUpload.toeAnchoredLineVerts, MAX_VERTICES_PER_BUFFER);
-            uploadVbo(4, toUpload.toeOpenLineVerts, MAX_VERTICES_PER_BUFFER);
+            uploadVbo(VBO_STEEP_POINTS, toUpload.steepPointVerts, MAX_VERTICES_PER_BUFFER);
+            uploadVbo(VBO_DEM_CONTOURS, toUpload.contourLineVerts, MAX_VERTICES_PER_BUFFER);
+            uploadVbo(VBO_GAP_WIREFRAME, toUpload.gapLineVerts, MAX_VERTICES_PER_BUFFER);
+            uploadVbo(VBO_TOE_ANCHORED, toUpload.toeAnchoredLineVerts, MAX_VERTICES_PER_BUFFER);
+            uploadVbo(VBO_TOE_OPEN, toUpload.toeOpenLineVerts, MAX_VERTICES_PER_BUFFER);
         }
         if (updatePoints) {
-            uploadVbo(5, targetPtsToUpload, MAX_LIVE_POINTS);
-            uploadVbo(7, (hasActiveTarget && !isCapturing) ? null : envPtsToUpload, MAX_LIVE_POINTS);
+            uploadVbo(VBO_LIVE_POINTS_NOMINAL, targetPtsToUpload, MAX_LIVE_POINTS);
         }
-        if (updatePlanes) {
-            uploadVbo(6, planesToUpload, MAX_VERTICES_PER_BUFFER);
+        if (updateExcludedPoints) {
+            uploadVbo(VBO_EXCLUDED_POINTS, excludedPtsToUpload, MAX_LIVE_POINTS);
         }
-        if (updateTargetVol) {
-            uploadVbo(8, targetFillToUpload, MAX_TARGET_VOLUME_VERTICES);
-            uploadVbo(9, targetRingToUpload, MAX_TARGET_VOLUME_VERTICES);
+        if (updateTargetBeacon) {
+            uploadVbo(VBO_TARGET_BEACON, targetBeaconToUpload, MAX_VERTICES_PER_BUFFER);
         }
-        if (updateFused) {
-            uploadVbo(10, fusedTrisToUpload, MAX_VERTICES_PER_BUFFER);
-            uploadVbo(11, fusedContourToUpload, MAX_VERTICES_PER_BUFFER);
-        }
-        if (updateFallbackMask) {
-            if (nextFallbackQuadActive && maskTexToUpload != null && maskQuadToUpload != null) {
-                uploadFallbackMaskQuad(maskTexToUpload, maskQuadToUpload);
-                fallbackQuadActiveGl = true;
-            } else {
-                fallbackQuadActiveGl = false;
-                vboVertCounts[12] = 0;
-            }
+        if (updateGroundAndWalk) {
+            uploadTwoSlicesToVbo(VBO_GROUND_AND_WALK, planesToUpload, walkToUpload, MAX_VERTICES_PER_BUFFER);
         }
 
         Matrix.multiplyMM(vpMatrix, 0, projectionMatrix, 0, viewMatrix, 0);
 
         GLES20.glEnable(GLES20.GL_BLEND);
         GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA);
-        GLES20.glDepthMask(true);
         GLES20.glClear(GLES20.GL_DEPTH_BUFFER_BIT);
         GLES20.glEnable(GLES20.GL_DEPTH_TEST);
         GLES20.glDepthFunc(GLES20.GL_LEQUAL);
         GLES20.glDepthMask(false);
 
-        // Keep real blue silhouette alive during CAPTURING_WALK until dense verified mesh (>= 36 verts = 12 tris) exists
-        final boolean hasDenseVerifiedMesh = vboVertCounts[0] >= MIN_DENSE_VERIFIED_MESH_VERTS;
-        final boolean showTargetSilhouette = !isCapturing || !hasDenseVerifiedMesh;
-
-        // 0. Fallback anchored GL_ALPHA silhouette quad (when usedDepth == false & no dense verified mesh yet)
-        if (
-            hasActiveTarget &&
-            !hasPolygonTarget &&
-            showTargetSilhouette &&
-            vboVertCounts[10] == 0 &&
-            fallbackQuadActiveGl &&
-            vboVertCounts[12] == 4
-        ) {
-            GLES20.glDisable(GLES20.GL_DEPTH_TEST);
-            drawFallbackMaskQuad();
-            GLES20.glEnable(GLES20.GL_DEPTH_TEST);
-        }
-
         GLES20.glUseProgram(programId);
         GLES20.glUniformMatrix4fv(mvpUniform, 1, false, vpMatrix, 0);
         GLES20.glEnableVertexAttribArray(posAttrib);
 
-        // 1. Detected horizontal ground planes: subtle gray #8A93A6 12%, omitted when target is active
-        if (!hasActiveTarget) {
-            drawVbo(6, GLES20.GL_LINES, COLOR_GROUND_PLANE, 1.5f, POINT_SIZE_ENV_PX);
+        // 1. Ground plane + Walk-Ring reference polyline (#8A93A6 24%)
+        drawVbo(VBO_GROUND_AND_WALK, GLES20.GL_LINES, COLOR_GROUND_AND_WALK, 1.5f, POINT_SIZE_BASE_PX);
+
+        // 1b. Excluded exterior points outside Walk-Ring (#5A6072 18%, reduced point size)
+        drawVbo(VBO_EXCLUDED_POINTS, GLES20.GL_POINTS, COLOR_EXCLUDED_POINTS, 1.0f, POINT_SIZE_EXCLUDED_PX);
+
+        // 2. Live 3D Point Cloud (#00AEEF 92%) ALWAYS visible from t = 0
+        drawVbo(VBO_LIVE_POINTS_NOMINAL, GLES20.GL_POINTS, COLOR_CYAN_POINTS, 1.0f, POINT_SIZE_BASE_PX);
+
+        // 3. Topographic DEM contour + wireframe lines (#00AEEF 60%) & interior gap wireframes (#C68346 65%)
+        drawVbo(VBO_DEM_CONTOURS, GLES20.GL_LINES, COLOR_CYAN_DEM_CONTOUR, 1.5f, POINT_SIZE_BASE_PX);
+        drawVbo(VBO_GAP_WIREFRAME, GLES20.GL_LINES, COLOR_COPPER_GAP, 1.5f, POINT_SIZE_BASE_PX);
+
+        // 4. Steep-slope (> 38 deg) exception points (#C68346 95%)
+        drawVbo(VBO_STEEP_POINTS, GLES20.GL_POINTS, COLOR_COPPER_STEEP, 1.0f, POINT_SIZE_BASE_PX * 1.15f);
+
+        // 5. Perimeter Toe Loop: Cyan #00AEEF (anchored) vs Copper #C68346 (open)
+        if (vboVertCounts[VBO_TOE_ANCHORED] >= 2) {
+            drawVbo(VBO_TOE_ANCHORED, GLES20.GL_LINES, COLOR_CYAN_TOE, 3.0f, POINT_SIZE_BASE_PX);
+        }
+        if (vboVertCounts[VBO_TOE_OPEN] >= 2) {
+            drawVbo(VBO_TOE_OPEN, GLES20.GL_LINES, COLOR_COPPER_TOE, 3.0f, POINT_SIZE_BASE_PX);
         }
 
-        // 2. Active Target Representation with GL_DEPTH_TEST Z-prepass (zero X-ray self-overdraw):
-        //    - Manual POLYGON mode -> translucent valley polygon prism (#00AEEF 38%) + crisp base ring
-        //    - Real 3D Fused Target Surface -> #00AEEF 38% solid mesh + 95% filtered GL_LINES contour
-        //    - Otherwise (0-300 ms MagicTouch reticle or manual radius ring) -> crisp lines only
-        if (hasActiveTarget && showTargetSilhouette) {
-            if (hasPolygonTarget) {
-                drawSolidMeshWithDepthPrepass(8, COLOR_CYAN_TARGET_FILL);
-                drawVbo(9, GLES20.GL_LINES, COLOR_CYAN_TARGET_RING, 3.0f, POINT_SIZE_TARGET_PX);
-            } else if (vboVertCounts[10] > 0) {
-                drawSolidMeshWithDepthPrepass(10, COLOR_CYAN_FUSED_FILL);
-                drawVbo(11, GLES20.GL_LINES, COLOR_CYAN_FUSED_CONTOUR, 3.0f, POINT_SIZE_TARGET_PX);
-            } else if (!fallbackQuadActiveGl) {
-                drawVbo(9, GLES20.GL_LINES, COLOR_CYAN_TARGET_RING, 2.5f, POINT_SIZE_TARGET_PX);
-            }
-        } else if (hasDenseVerifiedMesh) {
-            // 3. Dense verified 3D surface mesh (#00AEEF 38%) with GL_DEPTH_TEST (zero X-ray!)
-            drawSolidMeshWithDepthPrepass(0, COLOR_CYAN_MESH);
-            // 4. Clean perimeter Toe anchored (#00AEEF) and open (#C68346); omit distorted gapLines/contourLines
-            drawVbo(3, GLES20.GL_LINES, COLOR_CYAN_TOE, 3.0f, POINT_SIZE_TARGET_PX);
-            drawVbo(4, GLES20.GL_LINES, COLOR_COPPER_TOE, 3.0f, POINT_SIZE_TARGET_PX);
-            if (hasActiveTarget && vboVertCounts[3] == 0 && vboVertCounts[4] == 0 && vboVertCounts[11] > 0) {
-                drawVbo(11, GLES20.GL_LINES, COLOR_CYAN_FUSED_CONTOUR, 2.5f, POINT_SIZE_TARGET_PX);
-            }
-        }
-
-        // 5. High-confidence circular target points (5px) ONLY when no blue silhouette/mesh is active
-        //    (envLivePoints vbo[7], gapLines vbo[1], contourLines vbo[2] intentionally omitted for zero visual noise)
-        final boolean hasActiveBlueSurface =
-            hasDenseVerifiedMesh ||
-            (hasActiveTarget && (vboVertCounts[10] > 0 || (fallbackQuadActiveGl && vboVertCounts[12] == 4)));
-        if (!hasActiveBlueSurface) {
-            drawVbo(5, GLES20.GL_POINTS, COLOR_CYAN_TARGET_POINTS, 1.0f, POINT_SIZE_TARGET_PX);
+        // 6. Persistent 3D Target Beacon (#00AEEF 95%)
+        if (vboVertCounts[VBO_TARGET_BEACON] >= 2) {
+            drawVbo(VBO_TARGET_BEACON, GLES20.GL_LINES, COLOR_CYAN_BEACON, 3.0f, POINT_SIZE_BASE_PX);
         }
 
         GLES20.glDisableVertexAttribArray(posAttrib);
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0);
-        GLES20.glColorMask(true, true, true, true);
         GLES20.glDepthMask(true);
         GLES20.glDepthFunc(GLES20.GL_LESS);
-        GLES20.glDisable(GLES20.GL_POLYGON_OFFSET_FILL);
         GLES20.glDisable(GLES20.GL_BLEND);
 
         return evaluateFramingGuard(activeSnapshot, vpMatrix);
     }
 
-    private void uploadFallbackMaskQuad(final byte[] texBytes, final float[] quadVerts20) {
-        if (maskTextureId == 0 || maskTexUploadBuffer == null || uploadBuffer == null) {
-            vboVertCounts[12] = 0;
-            return;
-        }
-        final int expected = MASK_TEX_WIDTH * MASK_TEX_HEIGHT;
-        if (texBytes.length < expected || quadVerts20.length < 20) {
-            vboVertCounts[12] = 0;
-            return;
-        }
-        maskTexUploadBuffer.clear();
-        maskTexUploadBuffer.put(texBytes, 0, expected);
-        maskTexUploadBuffer.flip();
-
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTextureId);
-        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
-        GLES20.glTexSubImage2D(
-            GLES20.GL_TEXTURE_2D,
-            0,
-            0,
-            0,
-            MASK_TEX_WIDTH,
-            MASK_TEX_HEIGHT,
-            GLES20.GL_ALPHA,
-            GLES20.GL_UNSIGNED_BYTE,
-            maskTexUploadBuffer
-        );
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0);
-
-        uploadBuffer.clear();
-        uploadBuffer.put(quadVerts20, 0, 20);
-        uploadBuffer.flip();
-        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vboIds[12]);
-        GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, 20 * 4, uploadBuffer, GLES20.GL_DYNAMIC_DRAW);
-        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0);
-        vboVertCounts[12] = 4;
-    }
-
-    private void drawFallbackMaskQuad() {
-        if (maskProgramId == 0 || maskTextureId == 0 || vboVertCounts[12] != 4) {
-            return;
-        }
-        GLES20.glUseProgram(maskProgramId);
-        GLES20.glUniformMatrix4fv(maskMvpUniform, 1, false, vpMatrix, 0);
-        GLES20.glUniform3fv(maskColorUniform, 1, COLOR_CYAN_RGB, 0);
-        GLES20.glUniform2f(maskTexelSizeUniform, 1.0f / MASK_TEX_WIDTH, 1.0f / MASK_TEX_HEIGHT);
-
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTextureId);
-        GLES20.glUniform1i(maskTexUniform, 0);
-
-        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vboIds[12]);
-        final int strideBytes = 5 * 4;
-        GLES20.glEnableVertexAttribArray(maskPosAttrib);
-        GLES20.glVertexAttribPointer(maskPosAttrib, 3, GLES20.GL_FLOAT, false, strideBytes, 0);
-        GLES20.glEnableVertexAttribArray(maskTexCoordAttrib);
-        GLES20.glVertexAttribPointer(maskTexCoordAttrib, 2, GLES20.GL_FLOAT, false, strideBytes, 3 * 4);
-
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
-
-        GLES20.glDisableVertexAttribArray(maskPosAttrib);
-        GLES20.glDisableVertexAttribArray(maskTexCoordAttrib);
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0);
-        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0);
-    }
-
     public void release() {
         if (glInitialized) {
             GLES20.glDeleteBuffers(vboIds.length, vboIds, 0);
-            if (maskTextureId != 0) {
-                GLES20.glDeleteTextures(1, new int[] { maskTextureId }, 0);
-                maskTextureId = 0;
-            }
-            if (maskProgramId != 0) {
-                GLES20.glDeleteProgram(maskProgramId);
-                maskProgramId = 0;
-            }
             if (programId != 0) {
                 GLES20.glDeleteProgram(programId);
                 programId = 0;
             }
-            fallbackQuadActiveGl = false;
             glInitialized = false;
         }
         if (latestInstance == this) {
@@ -1187,32 +674,51 @@ public final class Live3DOverlayRenderer {
         vboVertCounts[slot] = alignedLen / FLOATS_PER_VERTEX;
     }
 
-    /**
-     * Two-pass Z-prepass solid translucent draw: populates the depth buffer with the closest front
-     * surface (glColorMask=false, glDepthMask=true) then blends only the front-most fragments
-     * (glDepthFunc=GL_LEQUAL, glDepthMask=false), completely eliminating X-ray self-overdraw.
-     */
-    private void drawSolidMeshWithDepthPrepass(final int slot, final float[] rgba) {
-        if (vboVertCounts[slot] <= 0) {
+    private void uploadTwoSlicesToVbo(
+        final int slot,
+        final float[] first,
+        final float[] second,
+        final int maxVerts
+    ) {
+        if (uploadBuffer == null) {
+            vboVertCounts[slot] = 0;
             return;
         }
-        GLES20.glEnable(GLES20.GL_DEPTH_TEST);
-        GLES20.glEnable(GLES20.GL_POLYGON_OFFSET_FILL);
-        GLES20.glPolygonOffset(1.0f, 1.0f);
+        final int capVerts = Math.min(MAX_VERTICES_PER_BUFFER, maxVerts);
+        final int maxFloats = capVerts * FLOATS_PER_VERTEX;
+        uploadBuffer.clear();
+        int totalFloats = 0;
 
-        // Pass 1: Depth pre-pass
-        GLES20.glColorMask(false, false, false, false);
-        GLES20.glDepthMask(true);
-        GLES20.glDepthFunc(GLES20.GL_LESS);
-        drawVbo(slot, GLES20.GL_TRIANGLES, rgba, 1.0f, POINT_SIZE_TARGET_PX);
-
-        // Pass 2: Uniform translucent color pass on closest surface
-        GLES20.glColorMask(true, true, true, true);
-        GLES20.glDepthMask(false);
-        GLES20.glDepthFunc(GLES20.GL_LEQUAL);
-        drawVbo(slot, GLES20.GL_TRIANGLES, rgba, 1.0f, POINT_SIZE_TARGET_PX);
-
-        GLES20.glDisable(GLES20.GL_POLYGON_OFFSET_FILL);
+        if (second != null && second.length >= FLOATS_PER_VERTEX * 2) {
+            final int rem = Math.min(second.length, maxFloats);
+            final int alignedSecond = rem - (rem % (FLOATS_PER_VERTEX * 2));
+            if (alignedSecond > 0) {
+                uploadBuffer.put(second, 0, alignedSecond);
+                totalFloats += alignedSecond;
+            }
+        }
+        if (first != null && first.length >= FLOATS_PER_VERTEX * 2 && totalFloats < maxFloats) {
+            final int rem = Math.min(first.length, maxFloats - totalFloats);
+            final int alignedFirst = rem - (rem % (FLOATS_PER_VERTEX * 2));
+            if (alignedFirst > 0) {
+                uploadBuffer.put(first, 0, alignedFirst);
+                totalFloats += alignedFirst;
+            }
+        }
+        if (totalFloats < FLOATS_PER_VERTEX * 2) {
+            vboVertCounts[slot] = 0;
+            return;
+        }
+        uploadBuffer.flip();
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vboIds[slot]);
+        GLES20.glBufferData(
+            GLES20.GL_ARRAY_BUFFER,
+            totalFloats * 4,
+            uploadBuffer,
+            GLES20.GL_DYNAMIC_DRAW
+        );
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0);
+        vboVertCounts[slot] = totalFloats / FLOATS_PER_VERTEX;
     }
 
     private void drawVbo(
@@ -1261,7 +767,6 @@ public final class Live3DOverlayRenderer {
                 if (tmpVecOut[3] > 0.2f) {
                     final float ndcX = tmpVecOut[0] / tmpVecOut[3];
                     final float ndcY = tmpVecOut[1] / tmpVecOut[3];
-                    // Top 8% border band in NDC [-1, 1] => ndcY > 0.84
                     if (Math.abs(ndcX) <= 0.95f && ndcY > 0.84f) {
                         crownClipped = true;
                         break;
@@ -1280,7 +785,6 @@ public final class Live3DOverlayRenderer {
                 if (tmpVecOut[3] > 0.2f) {
                     final float ndcX = tmpVecOut[0] / tmpVecOut[3];
                     final float ndcY = tmpVecOut[1] / tmpVecOut[3];
-                    // Bottom 8% border band in NDC [-1, 1] => ndcY < -0.84
                     if (Math.abs(ndcX) <= 0.95f && ndcY < -0.84f) {
                         toeClipped = true;
                         break;

@@ -1,19 +1,7 @@
 MINREPORT Android Application — Third-Party Software & Model Licenses
 ====================================================================
 
-1. Google MediaPipe Tasks Vision (`com.google.mediapipe:tasks-vision:0.10.29`)
-   Copyright (c) Google LLC
-   License: Apache License, Version 2.0
-   URL: https://github.com/google-ai-edge/mediapipe
-   License Text: http://www.apache.org/licenses/LICENSE-2.0
-
-2. Google MediaPipe Interactive Image Segmenter Model (`magic_touch.tflite`)
-   Copyright (c) Google LLC
-   License: Apache License, Version 2.0
-   URL: https://ai.google.dev/edge/mediapipe/solutions/vision/interactive_segmenter
-   License Text: http://www.apache.org/licenses/LICENSE-2.0
-
-3. Google ARCore SDK for Android (`com.google.ar:core:1.45.0`)
+1. Google ARCore SDK for Android (`com.google.ar:core:1.45.0`)
    Copyright (c) Google LLC
    License: Apache License, Version 2.0
    URL: https://github.com/google-ar/arcore-android-sdk

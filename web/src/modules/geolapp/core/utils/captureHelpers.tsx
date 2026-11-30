@@ -64,48 +64,6 @@ export function mapCopperDomainToClase(
     return match ? match.legacyClase : null;
 }
 
-export function getCopperDomainOption(domain?: string | null) {
-    return COPPER_DOMAIN_OPTIONS.find((opt) => opt.value === domain) ?? null;
-}
-
-export interface CasTelemetryMetrics {
-    originalBytes: number;
-    optimizedBytes: number;
-    savingsPct: number;
-    confirmed: boolean;
-}
-
-export function formatCasSize(bytes: number): string {
-    const safeBytes = Math.max(0, Math.round(bytes));
-    if (safeBytes < 1024) {
-        return `${safeBytes} B`;
-    }
-    const kb = safeBytes / 1024;
-    return `${kb >= 100 ? Math.round(kb) : kb.toFixed(1).replace(/\.0$/, '')} KB`;
-}
-
-export function computeCasMetrics(
-    originalBytes: number,
-    optimizedBytes: number,
-    explicitSavingsPct?: number,
-    confirmed: boolean = false
-): CasTelemetryMetrics {
-    const safeOrig = Math.max(0, Math.round(originalBytes));
-    const safeOpt = Math.max(0, Math.round(optimizedBytes));
-    const savingsPct =
-        typeof explicitSavingsPct === 'number' && Number.isFinite(explicitSavingsPct)
-            ? Math.max(0, Math.min(100, Number(explicitSavingsPct.toFixed(1))))
-            : safeOrig > 0
-              ? Math.max(0, Math.round((1 - safeOpt / safeOrig) * 1000) / 10)
-              : 0;
-    return {
-        originalBytes: safeOrig,
-        optimizedBytes: safeOpt,
-        savingsPct,
-        confirmed,
-    };
-}
-
 export function dataUrlToBlob(dataUrl: string): Blob {
     const commaIdx = dataUrl.indexOf(',');
     if (commaIdx === -1) {
@@ -192,41 +150,6 @@ export const InlineStatusBanner: React.FC<{
                     <span className="material-symbols-outlined text-[16px]">close</span>
                 </button>
             )}
-        </div>
-    );
-};
-
-export const CasTelemetryBadge: React.FC<{
-    metrics: CasTelemetryMetrics | null;
-    origBytesFallback?: number;
-}> = ({ metrics, origBytesFallback }) => {
-    const { t } = useTranslation();
-    if (!metrics && (!origBytesFallback || origBytesFallback <= 0)) return null;
-
-    if (!metrics && origBytesFallback && origBytesFallback > 0) {
-        return (
-            <div className="mt-fib-8 px-fib-13 py-fib-8 bg-[#F8FAFC] dark:bg-[#07090D] border border-[#E2E8F0] dark:border-[#12151C] rounded-none shadow-none flex items-center justify-between gap-fib-8">
-                <span className="text-microcopy font-mono font-bold uppercase tracking-wider text-[#475569] dark:text-[#8A93A6]">
-                    {t('manual_capture.cas_label', 'CAS')}
-                </span>
-                <span className="text-microcopy font-mono font-bold tabular-nums text-[#00AEEF]">
-                    {formatCasSize(origBytesFallback)} ({t('manual_capture.cas_pending', 'PENDIENTE')})
-                </span>
-            </div>
-        );
-    }
-
-    if (!metrics) return null;
-
-    return (
-        <div className="mt-fib-8 px-fib-13 py-fib-8 bg-[#F8FAFC] dark:bg-[#07090D] border border-[#E2E8F0] dark:border-[#12151C] rounded-none shadow-none flex items-center justify-between gap-fib-8">
-            <span className="text-microcopy font-mono font-bold uppercase tracking-wider text-[#475569] dark:text-[#8A93A6]">
-                {t('manual_capture.cas_label', 'CAS')}
-            </span>
-            <span className="text-microcopy font-mono font-bold tabular-nums text-[#00AEEF]">
-                {formatCasSize(metrics.originalBytes)} ➔ {formatCasSize(metrics.optimizedBytes)} (-
-                {metrics.savingsPct.toFixed(0)}%)
-            </span>
         </div>
     );
 };

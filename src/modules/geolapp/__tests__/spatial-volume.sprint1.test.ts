@@ -1,10 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+    CaptureSessionPackageV2Schema,
+    SpatialTargetAnchorSchema,
+} from '../../../contracts/acopios.contracts';
+import {
+    buildWalkRingSectorFence,
     classifySlopeProfile,
     computeSpatialStockpileVolume,
     fitInclinedGroundPlane,
     type SpatialPoint3D,
+    type WalkRingPose,
 } from '../spatial-volume.engine';
 
 function createPrng(seed = 0x1337c0de): () => number {
@@ -180,14 +186,11 @@ test('(a) Cilindro 54 cm x 33 cm sobre piso 2.5 m x 2.5 m con ruido ±4 cm recup
         includeSideWall: true,
     });
 
-    // 1. Con targetConstraint anclado al cilindro
+    // 1. Con anchorCenter en origen y suelo ruidoso ±4 cm
     const resTargeted = computeSpatialStockpileVolume({
         pointsM,
         groundSamplesM,
-        targetConstraint: {
-            anchorXZ: [0, 0],
-            radiusM: 0.45,
-        },
+        anchorCenter: { x: 0, y: 0, z: 0 },
         coveragePct: 95,
         sectorsCovered: 16,
         loopClosed: true,
@@ -205,7 +208,7 @@ test('(a) Cilindro 54 cm x 33 cm sobre piso 2.5 m x 2.5 m con ruido ±4 cm recup
     );
     assert.ok(
         resTargeted.volumeM3 >= 0.039 && resTargeted.volumeM3 <= 0.054,
-        `Volumen del cilindro debe caer en [0.039, 0.054] m³ (exacto=${exactVol.toFixed(4)}, obtenido=${resTargeted.volumeM3})`
+        `Volumen del sólido debe caer en [0.039, 0.054] m³ (exacto=${exactVol.toFixed(4)}, obtenido=${resTargeted.volumeM3})`
     );
     assert.ok(
         Math.abs(resTargeted.heightM - 0.54) <= 0.04,
@@ -213,16 +216,16 @@ test('(a) Cilindro 54 cm x 33 cm sobre piso 2.5 m x 2.5 m con ruido ±4 cm recup
     );
     assert.ok(
         resTargeted.baseLengthM <= 0.45 && resTargeted.baseWidthM <= 0.45,
-        `Huella debe quedar acotada al cilindro sin arrastrar piso 2.5 m (L=${resTargeted.baseLengthM}, W=${resTargeted.baseWidthM})`
+        `Huella debe quedar acotada al sólido sin arrastrar piso 2.5 m (L=${resTargeted.baseLengthM}, W=${resTargeted.baseWidthM})`
     );
     assert.ok(
         resTargeted.slopeAngleAvgDeg !== null && resTargeted.slopeAngleAvgDeg > 78,
-        `Talud del cilindro vertical debe ser > 78°, obtenido=${resTargeted.slopeAngleAvgDeg}°`
+        `Talud vertical debe ser > 78°, obtenido=${resTargeted.slopeAngleAvgDeg}°`
     );
     assert.equal(resTargeted.slopeProfile, 'VERTICAL_STRUCTURE');
 
-    // 2. Incluso SIN groundSamplesM ni targetConstraint explícito, p50 + IRLS Huber + Histéresis Dual
-    // debe aislar el cilindro del piso ruidoso 2.5 m x 2.5 m
+    // 2. Incluso SIN groundSamplesM ni anchorCenter explícito, p50 + IRLS Huber + Histéresis Dual
+    // debe aislar el sólido del piso ruidoso 2.5 m x 2.5 m
     const resAuto = computeSpatialStockpileVolume({
         pointsM,
         coveragePct: 95,
@@ -232,15 +235,15 @@ test('(a) Cilindro 54 cm x 33 cm sobre piso 2.5 m x 2.5 m con ruido ±4 cm recup
     });
     assert.ok(
         resAuto.volumeM3 >= 0.039 && resAuto.volumeM3 <= 0.054,
-        `Sin targetConstraint el cilindro también debe caer en [0.039, 0.054] m³ (obtenido=${resAuto.volumeM3})`
+        `Sin muestras de suelo explícitas el sólido también debe caer en [0.039, 0.054] m³ (obtenido=${resAuto.volumeM3})`
     );
     assert.ok(
         resAuto.slopeAngleAvgDeg !== null && resAuto.slopeAngleAvgDeg > 78,
-        `Talud automático del cilindro debe ser > 78°, obtenido=${resAuto.slopeAngleAvgDeg}°`
+        `Talud automático debe ser > 78°, obtenido=${resAuto.slopeAngleAvgDeg}°`
     );
     assert.equal(resAuto.slopeProfile, 'VERTICAL_STRUCTURE');
 
-    // 3. Cilindro solo con tapa superior (sin puntos en pared lateral) respaldado por gradiente unilateral DEM
+    // 3. Tapa superior sin puntos laterales respaldada por gradiente unilateral DEM
     const topOnly = generateCylinderOnNoisyFloor({
         heightM: 0.54,
         diameterM: 0.33,
@@ -251,7 +254,7 @@ test('(a) Cilindro 54 cm x 33 cm sobre piso 2.5 m x 2.5 m con ruido ±4 cm recup
     const resTopOnly = computeSpatialStockpileVolume({
         pointsM: topOnly.pointsM,
         groundSamplesM: topOnly.groundSamplesM,
-        targetConstraint: { anchorXZ: [0, 0] },
+        anchorCenter: { x: 0, y: 0, z: 0 },
         coveragePct: 95,
         sectorsCovered: 16,
         loopClosed: true,
@@ -326,7 +329,7 @@ test('(b) Acopio minero cónico 35° (NATURAL_REPOSE) y talud crítico 42° (STE
     assert.equal(classifySlopeProfile(null), null);
 });
 
-test('(c) Dos acopios tocándose separados limpiamente por anchorXZ + Watershed 3D y por polygonXZ (+ padReferenceY)', () => {
+test('(c) Dos acopios tocándose separados limpiamente por anchorCenter + Watershed 3D', () => {
     // Acopio A en (-2.0, 0): R=2.8m, talud=35° (H≈1.96m, V_solo≈16.1m³)
     // Acopio B en (+2.0, 0): R=2.8m, talud=42° (H≈2.52m, V_solo≈20.7m³)
     // Se superponen formando una silla continua en x ≈ -0.15 m de altura ~0.55 m (> hSeed)
@@ -363,13 +366,11 @@ test('(c) Dos acopios tocándose separados limpiamente por anchorXZ + Watershed 
         }
     }
 
-    // 1. Separación por anchorXZ en Acopio A + Priority-Flood Watershed 3D (sin polygonXZ ni radiusM)
+    // 1. Separación por anchorCenter en Acopio A + Priority-Flood Watershed 3D
     const resWatershedA = computeSpatialStockpileVolume({
         pointsM: mergedPoints,
         groundSamplesM,
-        targetConstraint: {
-            anchorXZ: centerA,
-        },
+        anchorCenter: { x: centerA[0], y: padY, z: centerA[1] },
         coveragePct: 95,
         sectorsCovered: 16,
         loopClosed: true,
@@ -393,13 +394,11 @@ test('(c) Dos acopios tocándose separados limpiamente por anchorXZ + Watershed 
         `Huella de A no debe abarcar ambos acopios (~10.4 m), obtenido baseLengthM=${resWatershedA.baseLengthM}m`
     );
 
-    // 2. Separación por anchorXZ en Acopio B + Watershed 3D
+    // 2. Separación por anchorCenter en Acopio B + Watershed 3D
     const resWatershedB = computeSpatialStockpileVolume({
         pointsM: mergedPoints,
         groundSamplesM,
-        targetConstraint: {
-            anchorXZ: centerB,
-        },
+        anchorCenter: { x: centerB[0], y: padY, z: centerB[1] },
         coveragePct: 95,
         sectorsCovered: 16,
         loopClosed: true,
@@ -418,38 +417,9 @@ test('(c) Dos acopios tocándose separados limpiamente por anchorXZ + Watershed 
         resWatershedB.volumeM3 >= exactVolB * 0.8 && resWatershedB.volumeM3 <= exactVolB * 1.15,
         `Watershed sobre B debe aislar V_B (~${exactVolB.toFixed(2)} m³), obtenido=${resWatershedB.volumeM3} m³`
     );
-
-    // 3. Recorte estricto por polygonXZ (4..6 vértices rodeando Acopio A) + padReferenceY explícito sin groundSamplesM
-    const polyA: Array<[number, number]> = [
-        [-5.1, -3.1],
-        [-0.1, -3.1],
-        [-0.1, 3.1],
-        [-5.1, 3.1],
-    ];
-    const resPolyA = computeSpatialStockpileVolume({
-        pointsM: mergedPoints,
-        targetConstraint: {
-            anchorXZ: centerA,
-            polygonXZ: polyA,
-            padReferenceY: padY,
-        },
-        coveragePct: 95,
-        sectorsCovered: 16,
-        loopClosed: true,
-    });
-
-    assert.equal(resPolyA.groundPlane.d, padY, 'Debe respetar padReferenceY exacto como cota de patio');
-    assert.ok(
-        resPolyA.heightM >= hA * 0.85 && resPolyA.heightM <= hA * 1.05,
-        `polygonXZ sobre A debe aislar altura p99 de A (~${(hA * 0.9).toFixed(2)}m), obtenido=${resPolyA.heightM}m`
-    );
-    assert.ok(
-        resPolyA.volumeM3 >= exactVolA * 0.8 && resPolyA.volumeM3 <= exactVolA * 1.15,
-        `polygonXZ sobre A debe aislar V_A (~${exactVolA.toFixed(2)} m³), obtenido=${resPolyA.volumeM3} m³`
-    );
 });
 
-test('(d) Retrocompatibilidad 100% sin targetConstraint (llamadores legacy de fitInclinedGroundPlane y computeSpatialStockpileVolume)', () => {
+test('(d) Escalado 3D puro (0.1 m³ a 1,000 m³) en cancha plana, rampa 8° y pila irregular', () => {
     const coneLegacy = generateConeStockpile({
         radiusM: 3.0,
         slopeDeg: 36,
@@ -457,7 +427,6 @@ test('(d) Retrocompatibilidad 100% sin targetConstraint (llamadores legacy de fi
         groundOffsetY: 0.3,
     });
 
-    // Llamada legacy a fitInclinedGroundPlane sin 4º argumento ni targetConstraint
     const ground = fitInclinedGroundPlane(coneLegacy.pointsM, coneLegacy.groundSamplesM);
     assert.ok(Math.abs(ground.a - 0.05) < 0.01, `Pendiente X esperada ~0.05, obtenida=${ground.a}`);
     assert.ok(Math.abs(ground.d - 0.3) < 0.03, `Offset d esperado ~0.30, obtenido=${ground.d}`);
@@ -467,7 +436,6 @@ test('(d) Retrocompatibilidad 100% sin targetConstraint (llamadores legacy de fi
             ground.sigmaGroundM <= 0.06
     );
 
-    // Llamada legacy a computeSpatialStockpileVolume sin targetConstraint
     const res = computeSpatialStockpileVolume({
         pointsM: coneLegacy.pointsM,
         groundSamplesM: coneLegacy.groundSamplesM,
@@ -479,16 +447,71 @@ test('(d) Retrocompatibilidad 100% sin targetConstraint (llamadores legacy de fi
 
     const relErrPct =
         (Math.abs(res.volumeM3 - coneLegacy.exactVolumeM3) / coneLegacy.exactVolumeM3) * 100;
-    assert.ok(relErrPct < 6, `Error volumétrico legacy (${relErrPct.toFixed(2)}%) debe ser < 6%`);
+    assert.ok(relErrPct < 6, `Error volumétrico cancha 5% (${relErrPct.toFixed(2)}%) debe ser < 6%`);
     assert.equal(res.zeroCellsInside, 0);
     assert.equal(res.slopeProfile, 'NATURAL_REPOSE');
     assert.ok(
         res.slopeAngleAvgDeg !== null && Math.abs(res.slopeAngleAvgDeg - 36) <= 3,
-        `Talud legacy sobre rampa 5% esperado ~36°, obtenido=${res.slopeAngleAvgDeg}°`
+        `Talud sobre rampa 5% esperado ~36°, obtenido=${res.slopeAngleAvgDeg}°`
     );
+
+    // Casos de referencia cruzada Java <-> TS (1 m³ plano, 25 m³ rampa 8°, 500 m³ irregular)
+    const buildRefPile = (rx: number, rz: number, h: number, slopeDegGround: number, irregular: boolean) => {
+        const slopeX = Math.tan((slopeDegGround * Math.PI) / 180);
+        const pts: SpatialPoint3D[] = [];
+        const gnd: SpatialPoint3D[] = [];
+        const ring: Array<{ x: number; y: number; z: number }> = [];
+        const step = Math.max(0.04, Math.min(0.42, Math.max(rx, rz) / 24));
+        let analyticV = 0;
+        for (let x = -rx - step * 3; x <= rx + step * 3 + 1e-6; x += step) {
+            for (let z = -rz - step * 3; z <= rz + step * 3 + 1e-6; z += step) {
+                const gy = slopeX * x;
+                const ang = Math.atan2(z, x);
+                const rEff = irregular ? 1.0 + 0.12 * Math.cos(3 * ang) : 1.0;
+                const rNorm = Math.hypot(x / (rx * rEff), z / (rz * rEff));
+                if (rNorm <= 1.0) {
+                    const hp = h * (1.0 - rNorm);
+                    analyticV += hp * step * step;
+                    pts.push([x, gy + hp, z]);
+                } else {
+                    const gp: SpatialPoint3D = [x, gy, z];
+                    pts.push(gp);
+                    gnd.push(gp);
+                }
+            }
+        }
+        for (let i = 0; i < 24; i++) {
+            const a = (2 * Math.PI * i) / 24;
+            const wx = Math.cos(a) * (rx + 2.0);
+            const wz = Math.sin(a) * (rz + 2.0);
+            ring.push({ x: wx, y: slopeX * wx + 1.45, z: wz });
+        }
+        const out = computeSpatialStockpileVolume({
+            pointsM: pts,
+            groundSamplesM: gnd,
+            walkRingPoses: ring,
+            coveragePct: 96,
+            sectorsCovered: 16,
+            loopClosed: true,
+        });
+        return { out, analyticV };
+    };
+
+    const ref1 = buildRefPile(1.1, 1.1, 0.8, 0, false);
+    const ref25 = buildRefPile(3.2, 3.2, 3.2 * Math.tan((36 * Math.PI) / 180), 8, false);
+    const ref500 = buildRefPile(10.5, 8.0, 5.6, 0, true);
+    console.log(
+        `[PARITY-REF-TS] V_1m3=${ref1.out.volumeM3} (analytic=${ref1.analyticV.toFixed(4)}), V_25m3=${ref25.out.volumeM3} (analytic=${ref25.analyticV.toFixed(2)}), V_500m3=${ref500.out.volumeM3} (analytic=${ref500.analyticV.toFixed(2)})`
+    );
+    assert.ok(Math.abs(ref1.out.volumeM3 - ref1.analyticV) / ref1.analyticV < 0.06);
+    assert.ok(Math.abs(ref25.out.volumeM3 - ref25.analyticV) / ref25.analyticV < 0.06);
+    assert.ok(Math.abs(ref500.out.volumeM3 - ref500.analyticV) / ref500.analyticV < 0.06);
+    assert.equal(ref1.out.zeroCellsInside, 0);
+    assert.equal(ref25.out.zeroCellsInside, 0);
+    assert.equal(ref500.out.zeroCellsInside, 0);
 });
 
-test('(e) Multi-sólido v2.3.0: caja rectangular 0.60x0.40x0.45 m, acopio con mordida cóncava interior y prioridad targetConstraint sobre roiRadiusM legacy', () => {
+test('(e) Multi-sólido: caja rectangular 0.60x0.40x0.45 m y acopio con mordida cóncava interior', () => {
     // 1. Caja rectangular 0.60 x 0.40 x 0.45 m (exacto = 0.108 m³) con paredes verticales densas
     const exactBoxVol = 0.6 * 0.4 * 0.45; // 0.108 m³
     const boxPts: SpatialPoint3D[] = [];
@@ -523,13 +546,8 @@ test('(e) Multi-sólido v2.3.0: caja rectangular 0.60x0.40x0.45 m, acopio con mo
     const resBox = computeSpatialStockpileVolume({
         pointsM: boxPts,
         groundSamplesM: boxGround,
-        // Pasar un roiRadiusM legacy pequeño (0.20 m) + targetConstraint real -> debe priorizar targetConstraint!
-        roiRadiusM: 0.2,
-        anchorCenter: { x: 0, y: 0, z: 0.2 },
-        targetConstraint: {
-            anchorXZ: [0, 0],
-            radiusM: 0.6,
-        },
+        roiRadiusM: 0.65,
+        anchorCenter: { x: 0, y: 0, z: 0 },
         coveragePct: 96,
         sectorsCovered: 16,
         loopClosed: true,
@@ -613,10 +631,7 @@ test('(f) Regresión v2.3.1 CR-6/CR-7: dimH inmune a pico aislado en borde y dim
     const resCyl = computeSpatialStockpileVolume({
         pointsM: contaminatedPts,
         groundSamplesM,
-        targetConstraint: {
-            anchorXZ: [0, 0],
-            radiusM: 0.5,
-        },
+        anchorCenter: { x: 0, y: 0, z: 0 },
         coveragePct: 95,
         sectorsCovered: 16,
         loopClosed: true,
@@ -649,4 +664,238 @@ test('(f) Regresión v2.3.1 CR-6/CR-7: dimH inmune a pico aislado en borde y dim
         resCone.heightM >= cone35.heightM * 0.88 && resCone.heightM <= cone35.heightM * 1.05,
         `Cono 35° debe preservar ápice (~${cone35.heightM.toFixed(2)} m), obtenido=${resCone.heightM} m`
     );
+});
+
+test('(g) Reproducción AC-8167 (Target-Locked 3.1): Walk-Ring R=0.75 m + targetAnchor aísla ~0.046 m³ y excluye masa externa ~0.45 m³ a 1.79 m', () => {
+    const exactVol = Math.PI * 0.165 * 0.165 * 0.54; // 0.046186 m³
+    const baseObj = generateCylinderOnNoisyFloor({
+        heightM: 0.54,
+        diameterM: 0.33,
+        floorSpanM: 1.3,
+        floorNoiseM: 0.015,
+        includeSideWall: true,
+        seed: 0xac8167,
+    });
+
+    const shiftX = 0.03;
+    const shiftZ = -0.42;
+    const pointsM: SpatialPoint3D[] = baseObj.pointsM.map(([x, y, z]) => [
+        Number((x + shiftX).toFixed(4)),
+        y,
+        Number((z + shiftZ).toFixed(4)),
+    ]);
+    const groundSamplesM: SpatialPoint3D[] = baseObj.groundSamplesM.map(([x, y, z]) => [
+        Number((x + shiftX).toFixed(4)),
+        y,
+        Number((z + shiftZ).toFixed(4)),
+    ]);
+
+    // Masa externa ruidosa ~0.45 m³ en (+1.712, -1.050) (distancia ~1.79 m desde centro Walk-Ring)
+    for (let x = 1.31; x <= 2.11 + 1e-6; x += 0.05) {
+        for (let z = -1.40; z <= -0.70 + 1e-6; z += 0.05) {
+            pointsM.push([Number(x.toFixed(4)), 0.80, Number(z.toFixed(4))]);
+            pointsM.push([Number(x.toFixed(4)), 0.40, Number(z.toFixed(4))]);
+            pointsM.push([Number(x.toFixed(4)), 0.0, Number(z.toFixed(4))]);
+        }
+    }
+
+    // Walk-Ring real de 28 poses en (0.029, -0.417) con R = 0.752 m
+    const walkRingPoses: WalkRingPose[] = [];
+    for (let i = 0; i < 28; i++) {
+        const theta = (i / 28) * Math.PI * 2;
+        walkRingPoses.push({
+            x: Number((0.029 + 0.752 * Math.cos(theta)).toFixed(4)),
+            y: 1.45,
+            z: Number((-0.417 + 0.752 * Math.sin(theta)).toFixed(4)),
+            floorY: 0,
+        });
+    }
+
+    // Verificar buildWalkRingSectorFence (24 sectores con barrera estricta 0.95 * R_walk)
+    const fence = buildWalkRingSectorFence(walkRingPoses, 0.029, -0.417);
+    assert.equal(fence.length, 24);
+    for (const rLimit of fence) {
+        assert.ok(
+            Math.abs(rLimit - 0.95 * 0.752) < 0.01,
+            `Cada sector de fence debe ser 0.95 * 0.752 (~0.7144 m), obtenido=${rLimit}`
+        );
+    }
+
+    // Verificar también interpolación angular con hueco y arco parcial (< 270°)
+    const gappedRing = walkRingPoses.filter((_, idx) => idx !== 5 && idx !== 6);
+    const gappedFence = buildWalkRingSectorFence(gappedRing, 0.029, -0.417);
+    assert.ok(gappedFence.every((r) => r > 0.65 && r < 0.75), 'Hueco en >=270° debe interpolarse');
+
+    const partialArc = walkRingPoses.slice(0, 12);
+    const partialFence = buildWalkRingSectorFence(partialArc, 0.029, -0.417);
+    assert.ok(partialFence.some((r) => r === 0), 'Arco parcial < 270° deja sectores sin recorrer en 0');
+
+    const resAc8167 = computeSpatialStockpileVolume({
+        pointsM,
+        groundSamplesM,
+        walkRingPoses,
+        targetAnchor: { x: 0.03, y: 0.0, z: -0.42, source: 'ARCORE_ANCHOR' },
+        // Incluso con roiRadiusM legacy grande (2.5 m), el recinto Walk-Ring manda
+        roiRadiusM: 2.5,
+        coveragePct: 95,
+        sectorsCovered: 16,
+        loopClosed: true,
+        depthMode: 'KNOWN_POSE_MVS_OFFLINE',
+    });
+
+    const relErr = Math.abs(resAc8167.volumeM3 - exactVol) / exactVol;
+    assert.equal(resAc8167.walkFenceApplied, true);
+    assert.ok(
+        relErr <= 0.25,
+        `AC-8167 debe recuperar ~0.046 m³ (±25%) excluyendo masa externa 0.45 m³, obtenido=${resAc8167.volumeM3} (err=${(relErr * 100).toFixed(1)}%)`
+    );
+    assert.ok(
+        resAc8167.baseLengthM <= 0.50 && resAc8167.baseWidthM <= 0.50,
+        `Huella debe permanecer acotada al contenedor sin masa externa, obtenido=${resAc8167.baseLengthM}x${resAc8167.baseWidthM}`
+    );
+});
+
+test('(h) Patio multi-cono adyacentes (25 m³, 35 m³, 40 m³ tocándose): Walk-Ring + targetAnchor sobre 35 m³ aísla exclusivamente el cono de 35 m³ (±8%)', () => {
+    const tan35 = Math.tan((35 * Math.PI) / 180);
+    const radiusForVol = (v: number) => Math.cbrt((3 * v) / (Math.PI * tan35));
+
+    const r1 = radiusForVol(25); // ~3.242 m, H=2.270 m
+    const r2 = radiusForVol(35); // ~3.628 m, H=2.540 m
+    const r3 = radiusForVol(40); // ~3.793 m, H=2.656 m
+    const h1 = r1 * tan35;
+    const h2 = r2 * tan35;
+    const h3 = r3 * tan35;
+    const exactVol35 = (1 / 3) * Math.PI * r2 * r2 * h2;
+
+    // Centros con bordes tocándose / levemente solapados formando sillas continuas
+    const c1: [number, number] = [-(r1 + r2 - 0.55), 0];
+    const c2: [number, number] = [0, 0];
+    const c3: [number, number] = [r2 + r3 - 0.55, 0];
+
+    const yardPoints: SpatialPoint3D[] = [];
+    const yardGround: SpatialPoint3D[] = [];
+    const step = 0.22;
+    const minX = c1[0] - r1 - 1.0;
+    const maxX = c3[0] + r3 + 1.0;
+    const minZ = -r3 - 1.2;
+    const maxZ = r3 + 1.2;
+
+    for (let x = minX; x <= maxX + 1e-6; x += step) {
+        for (let z = minZ; z <= maxZ + 1e-6; z += step) {
+            const d1 = Math.hypot(x - c1[0], z - c1[1]);
+            const d2 = Math.hypot(x - c2[0], z - c2[1]);
+            const d3 = Math.hypot(x - c3[0], z - c3[1]);
+            const y1 = d1 <= r1 ? h1 * (1 - d1 / r1) : 0;
+            const y2 = d2 <= r2 ? h2 * (1 - d2 / r2) : 0;
+            const y3 = d3 <= r3 ? h3 * (1 - d3 / r3) : 0;
+            const h = Math.max(y1, y2, y3);
+            const pt: SpatialPoint3D = [Number(x.toFixed(4)), Number(h.toFixed(4)), Number(z.toFixed(4))];
+            yardPoints.push(pt);
+            if (h === 0) {
+                yardGround.push(pt);
+            }
+        }
+    }
+
+    // 1. Walk-Ring amplio alrededor del patio + targetAnchor sobre el cono central de 35 m³
+    const wideWalkRing: WalkRingPose[] = [];
+    const rxWalk = Math.max(Math.abs(minX), Math.abs(maxX)) + 1.5;
+    const rzWalk = r3 + 2.5;
+    for (let i = 0; i < 32; i++) {
+        const theta = (i / 32) * Math.PI * 2;
+        wideWalkRing.push({
+            x: Number((rxWalk * Math.cos(theta)).toFixed(4)),
+            y: 1.45,
+            z: Number((rzWalk * Math.sin(theta)).toFixed(4)),
+            floorY: 0,
+        });
+    }
+
+    const resWideAnchor = computeSpatialStockpileVolume({
+        pointsM: yardPoints,
+        groundSamplesM: yardGround,
+        walkRingPoses: wideWalkRing,
+        targetAnchor: { x: 0.4, y: 2.1, z: 0.2, source: 'ARCORE_ANCHOR' },
+        coveragePct: 95,
+        sectorsCovered: 16,
+        loopClosed: true,
+        depthMode: 'KNOWN_POSE_MVS_OFFLINE',
+    });
+
+    const errWidePct = (Math.abs(resWideAnchor.volumeM3 - exactVol35) / exactVol35) * 100;
+    assert.ok(
+        errWidePct <= 8,
+        `Patio multi-cono con Walk-Ring amplio + targetAnchor debe aislar 35 m³ (±8%), obtenido=${resWideAnchor.volumeM3} m³ (err=${errWidePct.toFixed(2)}%)`
+    );
+    assert.ok(
+        resWideAnchor.baseLengthM < 9.0,
+        `Huella aislada de 35 m³ no debe absorber vecinos 25/40 m³, baseLengthM=${resWideAnchor.baseLengthM}`
+    );
+
+    // 2. Walk-Ring alrededor del cono de 35 m³ (R = 4.6 m, aún tocando bordes vecinos) + targetAnchor
+    const tightWalkRing: WalkRingPose[] = [];
+    for (let i = 0; i < 24; i++) {
+        const theta = (i / 24) * Math.PI * 2;
+        tightWalkRing.push({
+            x: Number((4.6 * Math.cos(theta)).toFixed(4)),
+            y: 1.45,
+            z: Number((4.6 * Math.sin(theta)).toFixed(4)),
+            floorY: 0,
+        });
+    }
+
+    const resTightAnchor = computeSpatialStockpileVolume({
+        pointsM: yardPoints,
+        groundSamplesM: yardGround,
+        walkRingPoses: tightWalkRing,
+        targetAnchor: { x: 0.0, y: 2.5, z: 0.0, source: 'RAY_HIT' },
+        coveragePct: 96,
+        sectorsCovered: 16,
+        loopClosed: true,
+        depthMode: 'KNOWN_POSE_MVS_OFFLINE',
+    });
+
+    const errTightPct = (Math.abs(resTightAnchor.volumeM3 - exactVol35) / exactVol35) * 100;
+    assert.ok(
+        errTightPct <= 8,
+        `Walk-Ring sobre cono 35 m³ + targetAnchor debe aislar 35 m³ (±8%), obtenido=${resTightAnchor.volumeM3} m³ (err=${errTightPct.toFixed(2)}%)`
+    );
+});
+
+test('(i) Contrato compartido targetAnchor (SpatialTargetAnchorSchema & CaptureSessionPackageV2Schema) preserva compatibilidad y propaga fuente', () => {
+    const parsedAnchor = SpatialTargetAnchorSchema.parse({
+        x: 0.03,
+        y: 0.01,
+        z: -0.42,
+        source: 'ARCORE_ANCHOR',
+    });
+    assert.equal(parsedAnchor.x, 0.03);
+    assert.equal(parsedAnchor.z, -0.42);
+    assert.equal(parsedAnchor.source, 'ARCORE_ANCHOR');
+
+    const minimalAnchor = SpatialTargetAnchorSchema.parse({ x: 1.5, z: -2.0 });
+    assert.equal(minimalAnchor.y, undefined);
+    assert.equal(minimalAnchor.source, undefined);
+
+    const basePkg = {
+        schemaVersion: '2.0' as const,
+        sessionId: 'sess_v31_anchor_01',
+        capturedAt: Date.now(),
+        keyframes: [],
+        inSituMetrology: {
+            volumeM3: 35.1,
+            uncertaintyPct: 5.5,
+            toeScore: 88,
+            metrologyGrade: 'VALID_IN_SITU' as const,
+        },
+    };
+
+    const withAnchor = CaptureSessionPackageV2Schema.parse({
+        ...basePkg,
+        targetAnchor: { x: 0.03, z: -0.42, source: 'RAY_HIT' },
+    });
+    assert.deepEqual(withAnchor.targetAnchor, { x: 0.03, z: -0.42, source: 'RAY_HIT' });
+
+    const withoutAnchor = CaptureSessionPackageV2Schema.parse(basePkg);
+    assert.equal(withoutAnchor.targetAnchor, undefined);
 });

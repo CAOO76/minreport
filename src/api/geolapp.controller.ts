@@ -40,6 +40,7 @@ import {
     CaptureSessionPackageV2Schema,
     evaluateStockpileReconciliation,
     MeasurementGroundTruthInputSchema,
+    SpatialTargetAnchorSchema,
     WalkRingPoseSchema,
     WallConfinementModeSchema,
     type AcopiosMetrologyGrade,
@@ -696,104 +697,6 @@ router.post(
     }
 );
 
-const Reconstruct3dBodySchema = z.object({
-    measurementId: z
-        .string()
-        .trim()
-        .regex(/^[A-Za-z0-9._-]{1,128}$/)
-        .optional(),
-    geometryType: z.string().trim().min(1).max(80).optional(),
-    dimensions: z.record(z.union([z.number().finite(), z.null(), z.undefined()])).optional(),
-    profileSamples: z.array(z.number().finite().nonnegative()).max(512).optional(),
-    photoUrls: z
-        .array(
-            z
-                .string()
-                .trim()
-                .max(2048)
-                .refine((val) => !val.startsWith('data:'), 'Prohibido Base64 en photoUrls')
-        )
-        .max(24)
-        .optional(),
-});
-
-const KNOWN_DIMENSION_KEYS = [
-    'd1',
-    'd2',
-    'd1p',
-    'd2p',
-    'a',
-    'b',
-    'ap',
-    'bp',
-    'h',
-    'p',
-    'P',
-    'pp',
-    'Pp',
-    'baseLengthM',
-    'base_length_m',
-    'baseWidthM',
-    'base_width_m',
-    'crestLengthM',
-    'crest_length_m',
-    'crestWidthM',
-    'crest_width_m',
-    'topLengthM',
-    'topWidthM',
-    'heightM',
-    'height_m',
-    'lengthM',
-    'length_m',
-    'widthM',
-    'wallLengthM',
-    'widthFromWallM',
-    'width_from_wall_m',
-    'wallWidthM',
-    'heightAtWallM',
-    'height_at_wall_m',
-    'wallAngleDeg',
-    'wall_angle_deg',
-    'perimeterBaseM',
-    'perimeterTopM',
-];
-
-function extractDeclaredDimensions(
-    primary: Record<string, number | null | undefined> | undefined,
-    ...fallbacks: Array<Record<string, any> | undefined>
-): Record<string, number | null | undefined> {
-    const merged: Record<string, number | null | undefined> = {};
-
-    for (const source of [...fallbacks].reverse()) {
-        if (!source || typeof source !== 'object') continue;
-        const dimObj =
-            source.dimensions && typeof source.dimensions === 'object'
-                ? source.dimensions
-                : source;
-        for (const [k, v] of Object.entries(dimObj)) {
-            if (typeof v === 'number' && Number.isFinite(v)) {
-                merged[k] = v;
-            }
-        }
-        for (const key of KNOWN_DIMENSION_KEYS) {
-            const val = source[key];
-            if (typeof val === 'number' && Number.isFinite(val)) {
-                merged[key] = val;
-            }
-        }
-    }
-
-    if (primary && typeof primary === 'object') {
-        for (const [k, v] of Object.entries(primary)) {
-            if (typeof v === 'number' && Number.isFinite(v)) {
-                merged[k] = v;
-            }
-        }
-    }
-
-    return merged;
-}
-
 export function validateSovereignMast3rGpuUrl(rawUrl: string): URL {
     const parsed = new URL(rawUrl.trim());
     const host = parsed.hostname.toLowerCase();
@@ -825,236 +728,6 @@ export function validateSovereignMast3rGpuUrl(rawUrl: string): URL {
         );
     }
     return parsed;
-}
-
-/**
- * POST /api/geolapp/stockpiles/:id/reconstruct-3d
- * Reconstruye o genera determinísticamente un gemelo digital 3D glTF 2.0 (`.glb`),
- * lo ingesta mediante MediaDigestorServer (`MESH_3D_GLB`) + CasStorageService (`TENANT_PRIVATE`)
- * y consolida trazabilidad completa en Firestore + AuditLedger.
- */
-export async function postGeolappReconstruct3d(req: AuthRequest, res: Response) {
-    try {
-        const stockpileId = String(req.params.id || '').trim();
-        if (!stockpileId || !STOCKPILE_ID_REGEX.test(stockpileId)) {
-            return res.status(400).json({ error: 'Identificador de acopio invalido.' });
-        }
-
-        const parsedBody = Reconstruct3dBodySchema.safeParse(req.body || {});
-        if (!parsedBody.success) {
-            return res.status(400).json({
-                error: 'Parametros de reconstruccion 3D invalidos.',
-                details: parsedBody.error.flatten(),
-            });
-        }
-
-        const docRef = db.collection('stockpiles').doc(stockpileId);
-        const docSnap = await docRef.get();
-        if (!docSnap.exists) {
-            return res.status(404).json({ error: 'Acopio no encontrado.' });
-        }
-
-        const existingData = docSnap.data() || {};
-        const docTenantId = String(existingData.tenantId || existingData.accountId || '').trim();
-        if (!docTenantId) {
-            return res.status(403).json({ error: 'TENANT_ACCESS_DENIED: Acopio sin tenantId.' });
-        }
-
-        const scopedCtx = (req as ScopedRequest).opermaqContext;
-        if (
-            scopedCtx &&
-            scopedCtx.accountTier > 2 &&
-            scopedCtx.tenantId &&
-            scopedCtx.tenantId !== docTenantId
-        ) {
-            return res.status(403).json({
-                error: 'TENANT_ACCESS_DENIED: El acopio pertenece a otro tenant.',
-            });
-        }
-
-        const authz = await authorizeStockpileTenantMutation(req, docTenantId);
-        if (!authz.authorized) {
-            return res.status(authz.status).json({ error: authz.error || 'TENANT_ACCESS_DENIED' });
-        }
-
-        const { measurementId, photoUrls, profileSamples } = parsedBody.data;
-        let measurementData: Record<string, any> | undefined;
-        if (measurementId) {
-            const mSnap = await docRef
-                .collection('measurements')
-                .doc(measurementId)
-                .get()
-                .catch(() => null);
-            if (mSnap?.exists) {
-                measurementData = mSnap.data() || {};
-            }
-        }
-
-        const geometryType = String(
-            parsedBody.data.geometryType ||
-                measurementData?.geometryType ||
-                measurementData?.geometria ||
-                existingData.last_geometry_type ||
-                existingData.geometria ||
-                ''
-        ).trim();
-
-        const dimensions = extractDeclaredDimensions(
-            parsedBody.data.dimensions,
-            measurementData,
-            existingData
-        );
-
-        let meshResult: GlbSurfaceBuildResult | null = null;
-        let meshSource: 'MAST3R_GPU_SOUTH_AMERICA_WEST1' = 'MAST3R_GPU_SOUTH_AMERICA_WEST1';
-
-        const configuredGpuUrl = String(process.env.GEOLAPP_MAST3R_GPU_URL || '').trim();
-        if (configuredGpuUrl) {
-            let gpuUrl: URL;
-            try {
-                gpuUrl = validateSovereignMast3rGpuUrl(configuredGpuUrl);
-            } catch (err: any) {
-                return res.status(403).json({
-                    error: `SOVEREIGN_REGION_VIOLATION: ${err?.message || 'Endpoint GPU no autorizado.'}`,
-                });
-            }
-
-            try {
-                const gpuResponse = await safeFetchExternal(gpuUrl.toString(), {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        Accept: 'model/gltf-binary, application/octet-stream',
-                    },
-                    body: JSON.stringify({
-                        stockpileId,
-                        measurementId: measurementId || null,
-                        tenantId: docTenantId,
-                        geometryType,
-                        dimensions,
-                        profileSamples: profileSamples || [],
-                        photoUrls: photoUrls || [],
-                    }),
-                    timeoutMs: 25000,
-                    maxBytes: 30 * 1024 * 1024,
-                });
-
-                if (gpuResponse.ok) {
-                    const gpuBuffer = Buffer.from(await gpuResponse.arrayBuffer());
-                    if (
-                        gpuBuffer.length >= 28 &&
-                        gpuBuffer.readUInt32LE(0) === 0x46546c67 &&
-                        gpuBuffer.readUInt32LE(4) === 2
-                    ) {
-                        meshResult = inspectGlbBinaryMetrics(gpuBuffer);
-                        meshSource = 'MAST3R_GPU_SOUTH_AMERICA_WEST1';
-                    }
-                }
-            } catch (gpuError) {
-                console.warn(
-                    '[GEOLAPP-3D] Reconstruccion GPU no disponible (prohibido fallback a cono sintetico):',
-                    (gpuError as Error)?.message
-                );
-            }
-        }
-
-        if (!meshResult) {
-            return res.status(422).json({
-                error: 'NO_REAL_3D_RECONSTRUCTION_AVAILABLE',
-                message:
-                    'No existe reconstrucción 3D real disponible en southamerica-west1. Prohibido sustituir con malla paramétrica sintética.',
-            });
-        }
-
-        const digested = await MediaDigestorServer.digestAny(
-            meshResult.glbBuffer,
-            'model/gltf-binary',
-            'MESH_3D_GLB'
-        );
-
-        const descriptor = await CasStorageService.persistDigestedBinary(digested, {
-            scope: 'TENANT_PRIVATE',
-            tenantId: docTenantId,
-            actorUid: authz.uid,
-            originalFilename: `${stockpileId}_${measurementId || 'latest'}.glb`,
-            clientOriginalBytes: meshResult.rawUnindexedBytes,
-        });
-
-        const savingsPct =
-            typeof descriptor.savingsPct === 'number'
-                ? descriptor.savingsPct
-                : Number((descriptor.savingsRatio * 100).toFixed(1));
-
-        const now = Date.now();
-        const meshPersistencePayload: Record<string, unknown> = {
-            mesh_url: descriptor.downloadUrl,
-            mesh_sha256: descriptor.sha256,
-            tin_volume_m3: meshResult.tinVolumeM3,
-            mesh_original_bytes: descriptor.originalBytes,
-            mesh_optimized_bytes: descriptor.optimizedBytes,
-            mesh_savings_pct: savingsPct,
-            mesh_source: meshSource,
-            mesh_vertex_count: meshResult.vertexCount,
-            mesh_triangle_count: meshResult.triangleCount,
-            mesh_surface_area_m2: meshResult.surfaceAreaM2,
-            mesh_bounding_box_m: meshResult.boundingBoxM,
-            mesh_reconstructed_at: now,
-            updatedAt: now,
-        };
-
-        await docRef.set(meshPersistencePayload, { merge: true });
-        if (measurementId) {
-            await docRef
-                .collection('measurements')
-                .doc(measurementId)
-                .set(meshPersistencePayload, { merge: true });
-        }
-
-        await AuditLedger.record({
-            tenantId: docTenantId,
-            actorUid: authz.uid,
-            actorEmail: authz.emailLower || authz.uid,
-            action: 'STOCKPILE_3D_GLB_RECONSTRUCTED',
-            module: 'stockpile',
-            targetEntity: measurementId ? `${stockpileId}/measurements/${measurementId}` : stockpileId,
-            details: {
-                stockpileId,
-                measurementId: measurementId || null,
-                geometryType,
-                meshSource,
-                meshSha256: descriptor.sha256,
-                meshUrl: descriptor.downloadUrl,
-                tinVolumeM3: meshResult.tinVolumeM3,
-                surfaceAreaM2: meshResult.surfaceAreaM2,
-                vertexCount: meshResult.vertexCount,
-                triangleCount: meshResult.triangleCount,
-                originalBytes: descriptor.originalBytes,
-                optimizedBytes: descriptor.optimizedBytes,
-                savingsPct,
-            },
-            ipAddress: extractClientIp(req),
-        });
-
-        return res.status(200).json({
-            success: true,
-            stockpileId,
-            measurementId: measurementId || null,
-            meshUrl: descriptor.downloadUrl,
-            sha256: descriptor.sha256,
-            tinVolumeM3: meshResult.tinVolumeM3,
-            surfaceAreaM2: meshResult.surfaceAreaM2,
-            vertexCount: meshResult.vertexCount,
-            triangleCount: meshResult.triangleCount,
-            boundingBoxM: meshResult.boundingBoxM,
-            originalBytes: descriptor.originalBytes,
-            optimizedBytes: descriptor.optimizedBytes,
-            savingsPct,
-            source: meshSource,
-        });
-    } catch (error) {
-        console.error('[GEOLAPP-CONTROLLER] Error en reconstruct-3d:', error);
-        return res.status(500).json({ error: 'Error interno reconstruyendo gemelo digital 3D .glb.' });
-    }
 }
 
 const StaticMapRequestBodySchema = z.object({
@@ -1489,15 +1162,6 @@ const SpatialAnalyzeBodySchema = z.object({
     sectorsCovered: z.number().int().min(0).max(32),
     sectorsTotal: z.number().int().min(1).max(32).optional(),
     roiRadiusM: z.number().finite().positive().max(100).optional(),
-    targetConstraint: z
-        .object({
-            anchorXZ: z.tuple([z.number().finite(), z.number().finite()]).optional(),
-            radiusM: z.number().finite().positive().max(200).optional(),
-            polygonXZ: z.array(z.tuple([z.number().finite(), z.number().finite()])).max(256).optional(),
-            padReferenceY: z.number().finite().optional(),
-        })
-        .nullable()
-        .optional(),
     deviceModel: z.string().trim().max(120).optional(),
     scannerEngineVersion: z.string().trim().max(64).optional(),
     calibrationScaleFactor: z.number().finite().min(0.85).max(1.15).optional(),
@@ -1514,9 +1178,20 @@ const SpatialAnalyzeBodySchema = z.object({
         })
         .nullable()
         .optional(),
+    targetAnchor: SpatialTargetAnchorSchema.nullable().optional(),
     pointsM: z.array(SpatialPointTupleSchema).min(20).max(20000),
     groundSamplesM: z.array(SpatialPointTupleSchema).max(4000).optional(),
-    walkRingPoses: z.array(WalkRingPoseSchema).max(1024).optional(),
+    walkRingPoses: z
+        .array(WalkRingPoseSchema)
+        .max(4096)
+        .transform((poses) =>
+            poses.length > 2048
+                ? Array.from({ length: 2048 }, (_, i) =>
+                      poses[Math.min(poses.length - 1, Math.round((i * (poses.length - 1)) / 2047))]
+                  )
+                : poses
+        )
+        .optional(),
     wallConfinement: WallConfinementModeSchema.optional(),
     loopDriftPct: z.number().finite().min(0).max(100).optional(),
     hasScaleAnchor: z.boolean().optional(),
@@ -1565,11 +1240,11 @@ async function runSpatialStockpileAnalyze(params: {
         walkRingPoses: body.walkRingPoses,
         wallConfinement: body.wallConfinement,
         anchorCenter: body.anchorCenter,
+        targetAnchor: body.targetAnchor ?? body.anchorCenter ?? undefined,
         coveragePct: body.coveragePct,
         sectorsCovered: body.sectorsCovered,
         sectorsTotal: body.sectorsTotal,
         roiRadiusM: body.roiRadiusM,
-        targetConstraint: body.targetConstraint ?? undefined,
         calibrationScaleFactor: body.calibrationScaleFactor,
         calibrationId: body.calibrationId,
         calibrationPlaneNoiseRmsM: body.calibrationPlaneNoiseRmsM,
@@ -2011,6 +1686,7 @@ router.post(
                 ...(effectiveBody.scannerEngineVersion
                     ? { scanner_engine_version: effectiveBody.scannerEngineVersion }
                     : {}),
+                ...(effectiveBody.targetAnchor ? { target_anchor: effectiveBody.targetAnchor } : {}),
             };
 
             const assetPatch: Record<string, unknown> = {
@@ -2226,6 +1902,8 @@ router.post(
             }
 
             const now = Date.now();
+            const resolvedTargetAnchor =
+                body.targetAnchor ?? body.inSituMetrology.targetAnchor ?? undefined;
             const hardwareTelemetryPatch: Record<string, unknown> = {
                 ...(body.deviceModel ? { device_model: body.deviceModel } : {}),
                 ...(body.calibrationId ? { calibration_id: body.calibrationId } : {}),
@@ -2235,6 +1913,7 @@ router.post(
                 ...(body.scannerEngineVersion
                     ? { scanner_engine_version: body.scannerEngineVersion }
                     : {}),
+                ...(resolvedTargetAnchor ? { target_anchor: resolvedTargetAnchor } : {}),
             };
             const inSituOffline = {
                 volume_m3: Number(body.inSituMetrology.volumeM3.toFixed(2)),
@@ -2373,6 +2052,7 @@ router.post(
                             keyframes: body.keyframes,
                             walkRing: body.walkRing,
                             wallConfinement: body.wallConfinement,
+                            ...(resolvedTargetAnchor ? { targetAnchor: resolvedTargetAnchor } : {}),
                         }),
                         timeoutMs: 30000,
                         maxBytes: 30 * 1024 * 1024,
@@ -2400,55 +2080,29 @@ router.post(
                 }
             }
 
-            // Respaldo CPU determinista soberano (NUNCA cono paramétrico sintético)
-            // Preserva grilla/volumen 2.2.0+ validado cuando visualHullViews >= 4 y viene localPreviewMesh
-            const validatedVisualHullViews =
-                body.visualHullViews ?? body.inSituMetrology.visualHullViews ?? 0;
-            const hasValidatedVisualHullGrid = Boolean(
-                body.localPreviewMesh && validatedVisualHullViews >= 4
-            );
+            // Respaldo CPU determinista soberano 3D puro (sin cono paramétrico sintético ni visual hull 2D)
+            const previewRgbBytes = (() => {
+                const rawB64 = body.localPreviewMesh?.rgbB64;
+                if (!rawB64 || !body.localPreviewMesh) return undefined;
+                try {
+                    const decoded = Buffer.from(rawB64, 'base64');
+                    const expectedLen = body.localPreviewMesh.nx * body.localPreviewMesh.nz * 3;
+                    return decoded.length === expectedLen ? new Uint8Array(decoded) : undefined;
+                } catch {
+                    return undefined;
+                }
+            })();
 
             if (!meshResult) {
-                if (hasValidatedVisualHullGrid && body.localPreviewMesh) {
-                    const previewGrid: SpatialSurfaceGrid = {
-                        originX: body.localPreviewMesh.originX,
-                        originZ: body.localPreviewMesh.originZ,
-                        cellSizeM: body.localPreviewMesh.cellSizeM,
-                        nx: body.localPreviewMesh.nx,
-                        nz: body.localPreviewMesh.nz,
-                        heightsM: body.localPreviewMesh.heightsM,
-                        interpolatedMask: body.localPreviewMesh.interpolatedMask,
-                        observationCount: body.localPreviewMesh.observationCount,
-                        slopeDegGrid: body.localPreviewMesh.slopeDegGrid,
-                        groundPlane: body.localPreviewMesh.groundPlane,
-                    };
-                    meshResult = buildSpatialPointCloudGlbMesh(previewGrid);
-                    meshSource = 'SOVEREIGN_VISUAL_HULL_DEM_SOUTH_AMERICA_WEST1';
-                    cloudVolumeM3 =
-                        body.inSituMetrology.volumeM3 > 0
-                            ? Number(body.inSituMetrology.volumeM3.toFixed(4))
-                            : Number(meshResult.tinVolumeM3.toFixed(4));
-                    if (cloudFootprintAreaM2 === null) {
-                        const activeCells = body.localPreviewMesh.heightsM.filter(
-                            (h) => h > 0.015
-                        ).length;
-                        cloudFootprintAreaM2 = Number(
-                            (
-                                activeCells *
-                                body.localPreviewMesh.cellSizeM *
-                                body.localPreviewMesh.cellSizeM
-                            ).toFixed(3)
-                        );
-                    }
-                } else if (Array.isArray(body.pointsM) && body.pointsM.length >= 20) {
+                if (Array.isArray(body.pointsM) && body.pointsM.length >= 20) {
                     const spatial = computeSpatialStockpileVolume({
                         pointsM: body.pointsM,
                         groundSamplesM: body.groundSamplesM,
                         walkRingPoses: body.walkRing,
                         wallConfinement: body.wallConfinement,
                         anchorCenter: body.anchorCenter,
+                        targetAnchor: resolvedTargetAnchor ?? body.anchorCenter ?? undefined,
                         roiRadiusM: body.roiRadiusM,
-                        targetConstraint: body.targetConstraint ?? undefined,
                         calibrationScaleFactor: body.calibrationScaleFactor,
                         coveragePct: body.inSituMetrology.coveragePct,
                         sectorsCovered: body.inSituMetrology.sectorsCovered,
@@ -2458,7 +2112,17 @@ router.post(
                         hasScaleAnchor: body.inSituMetrology.hasScaleAnchor,
                         depthMode: body.inSituMetrology.depthMode,
                     });
-                    meshResult = buildSpatialPointCloudGlbMesh(spatial.surfaceGrid);
+                    const matchingPreviewRgb =
+                        previewRgbBytes &&
+                        body.localPreviewMesh &&
+                        spatial.surfaceGrid.nx === body.localPreviewMesh.nx &&
+                        spatial.surfaceGrid.nz === body.localPreviewMesh.nz
+                            ? previewRgbBytes
+                            : undefined;
+                    meshResult = buildSpatialPointCloudGlbMesh({
+                        ...spatial.surfaceGrid,
+                        ...(matchingPreviewRgb ? { rgbBytes: matchingPreviewRgb } : {}),
+                    });
                     meshSource = 'SOVEREIGN_CPU_DELAUNAY_SOUTH_AMERICA_WEST1';
                     cloudVolumeM3 = spatial.volumeM3;
                     cloudUncertaintyPct = spatial.uncertaintyPct;
@@ -2474,7 +2138,7 @@ router.post(
                     cloudFootprintAreaM2 = spatial.footprintAreaM2;
                     cloudMetrologyGrade = spatial.metrologyGrade;
                 } else if (body.localPreviewMesh) {
-                    const previewGrid: SpatialSurfaceGrid = {
+                    const previewGrid: SpatialSurfaceGrid & { rgbBytes?: Uint8Array } = {
                         originX: body.localPreviewMesh.originX,
                         originZ: body.localPreviewMesh.originZ,
                         cellSizeM: body.localPreviewMesh.cellSizeM,
@@ -2485,6 +2149,7 @@ router.post(
                         observationCount: body.localPreviewMesh.observationCount,
                         slopeDegGrid: body.localPreviewMesh.slopeDegGrid,
                         groundPlane: body.localPreviewMesh.groundPlane,
+                        ...(previewRgbBytes ? { rgbBytes: previewRgbBytes } : {}),
                     };
                     meshResult = buildSpatialPointCloudGlbMesh(previewGrid);
                     meshSource = 'SOVEREIGN_DEM_GRID_SOUTH_AMERICA_WEST1';

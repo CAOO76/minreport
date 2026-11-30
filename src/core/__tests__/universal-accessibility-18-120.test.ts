@@ -577,10 +577,9 @@ async function testPillar5MobileScannerAndSpokenSpecs(): Promise<void> {
     assert.ok(mobileScannerSrc.includes('<M3CircularProgress'), 'MobileScanner debe usar M3CircularProgress');
     assert.ok(mobileScannerSrc.includes('<M3LinearProgress'), 'MobileScanner debe usar M3LinearProgress');
     assert.ok(
-        mobileScannerSrc.includes('useImuClinometer') &&
-            mobileScannerSrc.includes('triggerFieldImpact') &&
+        mobileScannerSrc.includes('triggerFieldImpact') &&
             mobileScannerSrc.includes('triggerFieldNotification'),
-        'MobileScanner debe conservar telemetría IMU silenciosa y feedback háptico industrial'
+        'MobileScanner debe conservar feedback háptico industrial'
     );
     assert.ok(
         mobileScannerSrc.includes('useSpatialDeviceCapability') &&

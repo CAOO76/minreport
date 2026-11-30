@@ -225,7 +225,7 @@ export function applyStockpileVisualMaterialState(
         const useVertexColors =
             !wireframe &&
             hasColorAttr &&
-            (confidenceLayer || hasPhotoVertexColors);
+            (confidenceLayer || hasPhotoVertexColors || !hasConfidenceBuffer);
         const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
         for (const mat of mats) {
             if (mat instanceof THREE.MeshStandardMaterial) {
@@ -960,7 +960,7 @@ export const StockpileTwin3D: React.FC<StockpileTwin3DProps> = ({
                                 )}
                                 aria-pressed={showConfidenceLayer}
                                 disabled={!hasRenderableMesh || webglUnavailable}
-                                className={`${FLAT_ICON_BTN_CLASS} min-w-[44px] min-h-[44px] ${
+                                className={`${FLAT_ICON_BTN_CLASS} min-w-[48px] min-h-[48px] ${
                                     showConfidenceLayer ? 'text-[#00AEEF] dark:text-[#00AEEF]' : ''
                                 } disabled:opacity-40 disabled:cursor-not-allowed`}
                             >
@@ -977,7 +977,7 @@ export const StockpileTwin3D: React.FC<StockpileTwin3DProps> = ({
                             aria-label={t('twin3d.wireframe_toggle', 'MODO WIREFRAME')}
                             aria-pressed={isWireframe}
                             disabled={!hasRenderableMesh || webglUnavailable}
-                            className={`${FLAT_ICON_BTN_CLASS} min-w-[44px] min-h-[44px] ${
+                            className={`${FLAT_ICON_BTN_CLASS} min-w-[48px] min-h-[48px] ${
                                 isWireframe ? 'text-[#00AEEF] dark:text-[#00AEEF]' : ''
                             } disabled:opacity-40 disabled:cursor-not-allowed`}
                         >
@@ -990,7 +990,7 @@ export const StockpileTwin3D: React.FC<StockpileTwin3DProps> = ({
                             title={t('twin3d.reset_camera', 'Centrar cámara 3D')}
                             aria-label={t('twin3d.reset_camera', 'Centrar cámara 3D')}
                             disabled={!hasRenderableMesh || webglUnavailable}
-                            className={`${FLAT_ICON_BTN_CLASS} min-w-[44px] min-h-[44px] disabled:opacity-40 disabled:cursor-not-allowed`}
+                            className={`${FLAT_ICON_BTN_CLASS} min-w-[48px] min-h-[48px] disabled:opacity-40 disabled:cursor-not-allowed`}
                         >
                             <span className="material-symbols-outlined text-[20px]">
                                 center_focus_strong
@@ -1003,7 +1003,7 @@ export const StockpileTwin3D: React.FC<StockpileTwin3DProps> = ({
                                 onClick={() => setRetryCounter((c) => c + 1)}
                                 title={t('twin3d.retry_load', 'REINTENTAR')}
                                 aria-label={t('twin3d.retry_load', 'REINTENTAR')}
-                                className={`${FLAT_ICON_BTN_CLASS} min-w-[44px] min-h-[44px] text-[#C68346]`}
+                                className={`${FLAT_ICON_BTN_CLASS} min-w-[48px] min-h-[48px] text-[#C68346]`}
                             >
                                 <span className="material-symbols-outlined text-[20px]">
                                     refresh

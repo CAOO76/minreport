@@ -53,7 +53,7 @@ import equipmentOnboardingRouter from './api/equipment-onboarding.controller';
 import pilotRoutes from './api/pilot.controller';
 import mediaRoutes from './api/media.routes';
 import geoRoutes from './api/geo.controller';
-import geolappRoutes, { postGeolappReconstruct3d } from './api/geolapp.controller';
+import geolappRoutes from './api/geolapp.controller';
 import { webauthnRouter } from './api/webauthn.controller';
 import { registerM2mGeolappAdapterRoutes } from './api/m2m-geolapp.adapter';
 import { registerM2mOpermaqAdapterRoutes } from './api/m2m-opermaq.adapter';
@@ -934,13 +934,7 @@ app.use('/api/media', mediaRoutes);
 // Núcleo Geoespacial Multi-Dispositivo, PMTiles v3 y Sellos Georreferenciados
 app.use('/api/geo', geoRoutes);
 
-// Núcleo GEOLAPP (Mutaciones Oficiales HITL + Reconstrucción 3D .glb + Trazabilidad AuditLedger)
-app.post(
-    '/api/geolapp/stockpiles/:id/reconstruct-3d',
-    requireAuth,
-    resolveMinReportSessionScope,
-    postGeolappReconstruct3d
-);
+// Núcleo GEOLAPP (Mutaciones Oficiales HITL + Trazabilidad AuditLedger)
 app.use('/api/geolapp', geolappRoutes);
 
 // Flujo Out-of-Band y Desafío Progresivo DEV (Rate-Limited)

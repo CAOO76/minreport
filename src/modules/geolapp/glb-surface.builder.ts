@@ -1,21 +1,5 @@
 import type { SpatialSurfaceGrid } from './spatial-volume.engine';
 
-export type StockpileGlbGeometryKind =
-    | 'CONO_ELIPTICO'
-    | 'TRONCO_CONO_ELIPTICO'
-    | 'CONO_ELIPTICO_TRUNCADO'
-    | 'CONO_TRUNCADO_PERIMETRO'
-    | 'TRONCO_PIRAMIDAL'
-    | 'PILA_LONGITUDINAL_WINDROW'
-    | 'ACOPIO_CONTRA_MURO'
-    | string;
-
-export interface GlbSurfaceBuilderInput {
-    geometryType: StockpileGlbGeometryKind;
-    dimensions: Record<string, number | undefined | null>;
-    profileSamples?: number[];
-}
-
 export interface GlbBoundingBoxM {
     minX: number;
     maxX: number;
@@ -49,110 +33,6 @@ const GLB_VERSION = 2;
 const GLB_CHUNK_JSON = 0x4e4f534a;
 const GLB_CHUNK_BIN = 0x004e4942;
 
-function requirePositiveDim(
-    dims: Record<string, number | undefined | null>,
-    keys: string[],
-    label: string
-): number {
-    for (const key of keys) {
-        const val = dims[key];
-        if (typeof val === 'number' && Number.isFinite(val)) {
-            if (val <= 0) {
-                throw new Error(`Dimension requerida '${label}' (${key}) debe ser > 0.`);
-            }
-            return val;
-        }
-    }
-    throw new Error(`Dimension requerida '${label}' no declarada (${keys.join('|')}).`);
-}
-
-function requireNonNegativeDim(
-    dims: Record<string, number | undefined | null>,
-    keys: string[],
-    label: string
-): number {
-    for (const key of keys) {
-        const val = dims[key];
-        if (typeof val === 'number' && Number.isFinite(val)) {
-            if (val < 0) {
-                throw new Error(`Dimension requerida '${label}' (${key}) debe ser >= 0.`);
-            }
-            return val;
-        }
-    }
-    throw new Error(`Dimension requerida '${label}' no declarada (${keys.join('|')}).`);
-}
-
-function optionalNonNegativeDim(
-    dims: Record<string, number | undefined | null>,
-    keys: string[],
-    fallback: number,
-    label: string
-): number {
-    for (const key of keys) {
-        const val = dims[key];
-        if (val !== undefined && val !== null) {
-            if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) {
-                throw new Error(`Dimension opcional '${label}' (${key}) invalida.`);
-            }
-            return val;
-        }
-    }
-    return fallback;
-}
-
-function normalizeGeometryKind(raw: string): string {
-    const normalized = String(raw || '')
-        .trim()
-        .toUpperCase()
-        .replace(/-/g, '_');
-
-    switch (normalized) {
-        case 'ELLIPTIC_CONE':
-        case 'CONO_ELIPTICO':
-            return 'CONO_ELIPTICO';
-        case 'TRUNCATED_ELLIPTIC_CONE':
-        case 'TRONCO_CONO_ELIPTICO':
-        case 'CONO_ELIPTICO_TRUNCADO':
-            return 'TRONCO_CONO_ELIPTICO';
-        case 'PERIMETER_CONE':
-        case 'CONO_TRUNCADO_PERIMETRO':
-            return 'CONO_TRUNCADO_PERIMETRO';
-        case 'TRUNCATED_PYRAMID':
-        case 'TRONCO_PIRAMIDAL':
-            return 'TRONCO_PIRAMIDAL';
-        case 'WINDROW':
-        case 'PILA_LONGITUDINAL_WINDROW':
-            return 'PILA_LONGITUDINAL_WINDROW';
-        case 'TOE_WALL':
-        case 'ACOPIO_CONTRA_MURO':
-            return 'ACOPIO_CONTRA_MURO';
-        default:
-            throw new Error(`Geometria de acopio no soportada para malla .glb: '${raw}'.`);
-    }
-}
-
-function sanitizeProfileSamples(samples?: number[]): number[] {
-    if (!Array.isArray(samples) || samples.length === 0) return [];
-    return samples.filter((v) => typeof v === 'number' && Number.isFinite(v) && v >= 0);
-}
-
-function sampleProfileModulation(samples: number[], tNorm: number): number {
-    if (samples.length === 0) return 1.0;
-    const mean = samples.reduce((acc, s) => acc + s, 0) / samples.length;
-    if (mean <= 0) return 1.0;
-
-    const clampedT = Math.max(0, Math.min(1, tNorm));
-    const scaledIdx = clampedT * (samples.length - 1);
-    const lo = Math.floor(scaledIdx);
-    const hi = Math.min(samples.length - 1, lo + 1);
-    const frac = scaledIdx - lo;
-    const rawVal = samples[lo] * (1 - frac) + samples[hi] * frac;
-    const ratio = rawVal / mean;
-    // Acotar deformacion paramétrica al rango [0.75, 1.25] para preservar coherencia volumétrica
-    return Math.max(0.75, Math.min(1.25, 0.8 + 0.2 * ratio));
-}
-
 interface IndexedMeshData {
     positions: number[];
     indices: number[];
@@ -162,311 +42,13 @@ function pushTriangle(indices: number[], a: number, b: number, c: number): void 
     indices.push(a, b, c);
 }
 
-function buildEllipticFrustumMesh(
-    rxBottom: number,
-    rzBottom: number,
-    rxTop: number,
-    rzTop: number,
-    heightM: number,
-    profileSamples: number[],
-    radialSegments = 40,
-    stacks = 6
-): IndexedMeshData {
-    const positions: number[] = [];
-    const indices: number[] = [];
-
-    const hasTopCap = rxTop > 1e-6 && rzTop > 1e-6;
-    const effectiveTopRx = hasTopCap ? rxTop : 0;
-    const effectiveTopRz = hasTopCap ? rzTop : 0;
-
-    // 1. Manto lateral (vertices propios para normales suaves sin sangrado hacia la base plana)
-    const sideStart = positions.length / 3;
-    const cols = radialSegments + 1;
-
-    for (let s = 0; s <= stacks; s++) {
-        const vFrac = s / stacks;
-        const rx = rxBottom + (effectiveTopRx - rxBottom) * vFrac;
-        const rz = rzBottom + (effectiveTopRz - rzBottom) * vFrac;
-
-        for (let r = 0; r <= radialSegments; r++) {
-            const theta = (r / radialSegments) * Math.PI * 2;
-            const mod =
-                s > 0 && profileSamples.length > 0
-                    ? sampleProfileModulation(profileSamples, (r % radialSegments) / radialSegments)
-                    : 1.0;
-            const y = vFrac * heightM * mod;
-            const x = rx * Math.cos(theta);
-            // Invertimos seno para que al avanzar theta, la malla cierre en CCW visto desde fuera (+Y arriba)
-            const z = -rz * Math.sin(theta);
-            positions.push(x, y, z);
-        }
-    }
-
-    for (let s = 0; s < stacks; s++) {
-        for (let r = 0; r < radialSegments; r++) {
-            const bl = sideStart + s * cols + r;
-            const br = bl + 1;
-            const tl = sideStart + (s + 1) * cols + r;
-            const tr = tl + 1;
-
-            pushTriangle(indices, bl, br, tr);
-            if (s < stacks - 1 || hasTopCap) {
-                pushTriangle(indices, bl, tr, tl);
-            }
-        }
-    }
-
-    // 2. Tapa inferior (y = 0, normal -Y)
-    const bottomCenterIdx = positions.length / 3;
-    positions.push(0, 0, 0);
-    const bottomRingStart = positions.length / 3;
-    for (let r = 0; r <= radialSegments; r++) {
-        const theta = (r / radialSegments) * Math.PI * 2;
-        positions.push(rxBottom * Math.cos(theta), 0, -rzBottom * Math.sin(theta));
-    }
-    for (let r = 0; r < radialSegments; r++) {
-        pushTriangle(indices, bottomCenterIdx, bottomRingStart + r + 1, bottomRingStart + r);
-    }
-
-    // 3. Tapa superior si es cono truncado (normal +Y)
-    if (hasTopCap) {
-        const topRingStart = positions.length / 3;
-        let topYSum = 0;
-        for (let r = 0; r <= radialSegments; r++) {
-            const theta = (r / radialSegments) * Math.PI * 2;
-            const mod =
-                profileSamples.length > 0
-                    ? sampleProfileModulation(profileSamples, (r % radialSegments) / radialSegments)
-                    : 1.0;
-            const yTop = heightM * mod;
-            if (r < radialSegments) topYSum += yTop;
-            positions.push(effectiveTopRx * Math.cos(theta), yTop, -effectiveTopRz * Math.sin(theta));
-        }
-        const topCenterIdx = positions.length / 3;
-        positions.push(0, topYSum / radialSegments, 0);
-
-        for (let r = 0; r < radialSegments; r++) {
-            pushTriangle(indices, topCenterIdx, topRingStart + r, topRingStart + r + 1);
-        }
-    }
-
-    return { positions, indices };
-}
-
-function pushQuadCCW(
-    positions: number[],
-    indices: number[],
-    p0: [number, number, number],
-    p1: [number, number, number],
-    p2: [number, number, number],
-    p3: [number, number, number]
-): void {
-    const base = positions.length / 3;
-    positions.push(...p0, ...p1, ...p2, ...p3);
-    pushTriangle(indices, base, base + 1, base + 2);
-    pushTriangle(indices, base, base + 2, base + 3);
-}
-
-function buildLinearLoftFrustumMesh(
-    baseLengthM: number,
-    baseWidthM: number,
-    crestLengthM: number,
-    crestWidthM: number,
-    heightM: number,
-    profileSamples: number[],
-    xStations = 12
-): IndexedMeshData {
-    const positions: number[] = [];
-    const indices: number[] = [];
-
-    const stations = profileSamples.length > 0 ? Math.max(xStations, 16) : xStations;
-    const cols = stations + 1;
-
-    // Perfil de bordes longitudinales: bLeft/bRight (base y=0), tLeft/tRight (cresta y=H*mod)
-    const bxCoords: number[] = [];
-    const txCoords: number[] = [];
-    const tyCoords: number[] = [];
-
-    const halfLb = baseLengthM / 2;
-    const halfWb = baseWidthM / 2;
-    const halfLc = crestLengthM / 2;
-    const halfWc = crestWidthM / 2;
-
-    for (let i = 0; i <= stations; i++) {
-        const u = i / stations;
-        const sSigned = -1 + 2 * u; // [-1 .. 1]
-        bxCoords.push(sSigned * halfLb);
-        txCoords.push(sSigned * halfLc);
-        const mod = profileSamples.length > 0 ? sampleProfileModulation(profileSamples, u) : 1.0;
-        tyCoords.push(heightM * mod);
-    }
-
-    // 1. Cara frontal (+Z): base (+halfWb) -> cresta (+halfWc)
-    const frontStart = positions.length / 3;
-    for (let i = 0; i <= stations; i++) positions.push(bxCoords[i], 0, halfWb);
-    for (let i = 0; i <= stations; i++) positions.push(txCoords[i], tyCoords[i], halfWc);
-    for (let i = 0; i < stations; i++) {
-        const bl = frontStart + i;
-        const br = bl + 1;
-        const tl = frontStart + cols + i;
-        const tr = tl + 1;
-        pushTriangle(indices, bl, br, tr);
-        pushTriangle(indices, bl, tr, tl);
-    }
-
-    // 2. Cara trasera (-Z): base (-halfWb) -> cresta (-halfWc)
-    const backStart = positions.length / 3;
-    for (let i = 0; i <= stations; i++) positions.push(bxCoords[stations - i], 0, -halfWb);
-    for (let i = 0; i <= stations; i++)
-        positions.push(txCoords[stations - i], tyCoords[stations - i], -halfWc);
-    for (let i = 0; i < stations; i++) {
-        const bl = backStart + i;
-        const br = bl + 1;
-        const tl = backStart + cols + i;
-        const tr = tl + 1;
-        pushTriangle(indices, bl, br, tr);
-        pushTriangle(indices, bl, tr, tl);
-    }
-
-    // 3. Base inferior (y = 0, normal -Y)
-    const botStart = positions.length / 3;
-    for (let i = 0; i <= stations; i++) positions.push(bxCoords[i], 0, halfWb);
-    for (let i = 0; i <= stations; i++) positions.push(bxCoords[i], 0, -halfWb);
-    for (let i = 0; i < stations; i++) {
-        const fl = botStart + i;
-        const fr = fl + 1;
-        const bl = botStart + cols + i;
-        const br = bl + 1;
-        pushTriangle(indices, fl, br, fr);
-        pushTriangle(indices, fl, bl, br);
-    }
-
-    // 4. Meseta superior (si crestWidthM > 0, normal +Y)
-    if (halfWc > 1e-6) {
-        const topStart = positions.length / 3;
-        for (let i = 0; i <= stations; i++) positions.push(txCoords[i], tyCoords[i], halfWc);
-        for (let i = 0; i <= stations; i++) positions.push(txCoords[i], tyCoords[i], -halfWc);
-        for (let i = 0; i < stations; i++) {
-            const fl = topStart + i;
-            const fr = fl + 1;
-            const bl = topStart + cols + i;
-            const br = bl + 1;
-            pushTriangle(indices, fl, fr, br);
-            pushTriangle(indices, fl, br, bl);
-        }
-    }
-
-    // 5. Talud extremo derecho (+X) y extremo izquierdo (-X)
-    const pR_bf: [number, number, number] = [halfLb, 0, halfWb];
-    const pR_bb: [number, number, number] = [halfLb, 0, -halfWb];
-    const pR_tf: [number, number, number] = [halfLc, tyCoords[stations], halfWc];
-    const pR_tb: [number, number, number] = [halfLc, tyCoords[stations], -halfWc];
-
-    if (halfWc > 1e-6) {
-        pushQuadCCW(positions, indices, pR_bf, pR_bb, pR_tb, pR_tf);
-    } else {
-        const base = positions.length / 3;
-        positions.push(...pR_bf, ...pR_bb, ...pR_tf);
-        pushTriangle(indices, base, base + 1, base + 2);
-    }
-
-    const pL_bb: [number, number, number] = [-halfLb, 0, -halfWb];
-    const pL_bf: [number, number, number] = [-halfLb, 0, halfWb];
-    const pL_tb: [number, number, number] = [-halfLc, tyCoords[0], -halfWc];
-    const pL_tf: [number, number, number] = [-halfLc, tyCoords[0], halfWc];
-
-    if (halfWc > 1e-6) {
-        pushQuadCCW(positions, indices, pL_bb, pL_bf, pL_tf, pL_tb);
-    } else {
-        const base = positions.length / 3;
-        positions.push(...pL_bb, ...pL_bf, ...pL_tf);
-        pushTriangle(indices, base, base + 1, base + 2);
-    }
-
-    return { positions, indices };
-}
-
-function buildWallWedgeMesh(
-    lengthM: number,
-    effectiveWidthM: number,
-    heightAtWallM: number,
-    profileSamples: number[],
-    xStations = 12
-): IndexedMeshData {
-    const positions: number[] = [];
-    const indices: number[] = [];
-
-    const stations = profileSamples.length > 0 ? Math.max(xStations, 16) : xStations;
-    const cols = stations + 1;
-    const halfL = lengthM / 2;
-    const halfW = effectiveWidthM / 2;
-
-    const xArr: number[] = [];
-    const yArr: number[] = [];
-    for (let i = 0; i <= stations; i++) {
-        const u = i / stations;
-        xArr.push((-1 + 2 * u) * halfL);
-        const mod = profileSamples.length > 0 ? sampleProfileModulation(profileSamples, u) : 1.0;
-        yArr.push(heightAtWallM * mod);
-    }
-
-    // 1. Talud libre: baja desde cresta contra muro (-halfW, y) hacia pie (+halfW, 0)
-    const slopeStart = positions.length / 3;
-    for (let i = 0; i <= stations; i++) positions.push(xArr[i], 0, halfW);
-    for (let i = 0; i <= stations; i++) positions.push(xArr[i], yArr[i], -halfW);
-    for (let i = 0; i < stations; i++) {
-        const bl = slopeStart + i;
-        const br = bl + 1;
-        const tl = slopeStart + cols + i;
-        const tr = tl + 1;
-        pushTriangle(indices, bl, br, tr);
-        pushTriangle(indices, bl, tr, tl);
-    }
-
-    // 2. Cara contra muro (-halfW): vertical desde y=0 hasta y=H
-    const wallStart = positions.length / 3;
-    for (let i = 0; i <= stations; i++) positions.push(xArr[stations - i], 0, -halfW);
-    for (let i = 0; i <= stations; i++) positions.push(xArr[stations - i], yArr[stations - i], -halfW);
-    for (let i = 0; i < stations; i++) {
-        const bl = wallStart + i;
-        const br = bl + 1;
-        const tl = wallStart + cols + i;
-        const tr = tl + 1;
-        pushTriangle(indices, bl, br, tr);
-        pushTriangle(indices, bl, tr, tl);
-    }
-
-    // 3. Base sobre suelo (y = 0)
-    const botStart = positions.length / 3;
-    for (let i = 0; i <= stations; i++) positions.push(xArr[i], 0, halfW);
-    for (let i = 0; i <= stations; i++) positions.push(xArr[i], 0, -halfW);
-    for (let i = 0; i < stations; i++) {
-        const fl = botStart + i;
-        const fr = fl + 1;
-        const bl = botStart + cols + i;
-        const br = bl + 1;
-        pushTriangle(indices, fl, br, fr);
-        pushTriangle(indices, fl, bl, br);
-    }
-
-    // 4. Tapas triangulares en x = +halfL y x = -halfL
-    const rBase = positions.length / 3;
-    positions.push(halfL, 0, halfW, halfL, 0, -halfW, halfL, yArr[stations], -halfW);
-    pushTriangle(indices, rBase, rBase + 1, rBase + 2);
-
-    const lBase = positions.length / 3;
-    positions.push(-halfL, 0, -halfW, -halfL, 0, halfW, -halfL, yArr[0], -halfW);
-    pushTriangle(indices, lBase, lBase + 1, lBase + 2);
-
-    return { positions, indices };
-}
-
 function computeMeshPhysicsAndNormals(mesh: IndexedMeshData): {
     normals: number[];
     tinVolumeM3: number;
     surfaceAreaM2: number;
     boundingBoxM: GlbBoundingBoxM;
     indices: number[];
+    flipped: boolean;
 } {
     const { positions } = mesh;
     let indices = [...mesh.indices];
@@ -537,8 +119,26 @@ function computeMeshPhysicsAndNormals(mesh: IndexedMeshData): {
         return { signedVol6, area, normals };
     };
 
+    let yMin = Infinity;
+    let yMax = -Infinity;
+    for (let v = 0; v < vertexCount; v++) {
+        const y = positions[v * 3 + 1];
+        if (y < yMin) yMin = y;
+        if (y > yMax) yMax = y;
+    }
+    const midY = (yMin + yMax) * 0.5;
+
     let metrics = computeMetrics(indices);
-    if (metrics.signedVol6 < 0) {
+    let topNySum = 0;
+    let topVertCount = 0;
+    for (let v = 0; v < vertexCount; v++) {
+        if (positions[v * 3 + 1] > midY) {
+            topNySum += metrics.normals[v * 3 + 1];
+            topVertCount++;
+        }
+    }
+    const needsFlip = metrics.signedVol6 < 0 || (topVertCount > 0 && topNySum < 0);
+    if (needsFlip) {
         const flipped: number[] = [];
         for (let t = 0; t < indices.length; t += 3) {
             flipped.push(indices[t], indices[t + 2], indices[t + 1]);
@@ -591,6 +191,7 @@ function computeMeshPhysicsAndNormals(mesh: IndexedMeshData): {
         tinVolumeM3: round3(Math.abs(metrics.signedVol6) / 6),
         surfaceAreaM2: round3(metrics.area),
         indices,
+        flipped: needsFlip,
         boundingBoxM: {
             minX: round3(minX),
             maxX: round3(maxX),
@@ -813,171 +414,6 @@ function packGlbBuffer(
 }
 
 /**
- * Construye de manera determinista en Node.js (sin WebGL/navegador) un binario glTF 2.0 `.glb`
- * watertight para cualquiera de las 5 geometrias oficiales de MINREPORT · ACOPIOS.
- * Falla de forma cerrada si faltan cotas declaradas o son <= 0.
- */
-export function buildServerStockpileGlbMesh(input: GlbSurfaceBuilderInput): GlbSurfaceBuildResult {
-    const geom = normalizeGeometryKind(input.geometryType);
-    const dims = input.dimensions || {};
-    const profileSamples = sanitizeProfileSamples(input.profileSamples);
-
-    let rawMesh: IndexedMeshData;
-
-    if (geom === 'CONO_ELIPTICO') {
-        const d1 = requirePositiveDim(dims, ['d1', 'a', 'baseLengthM', 'base_length_m'], 'd1');
-        const d2 = requirePositiveDim(dims, ['d2', 'b', 'baseWidthM', 'base_width_m'], 'd2');
-        const h = requirePositiveDim(dims, ['h', 'heightM', 'height_m'], 'h');
-        rawMesh = buildEllipticFrustumMesh(d1 / 2, d2 / 2, 0, 0, h, profileSamples);
-    } else if (geom === 'TRONCO_CONO_ELIPTICO') {
-        const d1 = requirePositiveDim(dims, ['d1', 'a', 'baseLengthM', 'base_length_m'], 'd1');
-        const d2 = requirePositiveDim(dims, ['d2', 'b', 'baseWidthM', 'base_width_m'], 'd2');
-        const d1p = requireNonNegativeDim(
-            dims,
-            ['d1p', 'ap', 'crestLengthM', 'crest_length_m'],
-            'd1p'
-        );
-        const d2p = requireNonNegativeDim(
-            dims,
-            ['d2p', 'bp', 'crestWidthM', 'crest_width_m'],
-            'd2p'
-        );
-        const h = requirePositiveDim(dims, ['h', 'heightM', 'height_m'], 'h');
-        rawMesh = buildEllipticFrustumMesh(d1 / 2, d2 / 2, d1p / 2, d2p / 2, h, profileSamples);
-    } else if (geom === 'CONO_TRUNCADO_PERIMETRO') {
-        const pBase = requirePositiveDim(dims, ['p', 'P', 'perimeterBaseM'], 'p');
-        const pTop = requireNonNegativeDim(dims, ['pp', 'Pp', 'perimeterTopM'], 'pp');
-        const h = requirePositiveDim(dims, ['h', 'heightM', 'height_m'], 'h');
-        const rBase = pBase / (2 * Math.PI);
-        const rTop = pTop / (2 * Math.PI);
-        rawMesh = buildEllipticFrustumMesh(rBase, rBase, rTop, rTop, h, profileSamples);
-    } else if (geom === 'TRONCO_PIRAMIDAL') {
-        const baseLengthM = requirePositiveDim(
-            dims,
-            ['baseLengthM', 'base_length_m', 'lengthM', 'd1', 'a'],
-            'baseLengthM'
-        );
-        const baseWidthM = requirePositiveDim(
-            dims,
-            ['baseWidthM', 'base_width_m', 'widthM', 'd2', 'b'],
-            'baseWidthM'
-        );
-        const crestLengthM = requireNonNegativeDim(
-            dims,
-            ['crestLengthM', 'crest_length_m', 'topLengthM', 'd1p', 'ap'],
-            'crestLengthM'
-        );
-        const crestWidthM = requireNonNegativeDim(
-            dims,
-            ['crestWidthM', 'crest_width_m', 'topWidthM', 'd2p', 'bp'],
-            'crestWidthM'
-        );
-        const heightM = requirePositiveDim(dims, ['h', 'heightM', 'height_m'], 'heightM');
-        rawMesh = buildLinearLoftFrustumMesh(
-            baseLengthM,
-            baseWidthM,
-            crestLengthM,
-            crestWidthM,
-            heightM,
-            profileSamples
-        );
-    } else if (geom === 'PILA_LONGITUDINAL_WINDROW') {
-        const baseLengthM = requirePositiveDim(
-            dims,
-            ['baseLengthM', 'base_length_m', 'lengthM', 'd1', 'a'],
-            'baseLengthM'
-        );
-        const baseWidthM = requirePositiveDim(
-            dims,
-            ['baseWidthM', 'base_width_m', 'widthM', 'd2', 'b'],
-            'baseWidthM'
-        );
-        const heightM = requirePositiveDim(dims, ['heightM', 'height_m', 'h'], 'heightM');
-        const crestLengthM = optionalNonNegativeDim(
-            dims,
-            ['crestLengthM', 'crest_length_m'],
-            baseLengthM,
-            'crestLengthM'
-        );
-        const crestWidthM = optionalNonNegativeDim(
-            dims,
-            ['crestWidthM', 'crest_width_m'],
-            0,
-            'crestWidthM'
-        );
-        rawMesh = buildLinearLoftFrustumMesh(
-            baseLengthM,
-            baseWidthM,
-            crestLengthM,
-            crestWidthM,
-            heightM,
-            profileSamples
-        );
-    } else {
-        // ACOPIO_CONTRA_MURO
-        const lengthM = requirePositiveDim(
-            dims,
-            ['lengthM', 'length_m', 'wallLengthM', 'baseLengthM', 'base_length_m'],
-            'lengthM'
-        );
-        const widthFromWallM = requirePositiveDim(
-            dims,
-            ['widthFromWallM', 'width_from_wall_m', 'wallWidthM', 'baseWidthM', 'base_width_m'],
-            'widthFromWallM'
-        );
-        const heightAtWallM = requirePositiveDim(
-            dims,
-            ['heightAtWallM', 'height_at_wall_m', 'heightM', 'height_m', 'h'],
-            'heightAtWallM'
-        );
-        const wallAngleRaw = optionalNonNegativeDim(
-            dims,
-            ['wallAngleDeg', 'wall_angle_deg'],
-            90,
-            'wallAngleDeg'
-        );
-        const wallAngleDeg = wallAngleRaw === 0 ? 90 : wallAngleRaw;
-        if (wallAngleDeg < 1 || wallAngleDeg > 90) {
-            throw new Error(`wallAngleDeg fuera de rango operativo [1..90]: ${wallAngleDeg}`);
-        }
-        const effectiveWidthM =
-            wallAngleDeg < 90
-                ? widthFromWallM - heightAtWallM / Math.tan((wallAngleDeg * Math.PI) / 180)
-                : widthFromWallM;
-        if (!(effectiveWidthM > 0)) {
-            throw new Error(
-                `Ancho efectivo contra muro <= 0 (${effectiveWidthM.toFixed(3)}m) para angulo ${wallAngleDeg} deg.`
-            );
-        }
-        rawMesh = buildWallWedgeMesh(lengthM, effectiveWidthM, heightAtWallM, profileSamples);
-    }
-
-    const physics = computeMeshPhysicsAndNormals(rawMesh);
-    const glbBuffer = packGlbBuffer(
-        rawMesh.positions,
-        physics.normals,
-        physics.indices,
-        physics.boundingBoxM
-    );
-
-    const vertexCount = rawMesh.positions.length / 3;
-    const triangleCount = physics.indices.length / 3;
-    // Equivalente sin deduplicacion de vertices ni compresion de indices (3 vertices * (vec3 pos + vec3 norm) = 24 bytes/vertice)
-    const rawUnindexedBytes = triangleCount * 3 * 24;
-
-    return {
-        glbBuffer,
-        tinVolumeM3: physics.tinVolumeM3,
-        surfaceAreaM2: physics.surfaceAreaM2,
-        vertexCount,
-        triangleCount,
-        boundingBoxM: physics.boundingBoxM,
-        rawUnindexedBytes,
-        optimizedGlbBytes: glbBuffer.length,
-    };
-}
-
-/**
  * Extrae metricas volumetricas y geometricas desde un binario glTF 2.0 `.glb` valido
  * devuelto por el servicio GPU multi-vista, validando chunks e integridad de buffers.
  */
@@ -1177,8 +613,8 @@ export function buildSpatialPointCloudGlbMesh(
         // Prisma completo sin bordes inactivos: topología nodal exacta (nx-1) x (nz-1)
         const quadRows = nz - 1;
         const quadCols = nx - 1;
-        const centerX = originX + (nx - 1) * cellSizeM * 0.5;
-        const centerZ = originZ + (nz - 1) * cellSizeM * 0.5;
+        const centerX = originX + nx * cellSizeM * 0.5;
+        const centerZ = originZ + nz * cellSizeM * 0.5;
 
         const topIndex = new Int32Array(totalCells).fill(-1);
         const botIndex = new Int32Array(totalCells).fill(-1);
@@ -1186,8 +622,8 @@ export function buildSpatialPointCloudGlbMesh(
         const ensureTopVertex = (vx: number, vz: number): number => {
             const vIdx = vz * nx + vx;
             if (topIndex[vIdx] >= 0) return topIndex[vIdx];
-            const wx = originX + vx * cellSizeM;
-            const wz = originZ + vz * cellSizeM;
+            const wx = originX + (vx + 0.5) * cellSizeM;
+            const wz = originZ + (vz + 0.5) * cellSizeM;
             const h = Math.max(0, heightsM[vIdx] || 0);
             const idx = positions.length / 3;
             positions.push(wx - centerX, h, wz - centerZ);
@@ -1200,8 +636,8 @@ export function buildSpatialPointCloudGlbMesh(
         const ensureBotVertex = (vx: number, vz: number): number => {
             const vIdx = vz * nx + vx;
             if (botIndex[vIdx] >= 0) return botIndex[vIdx];
-            const wx = originX + vx * cellSizeM;
-            const wz = originZ + vz * cellSizeM;
+            const wx = originX + (vx + 0.5) * cellSizeM;
+            const wz = originZ + (vz + 0.5) * cellSizeM;
             const idx = positions.length / 3;
             positions.push(wx - centerX, 0, wz - centerZ);
             colors.push(
@@ -1220,10 +656,10 @@ export function buildSpatialPointCloudGlbMesh(
             const hQ = Math.max(0, heightsM[qIdx] || 0);
             if (hP <= 1e-6 && hQ <= 1e-6) return;
 
-            const xP = originX + px * cellSizeM - centerX;
-            const zP = originZ + pz * cellSizeM - centerZ;
-            const xQ = originX + qx * cellSizeM - centerX;
-            const zQ = originZ + qz * cellSizeM - centerZ;
+            const xP = originX + (px + 0.5) * cellSizeM - centerX;
+            const zP = originZ + (pz + 0.5) * cellSizeM - centerZ;
+            const xQ = originX + (qx + 0.5) * cellSizeM - centerX;
+            const zQ = originZ + (qz + 0.5) * cellSizeM - centerZ;
 
             const base = positions.length / 3;
             positions.push(xP, 0, zP, xQ, 0, zQ, xQ, hQ, zQ, xP, hP, zP);
@@ -1282,10 +718,10 @@ export function buildSpatialPointCloudGlbMesh(
         }
     } else {
         // Dominio dual por celda activa: cero "carpa dentada", suavizado Taubin 2D y normales split-edge > 45°
-        const rawMinX = originX + (minIx - 0.5) * cellSizeM;
-        const rawMaxX = originX + (maxIx + 0.5) * cellSizeM;
-        const rawMinZ = originZ + (minIz - 0.5) * cellSizeM;
-        const rawMaxZ = originZ + (maxIz + 0.5) * cellSizeM;
+        const rawMinX = originX + minIx * cellSizeM;
+        const rawMaxX = originX + (maxIx + 1) * cellSizeM;
+        const rawMinZ = originZ + minIz * cellSizeM;
+        const rawMaxZ = originZ + (maxIz + 1) * cellSizeM;
         const centerX = (rawMinX + rawMaxX) * 0.5;
         const centerZ = (rawMinZ + rawMaxZ) * 0.5;
 
@@ -1314,8 +750,8 @@ export function buildSpatialPointCloudGlbMesh(
         for (let gz = 0; gz < cnz; gz++) {
             for (let gx = 0; gx < cnx; gx++) {
                 const cIdx = gz * cnx + gx;
-                const wx = originX + (gx - 0.5) * cellSizeM - centerX;
-                const wz = originZ + (gz - 0.5) * cellSizeM - centerZ;
+                const wx = originX + gx * cellSizeM - centerX;
+                const wz = originZ + gz * cellSizeM - centerZ;
                 origCX[cIdx] = wx;
                 origCZ[cIdx] = wz;
                 cx[cIdx] = wx;
@@ -1432,8 +868,8 @@ export function buildSpatialPointCloudGlbMesh(
                 for (let iz = 0; iz < nz; iz++) {
                     for (let ix = 0; ix < nx; ix++) {
                         if (!activeCell[iz * nx + ix]) continue;
-                        const cellX = originX + ix * cellSizeM - centerX;
-                        const cellZ = originZ + iz * cellSizeM - centerZ;
+                        const cellX = originX + (ix + 0.5) * cellSizeM - centerX;
+                        const cellZ = originZ + (iz + 0.5) * cellSizeM - centerZ;
                         const cTL = iz * cnx + ix;
                         const cBL = (iz + 1) * cnx + ix;
                         const cBR = (iz + 1) * cnx + (ix + 1);
@@ -1498,8 +934,8 @@ export function buildSpatialPointCloudGlbMesh(
                 const vBR = ensureTopCorner((iz + 1) * cnx + (ix + 1));
                 const vTR = ensureTopCorner(iz * cnx + (ix + 1));
 
-                const cellX = originX + ix * cellSizeM - centerX;
-                const cellZ = originZ + iz * cellSizeM - centerZ;
+                const cellX = originX + (ix + 0.5) * cellSizeM - centerX;
+                const cellZ = originZ + (iz + 0.5) * cellSizeM - centerZ;
                 const vCenter = positions.length / 3;
                 positions.push(cellX, Math.max(0, heightsM[idx] || 0), cellZ);
                 normals.push(0, 0, 0);
@@ -1563,8 +999,8 @@ export function buildSpatialPointCloudGlbMesh(
                 const bBR = ensureBotCorner((iz + 1) * cnx + (ix + 1));
                 const bTR = ensureBotCorner(iz * cnx + (ix + 1));
 
-                const cellX = originX + ix * cellSizeM - centerX;
-                const cellZ = originZ + iz * cellSizeM - centerZ;
+                const cellX = originX + (ix + 0.5) * cellSizeM - centerX;
+                const cellZ = originZ + (iz + 0.5) * cellSizeM - centerZ;
                 const bCenter = positions.length / 3;
                 positions.push(cellX, 0, cellZ);
                 normals.push(0, -1, 0);
@@ -1672,7 +1108,7 @@ export function buildSpatialPointCloudGlbMesh(
 
     const physics = computeMeshPhysicsAndNormals({ positions, indices });
     const finalNormals =
-        customNormals && customNormals.length === positions.length
+        !physics.flipped && customNormals && customNormals.length === positions.length
             ? customNormals
             : physics.normals;
     const glbBuffer = packGlbBuffer(

@@ -1,0 +1,288 @@
+package com.minreport.app;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
+
+import java.util.ArrayList;
+import java.util.List;
+import org.junit.Test;
+
+/**
+ * Pure 3D topography multi-scale tests (1 m^3 .. 500+ m^3) and < 0.5% Java <-> TS parity verification
+ * against spatial-volume.engine.ts reference runs.
+ */
+public class Topography3DSolverTest {
+
+    private static final class RefPileInput {
+        final List<float[]> points = new ArrayList<>();
+        final List<float[]> groundSamples = new ArrayList<>();
+        final List<WalkRingToeSolver.WalkPose> walkPoses = new ArrayList<>();
+    }
+
+    private static RefPileInput buildRefPile(
+        final double rx,
+        final double rz,
+        final double heightM,
+        final double groundSlopeDeg,
+        final boolean irregular
+    ) {
+        final RefPileInput out = new RefPileInput();
+        final double slopeX = Math.tan(Math.toRadians(groundSlopeDeg));
+        final double step = Math.max(0.04, Math.min(0.42, Math.max(rx, rz) / 24.0));
+
+        for (double x = -rx - step * 3.0; x <= rx + step * 3.0 + 1e-6; x += step) {
+            for (double z = -rz - step * 3.0; z <= rz + step * 3.0 + 1e-6; z += step) {
+                final double gy = slopeX * x;
+                final double ang = Math.atan2(z, x);
+                final double rEff = irregular ? 1.0 + 0.12 * Math.cos(3.0 * ang) : 1.0;
+                final double rNorm = Math.hypot(x / (rx * rEff), z / (rz * rEff));
+                if (rNorm <= 1.0) {
+                    final double hp = heightM * (1.0 - rNorm);
+                    out.points.add(new float[] { (float) x, (float) (gy + hp), (float) z, 2.0f });
+                } else {
+                    final float gx = (float) x;
+                    final float gyF = (float) gy;
+                    final float gz = (float) z;
+                    out.points.add(new float[] { gx, gyF, gz, 2.0f });
+                    out.groundSamples.add(new float[] { gx, gyF, gz });
+                }
+            }
+        }
+
+        for (int i = 0; i < 24; i++) {
+            final double a = (2.0 * Math.PI * i) / 24.0;
+            final double wx = Math.cos(a) * (rx + 2.0);
+            final double wz = Math.sin(a) * (rz + 2.0);
+            out.walkPoses.add(new WalkRingToeSolver.WalkPose(
+                (float) wx,
+                (float) (slopeX * wx + 1.45),
+                (float) wz,
+                (float) (-Math.cos(a)),
+                -0.3f,
+                (float) (-Math.sin(a)),
+                i * 100_000_000L
+            ));
+        }
+        return out;
+    }
+
+    @Test
+    public void testJavaTsParityAcrossMultiScaleAndInclinedMineralStockpiles() {
+        // Case 1: ~1.0 m^3 flat mineral cone (TS ref = 1.04 m^3)
+        final RefPileInput p1 = buildRefPile(1.1, 1.1, 0.8, 0.0, false);
+        final WalkRingToeSolver.MetrologyResult r1 = WalkRingToeSolver.solve(
+            p1.points, p1.walkPoses, p1.groundSamples, false, 0.4
+        );
+        assertEquals(0, r1.zeroCellsInside);
+        assertTrue("Expected groundSlopeDeg <= 0.6 deg, got " + r1.groundSlopeDeg, r1.groundSlopeDeg <= 0.6);
+        final double tsRef1 = 1.04;
+        final double err1 = Math.abs(r1.volumeM3 - tsRef1) / tsRef1;
+        assertTrue(
+            "Case 1m3 Java (" + r1.volumeM3 + ") vs TS (" + tsRef1 + ") divergence " + (err1 * 100.0) + "% >= 0.5%",
+            err1 < 0.005
+        );
+
+        // Case 2: ~25 m^3 mineral pile on 8-degree inclined pad (TS ref = 25.45 m^3)
+        final RefPileInput p25 = buildRefPile(3.2, 3.2, 3.2 * Math.tan(Math.toRadians(36.0)), 8.0, false);
+        final WalkRingToeSolver.MetrologyResult r25 = WalkRingToeSolver.solve(
+            p25.points, p25.walkPoses, p25.groundSamples, false, 0.4
+        );
+        assertEquals(0, r25.zeroCellsInside);
+        assertTrue("Expected groundSlopeDeg ~8 deg, got " + r25.groundSlopeDeg, Math.abs(r25.groundSlopeDeg - 8.0) <= 0.6);
+        final double err25 = Math.abs(r25.volumeM3 - 25.45) / 25.45;
+        assertTrue(
+            "Case 25m3 (8 deg) Java (" + r25.volumeM3 + ") vs TS (25.45) divergence " + (err25 * 100.0) + "% >= 0.5%",
+            err25 < 0.005
+        );
+
+        // Case 3: ~500 m^3 irregular 3-lobe mineral pile (TS ref = 505.5 m^3)
+        final RefPileInput p500 = buildRefPile(10.5, 8.0, 5.6, 0.0, true);
+        final WalkRingToeSolver.MetrologyResult r500 = WalkRingToeSolver.solve(
+            p500.points, p500.walkPoses, p500.groundSamples, false, 0.4
+        );
+        assertEquals(0, r500.zeroCellsInside);
+        assertTrue("Expected groundSlopeDeg <= 0.6 deg, got " + r500.groundSlopeDeg, r500.groundSlopeDeg <= 0.6);
+        final double err500 = Math.abs(r500.volumeM3 - 505.5) / 505.5;
+        assertTrue(
+            "Case 500m3 irregular Java (" + r500.volumeM3 + ") vs TS (505.5) divergence " + (err500 * 100.0) + "% >= 0.5%",
+            err500 < 0.005
+        );
+    }
+
+    @Test
+    public void testAc8167TargetLockedExcludesExternalFurnitureOutsideWalkRing() {
+        // Reproduce AC-8167: Walk-Ring center (0.029, -0.417), R_med = 0.752 m, 28 poses
+        // Internal cylinder ~0.046 m^3 (r=0.165 m, h=0.54 m) at (0.03, -0.42)
+        // External patio furniture ~0.42 m^3 at (+1.712, -1.050) (1.79 m from walk center)
+        final float cx = 0.029f;
+        final float cz = -0.417f;
+        final float walkR = 0.752f;
+        final float groundY = -1.069f;
+        final float cylR = 0.165f;
+        final float cylH = 0.54f;
+        final double exactCylVol = Math.PI * cylR * cylR * cylH; // ~0.04619 m^3
+
+        final List<float[]> points = new ArrayList<>();
+        final List<float[]> groundSamples = new ArrayList<>();
+        final List<WalkRingToeSolver.WalkPose> walkPoses = new ArrayList<>();
+
+        // Floor inside & around walk ring
+        for (float dx = -0.70f; dx <= 0.70f; dx += 0.04f) {
+            for (float dz = -0.70f; dz <= 0.70f; dz += 0.04f) {
+                final float r = (float) Math.hypot(dx, dz);
+                if (r > cylR + 0.015f && r <= 0.68f) {
+                    final float wx = cx + dx;
+                    final float wz = cz + dz;
+                    points.add(new float[] { wx, groundY, wz, 2.0f });
+                    groundSamples.add(new float[] { wx, groundY, wz });
+                }
+            }
+        }
+
+        // Target container (~0.046 m^3) at (0.03, -0.42)
+        for (float dx = -cylR; dx <= cylR; dx += 0.02f) {
+            for (float dz = -cylR; dz <= cylR; dz += 0.02f) {
+                if (Math.hypot(dx, dz) <= cylR) {
+                    points.add(new float[] { 0.03f + dx, groundY + cylH, -0.42f + dz, 2.0f });
+                }
+            }
+        }
+        for (int a = 0; a < 36; a++) {
+            final double ang = (2.0 * Math.PI * a) / 36.0;
+            final float wx = 0.03f + (float) (Math.cos(ang) * cylR);
+            final float wz = -0.42f + (float) (Math.sin(ang) * cylR);
+            for (float h = 0.08f; h <= 0.50f; h += 0.07f) {
+                points.add(new float[] { wx, groundY + h, wz, 2.0f });
+            }
+        }
+
+        // External patio furniture ~0.42 m^3 at (+1.712, -1.050), distance 1.79 m from walk center
+        for (float fx = 1.112f; fx <= 2.312f; fx += 0.075f) {
+            for (float fz = -1.400f; fz <= -0.700f; fz += 0.075f) {
+                points.add(new float[] { fx, groundY + 0.50f, fz, 2.0f });
+            }
+        }
+
+        // 28 walk poses around (0.029, -0.417) at R = 0.752 m
+        for (int i = 0; i < 28; i++) {
+            final double ang = (2.0 * Math.PI * i) / 28.0;
+            final float wx = cx + (float) (Math.cos(ang) * walkR);
+            final float wz = cz + (float) (Math.sin(ang) * walkR);
+            walkPoses.add(new WalkRingToeSolver.WalkPose(
+                wx, -0.07f, wz,
+                (float) (-Math.cos(ang)), -0.68f, (float) (-Math.sin(ang)),
+                i * 100_000_000L
+            ));
+        }
+
+        final float[] fence = WalkRingToeSolver.buildWalkRingSectorFence(walkPoses, cx, cz);
+        assertEquals(WalkRingToeSolver.SECTOR_COUNT, fence.length);
+        for (int s = 0; s < fence.length; s++) {
+            assertEquals(0.95f * walkR, fence[s], 0.02f);
+        }
+
+        final float[] targetAnchorXZ = new float[] { 0.03f, -0.42f };
+        final WalkRingToeSolver.MetrologyResult res = WalkRingToeSolver.solve(
+            points, walkPoses, groundSamples, true, 0.5, targetAnchorXZ
+        );
+
+        assertEquals(0, res.zeroCellsInside);
+        assertTrue(
+            "AC-8167 must measure ~0.046 m^3 (+/-25%), got " + res.volumeM3,
+            Math.abs(res.volumeM3 - exactCylVol) / exactCylVol <= 0.25
+        );
+        assertTrue(
+            "AC-8167 anchor must lock inside walk ring near (0.03, -0.42), got (" + res.anchorX + ", " + res.anchorZ + ")",
+            Math.hypot(res.anchorX - 0.03f, res.anchorZ - (-0.42f)) <= 0.20
+        );
+
+        // Verify stratified points exclude external furniture and include perimeter toe ground collar
+        int groundCollarCount = 0;
+        for (float[] sp : res.stratifiedPointsM) {
+            final double distFromWalkCenter = Math.hypot(sp[0] - cx, sp[2] - cz);
+            assertTrue(
+                "Stratified export must NOT leak external furniture (r=" + distFromWalkCenter + ")",
+                distFromWalkCenter <= 0.95 * walkR + 0.12
+            );
+            if (Math.abs(sp[1] - groundY) <= 0.03f) {
+                groundCollarCount++;
+            }
+        }
+        assertTrue(
+            "Stratified export must include perimeter toe-line ground collar for Offline<->Cloud parity",
+            groundCollarCount >= 8
+        );
+
+        // Verify OfflineVioMvsEngine 6-arg propagation matches
+        final OfflineVioMvsEngine engine = new OfflineVioMvsEngine();
+        final OfflineVioMvsEngine.EngineOutput out = engine.solveFullOffline(
+            walkPoses, groundSamples, points, true, false, targetAnchorXZ
+        );
+        assertTrue(
+            "OfflineVioMvsEngine 6-arg must isolate ~0.046 m^3 target, got " + out.metrology.volumeM3,
+            Math.abs(out.metrology.volumeM3 - exactCylVol) / exactCylVol <= 0.25
+        );
+    }
+
+    @Test
+    public void testMultiConeYardIsolatesCentral35m3TargetConeViaAnchorAndWatershed() {
+        // Three adjacent cones touching at their bases on a flat yard:
+        // - Cone A (~25 m^3): center (-5.6, 0.0), r = 3.15 m, h = 2.40 m -> 24.94 m^3
+        // - Cone B (~35 m^3, TARGET): center (0.0, 0.0), r = 3.45 m, h = 2.81 m -> 35.02 m^3
+        // - Cone C (~40 m^3): center (+6.0, 0.0), r = 3.55 m, h = 3.03 m -> 39.98 m^3
+        final float groundY = -1.45f;
+        final float rA = 3.15f, hA = 2.40f, cxA = -5.6f;
+        final float rB = 3.45f, hB = 2.81f, cxB = 0.0f;
+        final float rC = 3.55f, hC = 3.03f, cxC = 6.0f;
+        final double exactVolB = (Math.PI * rB * rB * hB) / 3.0; // ~35.02 m^3
+
+        final List<float[]> points = new ArrayList<>();
+        final List<float[]> groundSamples = new ArrayList<>();
+        final List<WalkRingToeSolver.WalkPose> walkPoses = new ArrayList<>();
+
+        for (float x = -9.6f; x <= 10.2f; x += 0.20f) {
+            for (float z = -4.5f; z <= 4.5f; z += 0.20f) {
+                final float dA = (float) Math.hypot(x - cxA, z);
+                final float dB = (float) Math.hypot(x - cxB, z);
+                final float dC = (float) Math.hypot(x - cxC, z);
+                final float yA = dA < rA ? hA * (1.0f - dA / rA) : 0.0f;
+                final float yB = dB < rB ? hB * (1.0f - dB / rB) : 0.0f;
+                final float yC = dC < rC ? hC * (1.0f - dC / rC) : 0.0f;
+                final float h = Math.max(yA, Math.max(yB, yC));
+                if (h > 0.01f) {
+                    points.add(new float[] { x, groundY + h, z, 2.0f });
+                } else {
+                    groundSamples.add(new float[] { x, groundY, z });
+                }
+            }
+        }
+
+        // Large yard walk ring encompassing all 3 cones (so watershed must separate touching cones!)
+        for (int i = 0; i < 32; i++) {
+            final double ang = (2.0 * Math.PI * i) / 32.0;
+            final float wx = (float) (Math.cos(ang) * 11.5);
+            final float wz = (float) (Math.sin(ang) * 7.0);
+            walkPoses.add(new WalkRingToeSolver.WalkPose(
+                wx, 0.0f, wz, (float) (-Math.cos(ang)), -0.25f, (float) (-Math.sin(ang)), i * 100_000_000L
+            ));
+        }
+
+        // Target anchor placed on central 35 m^3 cone (slightly off-center to verify flank tolerance)
+        final float[] targetAnchorXZ = new float[] { 0.30f, -0.20f };
+        final WalkRingToeSolver.MetrologyResult res = WalkRingToeSolver.solve(
+            points, walkPoses, groundSamples, true, 0.4, targetAnchorXZ
+        );
+
+        assertEquals(0, res.zeroCellsInside);
+        final double relErrPct = Math.abs(res.volumeM3 - exactVolB) / exactVolB * 100.0;
+        assertTrue(
+            "Multi-cone yard must isolate central 35 m^3 cone (+/-8% of " + exactVolB + "), got " +
+                res.volumeM3 + " m^3 (err=" + relErrPct + "%)",
+            relErrPct <= 8.0
+        );
+        assertTrue(
+            "Anchor output must stay on central cone near (0,0), got (" + res.anchorX + ", " + res.anchorZ + ")",
+            Math.hypot(res.anchorX - cxB, res.anchorZ) <= 0.65
+        );
+    }
+}

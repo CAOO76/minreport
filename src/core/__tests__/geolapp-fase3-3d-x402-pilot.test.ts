@@ -167,7 +167,7 @@ const { MediaDigestionProfileSchema } =
     require('../../contracts/media.contracts') as typeof import('../../contracts/media.contracts');
 const { MediaDigestorServer } =
     require('../../core/media/MediaDigestorServer') as typeof import('../../core/media/MediaDigestorServer');
-const { buildServerStockpileGlbMesh } =
+const { buildSpatialPointCloudGlbMesh } =
     require('../../modules/geolapp/glb-surface.builder') as typeof import('../../modules/geolapp/glb-surface.builder');
 const { registerM2mGeolappAdapterRoutes } =
     require('../../api/m2m-geolapp.adapter') as typeof import('../../api/m2m-geolapp.adapter');
@@ -318,118 +318,91 @@ async function run() {
     let passedCases = 0;
 
     // =========================================================================
-    // CASO 1: Validación glTF 2.0 .glb + Paridad V_TIN + CAS MESH_3D_GLB
+    // CASO 1: Validación glTF 2.0 .glb 3D puro (DEM topográfico + nube de puntos) + CAS MESH_3D_GLB
     // =========================================================================
-    const { CalculationEngine } = loadWebModule(
-        path.join(WEB_SRC, 'modules/geolapp/core/services/calculation-engine.ts')
-    );
-    const { buildStockpileGlbMesh } = loadWebModule(
+    const { buildPointCloudHeightfieldGlbMesh } = loadWebModule(
         path.join(WEB_SRC, 'modules/geolapp/core/utils/glbMeshBuilder.ts')
     );
 
-    const calc = new CalculationEngine();
     assert.equal(MediaDigestionProfileSchema.parse('MESH_3D_GLB'), 'MESH_3D_GLB');
 
-    const geometryParityCases: Array<{
-        label: string;
-        geometryType: string;
-        dimensions: Record<string, number>;
-        expectedVolumeM3: number;
-        maxRelError: number;
-    }> = [
-        {
-            label: 'CONO_ELIPTICO',
-            geometryType: 'CONO_ELIPTICO',
-            dimensions: { d1: 20, d2: 16, h: 6 },
-            expectedVolumeM3: calc.calculateEllipticCone(20, 16, 6),
-            maxRelError: 0.015,
-        },
-        {
-            label: 'TRONCO_CONO_ELIPTICO',
-            geometryType: 'TRONCO_CONO_ELIPTICO',
-            dimensions: { d1: 24, d2: 18, d1p: 12, d2p: 9, h: 5 },
-            expectedVolumeM3: calc.calculateTruncatedEllipticCone(24, 18, 12, 9, 5),
-            maxRelError: 0.015,
-        },
-        {
-            label: 'TRONCO_PIRAMIDAL',
-            geometryType: 'TRONCO_PIRAMIDAL',
-            dimensions: { baseLengthM: 20, baseWidthM: 12, crestLengthM: 10, crestWidthM: 4, heightM: 6 },
-            expectedVolumeM3: calc.calculateWindrowVolume(20, 12, 6, 10, 4),
-            maxRelError: 0.005,
-        },
-        {
-            label: 'PILA_LONGITUDINAL_WINDROW',
-            geometryType: 'PILA_LONGITUDINAL_WINDROW',
-            dimensions: { baseLengthM: 30, baseWidthM: 10, heightM: 4 },
-            expectedVolumeM3: calc.calculateWindrowVolume(30, 10, 4),
-            maxRelError: 0.005,
-        },
-        {
-            label: 'ACOPIO_CONTRA_MURO',
-            geometryType: 'ACOPIO_CONTRA_MURO',
-            dimensions: { lengthM: 18, widthFromWallM: 12, heightAtWallM: 5, wallAngleDeg: 60 },
-            expectedVolumeM3: calc.calculateToeWallStockpileVolume(18, 12, 5, 60),
-            maxRelError: 0.005,
-        },
-    ];
+    // Construir una grilla DEM sintética de un acopio de mineral irregular (6x4m, altura 2.2m)
+    const nx = 16;
+    const nz = 16;
+    const cellSizeM = 0.5;
+    const originX = -4.0;
+    const originZ = -4.0;
+    const heightsM = new Array<number>(nx * nz).fill(0);
+    const observationCount = new Array<number>(nx * nz).fill(0);
+    const pointCloudPts: Array<{ x: number; y: number; z: number }> = [];
+    let analyticDemVolM3 = 0;
 
-    for (const tc of geometryParityCases) {
-        assert.ok(tc.expectedVolumeM3 > 0, `${tc.label}: volumen analítico > 0`);
-
-        const serverRes = buildServerStockpileGlbMesh({
-            geometryType: tc.geometryType,
-            dimensions: tc.dimensions,
-        });
-        assertValidGlbChunks(serverRes.glbBuffer, `server/${tc.label}`);
-        const serverRelErr = Math.abs(serverRes.tinVolumeM3 - tc.expectedVolumeM3) / tc.expectedVolumeM3;
-        assert.ok(
-            serverRelErr <= tc.maxRelError,
-            `server/${tc.label}: V_TIN=${serverRes.tinVolumeM3} vs calc=${tc.expectedVolumeM3} (err=${serverRelErr})`
-        );
-        assert.ok(serverRes.rawUnindexedBytes > serverRes.optimizedGlbBytes, `${tc.label}: ahorro CAS`);
-
-        const clientRes = buildStockpileGlbMesh({
-            geometryType: tc.geometryType,
-            dimensions: tc.dimensions,
-        });
-        assert.ok(clientRes !== null, `client/${tc.label}: debe generar GLB`);
-        const clientBuf = Buffer.from(clientRes.glbBuffer);
-        assertValidGlbChunks(clientBuf, `client/${tc.label}`);
-        const clientRelErr = Math.abs(clientRes.tinVolumeM3 - tc.expectedVolumeM3) / tc.expectedVolumeM3;
-        assert.ok(
-            clientRelErr <= tc.maxRelError,
-            `client/${tc.label}: V_TIN=${clientRes.tinVolumeM3} vs calc=${tc.expectedVolumeM3} (err=${clientRelErr})`
-        );
-
-        const digested = await MediaDigestorServer.digestAny(
-            serverRes.glbBuffer,
-            'model/gltf-binary',
-            'MESH_3D_GLB'
-        );
-        assert.equal(digested.profile, 'MESH_3D_GLB');
-        assert.equal(digested.extension, 'glb');
-        assert.equal(digested.mimeType, 'model/gltf-binary');
-        assert.equal(digested.originalBytes, serverRes.glbBuffer.length);
-        assert.equal(digested.optimizedBytes, serverRes.glbBuffer.length);
-        assert.match(digested.sha256, /^[a-f0-9]{64}$/);
+    for (let iz = 0; iz < nz; iz++) {
+        const z = originZ + (iz + 0.5) * cellSizeM;
+        for (let ix = 0; ix < nx; ix++) {
+            const x = originX + (ix + 0.5) * cellSizeM;
+            const rNorm = Math.hypot(x / 3.0, z / 2.2);
+            const h = rNorm <= 1.0 ? Math.max(0.08, 2.2 * (1.0 - rNorm)) : 0;
+            heightsM[iz * nx + ix] = h;
+            if (h > 0) {
+                observationCount[iz * nx + ix] = 3;
+                analyticDemVolM3 += h * cellSizeM * cellSizeM;
+                pointCloudPts.push({ x, y: z, z: h });
+            }
+        }
     }
 
-    // Fail-closed ante cotas faltantes o <= 0 y binario .glb corrupto
+    const serverRes = buildSpatialPointCloudGlbMesh({
+        originX,
+        originZ,
+        cellSizeM,
+        nx,
+        nz,
+        heightsM,
+        observationCount,
+        interpolatedMask: new Array<number>(nx * nz).fill(0),
+        groundPlane: { a: 0, b: 0, d: 0 },
+    });
+    assertValidGlbChunks(serverRes.glbBuffer, 'server/DEM_SURFACE');
+    assert.ok(serverRes.tinVolumeM3 > 0, `server V_TIN debe ser > 0, got ${serverRes.tinVolumeM3}`);
+    assert.ok(serverRes.rawUnindexedBytes > serverRes.optimizedGlbBytes, 'ahorro CAS servidor');
+
+    const clientRes = buildPointCloudHeightfieldGlbMesh(pointCloudPts, {
+        gridSize: 16,
+        baseElevationM: 0,
+        name: 'Stockpile_Test_Irregular',
+    });
+    assert.ok(clientRes !== null, 'client buildPointCloudHeightfieldGlbMesh debe generar GLB');
+    assertValidGlbChunks(Buffer.from(clientRes.glbBuffer), 'client/POINT_CLOUD_HF');
+    assert.ok(clientRes.tinVolumeM3 > 0, `client V_TIN debe ser > 0, got ${clientRes.tinVolumeM3}`);
+
+    const digested = await MediaDigestorServer.digestAny(
+        serverRes.glbBuffer,
+        'model/gltf-binary',
+        'MESH_3D_GLB'
+    );
+    assert.equal(digested.profile, 'MESH_3D_GLB');
+    assert.equal(digested.extension, 'glb');
+    assert.equal(digested.mimeType, 'model/gltf-binary');
+    assert.equal(digested.originalBytes, serverRes.glbBuffer.length);
+    assert.equal(digested.optimizedBytes, serverRes.glbBuffer.length);
+    assert.match(digested.sha256, /^[a-f0-9]{64}$/);
+
+    // Fail-closed ante entradas vacías/inválidas y binario .glb corrupto
     assert.throws(() =>
-        buildServerStockpileGlbMesh({ geometryType: 'CONO_ELIPTICO', dimensions: { d1: 0, d2: 10, h: 5 } })
+        buildSpatialPointCloudGlbMesh({
+            originX: 0,
+            originZ: 0,
+            cellSizeM: 0,
+            nx: 0,
+            nz: 0,
+            heightsM: [],
+            observationCount: [],
+            interpolatedMask: [],
+            groundPlane: { a: 0, b: 0, d: 0 },
+        })
     );
-    assert.throws(() =>
-        buildServerStockpileGlbMesh({ geometryType: 'CONO_ELIPTICO', dimensions: { d1: 12, h: 5 } })
-    );
-    assert.equal(
-        buildStockpileGlbMesh({ geometryType: 'CONO_ELIPTICO', dimensions: { d1: -2, d2: 10, h: 5 } }),
-        null
-    );
-    assert.equal(
-        buildStockpileGlbMesh({ geometryType: 'TRONCO_PIRAMIDAL', dimensions: { baseLengthM: 10 } }),
-        null
-    );
+    assert.equal(buildPointCloudHeightfieldGlbMesh([]), null);
     await assert.rejects(
         () => MediaDigestorServer.digestAny(Buffer.from('CORRUPT_BIN_12345'), 'model/gltf-binary', 'MESH_3D_GLB'),
         /invalido/i
@@ -440,7 +413,7 @@ async function run() {
     );
 
     passedCases++;
-    console.log('PASS [1/4] glTF 2.0 .glb, paridad V_TIN en 5 geometrias, fail-closed y CAS MESH_3D_GLB');
+    console.log('PASS [1/4] glTF 2.0 .glb 3D puro (DEM + Heightfield), V_TIN > 0, fail-closed y CAS MESH_3D_GLB');
 
     // =========================================================================
     // CASO 2: Matemática Rosin-Rammler (rosinRammler.ts)

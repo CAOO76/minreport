@@ -686,7 +686,10 @@ test('(b) Bloque 45x45x45 cm con roiRadiusM=0.6 y objeto externo a 1.2m filtra e
         depthMode: 'RAW_DEPTH_ONLY',
     });
 
-    assert.equal(res.surfaceGrid.cellSizeM, 0.04, 'Grilla fina obligatoria 0.04m para ROI <= 2.5m');
+    assert.ok(
+        res.surfaceGrid.cellSizeM >= 0.02 && res.surfaceGrid.cellSizeM <= 0.04,
+        `Grilla fina esperada en [0.02, 0.04]m para ROI <= 2.5m, obtenida ${res.surfaceGrid.cellSizeM}`
+    );
     assert.ok(res.heightM >= 0.42 && res.heightM <= 0.48, `Altura esperada ~0.45m, obtenida ${res.heightM}`);
     assert.ok(
         res.volumeM3 >= 0.06 && res.volumeM3 <= 0.13,

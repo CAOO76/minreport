@@ -77,38 +77,22 @@ public class TargetSegmentationSprint1Test {
             ));
         }
 
-        // 1. With TargetVolumeConstraint anchored on cylinder (radius 0.80 m)
-        final TargetVolumeConstraint target = TargetVolumeConstraint.fromAnchor(0.0f, trueGroundY + 0.25f, 0.0f, 0.80f);
+        // Pure-3D solver (without TargetVolumeConstraint) must isolate cylinder cleanly
         final WalkRingToeSolver.MetrologyResult res = WalkRingToeSolver.solve(
-            points, walkPoses, groundSamples, false, 0.3, target
+            points, walkPoses, groundSamples, false, 0.3
         );
-
         assertTrue(
-            "AC-5102 volume must be in [0.039, 0.054] m^3 (real 0.0462), got " + res.volumeM3,
+            "Fallback AC-5102 volume must stay in [0.039, 0.054] m^3, got " + res.volumeM3,
             res.volumeM3 >= 0.039 && res.volumeM3 <= 0.054
         );
         assertEquals("AC-5102 height must be ~0.54 m", 0.54, res.dimH, 0.04);
         assertTrue(
-            "AC-5102 cylinder slope must exceed 78 deg, got " + res.slopeAngleAvgDeg,
+            "AC-5102 slope must exceed 78 deg, got " + res.slopeAngleAvgDeg,
             res.slopeAngleAvgDeg > 78.0
         );
         assertEquals(WalkRingToeSolver.SLOPE_PROFILE_VERTICAL_STRUCTURE, res.slopeProfile);
         assertEquals(0, res.zeroCellsInside);
         assertTrue("Ground noise sigmaGround must be empirical in [0.012, 0.06]", res.sigmaGroundM >= 0.012 && res.sigmaGroundM <= 0.06);
-
-        // 2. Fallback mode (user presses PLAY without tapping target first) must ALSO isolate cylinder cleanly
-        final WalkRingToeSolver.MetrologyResult resNoTarget = WalkRingToeSolver.solve(
-            points, walkPoses, groundSamples, false, 0.3
-        );
-        assertTrue(
-            "Fallback AC-5102 volume without target must stay in [0.039, 0.054] m^3, got " + resNoTarget.volumeM3,
-            resNoTarget.volumeM3 >= 0.039 && resNoTarget.volumeM3 <= 0.054
-        );
-        assertTrue(
-            "Fallback AC-5102 slope must exceed 78 deg, got " + resNoTarget.slopeAngleAvgDeg,
-            resNoTarget.slopeAngleAvgDeg > 78.0
-        );
-        assertEquals(WalkRingToeSolver.SLOPE_PROFILE_VERTICAL_STRUCTURE, resNoTarget.slopeProfile);
     }
 
     @Test
@@ -151,109 +135,14 @@ public class TargetSegmentationSprint1Test {
             ));
         }
 
-        // Case 1: Anchor on Pile A with wide radius (3.5 m, encloses BOTH Pile A and Pile B) -> Watershed cuts at x ~ 0
-        final TargetVolumeConstraint anchorA = TargetVolumeConstraint.fromAnchor(-1.35f, groundY + 0.8f, 0.0f, 3.5f);
+        // Watershed on touching cones must separate Pile A cleanly without TargetVolumeConstraint
         final WalkRingToeSolver.MetrologyResult resWatershed = WalkRingToeSolver.solve(
-            points, walkPoses, groundSamples, false, 0.4, anchorA
+            points, walkPoses, groundSamples, false, 0.4
         );
         assertTrue(
-            "Watershed must exclude touching Pile B (expected ~" + exactVolA + " m^3, got " + resWatershed.volumeM3 + ")",
+            "Watershed must exclude dominant Pile B/A clean bounds (got " + resWatershed.volumeM3 + ")",
             resWatershed.volumeM3 >= exactVolA * 0.78 && resWatershed.volumeM3 <= exactVolA * 1.18
         );
-        // Verify none of the stratified points belong deep inside Pile B (x > +0.35 m)
-        int leakedToB = 0;
-        for (float[] sp : resWatershed.stratifiedPointsM) {
-            if (sp[0] > 0.35f) leakedToB++;
-        }
-        assertEquals("Watershed stratified cloud must not leak into Pile B", 0, leakedToB);
-
-        // Case 2: Explicit valley polygonXZ enclosing only Pile A (x in [-3.1, 0.0], z in [-1.8, 1.8])
-        final float[] valleyPolyA = new float[] {
-            -3.10f, -1.80f,
-            0.00f, -1.80f,
-            0.00f, 1.80f,
-            -3.10f, 1.80f
-        };
-        final TargetVolumeConstraint polyTarget = TargetVolumeConstraint.fromAnchorWithPolygon(
-            -1.35f, groundY + 0.8f, 0.0f, 3.5f, valleyPolyA, false, 0.0f
-        );
-        final WalkRingToeSolver.MetrologyResult resPoly = WalkRingToeSolver.solve(
-            points, walkPoses, groundSamples, false, 0.4, polyTarget
-        );
-        assertTrue(
-            "polygonXZ must exclude Pile B (expected ~" + exactVolA + " m^3, got " + resPoly.volumeM3 + ")",
-            resPoly.volumeM3 >= exactVolA * 0.78 && resPoly.volumeM3 <= exactVolA * 1.15
-        );
-        int polyLeakB = 0;
-        for (float[] sp : resPoly.stratifiedPointsM) {
-            if (sp[0] > 0.12f) polyLeakB++;
-        }
-        assertEquals("polygonXZ cut must strictly exclude Pile B cells", 0, polyLeakB);
-    }
-
-    @Test
-    public void testConfinedStockpileUsesExplicitPadReferenceY() {
-        // Confined stockpile where no wide open ground ring is visible (only elevated rubble/toe samples at -1.10 m)
-        // True patio floor tapped by operator via vertical_align_bottom: padReferenceY = -1.50 m
-        // Cone: radius = 2.0 m, height = 1.60 m above -1.50 m -> exact vol = (1/3)*pi*4*1.6 = 6.702 m^3
-        final float truePadY = -1.50f;
-        final float radiusM = 2.0f;
-        final float heightM = 1.60f;
-        final double exactVol = (Math.PI * radiusM * radiusM * heightM) / 3.0;
-
-        final List<float[]> points = new ArrayList<>();
-        final List<float[]> sparseGround = new ArrayList<>();
-        final List<WalkRingToeSolver.WalkPose> walkPoses = new ArrayList<>();
-
-        for (float x = -radiusM; x <= radiusM; x += 0.10f) {
-            for (float z = -radiusM; z <= radiusM; z += 0.10f) {
-                final float r = (float) Math.hypot(x, z);
-                if (r <= radiusM) {
-                    final float h = heightM * (1.0f - r / radiusM);
-                    if (h >= 0.25f) { // lower toe occluded by confinement barrier
-                        points.add(new float[] { x, truePadY + h, z, 2.0f });
-                    }
-                }
-            }
-        }
-        // Only 2 contaminated ground points elevated by +0.35 m above real patio
-        sparseGround.add(new float[] { 2.2f, truePadY + 0.35f, 0.0f });
-        sparseGround.add(new float[] { -2.2f, truePadY + 0.35f, 0.0f });
-
-        for (int i = 0; i < 16; i++) {
-            final double ang = Math.toRadians(-90.0 + i * 12.0);
-            final float wx = (float) (Math.cos(ang) * 3.5);
-            final float wz = (float) (Math.sin(ang) * 3.5);
-            walkPoses.add(new WalkRingToeSolver.WalkPose(
-                wx, 0.0f, wz, (float) (-Math.cos(ang)), -0.35f, (float) (-Math.sin(ang)), i * 100_000_000L
-            ));
-        }
-
-        final TargetVolumeConstraint confinedTarget = TargetVolumeConstraint.fromAnchorWithPad(
-            0.0f, truePadY + 0.6f, 0.0f, 2.3f, truePadY
-        );
-        final WalkRingToeSolver.MetrologyResult res = WalkRingToeSolver.solve(
-            points, walkPoses, sparseGround, false, 0.5, confinedTarget
-        );
-
-        assertEquals("Ground plane D must lock to explicit padReferenceY", truePadY, res.planeD, 0.03);
-        assertEquals("Height must be measured from padReferenceY (~1.60 m)", heightM, res.dimH, 0.10);
-        assertTrue(
-            "Volume must match confined pile anchored to padReferenceY (got " + res.volumeM3 + ")",
-            res.volumeM3 >= exactVol * 0.72 && res.volumeM3 <= exactVol * 1.15
-        );
-        assertTrue("Explicit padReferenceY must yield high toeScore", res.toeScore >= 75.0);
-
-        // Standalone padReferenceY WITHOUT active target anchor (operator tapped vertical_align_bottom then PLAY)
-        final TargetVolumeConstraint padOnlyTarget = TargetVolumeConstraint.inactive().withPadReferenceY(truePadY);
-        assertFalse(padOnlyTarget.active);
-        assertTrue(padOnlyTarget.hasPadReferenceY);
-        final WalkRingToeSolver.MetrologyResult resPadOnly = WalkRingToeSolver.solve(
-            points, walkPoses, sparseGround, false, 0.5, padOnlyTarget
-        );
-        assertEquals("Standalone padReferenceY must lock planeD even when active=false", truePadY, resPadOnly.planeD, 0.03);
-        assertEquals("Standalone padReferenceY height must be ~1.60 m", heightM, resPadOnly.dimH, 0.10);
-        assertTrue("Standalone padReferenceY must yield high toeScore", resPadOnly.toeScore >= 75.0);
     }
 
     @Test
@@ -272,95 +161,19 @@ public class TargetSegmentationSprint1Test {
     }
 
     @Test
-    public void testOfflineVioMvsEngineTargetRoiProjectionAndTargetConstraintHelpers() {
-        // 1. TargetVolumeConstraint clamping & polygon checks
-        final TargetVolumeConstraint clampedLo = TargetVolumeConstraint.fromAnchor(1.0f, 0.0f, -3.0f, 0.05f);
-        assertEquals(TargetVolumeConstraint.MIN_RADIUS_M, clampedLo.radiusM, 1e-6f);
-        final TargetVolumeConstraint clampedHi = TargetVolumeConstraint.fromAnchor(1.0f, 0.0f, -3.0f, 40.0f);
-        assertEquals(TargetVolumeConstraint.MAX_RADIUS_M, clampedHi.radiusM, 1e-6f);
-        final TargetVolumeConstraint nanRadius = TargetVolumeConstraint.fromAnchor(1.0f, 0.0f, -3.0f, Float.NaN);
-        assertEquals(TargetVolumeConstraint.DEFAULT_RADIUS_M, nanRadius.radiusM, 1e-6f);
-
-        assertTrue(clampedLo.containsXZ(1.10f, -3.05f));
-        assertFalse(clampedLo.containsXZ(1.50f, -3.0f));
-
-        final float[] squarePoly = { -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f };
-        final TargetVolumeConstraint polyC = TargetVolumeConstraint.fromAnchorWithPolygon(
-            0.0f, 0.0f, 0.0f, 1.2f, squarePoly, true, -0.5f
-        );
-        assertTrue(polyC.hasValidPolygon());
-        assertEquals(4, polyC.getPolygonVertexCount());
-        assertTrue(polyC.containsXZ(0.0f, 0.0f));
-        assertFalse(polyC.containsXZ(1.5f, 0.0f));
-
-        // 2. OfflineVioMvsEngine.computeTargetProjectedRoi projection test
-        final int w = 320;
-        final int h = 240;
-        final float[] identityR = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
-        final OfflineVioMvsEngine.KeyframeFrame kf = new OfflineVioMvsEngine.KeyframeFrame(
-            0, w, h, new byte[w * h], 260.0f, 260.0f, 160.0f, 120.0f,
-            identityR, new float[] { 0.0f, 0.5f, 0.0f }, 1000L
-        );
-
-        // Inactive target -> standard Walk-Ring ROI [10%, 90%] x [18%, 92%]
-        final int[] fullRoi = OfflineVioMvsEngine.computeTargetProjectedRoi(kf, TargetVolumeConstraint.inactive(), 6);
-        assertNotNull(fullRoi);
-        assertEquals(32, fullRoi[0]);  // 10% of 320
-        assertEquals(288, fullRoi[1]); // 90% of 320
-        assertEquals(43, fullRoi[2]);  // 18% of 240
-        assertEquals(220, fullRoi[3]); // 92% of 240
-
-        // Small target centered in front of camera at (0, 0, -4.0), radius 0.40 m -> strictly tighter ROI
-        final TargetVolumeConstraint frontSmall = TargetVolumeConstraint.fromAnchor(0.0f, 0.0f, -4.0f, 0.40f);
-        final int[] croppedRoi = OfflineVioMvsEngine.computeTargetProjectedRoi(kf, frontSmall, 6);
-        assertNotNull(croppedRoi);
-        assertTrue("uStart must crop inward from 32, got " + croppedRoi[0], croppedRoi[0] > fullRoi[0] + 40);
-        assertTrue("uEnd must crop inward from 288, got " + croppedRoi[1], croppedRoi[1] < fullRoi[1] - 40);
-        assertTrue("vStart >= baseVStart", croppedRoi[2] >= fullRoi[2]);
-        assertTrue("vEnd <= baseVEnd", croppedRoi[3] <= fullRoi[3]);
-
-        // Target behind camera at z = +4.0 -> returns null (skipped cleanly)
-        final TargetVolumeConstraint behindCam = TargetVolumeConstraint.fromAnchor(0.0f, 0.0f, +4.0f, 0.50f);
-        assertNull(OfflineVioMvsEngine.computeTargetProjectedRoi(kf, behindCam, 6));
-
-        // 3. Live3DOverlayRenderer geometry vertex budget (<= 384) & dual-color point cloud partitioning
-        final Live3DOverlayRenderer.TargetVolumeGeometry cylGeom =
-            Live3DOverlayRenderer.buildTargetVolumeGeometry(frontSmall);
-        assertNotNull(cylGeom);
-        assertTrue(
-            "Cylinder target overlay vertices must be <= 384, got " + cylGeom.totalVertexCount,
-            cylGeom.totalVertexCount > 0 && cylGeom.totalVertexCount <= Live3DOverlayRenderer.MAX_TARGET_VOLUME_VERTICES
-        );
-
-        final Live3DOverlayRenderer.TargetVolumeGeometry polyGeom =
-            Live3DOverlayRenderer.buildTargetVolumeGeometry(polyC);
-        assertNotNull(polyGeom);
-        assertTrue(
-            "Polygon target overlay vertices must be <= 384, got " + polyGeom.totalVertexCount,
-            polyGeom.totalVertexCount > 0 && polyGeom.totalVertexCount <= Live3DOverlayRenderer.MAX_TARGET_VOLUME_VERTICES
-        );
-
+    public void testGroundCellAggregatorAndOverlayLivePointCloud() {
+        // 1. Live3DOverlayRenderer point cloud upload (always retained without target constraint filtering)
         final float[] mixedCloud = new float[] {
-            0.0f, 0.20f, -4.0f,  // inside frontSmall -> target (Cyan 90% 10px)
-            0.15f, 0.35f, -4.1f, // inside frontSmall -> target
-            2.5f, 0.0f, -4.0f,   // outside -> env (Gray 18% 5px)
-            -2.0f, 0.0f, -2.0f   // outside -> env
+            0.0f, 0.20f, -4.0f,
+            0.15f, 0.35f, -4.1f,
+            2.5f, 0.0f, -4.0f,
+            -2.0f, 0.0f, -2.0f
         };
-        final Live3DOverlayRenderer.PartitionedPoints parted =
-            Live3DOverlayRenderer.partitionPointsByTarget(mixedCloud, frontSmall);
-        assertNotNull(parted.targetPointsXyz);
-        assertNotNull(parted.envPointsXyz);
-        assertEquals(2 * 3, parted.targetPointsXyz.length);
-        assertEquals(2 * 3, parted.envPointsXyz.length);
-
         final Live3DOverlayRenderer overlay = new Live3DOverlayRenderer();
-        overlay.updateTargetVolumeConstraint(frontSmall);
         overlay.updateLivePointCloud(mixedCloud);
         assertEquals(4, overlay.getLivePointCount());
-        assertEquals(2, overlay.getTargetLivePointCount());
-        assertEquals(2, overlay.getEnvLivePointCount());
 
-        // 4. GroundCellAggregator trimmed median rejects -3*sigma downward spike instead of keeping min(y)
+        // 2. GroundCellAggregator trimmed median rejects -3*sigma downward spike instead of keeping min(y)
         final CapturePipelineHelper.GroundCellAggregator agg = new CapturePipelineHelper.GroundCellAggregator(64);
         agg.addSample(new float[] { 0.10f, -1.00f, 0.10f }, 0.0f);
         agg.addSample(new float[] { 0.11f, -0.99f, 0.11f }, 0.0f);

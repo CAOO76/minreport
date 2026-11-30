@@ -1045,4 +1045,512 @@ public final class CapturePipelineHelper {
             return out;
         }
     }
+
+    /**
+     * Thread-safe bounded-memory 3D spatial voxel hash replacing fixed-cap VIO/Depth point lists.
+     * Accumulates weighted centroids per voxel and automatically coarsens voxel size when capacity
+     * is reached so arbitrarily large stockpiles (0.5 m .. 60+ m) never saturate or drop new geometry.
+     */
+    public static final class SpatialVoxelCloud {
+        public static final float DEFAULT_VOXEL_SIZE_M = 0.03f;
+        public static final float MAX_VOXEL_SIZE_M = 0.48f;
+        public static final int DEFAULT_MAX_VOXELS = 24_000;
+        private static final float HARD_CAP_VOXEL_SIZE_M = 1.92f;
+
+        private static final class VoxelCell {
+            float sumX;
+            float sumY;
+            float sumZ;
+            float sumW;
+            float maxWeight;
+            int count;
+        }
+
+        private float voxelSizeM;
+        private final float initialVoxelSizeM;
+        private final int maxVoxels;
+        private final HashMap<Long, VoxelCell> cells = new HashMap<>(2048);
+
+        public SpatialVoxelCloud() {
+            this(DEFAULT_VOXEL_SIZE_M, DEFAULT_MAX_VOXELS);
+        }
+
+        public SpatialVoxelCloud(final float initialVoxelSizeM, final int maxVoxels) {
+            this.initialVoxelSizeM = Math.max(0.02f, initialVoxelSizeM);
+            this.voxelSizeM = this.initialVoxelSizeM;
+            this.maxVoxels = Math.max(64, maxVoxels);
+        }
+
+        public synchronized void clear() {
+            cells.clear();
+            voxelSizeM = initialVoxelSizeM;
+        }
+
+        public synchronized int size() {
+            return cells.size();
+        }
+
+        public synchronized float getVoxelSizeM() {
+            return voxelSizeM;
+        }
+
+        public synchronized boolean addPoint(
+            final float x,
+            final float y,
+            final float z,
+            final float weight
+        ) {
+            if (
+                !Float.isFinite(x) ||
+                !Float.isFinite(y) ||
+                !Float.isFinite(z) ||
+                !Float.isFinite(weight) ||
+                weight <= 0.0f
+            ) {
+                return false;
+            }
+            long key = encodeVoxelKey(x, y, z, voxelSizeM);
+            VoxelCell cell = cells.get(key);
+            while (cell == null && cells.size() >= maxVoxels) {
+                if (!coarsenInPlace()) {
+                    break;
+                }
+                key = encodeVoxelKey(x, y, z, voxelSizeM);
+                cell = cells.get(key);
+            }
+            if (cell == null) {
+                if (cells.size() >= maxVoxels) {
+                    return false;
+                }
+                cell = new VoxelCell();
+                cells.put(key, cell);
+            }
+            cell.sumX += x * weight;
+            cell.sumY += y * weight;
+            cell.sumZ += z * weight;
+            cell.sumW += weight;
+            if (weight > cell.maxWeight) {
+                cell.maxWeight = weight;
+            }
+            cell.count++;
+            return true;
+        }
+
+        public synchronized int addAll(final List<float[]> pts, final float fallbackWeight) {
+            if (pts == null || pts.isEmpty()) {
+                return 0;
+            }
+            int accepted = 0;
+            for (int i = 0; i < pts.size(); i++) {
+                final float[] p = pts.get(i);
+                if (p == null || p.length < 3) {
+                    continue;
+                }
+                final float w = (p.length >= 4 && Float.isFinite(p[3]) && p[3] > 0.0f) ? p[3] : fallbackWeight;
+                if (addPoint(p[0], p[1], p[2], w)) {
+                    accepted++;
+                }
+            }
+            return accepted;
+        }
+
+        public synchronized List<float[]> snapshotMetrologyPoints() {
+            final List<float[]> out = new ArrayList<>(cells.size());
+            for (VoxelCell c : cells.values()) {
+                if (c.sumW <= 0.0f) {
+                    continue;
+                }
+                final float invW = 1.0f / c.sumW;
+                out.add(new float[] {
+                    c.sumX * invW,
+                    c.sumY * invW,
+                    c.sumZ * invW,
+                    c.maxWeight > 0.0f ? c.maxWeight : 1.0f
+                });
+            }
+            return out;
+        }
+
+        public synchronized float[] snapshotVisualVertices(final int maxPoints) {
+            final int total = cells.size();
+            if (total <= 0 || maxPoints <= 0) {
+                return null;
+            }
+            final int target = Math.min(total, maxPoints);
+            final float[] out = new float[target * 3];
+            final int stride = total > target ? Math.max(1, total / target) : 1;
+            int seen = 0;
+            int outFloats = 0;
+            for (VoxelCell c : cells.values()) {
+                if ((seen++ % stride) != 0) {
+                    continue;
+                }
+                if (c.sumW <= 0.0f) {
+                    continue;
+                }
+                final float invW = 1.0f / c.sumW;
+                out[outFloats++] = c.sumX * invW;
+                out[outFloats++] = c.sumY * invW;
+                out[outFloats++] = c.sumZ * invW;
+                if (outFloats >= out.length) {
+                    break;
+                }
+            }
+            return outFloats >= 3 ? (outFloats == out.length ? out : Arrays.copyOf(out, outFloats)) : null;
+        }
+
+        private boolean coarsenInPlace() {
+            final float capLimit = (maxVoxels < DEFAULT_MAX_VOXELS) ? HARD_CAP_VOXEL_SIZE_M : MAX_VOXEL_SIZE_M;
+            if (voxelSizeM >= capLimit - 1e-4f) {
+                return false;
+            }
+            final float nextSize = Math.min(capLimit, voxelSizeM * 2.0f);
+            final HashMap<Long, VoxelCell> merged = new HashMap<>(Math.max(64, cells.size() / 2));
+            for (VoxelCell c : cells.values()) {
+                if (c.sumW <= 0.0f) {
+                    continue;
+                }
+                final float invW = 1.0f / c.sumW;
+                final float cx = c.sumX * invW;
+                final float cy = c.sumY * invW;
+                final float cz = c.sumZ * invW;
+                final long k = encodeVoxelKey(cx, cy, cz, nextSize);
+                VoxelCell dst = merged.get(k);
+                if (dst == null) {
+                    dst = new VoxelCell();
+                    merged.put(k, dst);
+                }
+                dst.sumX += c.sumX;
+                dst.sumY += c.sumY;
+                dst.sumZ += c.sumZ;
+                dst.sumW += c.sumW;
+                if (c.maxWeight > dst.maxWeight) {
+                    dst.maxWeight = c.maxWeight;
+                }
+                dst.count += c.count;
+            }
+            voxelSizeM = nextSize;
+            cells.clear();
+            cells.putAll(merged);
+            return true;
+        }
+
+        private static long encodeVoxelKey(
+            final float x,
+            final float y,
+            final float z,
+            final float voxelSizeM
+        ) {
+            final long vx = clamp21Bits(Math.round(Math.floor(x / voxelSizeM)));
+            final long vy = clamp21Bits(Math.round(Math.floor(y / voxelSizeM)));
+            final long vz = clamp21Bits(Math.round(Math.floor(z / voxelSizeM)));
+            return ((vx + 0x100000L) << 42) | ((vy + 0x100000L) << 21) | (vz + 0x100000L);
+        }
+
+        private static long clamp21Bits(final long v) {
+            if (v < -0xFFFFFL) return -0xFFFFFL;
+            if (v > 0xFFFFFL) return 0xFFFFFL;
+            return v;
+        }
+    }
+
+    /**
+     * Uniform 360-degree angular reservoir sampler (default 36 slots = 10 deg/bin) replacing the
+     * rigid MAX_KEYFRAME_PHOTOS=32 cap so long walk-rings keep filling sparse angular bins and
+     * upgrading dense bins with sharper frames without stalling progress.
+     */
+    public static final class KeyframeReservoirSampler<T> {
+        private static final class SlotEntry<T> {
+            final T payload;
+            final float x;
+            final float z;
+            final double blurScore;
+            final long seq;
+
+            SlotEntry(final T payload, final float x, final float z, final double blurScore, final long seq) {
+                this.payload = payload;
+                this.x = x;
+                this.z = z;
+                this.blurScore = blurScore;
+                this.seq = seq;
+            }
+        }
+
+        public static final class OfferResult<T> {
+            public final boolean accepted;
+            public final T evicted;
+
+            OfferResult(final boolean accepted, final T evicted) {
+                this.accepted = accepted;
+                this.evicted = evicted;
+            }
+        }
+
+        private final int maxSlots;
+        private final ArrayList<SlotEntry<T>> entries;
+        private long nextSeq = 0L;
+
+        public KeyframeReservoirSampler(final int maxSlots) {
+            this.maxSlots = Math.max(4, maxSlots);
+            this.entries = new ArrayList<>(this.maxSlots);
+        }
+
+        public void clear() {
+            entries.clear();
+            nextSeq = 0L;
+        }
+
+        public int size() {
+            return entries.size();
+        }
+
+        public List<T> snapshotPayloads() {
+            final List<T> out = new ArrayList<>(entries.size());
+            for (int i = 0; i < entries.size(); i++) {
+                out.add(entries.get(i).payload);
+            }
+            return out;
+        }
+
+        public OfferResult<T> offer(
+            final T payload,
+            final float x,
+            final float z,
+            final double blurScore,
+            final float[] centerXZ
+        ) {
+            if (payload == null) {
+                return new OfferResult<>(false, null);
+            }
+            if (entries.size() < maxSlots) {
+                entries.add(new SlotEntry<>(payload, x, z, blurScore, nextSeq++));
+                return new OfferResult<>(true, null);
+            }
+
+            final float cx = (centerXZ != null && centerXZ.length >= 2 && Float.isFinite(centerXZ[0])) ? centerXZ[0] : 0.0f;
+            final float cz = (centerXZ != null && centerXZ.length >= 2 && Float.isFinite(centerXZ[1])) ? centerXZ[1] : 0.0f;
+
+            final int[] binCount = new int[maxSlots];
+            final int[] entryBins = new int[entries.size()];
+            for (int i = 0; i < entries.size(); i++) {
+                final SlotEntry<T> e = entries.get(i);
+                final int b = angularBin(e.x, e.z, cx, cz, maxSlots);
+                entryBins[i] = b;
+                binCount[b]++;
+            }
+            final int candBin = angularBin(x, z, cx, cz, maxSlots);
+
+            if (binCount[candBin] == 0) {
+                int busiestBin = 0;
+                int busiestCount = binCount[0];
+                for (int b = 1; b < maxSlots; b++) {
+                    if (binCount[b] > busiestCount) {
+                        busiestCount = binCount[b];
+                        busiestBin = b;
+                    }
+                }
+                if (busiestCount >= 2) {
+                    int evictIdx = -1;
+                    for (int i = 0; i < entries.size(); i++) {
+                        if (entryBins[i] != busiestBin) {
+                            continue;
+                        }
+                        if (evictIdx < 0 || isWorseForEviction(entries.get(i), entries.get(evictIdx))) {
+                            evictIdx = i;
+                        }
+                    }
+                    if (evictIdx >= 0) {
+                        final T evicted = entries.get(evictIdx).payload;
+                        entries.set(evictIdx, new SlotEntry<>(payload, x, z, blurScore, nextSeq++));
+                        return new OfferResult<>(true, evicted);
+                    }
+                }
+            }
+
+            int worstInCandBinIdx = -1;
+            for (int i = 0; i < entries.size(); i++) {
+                if (entryBins[i] != candBin) {
+                    continue;
+                }
+                if (worstInCandBinIdx < 0 || isWorseForEviction(entries.get(i), entries.get(worstInCandBinIdx))) {
+                    worstInCandBinIdx = i;
+                }
+            }
+            if (worstInCandBinIdx >= 0) {
+                final SlotEntry<T> worst = entries.get(worstInCandBinIdx);
+                if (blurScore > worst.blurScore * 1.05) {
+                    entries.set(worstInCandBinIdx, new SlotEntry<>(payload, x, z, blurScore, nextSeq++));
+                    return new OfferResult<>(true, worst.payload);
+                }
+            }
+            return new OfferResult<>(false, null);
+        }
+
+        private static <T> boolean isWorseForEviction(final SlotEntry<T> a, final SlotEntry<T> b) {
+            if (Math.abs(a.blurScore - b.blurScore) > 1e-6) {
+                return a.blurScore < b.blurScore;
+            }
+            return a.seq < b.seq;
+        }
+
+        private static int angularBin(
+            final float x,
+            final float z,
+            final float cx,
+            final float cz,
+            final int binCount
+        ) {
+            double deg = Math.toDegrees(Math.atan2(z - cz, x - cx));
+            if (deg < 0.0) {
+                deg += 360.0;
+            }
+            return Math.min(binCount - 1, Math.max(0, (int) Math.floor(deg / (360.0 / binCount))));
+        }
+    }
+
+    /**
+     * Computes real-time continuous 0% -> 100% angular sector coverage from both Walk-Ring poses
+     * and committed keyframes: state 2 (Cyan) when sector has >= 1 keyframe, state 1 (Copper)
+     * when visited by walk trajectory without a keyframe yet, 0 when unvisited.
+     */
+    public static int computeWalkAndKeyframeCoverage(
+        final int sectorCount,
+        final List<float[]> walkPosesXZ,
+        final List<float[]> kfPosesXZ,
+        final float[] centerXZ,
+        final int[] outSectorStates
+    ) {
+        if (sectorCount <= 0 || outSectorStates == null || outSectorStates.length < sectorCount) {
+            return 0;
+        }
+        Arrays.fill(outSectorStates, 0, sectorCount, 0);
+        final float cx = (centerXZ != null && centerXZ.length >= 2 && Float.isFinite(centerXZ[0])) ? centerXZ[0] : 0.0f;
+        final float cz = (centerXZ != null && centerXZ.length >= 2 && Float.isFinite(centerXZ[1])) ? centerXZ[1] : 0.0f;
+        final double sectorDeg = 360.0 / sectorCount;
+
+        if (walkPosesXZ != null) {
+            for (int i = 0; i < walkPosesXZ.size(); i++) {
+                final float[] p = walkPosesXZ.get(i);
+                if (p == null || p.length < 2 || !Float.isFinite(p[0]) || !Float.isFinite(p[1])) {
+                    continue;
+                }
+                double deg = Math.toDegrees(Math.atan2(p[1] - cz, p[0] - cx));
+                if (deg < 0.0) deg += 360.0;
+                final int s = Math.min(sectorCount - 1, Math.max(0, (int) Math.floor(deg / sectorDeg)));
+                if (outSectorStates[s] == 0) {
+                    outSectorStates[s] = 1;
+                }
+            }
+        }
+        if (kfPosesXZ != null) {
+            for (int i = 0; i < kfPosesXZ.size(); i++) {
+                final float[] p = kfPosesXZ.get(i);
+                if (p == null || p.length < 2 || !Float.isFinite(p[0]) || !Float.isFinite(p[1])) {
+                    continue;
+                }
+                double deg = Math.toDegrees(Math.atan2(p[1] - cz, p[0] - cx));
+                if (deg < 0.0) deg += 360.0;
+                final int s = Math.min(sectorCount - 1, Math.max(0, (int) Math.floor(deg / sectorDeg)));
+                outSectorStates[s] = 2;
+            }
+        }
+
+        int covered = 0;
+        for (int s = 0; s < sectorCount; s++) {
+            if (outSectorStates[s] >= 1) {
+                covered++;
+            }
+        }
+        return covered;
+    }
+
+    /**
+     * Partitions packed XYZ vertices [x0, y0, z0, ...] into:
+     * - [0]: points inside the physical Walk-Ring fence (Cyan #00AEEF)
+     * - [1]: points outside the physical Walk-Ring fence (Dimmed #5A6072)
+     */
+    public static float[][] partitionVisualPointsByWalkRing(
+        final float[] packedXyz,
+        final float centerX,
+        final float centerZ,
+        final float[] sectorFenceR,
+        final float fallbackMaxRadiusM
+    ) {
+        if (packedXyz == null || packedXyz.length < 3) {
+            return new float[][] { new float[0], new float[0] };
+        }
+        final int totalFloats = packedXyz.length - (packedXyz.length % 3);
+        if (totalFloats < 3) {
+            return new float[][] { new float[0], new float[0] };
+        }
+        if (!Float.isFinite(centerX) || !Float.isFinite(centerZ)) {
+            final float[] allFinite = new float[totalFloats];
+            int outLen = 0;
+            for (int i = 0; i + 2 < totalFloats; i += 3) {
+                final float px = packedXyz[i];
+                final float py = packedXyz[i + 1];
+                final float pz = packedXyz[i + 2];
+                if (Float.isFinite(px) && Float.isFinite(py) && Float.isFinite(pz)) {
+                    allFinite[outLen++] = px;
+                    allFinite[outLen++] = py;
+                    allFinite[outLen++] = pz;
+                }
+            }
+            return new float[][] {
+                outLen == allFinite.length ? allFinite : Arrays.copyOf(allFinite, outLen),
+                new float[0]
+            };
+        }
+
+        final float[] insideBuf = new float[totalFloats];
+        final float[] outsideBuf = new float[totalFloats];
+        int insideLen = 0;
+        int outsideLen = 0;
+
+        final boolean hasSectorFence = sectorFenceR != null && sectorFenceR.length > 0;
+        final int sectorCount = hasSectorFence ? sectorFenceR.length : 0;
+        final double sectorDeg = hasSectorFence ? (360.0 / sectorCount) : 0.0;
+        final float safeFallbackR = (Float.isFinite(fallbackMaxRadiusM) && fallbackMaxRadiusM > 0.0f)
+            ? fallbackMaxRadiusM
+            : 0.0f;
+
+        for (int i = 0; i + 2 < totalFloats; i += 3) {
+            final float px = packedXyz[i];
+            final float py = packedXyz[i + 1];
+            final float pz = packedXyz[i + 2];
+            if (!Float.isFinite(px) || !Float.isFinite(py) || !Float.isFinite(pz)) {
+                continue;
+            }
+            final double dx = px - centerX;
+            final double dz = pz - centerZ;
+            final float r = (float) Math.hypot(dx, dz);
+
+            final float limitR;
+            if (hasSectorFence) {
+                double deg = Math.toDegrees(Math.atan2(dz, dx));
+                if (deg < 0.0) {
+                    deg += 360.0;
+                }
+                final int s = Math.min(sectorCount - 1, Math.max(0, (int) Math.floor(deg / sectorDeg)));
+                final float fR = sectorFenceR[s];
+                limitR = (Float.isFinite(fR) && fR > 0.0f) ? fR : safeFallbackR;
+            } else {
+                limitR = safeFallbackR > 0.0f ? safeFallbackR : Float.MAX_VALUE;
+            }
+
+            if (limitR > 0.0f && r <= limitR) {
+                insideBuf[insideLen++] = px;
+                insideBuf[insideLen++] = py;
+                insideBuf[insideLen++] = pz;
+            } else {
+                outsideBuf[outsideLen++] = px;
+                outsideBuf[outsideLen++] = py;
+                outsideBuf[outsideLen++] = pz;
+            }
+        }
+
+        final float[] inside = insideLen == insideBuf.length ? insideBuf : Arrays.copyOf(insideBuf, insideLen);
+        final float[] outside = outsideLen == outsideBuf.length ? outsideBuf : Arrays.copyOf(outsideBuf, outsideLen);
+        return new float[][] { inside, outside };
+    }
 }

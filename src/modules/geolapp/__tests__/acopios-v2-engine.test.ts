@@ -509,7 +509,7 @@ test('(d) Contratos Zod V2, perfil SPATIAL_SESSION_BUNDLE, purga endpoints legac
     });
     assert.equal(crossTenantMedia.length, 0, 'Debe bloquear lectura CAS cross-tenant');
 
-    // 5. /reconstruct-3d sin GPU debe responder 422 (prohibido fallback a cono sintético)
+    // 5. Configurar tenant y acopio de pruebas
     getColMap('accounts').set('tenant-alpha', {
         id: 'tenant-alpha',
         ownerId: 'uid-alpha',
@@ -523,22 +523,6 @@ test('(d) Contratos Zod V2, perfil SPATIAL_SESSION_BUNDLE, purga endpoints legac
         density_factor: 1.85,
         status: 'ACTIVE',
     });
-
-    const prevGpuUrl = process.env.GEOLAPP_MAST3R_GPU_URL;
-    delete process.env.GEOLAPP_MAST3R_GPU_URL;
-    const recRes = createMockResponse();
-    await geolappController.postGeolappReconstruct3d(
-        {
-            params: { id: 'stk-v2-1' },
-            user: { uid: 'uid-alpha', email: 'op@alpha.cl', email_verified: true },
-            headers: { 'x-active-account-id': 'tenant-alpha' },
-            body: { geometryType: 'CONO_ELIPTICO', dimensions: { a: 6, b: 6, h: 2.5 } },
-        } as any,
-        recRes
-    );
-    if (prevGpuUrl !== undefined) process.env.GEOLAPP_MAST3R_GPU_URL = prevGpuUrl;
-    assert.equal(recRes.statusCode, 422, 'reconstruct-3d sin GPU real debe fallar cerrado con HTTP 422');
-    assert.equal(recRes.bodyPayload?.error, 'NO_REAL_3D_RECONSTRUCTION_AVAILABLE');
 
     // 6. Flujo E2E POST/GET /capture-sessions: AUTO_CONCILIATED, idempotencia, persistencia simétrica y REQUIRES_HITL_REVIEW
     const postHandler = postSessionLayer.route.stack[postSessionLayer.route.stack.length - 1].handle;

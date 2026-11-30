@@ -13,7 +13,10 @@
 import { useState, useEffect } from 'react';
 import { ref, uploadBytes, getDownloadURL, deleteObject, listAll } from 'firebase/storage';
 import { storage as firebaseStorage } from '../../../../config/firebase';
-import { mediaDigestorClient } from '../../../../core/media/MediaDigestorClient';
+import {
+    mediaDigestorClient,
+    type ClientDigestedMedia,
+} from '../../../../core/media/MediaDigestorClient';
 import { coreAuthFetch } from '../../../../core/network/coreAuthFetch';
 import { localCasFilesystem } from '../../../../core/offline/LocalCasFilesystemService';
 import { syncQueueEngine } from '../../../../core/offline/SyncQueueEngine';
@@ -25,6 +28,7 @@ export interface UploadOptions {
     format?: 'jpeg' | 'png' | 'webp';
     tenantId?: string;
     filename?: string;
+    preDigested?: ClientDigestedMedia;
 }
 
 export interface UploadResult {
@@ -441,7 +445,9 @@ export class StorageService {
         let digestedOptimizedBytes: number | undefined;
 
         try {
-            const digested = await mediaDigestorClient.digestFile(file, 'IMAGE_FIELD_EVIDENCE');
+            const digested =
+                options.preDigested ??
+                (await mediaDigestorClient.digestFile(file, 'IMAGE_FIELD_EVIDENCE'));
             blob = digested.blob;
             sha256 = digested.sha256;
             mimeType = digested.mimeType;
