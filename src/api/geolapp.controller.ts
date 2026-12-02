@@ -28,6 +28,8 @@ import {
     SpatialVolumeValidationError,
     type SpatialSurfaceGrid,
 } from '../modules/geolapp/spatial-volume.engine';
+import { runSovereignCloudSfmMvs } from '../modules/geolapp/photogrammetry/cloud-sfm-mvs.service';
+import type { AprilTagScaleDetectionResult } from '../modules/geolapp/photogrammetry/apriltag-scale.service';
 import {
     checkDeviceCompatibilityOnDemand,
     DeviceCompatibilityValidationError,
@@ -1164,7 +1166,7 @@ const SpatialAnalyzeBodySchema = z.object({
     roiRadiusM: z.number().finite().positive().max(100).optional(),
     deviceModel: z.string().trim().max(120).optional(),
     scannerEngineVersion: z.string().trim().max(64).optional(),
-    calibrationScaleFactor: z.number().finite().min(0.85).max(1.15).optional(),
+    calibrationScaleFactor: z.number().finite().min(0.75).max(1.25).optional(),
     calibrationId: z.string().trim().max(128).optional(),
     calibrationPlaneNoiseRmsM: z.number().finite().nonnegative().max(1).optional(),
     deviceCalibratedAt: z.number().finite().nonnegative().optional(),
@@ -1179,8 +1181,8 @@ const SpatialAnalyzeBodySchema = z.object({
         .nullable()
         .optional(),
     targetAnchor: SpatialTargetAnchorSchema.nullable().optional(),
-    pointsM: z.array(SpatialPointTupleSchema).min(20).max(20000),
-    groundSamplesM: z.array(SpatialPointTupleSchema).max(4000).optional(),
+    pointsM: z.array(SpatialPointTupleSchema).min(20).max(25000),
+    groundSamplesM: z.array(SpatialPointTupleSchema).max(8000).optional(),
     walkRingPoses: z
         .array(WalkRingPoseSchema)
         .max(4096)
@@ -1226,6 +1228,165 @@ function resolveScopedTenantId(req: AuthRequest, bodyTenantId?: string): string 
     ).trim();
 }
 
+function clampCalibrationScale(value: number): number {
+    if (!Number.isFinite(value)) return 1.0;
+    return Math.min(1.25, Math.max(0.75, value));
+}
+
+interface ResolvedCalibrationProfile {
+    profileId: string | null;
+    volumeScaleFactor: number;
+    linearScaleFactor: number;
+    source: 'LOOCV_PROFILE' | 'DEVICE_CALIBRATION_FALLBACK' | 'NONE';
+}
+
+async function resolveApprovedCalibrationProfile(params: {
+    tenantId: string;
+    deviceModel?: string | null;
+    fallbackScaleFactor?: number | null;
+    fallbackCalibrationId?: string | null;
+}): Promise<ResolvedCalibrationProfile> {
+    const { tenantId, deviceModel, fallbackScaleFactor, fallbackCalibrationId } = params;
+    if (tenantId) {
+        try {
+            const baseQuery = db
+                .collection('stockpile_calibration_profiles')
+                .where('tenantId', '==', tenantId);
+            const snap = await (typeof (baseQuery as any).limit === 'function'
+                ? baseQuery.limit(100).get()
+                : baseQuery.get());
+
+            const reqModel = String(deviceModel || '').trim().toLowerCase();
+            const candidates = (snap?.docs || [])
+                .map((docSnap: any) => {
+                    const d = (typeof docSnap.data === 'function' ? docSnap.data() : {}) || {};
+                    const status = String(d.status || '').trim().toUpperCase();
+                    const docTenant = String(d.tenantId || d.accountId || '').trim();
+                    const modelLower = String(d.deviceModel || '').trim().toLowerCase();
+                    const rawScale = Number(d.volumeScaleFactor ?? d.scaleFactor ?? 1);
+                    return {
+                        profileId: String(d.profileId || docSnap.id || '').trim(),
+                        status,
+                        docTenant,
+                        modelLower,
+                        rawScale,
+                        sortTs: Number(d.activatedAt ?? d.createdAt ?? 0),
+                    };
+                })
+                .filter(
+                    (p: any) =>
+                        p.profileId.length > 0 &&
+                        p.docTenant === tenantId &&
+                        (p.status === 'APPROVED' || p.status === 'ACTIVE') &&
+                        Number.isFinite(p.rawScale) &&
+                        p.rawScale > 0
+                );
+
+            const exactMatches = reqModel
+                ? candidates.filter((p: any) => p.modelLower === reqModel)
+                : [];
+            const allDeviceMatches = candidates.filter(
+                (p: any) => p.modelLower === 'all_devices' || p.modelLower === ''
+            );
+            const pool = exactMatches.length > 0 ? exactMatches : allDeviceMatches;
+            if (pool.length > 0) {
+                pool.sort((a: any, b: any) => b.sortTs - a.sortTs);
+                const best = pool[0];
+                const volScale = Number(clampCalibrationScale(best.rawScale).toFixed(4));
+                const linearScale = Number(
+                    clampCalibrationScale(Math.cbrt(volScale)).toFixed(6)
+                );
+                return {
+                    profileId: best.profileId,
+                    volumeScaleFactor: volScale,
+                    linearScaleFactor: linearScale,
+                    source: 'LOOCV_PROFILE',
+                };
+            }
+        } catch {
+            // Continuar con respaldo de calibración de dispositivo si la colección no está disponible
+        }
+    }
+
+    if (typeof fallbackScaleFactor === 'number' && Number.isFinite(fallbackScaleFactor)) {
+        const clamped = Number(clampCalibrationScale(fallbackScaleFactor).toFixed(4));
+        return {
+            profileId: fallbackCalibrationId || null,
+            volumeScaleFactor: clamped,
+            linearScaleFactor: clamped,
+            source: 'DEVICE_CALIBRATION_FALLBACK',
+        };
+    }
+
+    return {
+        profileId: fallbackCalibrationId || null,
+        volumeScaleFactor: 1.0,
+        linearScaleFactor: 1.0,
+        source: 'NONE',
+    };
+}
+
+async function loadTenantScopedKeyframeBuffer(
+    kf: z.infer<typeof CaptureSessionPackageV2Schema>['keyframes'][number],
+    tenantId: string
+): Promise<Buffer | null> {
+    const sha = String(kf.sha256 || '').trim().toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(sha)) return null;
+
+    const candidateUrl = String(kf.remoteCasUrl || kf.downloadUrl || '').trim();
+    if (candidateUrl) {
+        const casMatch = TENANT_CAS_PHOTO_URL_REGEX.exec(candidateUrl);
+        if (casMatch) {
+            const [, urlTenantId, urlSha, urlExt] = casMatch;
+            if (urlTenantId !== tenantId) {
+                return null;
+            }
+            const directPath = CasStorageService.buildStoragePath(
+                'TENANT_PRIVATE',
+                urlSha.toLowerCase(),
+                urlExt.toLowerCase(),
+                tenantId
+            );
+            const directBlob = await CasStorageService.readCasBlob(directPath, {
+                scope: 'TENANT_PRIVATE',
+                tenantId,
+            }).catch(() => null);
+            if (
+                directBlob &&
+                directBlob.buffer.length > 0 &&
+                directBlob.buffer.length <= 12 * 1024 * 1024
+            ) {
+                return directBlob.buffer;
+            }
+        }
+    }
+
+    const byHash = await CasStorageService.readCasBlob(sha, {
+        scope: 'TENANT_PRIVATE',
+        tenantId,
+    }).catch(() => null);
+    if (byHash && byHash.buffer.length > 0 && byHash.buffer.length <= 12 * 1024 * 1024) {
+        return byHash.buffer;
+    }
+
+    const ext =
+        kf.mimeType === 'image/png' ? 'png' : kf.mimeType === 'image/jpeg' ? 'jpg' : 'webp';
+    const fallbackPath = CasStorageService.buildStoragePath('TENANT_PRIVATE', sha, ext, tenantId);
+    const fallbackBlob = await CasStorageService.readCasBlob(fallbackPath, {
+        scope: 'TENANT_PRIVATE',
+        tenantId,
+    }).catch(() => null);
+    if (
+        fallbackBlob &&
+        fallbackBlob.buffer.length > 0 &&
+        fallbackBlob.buffer.length <= 12 * 1024 * 1024
+    ) {
+        return fallbackBlob.buffer;
+    }
+
+    return null;
+}
+
 async function runSpatialStockpileAnalyze(params: {
     tenantId: string;
     actorUid: string;
@@ -1233,6 +1394,13 @@ async function runSpatialStockpileAnalyze(params: {
     body: z.infer<typeof SpatialAnalyzeBodySchema>;
 }) {
     const { tenantId, actorUid, stockpileId, body } = params;
+
+    const calProfile = await resolveApprovedCalibrationProfile({
+        tenantId,
+        deviceModel: body.deviceModel,
+        fallbackScaleFactor: body.calibrationScaleFactor,
+        fallbackCalibrationId: body.calibrationId,
+    });
 
     const spatial = computeSpatialStockpileVolume({
         pointsM: body.pointsM,
@@ -1245,8 +1413,8 @@ async function runSpatialStockpileAnalyze(params: {
         sectorsCovered: body.sectorsCovered,
         sectorsTotal: body.sectorsTotal,
         roiRadiusM: body.roiRadiusM,
-        calibrationScaleFactor: body.calibrationScaleFactor,
-        calibrationId: body.calibrationId,
+        calibrationScaleFactor: calProfile.linearScaleFactor,
+        calibrationId: calProfile.profileId ?? body.calibrationId,
         calibrationPlaneNoiseRmsM: body.calibrationPlaneNoiseRmsM,
         deviceCalibratedAt: body.deviceCalibratedAt,
         loopClosed: body.loopClosed,
@@ -1374,6 +1542,8 @@ async function runSpatialStockpileAnalyze(params: {
             meshSha256: descriptor.sha256,
             meshSource,
             tinVolumeM3: meshResult.tinVolumeM3,
+            calibrationProfileId: calProfile.profileId,
+            calibrationFactorApplied: calProfile.volumeScaleFactor,
             reasoning: visual.reasoning,
         },
         persistence: {
@@ -1381,6 +1551,7 @@ async function runSpatialStockpileAnalyze(params: {
             meshResult,
             savingsPct,
             spatial,
+            calProfile,
         },
     };
 }
@@ -1577,6 +1748,8 @@ router.post(
                     groundSlopeDeg: result.groundSlopeDeg,
                     meshSha256: result.meshSha256,
                     meshSource: result.meshSource,
+                    calibrationProfileId: result.calibrationProfileId,
+                    calibrationFactorApplied: result.calibrationFactorApplied,
                     isNonStockpile: result.isNonStockpile,
                 },
                 ipAddress: extractClientIp(req),
@@ -1683,6 +1856,10 @@ router.post(
                 ...(typeof effectiveBody.calibrationScaleFactor === 'number'
                     ? { calibration_scale_factor: effectiveBody.calibrationScaleFactor }
                     : {}),
+                ...(persistence.calProfile.profileId
+                    ? { calibration_profile_id: persistence.calProfile.profileId }
+                    : {}),
+                calibration_factor_applied: persistence.calProfile.volumeScaleFactor,
                 ...(effectiveBody.scannerEngineVersion
                     ? { scanner_engine_version: effectiveBody.scannerEngineVersion }
                     : {}),
@@ -1776,6 +1953,8 @@ router.post(
                     meshSha256: result.meshSha256,
                     meshSource: result.meshSource,
                     tinVolumeM3: persistence.meshResult.tinVolumeM3,
+                    calibrationProfileId: persistence.calProfile.profileId,
+                    calibrationFactorApplied: persistence.calProfile.volumeScaleFactor,
                     isNonStockpile: result.isNonStockpile,
                 },
                 ipAddress: extractClientIp(req),
@@ -1815,6 +1994,154 @@ router.post(
     requireAuth,
     mutationRateLimiter,
     async (req: AuthRequest, res: Response) => {
+        let diagnosticCtx: {
+            stockpileId: string;
+            sessionId: string;
+            measurementId: string;
+            docTenantId: string;
+            actorUid: string;
+            actorEmail: string;
+            docRef: FirebaseFirestore.DocumentReference;
+            sessionRef: FirebaseFirestore.DocumentReference;
+            inSituOffline: Record<string, any>;
+            hardwareTelemetryPatch: Record<string, unknown>;
+            keyframesCount: number;
+            walkRingCount: number;
+            rawBundleSha256: string | null;
+            capturedAt: number;
+        } | null = null;
+
+        const persistDiagnosticRejection = async (params: {
+            rejectionCode: string;
+            message: string;
+            stage: string;
+            aprilTagScale?: AprilTagScaleDetectionResult | null;
+            calibrationProfileId?: string | null;
+            calibrationFactorApplied?: number | null;
+            ipAddress: string;
+        }) => {
+            if (!diagnosticCtx) return;
+            const diagNow = Date.now();
+            const offlineVol = Number(diagnosticCtx.inSituOffline?.volume_m3 ?? 0);
+            const reconciliationDiag = {
+                offlineInSituM3: offlineVol,
+                cloudRefinedM3: null,
+                deltaM3: null,
+                deltaPct: null,
+                reconciledAt: diagNow,
+                rejectionCode: params.rejectionCode,
+                rejectionReason: params.message.slice(0, 320),
+            };
+            const diagMeta = {
+                code: params.rejectionCode,
+                reason: params.message.slice(0, 320),
+                stage: params.stage,
+                timestamp: diagNow,
+            };
+            await diagnosticCtx.sessionRef
+                .set(
+                    {
+                        sessionId: diagnosticCtx.sessionId,
+                        measurementId: diagnosticCtx.measurementId,
+                        stockpileId: diagnosticCtx.stockpileId,
+                        tenantId: diagnosticCtx.docTenantId,
+                        region: 'southamerica-west1',
+                        lifecycle_status: 'REJECTED_METROLOGY',
+                        metrology_grade: 'REJECTED',
+                        reconciliation_status: 'REQUIRES_HITL_REVIEW',
+                        reconciliation_rejection_code: params.rejectionCode,
+                        reconciliation_rejection_reason: params.message.slice(0, 320),
+                        reconciliation_diagnostic: diagMeta,
+                        in_situ_offline: diagnosticCtx.inSituOffline,
+                        cloud_refined: null,
+                        reconciliation: reconciliationDiag,
+                        ...(params.aprilTagScale !== undefined
+                            ? { apriltag_scale: params.aprilTagScale }
+                            : {}),
+                        ...(params.calibrationProfileId !== undefined
+                            ? { calibration_profile_id: params.calibrationProfileId }
+                            : {}),
+                        ...(params.calibrationFactorApplied !== undefined
+                            ? { calibration_factor_applied: params.calibrationFactorApplied }
+                            : {}),
+                        keyframes_count: diagnosticCtx.keyframesCount,
+                        walk_ring_count: diagnosticCtx.walkRingCount,
+                        ...diagnosticCtx.hardwareTelemetryPatch,
+                        capturedAt: diagnosticCtx.capturedAt,
+                        updatedAt: diagNow,
+                    },
+                    { merge: true }
+                )
+                .catch(() => {});
+
+            await diagnosticCtx.docRef
+                .collection('measurements')
+                .doc(diagnosticCtx.measurementId)
+                .set(
+                    {
+                        sessionId: diagnosticCtx.sessionId,
+                        lifecycle_status: 'REJECTED_METROLOGY',
+                        metrology_grade: 'REJECTED',
+                        reconciliation_status: 'REQUIRES_HITL_REVIEW',
+                        reconciliation_rejection_code: params.rejectionCode,
+                        reconciliation_rejection_reason: params.message.slice(0, 320),
+                        reconciliation_diagnostic: diagMeta,
+                        in_situ_offline: diagnosticCtx.inSituOffline,
+                        reconciliation: reconciliationDiag,
+                        ...(params.aprilTagScale !== undefined
+                            ? { apriltag_scale: params.aprilTagScale }
+                            : {}),
+                        ...diagnosticCtx.hardwareTelemetryPatch,
+                        updatedAt: diagNow,
+                    },
+                    { merge: true }
+                )
+                .catch(() => {});
+
+            // Preserva siempre volumen comercial previo sin dejar sesión muda en PENDING_CLOUD
+            await diagnosticCtx.docRef
+                .set(
+                    {
+                        reconciliation_status: 'REQUIRES_HITL_REVIEW',
+                        reconciliation_rejection_code: params.rejectionCode,
+                        reconciliation_rejection_reason: params.message.slice(0, 320),
+                        reconciliation_diagnostic: diagMeta,
+                        last_session_id: diagnosticCtx.sessionId,
+                        updatedAt: diagNow,
+                    },
+                    { merge: true }
+                )
+                .catch(() => {});
+
+            await AuditLedger.record({
+                tenantId: diagnosticCtx.docTenantId,
+                actorUid: diagnosticCtx.actorUid,
+                actorEmail: diagnosticCtx.actorEmail,
+                action: 'STOCKPILE_CAPTURE_SESSION_REJECTED',
+                module: 'stockpile',
+                targetEntity: `${diagnosticCtx.stockpileId}/capture_sessions/${diagnosticCtx.sessionId}`,
+                details: {
+                    sessionId: diagnosticCtx.sessionId,
+                    measurementId: diagnosticCtx.measurementId,
+                    metrologyGrade: 'REJECTED',
+                    reconciliationStatus: 'REQUIRES_HITL_REVIEW',
+                    rejectionCode: params.rejectionCode,
+                    reason: params.message.slice(0, 320),
+                    stage: params.stage,
+                    reasons: diagnosticCtx.inSituOffline.metrology_reasons,
+                    rawBundleSha256: diagnosticCtx.rawBundleSha256,
+                    ...(params.aprilTagScale ? { aprilTagScale: params.aprilTagScale } : {}),
+                    ...(params.calibrationProfileId
+                        ? { calibrationProfileId: params.calibrationProfileId }
+                        : {}),
+                    ...(typeof params.calibrationFactorApplied === 'number'
+                        ? { calibrationFactorApplied: params.calibrationFactorApplied }
+                        : {}),
+                },
+                ipAddress: params.ipAddress,
+            }).catch(() => {});
+        };
+
         try {
             const stockpileId = String(req.params.id || '').trim();
             if (!stockpileId || !STOCKPILE_ID_REGEX.test(stockpileId)) {
@@ -1897,6 +2224,10 @@ router.post(
                         reconciliation: prev.reconciliation || null,
                         mesh_url: prev.mesh_url || null,
                         mesh_sha256: prev.mesh_sha256 || null,
+                        mesh_source: prev.mesh_source || null,
+                        apriltag_scale: prev.apriltag_scale ?? null,
+                        calibration_profile_id: prev.calibration_profile_id ?? null,
+                        calibration_factor_applied: prev.calibration_factor_applied ?? null,
                     });
                 }
             }
@@ -1941,74 +2272,52 @@ router.post(
                 raw_bundle_url: body.rawBundleUrl || null,
             };
 
-            // Rechazo metrológico explícito: preserva evidencia cruda y no sobrescribe el acopio con 0 m³
-            if (body.inSituMetrology.metrologyGrade === 'REJECTED') {
-                const rejectedRecord: Record<string, unknown> = {
-                    sessionId,
-                    measurementId,
-                    stockpileId,
-                    tenantId: docTenantId,
-                    region: 'southamerica-west1',
-                    lifecycle_status: 'REJECTED_METROLOGY',
-                    metrology_grade: 'REJECTED',
-                    reconciliation_status: 'PENDING_CLOUD',
-                    in_situ_offline: inSituOffline,
-                    cloud_refined: null,
-                    reconciliation: null,
-                    keyframes_count: body.keyframes.length,
-                    walk_ring_count: body.walkRing.length,
-                    ...hardwareTelemetryPatch,
-                    capturedAt: body.capturedAt,
-                    updatedAt: now,
-                };
-                await sessionRef.set(rejectedRecord, { merge: true });
-                await docRef
-                    .collection('measurements')
-                    .doc(measurementId)
-                    .set(
-                        {
-                            sessionId,
-                            lifecycle_status: 'REJECTED_METROLOGY',
-                            metrology_grade: 'REJECTED',
-                            reconciliation_status: 'PENDING_CLOUD',
-                            in_situ_offline: inSituOffline,
-                            ...hardwareTelemetryPatch,
-                            updatedAt: now,
-                        },
-                        { merge: true }
-                    );
+            diagnosticCtx = {
+                stockpileId,
+                sessionId,
+                measurementId,
+                docTenantId,
+                actorUid: authz.uid,
+                actorEmail: authz.emailLower || authz.uid,
+                docRef,
+                sessionRef,
+                inSituOffline,
+                hardwareTelemetryPatch,
+                keyframesCount: body.keyframes.length,
+                walkRingCount: body.walkRing.length,
+                rawBundleSha256: body.rawBundleSha256 || null,
+                capturedAt: body.capturedAt,
+            };
 
-                await AuditLedger.record({
-                    tenantId: docTenantId,
-                    actorUid: authz.uid,
-                    actorEmail: authz.emailLower || authz.uid,
-                    action: 'STOCKPILE_CAPTURE_SESSION_REJECTED',
-                    module: 'stockpile',
-                    targetEntity: `${stockpileId}/capture_sessions/${sessionId}`,
-                    details: {
-                        sessionId,
-                        measurementId,
-                        metrologyGrade: 'REJECTED',
-                        reasons: inSituOffline.metrology_reasons,
-                        rawBundleSha256: body.rawBundleSha256 || null,
-                    },
+            // Rechazo metrológico explícito: preserva evidencia cruda y emite diagnóstico explícito (cero sesiones mudas)
+            if (body.inSituMetrology.metrologyGrade === 'REJECTED') {
+                const rejectMsg =
+                    inSituOffline.metrology_reasons.length > 0
+                        ? `Sesión rechazada por compuerta metrológica: ${inSituOffline.metrology_reasons.join('; ')}`
+                        : 'Sesión rechazada por compuerta metrológica; evidencia preservada sin corromper inventario.';
+                await persistDiagnosticRejection({
+                    rejectionCode: 'REJECTED_METROLOGY',
+                    message: rejectMsg,
+                    stage: 'IN_SITU_GATE',
+                    aprilTagScale: body.aprilTagScale ?? null,
+                    calibrationProfileId: body.calibrationProfileId ?? body.calibrationId ?? null,
+                    calibrationFactorApplied: body.calibrationFactorApplied ?? body.calibrationScaleFactor ?? null,
                     ipAddress: extractClientIp(req),
-                }).catch(() => {});
+                });
 
                 return res.status(422).json({
                     error: 'REJECTED_METROLOGY',
                     rejectionCode: 'REJECTED_METROLOGY',
-                    message:
-                        'Sesión rechazada por compuerta metrológica; evidencia preservada sin corromper inventario.',
+                    message: rejectMsg,
                     sessionId,
                     measurementId,
                     lifecycle_status: 'REJECTED_METROLOGY',
                     metrology_grade: 'REJECTED',
-                    reconciliation_status: 'PENDING_CLOUD',
+                    reconciliation_status: 'REQUIRES_HITL_REVIEW',
                 });
             }
 
-            // Reconstrucción 3D soberana en southamerica-west1 (GPU MASt3R o CPU determinista)
+            // Reconstrucción 3D soberana en southamerica-west1 (GPU MASt3R -> SfM+MVS+AprilTag v4.0 -> CPU determinista)
             let meshResult: GlbSurfaceBuildResult | null = null;
             let meshSource = 'SOVEREIGN_CPU_DELAUNAY_SOUTH_AMERICA_WEST1';
             let cloudVolumeM3 = 0;
@@ -2025,6 +2334,17 @@ router.post(
             let cloudFootprintAreaM2: number | null =
                 body.footprint_area_m2 ?? body.inSituMetrology.footprintAreaM2 ?? null;
             let cloudMetrologyGrade: AcopiosMetrologyGrade = body.inSituMetrology.metrologyGrade;
+            let aprilTagScaleResult: AprilTagScaleDetectionResult | null =
+                body.aprilTagScale ?? null;
+            let sfmPartialDiagnostic: string | null = null;
+            let sfmTelemetry: Record<string, unknown> | null = null;
+
+            const calProfile = await resolveApprovedCalibrationProfile({
+                tenantId: docTenantId,
+                deviceModel: body.deviceModel,
+                fallbackScaleFactor: body.calibrationScaleFactor,
+                fallbackCalibrationId: body.calibrationId,
+            });
 
             const configuredGpuUrl = String(process.env.GEOLAPP_MAST3R_GPU_URL || '').trim();
             if (configuredGpuUrl && body.keyframes.length >= 2) {
@@ -2074,13 +2394,12 @@ router.post(
                     }
                 } catch (gpuErr) {
                     console.warn(
-                        '[MINREPORT-ACOPIOS] GPU soberana no disponible en capture-sessions; usando respaldo CPU determinista:',
+                        '[MINREPORT-ACOPIOS] GPU soberana no disponible en capture-sessions; usando motor SfM+MVS / CPU:',
                         (gpuErr as Error)?.message
                     );
                 }
             }
 
-            // Respaldo CPU determinista soberano 3D puro (sin cono paramétrico sintético ni visual hull 2D)
             const previewRgbBytes = (() => {
                 const rawB64 = body.localPreviewMesh?.rgbB64;
                 if (!rawB64 || !body.localPreviewMesh) return undefined;
@@ -2093,24 +2412,224 @@ router.post(
                 }
             })();
 
+            // Motor Fotogramétrico Soberano SfM + BA + MVS + AprilTag 2B (cuando GPU no respondió y keyframes >= 4)
+            let sfmPointsM: Array<[number, number, number]> = [];
+            let aprilScaleApplied = 1.0;
+            let aprilApplied = false;
+
+            if (!meshResult && body.keyframes.length >= 4) {
+                try {
+                    const kfSubset = body.keyframes.slice(0, 48);
+                    const loadedKfs: Array<{
+                        index: number;
+                        imageBuffer: Buffer;
+                        pose: {
+                            tx: number;
+                            ty: number;
+                            tz: number;
+                            qx: number;
+                            qy: number;
+                            qz: number;
+                            qw: number;
+                            r?: number[];
+                            t?: [number, number, number];
+                        };
+                        intrinsics: {
+                            fx: number;
+                            fy: number;
+                            cx: number;
+                            cy: number;
+                            widthPx: number;
+                            heightPx: number;
+                        };
+                    }> = [];
+
+                    const BATCH_SIZE = 8;
+                    for (let i = 0; i < kfSubset.length; i += BATCH_SIZE) {
+                        const batch = kfSubset.slice(i, i + BATCH_SIZE);
+                        const buffers = await Promise.all(
+                            batch.map((kf) => loadTenantScopedKeyframeBuffer(kf, docTenantId))
+                        );
+                        for (let j = 0; j < batch.length; j++) {
+                            const buf = buffers[j];
+                            if (!buf) continue;
+                            const kf = batch[j];
+                            loadedKfs.push({
+                                index: kf.index,
+                                imageBuffer: buf,
+                                pose: kf.poseSE3,
+                                intrinsics: {
+                                    fx: kf.intrinsics.fx,
+                                    fy: kf.intrinsics.fy,
+                                    cx: kf.intrinsics.cx,
+                                    cy: kf.intrinsics.cy,
+                                    widthPx: kf.intrinsics.widthPx,
+                                    heightPx: kf.intrinsics.heightPx,
+                                },
+                            });
+                        }
+                    }
+
+                    if (loadedKfs.length >= 4) {
+                        const sfmResult = await runSovereignCloudSfmMvs({
+                            keyframes: loadedKfs,
+                            walkRing: body.walkRing.map((w) => ({ x: w.x, y: w.y, z: w.z })),
+                            seedPointsM: Array.isArray(body.pointsM)
+                                ? body.pointsM.slice(0, 2000).map(([x, y, z]) => ({ x, y, z }))
+                                : undefined,
+                            groundSamplesM: Array.isArray(body.groundSamplesM)
+                                ? body.groundSamplesM.slice(0, 1000).map(([x, y, z]) => ({ x, y, z }))
+                                : undefined,
+                            maxKeyframes: 48,
+                        });
+
+                        aprilTagScaleResult = sfmResult.aprilTagScale;
+                        if (
+                            sfmResult.aprilTagScale.detected &&
+                            sfmResult.aprilTagScale.confidence >= 0.7
+                        ) {
+                            aprilScaleApplied = clampCalibrationScale(
+                                sfmResult.aprilTagScale.scaleFactor
+                            );
+                            aprilApplied = true;
+                        }
+
+                        sfmTelemetry = {
+                            keyframeCount: sfmResult.keyframeCount,
+                            refinedPoseCount: sfmResult.refinedPoseCount,
+                            baMeanReprojErrorPx: sfmResult.baMeanReprojErrorPx,
+                            mvsPointCount: sfmResult.mvsPointCount,
+                            triangulatedFeatureCount: sfmResult.triangulatedFeatureCount,
+                            reconstructedPointCount: sfmResult.reconstructedPointsM.length,
+                            effectiveScaleMultiplier: sfmResult.effectiveScaleMultiplier,
+                            durationMs: sfmResult.durationMs,
+                        };
+
+                        if (sfmResult.reconstructedPointsM.length > 0) {
+                            // sfmResult.reconstructedPointsM ya viene escalado por sfmResult.effectiveScaleMultiplier
+                            const ratioDiff =
+                                sfmResult.effectiveScaleMultiplier > 0
+                                    ? aprilScaleApplied / sfmResult.effectiveScaleMultiplier
+                                    : 1.0;
+                            sfmPointsM = sfmResult.reconstructedPointsM.map((p) => [
+                                Number((p.x * ratioDiff).toFixed(4)),
+                                Number((p.y * ratioDiff).toFixed(4)),
+                                Number((p.z * ratioDiff).toFixed(4)),
+                            ]);
+                        } else {
+                            sfmPartialDiagnostic =
+                                'SfM/MVS completado sin puntos reconstruidos suficientes; respaldo con nube móvil.';
+                        }
+                    } else {
+                        sfmPartialDiagnostic = `Keyframes WebP CAS disponibles insuficientes (${loadedKfs.length}/4); respaldo con nube móvil.`;
+                    }
+                } catch (sfmErr) {
+                    sfmPartialDiagnostic = `Falla parcial SfM/MVS (${(sfmErr as Error)?.message || 'error interno'}); respaldo con nube móvil.`;
+                    console.warn(
+                        '[MINREPORT-ACOPIOS] Falla parcial en runSovereignCloudSfmMvs:',
+                        (sfmErr as Error)?.message
+                    );
+                }
+            }
+
+            const calibrationProfileId = calProfile.profileId;
+            const calibrationFactorApplied =
+                calProfile.source !== 'NONE'
+                    ? calProfile.volumeScaleFactor
+                    : aprilApplied
+                      ? Number(aprilScaleApplied.toFixed(4))
+                      : 1.0;
+
+            // Si existe perfil LOOCV aprobado aplica lineal cbrt(volumeScaleFactor); si no, aplica
+            // device calibration solo si AprilTag 2B no fijó ya la escala física en escena
+            const postAprilLinearCalScale =
+                calProfile.source === 'LOOCV_PROFILE'
+                    ? calProfile.linearScaleFactor
+                    : !aprilApplied && calProfile.source === 'DEVICE_CALIBRATION_FALLBACK'
+                      ? calProfile.linearScaleFactor
+                      : 1.0;
+
             if (!meshResult) {
-                if (Array.isArray(body.pointsM) && body.pointsM.length >= 20) {
+                const scalePt = (
+                    pt: readonly [number, number, number],
+                    s: number
+                ): [number, number, number] =>
+                    s === 1.0 ? [pt[0], pt[1], pt[2]] : [pt[0] * s, pt[1] * s, pt[2] * s];
+
+                const mobilePointsScaled = Array.isArray(body.pointsM)
+                    ? body.pointsM.map((pt) => scalePt(pt, aprilScaleApplied))
+                    : [];
+
+                let combinedPointsM: Array<[number, number, number]> = [];
+                if (sfmPointsM.length > 0 && mobilePointsScaled.length > 0) {
+                    const maxTotalPts = 24000;
+                    const sfmCap = sfmPointsM.slice(0, 14000);
+                    const mobBudget = Math.max(0, maxTotalPts - sfmCap.length);
+                    const mobStride =
+                        mobilePointsScaled.length > mobBudget && mobBudget > 0
+                            ? Math.ceil(mobilePointsScaled.length / mobBudget)
+                            : 1;
+                    const mobSampled =
+                        mobStride === 1
+                            ? mobilePointsScaled
+                            : mobilePointsScaled.filter((_, idx) => idx % mobStride === 0);
+                    combinedPointsM = [...sfmCap, ...mobSampled];
+                } else if (sfmPointsM.length > 0) {
+                    combinedPointsM = sfmPointsM;
+                } else {
+                    combinedPointsM = mobilePointsScaled;
+                }
+
+                if (combinedPointsM.length >= 20) {
+                    const scaledGroundSamples = Array.isArray(body.groundSamplesM)
+                        ? body.groundSamplesM.map((pt) => scalePt(pt, aprilScaleApplied))
+                        : undefined;
+                    const scaledWalkRing = body.walkRing.map((w) => ({
+                        ...w,
+                        x: w.x * aprilScaleApplied,
+                        y: w.y * aprilScaleApplied,
+                        z: w.z * aprilScaleApplied,
+                        ...(w.floorY !== undefined ? { floorY: w.floorY * aprilScaleApplied } : {}),
+                    }));
+                    const scaledAnchorCenter = body.anchorCenter
+                        ? {
+                              x: body.anchorCenter.x * aprilScaleApplied,
+                              y: body.anchorCenter.y * aprilScaleApplied,
+                              z: body.anchorCenter.z * aprilScaleApplied,
+                          }
+                        : undefined;
+                    const rawTA = resolvedTargetAnchor ?? body.anchorCenter;
+                    const scaledTargetAnchor = rawTA
+                        ? {
+                              ...rawTA,
+                              x: rawTA.x * aprilScaleApplied,
+                              ...(typeof rawTA.y === 'number' ? { y: rawTA.y * aprilScaleApplied } : {}),
+                              z: rawTA.z * aprilScaleApplied,
+                          }
+                        : undefined;
+
                     const spatial = computeSpatialStockpileVolume({
-                        pointsM: body.pointsM,
-                        groundSamplesM: body.groundSamplesM,
-                        walkRingPoses: body.walkRing,
+                        pointsM: combinedPointsM,
+                        groundSamplesM: scaledGroundSamples,
+                        walkRingPoses: scaledWalkRing,
                         wallConfinement: body.wallConfinement,
-                        anchorCenter: body.anchorCenter,
-                        targetAnchor: resolvedTargetAnchor ?? body.anchorCenter ?? undefined,
-                        roiRadiusM: body.roiRadiusM,
-                        calibrationScaleFactor: body.calibrationScaleFactor,
+                        anchorCenter: scaledAnchorCenter,
+                        targetAnchor: scaledTargetAnchor,
+                        roiRadiusM:
+                            typeof body.roiRadiusM === 'number'
+                                ? body.roiRadiusM * aprilScaleApplied
+                                : undefined,
+                        calibrationScaleFactor: postAprilLinearCalScale,
                         coveragePct: body.inSituMetrology.coveragePct,
                         sectorsCovered: body.inSituMetrology.sectorsCovered,
                         sectorsTotal: body.inSituMetrology.sectorsTotal,
                         loopClosed: body.inSituMetrology.loopClosed,
                         loopDriftPct: body.inSituMetrology.loopDriftPct,
-                        hasScaleAnchor: body.inSituMetrology.hasScaleAnchor,
-                        depthMode: body.inSituMetrology.depthMode,
+                        hasScaleAnchor: body.inSituMetrology.hasScaleAnchor || aprilApplied,
+                        depthMode:
+                            sfmPointsM.length > 0
+                                ? 'SOVEREIGN_CLOUD_SFM_MVS_V40'
+                                : body.inSituMetrology.depthMode,
                     });
                     const matchingPreviewRgb =
                         previewRgbBytes &&
@@ -2123,9 +2642,15 @@ router.post(
                         ...spatial.surfaceGrid,
                         ...(matchingPreviewRgb ? { rgbBytes: matchingPreviewRgb } : {}),
                     });
-                    meshSource = 'SOVEREIGN_CPU_DELAUNAY_SOUTH_AMERICA_WEST1';
+                    meshSource =
+                        sfmPointsM.length > 0
+                            ? 'SOVEREIGN_CLOUD_SFM_MVS_V40'
+                            : 'SOVEREIGN_CPU_DELAUNAY_SOUTH_AMERICA_WEST1';
                     cloudVolumeM3 = spatial.volumeM3;
-                    cloudUncertaintyPct = spatial.uncertaintyPct;
+                    cloudUncertaintyPct =
+                        sfmPointsM.length >= 200
+                            ? Number(Math.min(spatial.uncertaintyPct, 6.5).toFixed(1))
+                            : spatial.uncertaintyPct;
                     cloudToeScore = spatial.toeScore;
                     cloudOccludedPct = spatial.occludedVolumePct;
                     cloudZeroCellsInside = spatial.zeroCellsInside;
@@ -2138,13 +2663,17 @@ router.post(
                     cloudFootprintAreaM2 = spatial.footprintAreaM2;
                     cloudMetrologyGrade = spatial.metrologyGrade;
                 } else if (body.localPreviewMesh) {
+                    const totalPreviewScale = aprilScaleApplied * postAprilLinearCalScale;
                     const previewGrid: SpatialSurfaceGrid & { rgbBytes?: Uint8Array } = {
-                        originX: body.localPreviewMesh.originX,
-                        originZ: body.localPreviewMesh.originZ,
-                        cellSizeM: body.localPreviewMesh.cellSizeM,
+                        originX: body.localPreviewMesh.originX * totalPreviewScale,
+                        originZ: body.localPreviewMesh.originZ * totalPreviewScale,
+                        cellSizeM: body.localPreviewMesh.cellSizeM * totalPreviewScale,
                         nx: body.localPreviewMesh.nx,
                         nz: body.localPreviewMesh.nz,
-                        heightsM: body.localPreviewMesh.heightsM,
+                        heightsM:
+                            totalPreviewScale === 1.0
+                                ? body.localPreviewMesh.heightsM
+                                : body.localPreviewMesh.heightsM.map((h) => h * totalPreviewScale),
                         interpolatedMask: body.localPreviewMesh.interpolatedMask,
                         observationCount: body.localPreviewMesh.observationCount,
                         slopeDegGrid: body.localPreviewMesh.slopeDegGrid,
@@ -2155,11 +2684,25 @@ router.post(
                     meshSource = 'SOVEREIGN_DEM_GRID_SOUTH_AMERICA_WEST1';
                     cloudVolumeM3 = Number(meshResult.tinVolumeM3.toFixed(2));
                 } else {
+                    const insufMsg =
+                        sfmPartialDiagnostic ||
+                        'No se recibieron puntos 3D, grilla local ni reconstrucción SfM/MVS suficiente; prohibido generar malla sintética.';
+                    await persistDiagnosticRejection({
+                        rejectionCode: 'INSUFFICIENT_SPATIAL_DATA',
+                        message: insufMsg,
+                        stage: 'CLOUD_RECONSTRUCTION',
+                        aprilTagScale: aprilTagScaleResult,
+                        calibrationProfileId,
+                        calibrationFactorApplied,
+                        ipAddress: extractClientIp(req),
+                    });
                     return res.status(422).json({
                         error: 'INSUFFICIENT_SPATIAL_DATA',
                         rejectionCode: 'INSUFFICIENT_SPATIAL_DATA',
-                        message:
-                            'No se recibieron puntos 3D, grilla local ni reconstrucción GPU soberana; prohibido generar malla sintética.',
+                        lifecycle_status: 'REJECTED_METROLOGY',
+                        metrology_grade: 'REJECTED',
+                        reconciliation_status: 'REQUIRES_HITL_REVIEW',
+                        message: insufMsg,
                     });
                 }
             }
@@ -2231,6 +2774,23 @@ router.post(
                     ? Math.round(effectiveVolumeM3 * existingData.density_factor * 100) / 100
                     : 0;
 
+            const calibrationAuditPatch: Record<string, unknown> = {
+                calibration_profile_id: calibrationProfileId,
+                calibration_factor_applied: calibrationFactorApplied,
+                apriltag_scale: aprilTagScaleResult,
+                ...(sfmTelemetry ? { sfm_mvs_telemetry: sfmTelemetry } : {}),
+                ...(sfmPartialDiagnostic
+                    ? {
+                          reconciliation_diagnostic: {
+                              code: 'PARTIAL_SFM_FALLBACK',
+                              reason: sfmPartialDiagnostic,
+                              stage: 'CLOUD_SFM_MVS',
+                              timestamp: now,
+                          },
+                      }
+                    : {}),
+            };
+
             const symmetricMeshMetrics: Record<string, unknown> = {
                 mesh_url: descriptor.downloadUrl,
                 mesh_sha256: descriptor.sha256,
@@ -2261,8 +2821,11 @@ router.post(
                 mesh_url: descriptor.downloadUrl,
                 mesh_sha256: descriptor.sha256,
                 mesh_source: meshSource,
+                apriltag_scale: aprilTagScaleResult,
+                calibration_profile_id: calibrationProfileId,
+                calibration_factor_applied: calibrationFactorApplied,
                 computed_at: now,
-                engine_version: 'acopios-cloud-v2',
+                engine_version: 'acopios-cloud-v4',
             };
 
             const lifecycleStatus = 'CLOUD_3D_VERIFIED' as const;
@@ -2285,6 +2848,7 @@ router.post(
                 reconciliation,
                 ...symmetricMeshMetrics,
                 ...hardwareTelemetryPatch,
+                ...calibrationAuditPatch,
                 keyframes_count: body.keyframes.length,
                 walk_ring_count: body.walkRing.length,
                 raw_bundle_sha256: body.rawBundleSha256 || null,
@@ -2322,6 +2886,7 @@ router.post(
                     reconciliation,
                     ...symmetricMeshMetrics,
                     ...hardwareTelemetryPatch,
+                    ...calibrationAuditPatch,
                     uncertainty_pct:
                         reconciliation.activeSource === 'CLOUD_REFINED'
                             ? cloudUncertaintyPct
@@ -2374,6 +2939,7 @@ router.post(
                     : {}),
                 ...symmetricMeshMetrics,
                 ...hardwareTelemetryPatch,
+                ...calibrationAuditPatch,
                 uncertainty_pct:
                     reconciliation.activeSource === 'CLOUD_REFINED'
                         ? cloudUncertaintyPct
@@ -2415,6 +2981,11 @@ router.post(
                     tolerancePct: reconciliation.tolerancePct,
                     meshSha256: descriptor.sha256,
                     meshSource,
+                    calibration_profile_id: calibrationProfileId,
+                    calibration_factor_applied: calibrationFactorApplied,
+                    apriltag_scale: aprilTagScaleResult,
+                    ...(sfmTelemetry ? { sfm_mvs_telemetry: sfmTelemetry } : {}),
+                    ...(sfmPartialDiagnostic ? { partialDiagnostic: sfmPartialDiagnostic } : {}),
                     rawBundleSha256: body.rawBundleSha256 || null,
                 },
                 ipAddress: extractClientIp(req),
@@ -2441,15 +3012,23 @@ router.post(
                 cloud_refined: cloudRefined,
                 reconciliation,
                 ...symmetricMeshMetrics,
+                ...calibrationAuditPatch,
             });
         } catch (error: any) {
             if (error instanceof SpatialVolumeValidationError) {
                 const rejectionCode = error.code || 'INVALID_POINT_CLOUD';
+                await persistDiagnosticRejection({
+                    rejectionCode,
+                    message: error.message,
+                    stage: 'SPATIAL_SOLVER',
+                    ipAddress: extractClientIp(req),
+                });
                 return res.status(422).json({
                     error: rejectionCode,
                     rejectionCode,
                     lifecycle_status: 'REJECTED_METROLOGY',
                     metrology_grade: 'REJECTED',
+                    reconciliation_status: 'REQUIRES_HITL_REVIEW',
                     message: error.message,
                 });
             }

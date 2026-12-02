@@ -1047,6 +1047,154 @@ public final class CapturePipelineHelper {
     }
 
     /**
+     * Adapts initial voxel size to stockpile walk-ring median radius so medium/large piles
+     * do not prematurely saturate SpatialVoxelCloud.DEFAULT_MAX_VOXELS (24,000).
+     */
+    public static float adaptVoxelSizeForRadius(final float walkMedianRadiusM) {
+        if (!Float.isFinite(walkMedianRadiusM) || walkMedianRadiusM <= 2.0f) {
+            return SpatialVoxelCloud.DEFAULT_VOXEL_SIZE_M;
+        }
+        if (walkMedianRadiusM <= 6.0f) {
+            return 0.06f;
+        }
+        return 0.10f;
+    }
+
+    /**
+     * Result of stratified 2D depth extraction including upper-half (peak) and lower-half (toe) coverage counts.
+     */
+    public static final class StratifiedDepthResult {
+        public final List<float[]> points;
+        public final int peakHalfCount;
+        public final int toeHalfCount;
+
+        public StratifiedDepthResult(
+            final List<float[]> points,
+            final int peakHalfCount,
+            final int toeHalfCount
+        ) {
+            this.points = points;
+            this.peakHalfCount = peakHalfCount;
+            this.toeHalfCount = toeHalfCount;
+        }
+    }
+
+    /**
+     * Unprojects 16-bit ARCore Depth (Raw or Fused) using a uniform 2D spatial grid across 100% of frame
+     * width and height (never top-down raster truncation), covering 300..8500 mm with confidence weighting.
+     */
+    public static StratifiedDepthResult extractStratifiedDepthPoints3D(
+        final short[] depthMm,
+        final byte[] depthConf,
+        final int width,
+        final int height,
+        final float fx,
+        final float fy,
+        final float cx,
+        final float cy,
+        final float[] camToWorld16,
+        final int scanStride,
+        final int maxPoints
+    ) {
+        final int target = Math.max(1, maxPoints);
+        final List<float[]> out = new ArrayList<>(Math.min(target, 1280));
+        if (
+            depthMm == null ||
+            width <= 0 ||
+            height <= 0 ||
+            depthMm.length < width * height ||
+            camToWorld16 == null ||
+            camToWorld16.length < 16 ||
+            fx <= 1.0f ||
+            fy <= 1.0f
+        ) {
+            return new StratifiedDepthResult(out, 0, 0);
+        }
+
+        final double aspect = width / (double) height;
+        final int gridRows = Math.max(1, Math.min(height, (int) Math.round(Math.sqrt(target / Math.max(0.25, aspect)))));
+        final int gridCols = Math.max(1, Math.min(width, (int) Math.round(target / (double) gridRows)));
+        final int safeStride = Math.max(1, scanStride);
+        final int halfV = height / 2;
+        int peakCount = 0;
+        int toeCount = 0;
+
+        for (int gr = 0; gr < gridRows && out.size() < target; gr++) {
+            final int v0 = (gr * height) / gridRows;
+            final int v1 = Math.max(v0 + 1, ((gr + 1) * height) / gridRows);
+            final int cellH = v1 - v0;
+            final int stepV = Math.max(1, Math.min(safeStride, Math.max(1, cellH / 2)));
+
+            for (int gc = 0; gc < gridCols && out.size() < target; gc++) {
+                final int u0 = (gc * width) / gridCols;
+                final int u1 = Math.max(u0 + 1, ((gc + 1) * width) / gridCols);
+                final int cellW = u1 - u0;
+                final int stepU = Math.max(1, Math.min(safeStride, Math.max(1, cellW / 2)));
+
+                int bestU = -1;
+                int bestV = -1;
+                int bestMm = 0;
+                int bestConf = -1;
+
+                for (int v = v0; v < v1; v += stepV) {
+                    final int rowOff = v * width;
+                    for (int u = u0; u < u1; u += stepU) {
+                        final int idx = rowOff + u;
+                        final int mm = depthMm[idx] & 0xFFFF;
+                        if (mm < 300 || mm > 8500) {
+                            continue;
+                        }
+                        final int conf;
+                        if (depthConf != null && idx < depthConf.length) {
+                            conf = depthConf[idx] & 0xFF;
+                            if (conf < 64) {
+                                continue;
+                            }
+                        } else {
+                            conf = 192;
+                        }
+                        if (conf > bestConf) {
+                            bestConf = conf;
+                            bestU = u;
+                            bestV = v;
+                            bestMm = mm;
+                            if (conf >= 240) {
+                                break;
+                            }
+                        }
+                    }
+                    if (bestConf >= 240) {
+                        break;
+                    }
+                }
+
+                if (bestU >= 0) {
+                    final float dM = bestMm * 0.001f;
+                    final float xc = ((bestU - cx) / fx) * dM;
+                    final float yc = -((bestV - cy) / fy) * dM;
+                    final float zc = -dM;
+                    final float wx = camToWorld16[0] * xc + camToWorld16[4] * yc + camToWorld16[8] * zc + camToWorld16[12];
+                    final float wy = camToWorld16[1] * xc + camToWorld16[5] * yc + camToWorld16[9] * zc + camToWorld16[13];
+                    final float wz = camToWorld16[2] * xc + camToWorld16[6] * yc + camToWorld16[10] * zc + camToWorld16[14];
+                    if (Float.isFinite(wx) && Float.isFinite(wy) && Float.isFinite(wz)) {
+                        final float confNorm = bestConf / 255.0f;
+                        final float weight = (depthConf != null)
+                            ? (1.0f + 1.5f * confNorm)
+                            : 1.8f;
+                        out.add(new float[] { wx, wy, wz, weight });
+                        if (bestV < halfV) {
+                            peakCount++;
+                        } else {
+                            toeCount++;
+                        }
+                    }
+                }
+            }
+        }
+        return new StratifiedDepthResult(out, peakCount, toeCount);
+    }
+
+    /**
      * Thread-safe bounded-memory 3D spatial voxel hash replacing fixed-cap VIO/Depth point lists.
      * Accumulates weighted centroids per voxel and automatically coarsens voxel size when capacity
      * is reached so arbitrarily large stockpiles (0.5 m .. 60+ m) never saturate or drop new geometry.
@@ -1056,6 +1204,10 @@ public final class CapturePipelineHelper {
         public static final float MAX_VOXEL_SIZE_M = 0.48f;
         public static final int DEFAULT_MAX_VOXELS = 24_000;
         private static final float HARD_CAP_VOXEL_SIZE_M = 1.92f;
+
+        public static float adaptVoxelSizeForRadius(final float walkMedianRadiusM) {
+            return CapturePipelineHelper.adaptVoxelSizeForRadius(walkMedianRadiusM);
+        }
 
         private static final class VoxelCell {
             float sumX;
@@ -1199,12 +1351,30 @@ public final class CapturePipelineHelper {
             return outFloats >= 3 ? (outFloats == out.length ? out : Arrays.copyOf(out, outFloats)) : null;
         }
 
+        public synchronized boolean ensureMinVoxelSize(final float targetVoxelSizeM) {
+            if (!Float.isFinite(targetVoxelSizeM) || targetVoxelSizeM <= voxelSizeM + 1e-4f) {
+                return false;
+            }
+            final float capLimit = (maxVoxels < DEFAULT_MAX_VOXELS) ? HARD_CAP_VOXEL_SIZE_M : MAX_VOXEL_SIZE_M;
+            final float nextSize = Math.min(capLimit, targetVoxelSizeM);
+            if (nextSize <= voxelSizeM + 1e-4f) {
+                return false;
+            }
+            rehashToVoxelSize(nextSize);
+            return true;
+        }
+
         private boolean coarsenInPlace() {
             final float capLimit = (maxVoxels < DEFAULT_MAX_VOXELS) ? HARD_CAP_VOXEL_SIZE_M : MAX_VOXEL_SIZE_M;
             if (voxelSizeM >= capLimit - 1e-4f) {
                 return false;
             }
             final float nextSize = Math.min(capLimit, voxelSizeM * 2.0f);
+            rehashToVoxelSize(nextSize);
+            return true;
+        }
+
+        private void rehashToVoxelSize(final float nextSize) {
             final HashMap<Long, VoxelCell> merged = new HashMap<>(Math.max(64, cells.size() / 2));
             for (VoxelCell c : cells.values()) {
                 if (c.sumW <= 0.0f) {
@@ -1232,7 +1402,6 @@ public final class CapturePipelineHelper {
             voxelSizeM = nextSize;
             cells.clear();
             cells.putAll(merged);
-            return true;
         }
 
         private static long encodeVoxelKey(

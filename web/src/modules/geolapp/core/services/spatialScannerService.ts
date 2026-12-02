@@ -44,10 +44,10 @@ export type SpatialSlopeProfile =
     | 'VERTICAL_STRUCTURE';
 
 export interface SpatialMetrologyDiagnosticsV220 {
-    slopeProfile?: SpatialSlopeProfile;
-    sigmaGroundM?: number;
-    visualHullViews?: number;
-    depthSamplesCount?: number;
+    slopeProfile?: SpatialSlopeProfile | null;
+    sigmaGroundM?: number | null;
+    visualHullViews?: number | null;
+    depthSamplesCount?: number | null;
 }
 
 export type NormalizedInSituMetrology = InSituMetrology & SpatialMetrologyDiagnosticsV220;
@@ -291,9 +291,60 @@ async function computeBlobSha256Hex(blob: Blob): Promise<string> {
         const digest = await crypto.subtle.digest('SHA-256', buffer);
         return Array.from(new Uint8Array(digest))
             .map((b) => b.toString(16).padStart(2, '0'))
-            .join('');
+            .join('')
+            .toLowerCase();
     }
-    return `spatial_${Date.now()}_${buffer.byteLength}`;
+    // Fallback determinista de 64 hexadecimales si crypto.subtle no está disponible
+    const bytes = new Uint8Array(buffer);
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    for (let i = 0; i < bytes.length; i++) {
+        h1 = Math.imul(h1 ^ bytes[i], 0x01000193) >>> 0;
+        h2 = Math.imul(h2 ^ ((bytes[i] + i) & 0xff), 0x85ebca6b) >>> 0;
+    }
+    const seed = `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}${bytes.length.toString(16).padStart(8, '0')}`;
+    return seed.repeat(3).slice(0, 64).padEnd(64, '0');
+}
+
+function normalizeCaptureMimeType(rawMime?: string | null): 'image/webp' | 'image/jpeg' | 'image/png' {
+    const lower = String(rawMime || '').toLowerCase().split(';')[0].trim();
+    if (lower === 'image/png') return 'image/png';
+    if (lower === 'image/jpeg' || lower === 'image/jpg') return 'image/jpeg';
+    return 'image/webp';
+}
+
+function sanitizeSafeSessionId(rawId: string | undefined, fallbackPrefix: string): string {
+    const cleaned = String(rawId || '')
+        .trim()
+        .replace(/[^A-Za-z0-9._-]/g, '_')
+        .slice(0, 128);
+    if (cleaned.length >= 4) return cleaned;
+    return `${fallbackPrefix}_${Date.now()}`;
+}
+
+function sanitizePoint3DArray(
+    rawPoints: unknown,
+    maxPoints: number
+): Array<[number, number, number]> | undefined {
+    if (!Array.isArray(rawPoints)) return undefined;
+    const valid: Array<[number, number, number]> = [];
+    for (const pt of rawPoints) {
+        if (
+            Array.isArray(pt) &&
+            pt.length >= 3 &&
+            typeof pt[0] === 'number' &&
+            Number.isFinite(pt[0]) &&
+            typeof pt[1] === 'number' &&
+            Number.isFinite(pt[1]) &&
+            typeof pt[2] === 'number' &&
+            Number.isFinite(pt[2])
+        ) {
+            valid.push([pt[0], pt[1], pt[2]]);
+        }
+    }
+    if (valid.length <= maxPoints) return valid;
+    const step = (valid.length - 1) / (maxPoints - 1);
+    return Array.from({ length: maxPoints }, (_, i) => valid[Math.min(valid.length - 1, Math.round(i * step))]);
 }
 
 export function getCachedCalibration(): NativeCalibrationResult | null {
@@ -837,37 +888,41 @@ export function normalizeNativeSpatialScan(rawInput: unknown): SpatialScanNative
         ? (raw.keyframesV2 as Array<Record<string, unknown>>)
         : [];
     const normalizedKeyframesV2: SpatialScanKeyframeV2Native[] = rawKeyframesV2.map((kf, idx) => {
-        const pitchVal = toFinite(kf.pitchDeg) ?? toFinite(kf.imuPitchDeg);
+        const rawPitch = toFinite(kf.pitchDeg) ?? toFinite(kf.imuPitchDeg);
+        const pitchVal = rawPitch !== undefined ? Math.max(-90, Math.min(90, rawPitch)) : undefined;
+        const rawAzimuth = toFinite(kf.azimuthDeg) ?? toFinite(kf.angleDeg);
+        const azimuthVal =
+            rawAzimuth !== undefined ? Math.max(-360, Math.min(360, rawAzimuth)) : undefined;
+        const rawSharpness = toFinite(kf.sharpnessScore) ?? toFinite(kf.blurScore);
+        const sharpnessVal = rawSharpness !== undefined ? Math.max(0, rawSharpness) : undefined;
         const rawIntr =
             kf.intrinsics && typeof kf.intrinsics === 'object'
                 ? (kf.intrinsics as Record<string, unknown>)
                 : null;
         const intrinsics = rawIntr
             ? {
-                  fx: toFinite(rawIntr.fx) ?? 960,
-                  fy: toFinite(rawIntr.fy) ?? 960,
-                  cx: toFinite(rawIntr.cx) ?? 640,
-                  cy: toFinite(rawIntr.cy) ?? 480,
-                  width: Math.round(toFinite(rawIntr.width) ?? toFinite(rawIntr.widthPx) ?? 1280),
-                  height: Math.round(toFinite(rawIntr.height) ?? toFinite(rawIntr.heightPx) ?? 960),
+                  fx: Math.max(1e-3, toFinite(rawIntr.fx) ?? 960),
+                  fy: Math.max(1e-3, toFinite(rawIntr.fy) ?? 960),
+                  cx: Math.max(0, toFinite(rawIntr.cx) ?? 640),
+                  cy: Math.max(0, toFinite(rawIntr.cy) ?? 480),
+                  width: Math.min(
+                      16384,
+                      Math.max(1, Math.round(toFinite(rawIntr.width) ?? toFinite(rawIntr.widthPx) ?? 1280))
+                  ),
+                  height: Math.min(
+                      16384,
+                      Math.max(1, Math.round(toFinite(rawIntr.height) ?? toFinite(rawIntr.heightPx) ?? 960))
+                  ),
               }
             : undefined;
         return {
             ...(kf as unknown as SpatialScanKeyframeV2Native),
-            index: typeof kf.index === 'number' ? kf.index : idx,
-            displayRotationDeg: toFinite(kf.displayRotationDeg) ?? 0,
+            index: typeof kf.index === 'number' && Number.isFinite(kf.index) ? Math.max(0, Math.round(kf.index)) : idx,
+            displayRotationDeg: Math.max(-360, Math.min(360, toFinite(kf.displayRotationDeg) ?? 0)),
             ...(intrinsics ? { intrinsics } : {}),
             ...(pitchVal !== undefined ? { pitchDeg: pitchVal, imuPitchDeg: pitchVal } : {}),
-            ...(toFinite(kf.azimuthDeg) !== undefined
-                ? { azimuthDeg: toFinite(kf.azimuthDeg) }
-                : toFinite(kf.angleDeg) !== undefined
-                  ? { azimuthDeg: toFinite(kf.angleDeg) }
-                  : {}),
-            ...(toFinite(kf.sharpnessScore) !== undefined
-                ? { sharpnessScore: toFinite(kf.sharpnessScore) }
-                : toFinite(kf.blurScore) !== undefined
-                  ? { sharpnessScore: toFinite(kf.blurScore) }
-                  : {}),
+            ...(azimuthVal !== undefined ? { azimuthDeg: azimuthVal } : {}),
+            ...(sharpnessVal !== undefined ? { sharpnessScore: sharpnessVal } : {}),
         };
     });
 
@@ -1059,8 +1114,30 @@ export function normalizeNativeSpatialScan(rawInput: unknown): SpatialScanNative
                 sigmaGroundM: _mSigmaGroundM,
                 visualHullViews: _mVisualHullViews,
                 depthSamplesCount: _mDepthSamplesCount,
+                loopDriftPct: _rawLoopDriftPct,
+                planeMismatchDeg: _rawPlaneMismatchDeg,
+                slopeAngleAvgDeg: _rawSlopeAvg,
+                slopeAngleLeftDeg: _rawSlopeLeft,
+                slopeAngleRightDeg: _rawSlopeRight,
+                calibrationScaleFactor: _rawCalScale,
                 ...restMet
             } = m;
+
+            const clampFinite = (val: unknown, min: number, max: number): number | undefined => {
+                const n = toFinite(val);
+                return n !== undefined ? Math.min(max, Math.max(min, n)) : undefined;
+            };
+            const safeSlopeAvg = clampFinite(_rawSlopeAvg, 0, 90);
+            const safeSlopeLeft = clampFinite(_rawSlopeLeft, 0, 90);
+            const safeSlopeRight = clampFinite(_rawSlopeRight, 0, 90);
+            const safeLoopDriftPct = clampFinite(_rawLoopDriftPct, 0, 100);
+            const safeCalScale = clampFinite(_rawCalScale, 0.75, 1.25);
+            const safeTargetAnchor =
+                normalizedTargetAnchor !== undefined
+                    ? normalizedTargetAnchor
+                    : m.targetAnchor === null
+                      ? null
+                      : undefined;
 
             const parsedMetrology = InSituMetrologySchema.safeParse({
                 ...restMet,
@@ -1079,16 +1156,22 @@ export function normalizeNativeSpatialScan(rawInput: unknown): SpatialScanNative
                 uncertaintyPct: Math.min(100, Math.max(0, toFinite(m.uncertaintyPct) ?? 15)),
                 coveragePct,
                 ...(sectorsCovered !== undefined
-                    ? { sectorsCovered: Math.round(sectorsCovered) }
+                    ? { sectorsCovered: Math.min(64, Math.max(0, Math.round(sectorsCovered))) }
                     : {}),
                 toeScore,
                 ...(safeOccludedVolumePct !== undefined
                     ? { occludedVolumePct: safeOccludedVolumePct }
                     : {}),
+                ...(safeLoopDriftPct !== undefined ? { loopDriftPct: safeLoopDriftPct } : {}),
+                ...(safeSlopeAvg !== undefined ? { slopeAngleAvgDeg: safeSlopeAvg } : {}),
+                ...(safeSlopeLeft !== undefined ? { slopeAngleLeftDeg: safeSlopeLeft } : {}),
+                ...(safeSlopeRight !== undefined ? { slopeAngleRightDeg: safeSlopeRight } : {}),
+                ...(safeCalScale !== undefined ? { calibrationScaleFactor: safeCalScale } : {}),
                 ...(typeof (m.loopClosed ?? raw.loopClosed) === 'boolean'
                     ? { loopClosed: Boolean(m.loopClosed ?? raw.loopClosed) }
                     : {}),
-                computedAt: toFinite(m.computedAt) ? Math.round(toFinite(m.computedAt)!) : Date.now(),
+                ...(safeTargetAnchor !== undefined ? { targetAnchor: safeTargetAnchor } : {}),
+                computedAt: toFinite(m.computedAt) ? Math.max(1, Math.round(toFinite(m.computedAt)!)) : Date.now(),
                 metrologyGrade,
             });
             if (parsedMetrology.success) {
@@ -1100,7 +1183,10 @@ export function normalizeNativeSpatialScan(rawInput: unknown): SpatialScanNative
         } else if (metrologyGrade === 'REJECTED' && volumeM3 === 0) {
             const safeDimA = rawBaseLengthM !== undefined && rawBaseLengthM > 0 ? rawBaseLengthM : 0;
             const safeDimB = rawBaseWidthM !== undefined && rawBaseWidthM > 0 ? rawBaseWidthM : 0;
-            const safeDimH = rawHeightMaxM !== undefined && rawHeightMaxM > 0 ? rawHeightMaxM : 0;
+            const safeDimH =
+                typeof rawHeightMaxM === 'number' && Number.isFinite(rawHeightMaxM) && rawHeightMaxM > 0
+                    ? rawHeightMaxM
+                    : 0;
             normalizedMetrology = {
                 volumeM3: 0,
                 footprintAreaM2: Math.max(0, toFinite(m.footprintAreaM2) ?? 0),
@@ -1146,8 +1232,13 @@ export function normalizeNativeSpatialScan(rawInput: unknown): SpatialScanNative
         ...restRaw
     } = raw;
 
+    const sanitizedPointsM = sanitizePoint3DArray(raw.pointsM, 25_000);
+    const sanitizedGroundSamplesM = sanitizePoint3DArray(raw.groundSamplesM, 8_000);
+
     return {
         ...(restRaw as unknown as SpatialScanNativeResult),
+        ...(sanitizedPointsM ? { pointsM: sanitizedPointsM } : {}),
+        ...(sanitizedGroundSamplesM ? { groundSamplesM: sanitizedGroundSamplesM } : {}),
         ...(normalizedKeyframesV2.length > 0 ? { keyframesV2: normalizedKeyframesV2 } : {}),
         ...(normalizedWalkRingPoses ? { walkRingPoses: normalizedWalkRingPoses } : {}),
         inSituMetrology: normalizedMetrology,
@@ -1393,14 +1484,32 @@ export async function persistCaptureSessionOffline(params: {
     } = params;
 
     const resolvedTenant = tenantId.trim() || 'offline-local';
+    const safeSessionId = sanitizeSafeSessionId(sessionId, 'sess');
+    const safeMeasurementId = sanitizeSafeSessionId(measurementId, 'meas');
+    const safeCapturedAt = Math.max(1, Math.round(Number.isFinite(capturedAt) ? capturedAt : Date.now()));
     const v2Meta = Array.isArray(scan.keyframesV2) ? scan.keyframesV2 : [];
-    const resolvedPairs: PairedSpatialKeyframe[] =
+    const rawPairs: PairedSpatialKeyframe[] =
         Array.isArray(pairedKeyframes) && pairedKeyframes.length > 0
             ? pairedKeyframes
             : keyframeBlobs.map((blob, idx) => ({
                   blob,
                   meta: v2Meta[idx],
               }));
+    const MAX_CLIENT_KEYFRAMES = 72;
+    const resolvedPairs: PairedSpatialKeyframe[] =
+        rawPairs.length <= MAX_CLIENT_KEYFRAMES
+            ? rawPairs
+            : [
+                  ...rawPairs.slice(0, 4),
+                  ...Array.from({ length: MAX_CLIENT_KEYFRAMES - 4 }, (_, idx) => {
+                      const rem = rawPairs.slice(4);
+                      const srcIdx = Math.min(
+                          rem.length - 1,
+                          Math.round((idx * (rem.length - 1)) / (MAX_CLIENT_KEYFRAMES - 5))
+                      );
+                      return rem[srcIdx];
+                  }),
+              ];
     const keyframes: CaptureKeyframeV2[] = [];
     let totalOriginalBytes = 0;
     let totalOptimizedBytes = 0;
@@ -1408,8 +1517,10 @@ export async function persistCaptureSessionOffline(params: {
     for (let i = 0; i < resolvedPairs.length; i++) {
         const { blob: rawBlob, meta } = resolvedPairs[i];
         let digestedBlob = rawBlob;
-        let mimeType = rawBlob.type || meta?.mimeType || 'image/webp';
-        let extension = mimeType.includes('webp') ? 'webp' : 'jpg';
+        let mimeType: 'image/webp' | 'image/jpeg' | 'image/png' = normalizeCaptureMimeType(
+            rawBlob.type || meta?.mimeType
+        );
+        let extension = mimeType === 'image/png' ? 'png' : mimeType === 'image/jpeg' ? 'jpg' : 'webp';
         let originalBytes = meta?.originalBytes ?? rawBlob.size;
         let optimizedBytes = rawBlob.size;
         let sha256 = '';
@@ -1423,18 +1534,21 @@ export async function persistCaptureSessionOffline(params: {
                     ? preDigestedPrimary.digested
                     : await mediaDigestorClient.digestFile(rawBlob, 'IMAGE_FIELD_EVIDENCE');
             digestedBlob = digested.blob;
-            mimeType = digested.mimeType || 'image/webp';
-            extension = digested.extension || 'webp';
+            mimeType = normalizeCaptureMimeType(digested.mimeType);
+            extension = digested.extension || (mimeType === 'image/jpeg' ? 'jpg' : 'webp');
             originalBytes = Math.max(originalBytes, digested.originalBytes || rawBlob.size);
             optimizedBytes = digested.optimizedBytes || digested.blob.size;
-            sha256 = digested.sha256;
+            sha256 = String(digested.sha256 || '').trim().toLowerCase();
         } catch {
-            sha256 = await computeBlobSha256Hex(rawBlob);
+            sha256 = (await computeBlobSha256Hex(rawBlob)).toLowerCase();
+        }
+        if (!/^[a-f0-9]{64}$/.test(sha256)) {
+            sha256 = (await computeBlobSha256Hex(digestedBlob)).toLowerCase();
         }
 
         const savingsPct =
             originalBytes > 0
-                ? Math.max(0, Math.round((1 - optimizedBytes / originalBytes) * 1000) / 10)
+                ? Math.max(0, Math.min(100, Math.round((1 - optimizedBytes / originalBytes) * 1000) / 10))
                 : 0;
 
         await localCasFilesystem.putBlob({
@@ -1444,7 +1558,7 @@ export async function persistCaptureSessionOffline(params: {
             profile: 'IMAGE_FIELD_EVIDENCE',
             scope: 'TENANT_PRIVATE',
             tenantId: resolvedTenant,
-            filename: `${sessionId}_kf_${i}.${extension}`,
+            filename: `${safeSessionId}_kf_${i}.${extension}`,
             extension,
             originalBytes,
             optimizedBytes,
@@ -1452,6 +1566,22 @@ export async function persistCaptureSessionOffline(params: {
 
         totalOriginalBytes += originalBytes;
         totalOptimizedBytes += optimizedBytes;
+
+        const rawPitch = meta?.pitchDeg ?? meta?.imuPitchDeg;
+        const safePitch =
+            typeof rawPitch === 'number' && Number.isFinite(rawPitch)
+                ? Math.max(-90, Math.min(90, rawPitch))
+                : undefined;
+        const rawAzimuth = meta?.azimuthDeg ?? meta?.angleDeg;
+        const safeAzimuth =
+            typeof rawAzimuth === 'number' && Number.isFinite(rawAzimuth)
+                ? Math.max(-360, Math.min(360, rawAzimuth))
+                : undefined;
+        const rawSharpness = meta?.sharpnessScore ?? meta?.blurScore;
+        const safeSharpness =
+            typeof rawSharpness === 'number' && Number.isFinite(rawSharpness)
+                ? Math.max(0, rawSharpness)
+                : undefined;
 
         keyframes.push({
             index: meta?.index ?? i,
@@ -1461,19 +1591,28 @@ export async function persistCaptureSessionOffline(params: {
             originalBytes,
             optimizedBytes,
             savingsPct,
-            displayRotationDeg: meta?.displayRotationDeg ?? 0,
+            displayRotationDeg:
+                typeof meta?.displayRotationDeg === 'number' && Number.isFinite(meta.displayRotationDeg)
+                    ? Math.max(-360, Math.min(360, meta.displayRotationDeg))
+                    : 0,
             poseSE3: meta?.poseSE3 ?? {
                 r: [1, 0, 0, 0, 1, 0, 0, 0, 1],
                 t: [0, 0, 0],
             },
             intrinsics: meta?.intrinsics
                 ? {
-                      fx: meta.intrinsics.fx,
-                      fy: meta.intrinsics.fy,
-                      cx: meta.intrinsics.cx,
-                      cy: meta.intrinsics.cy,
-                      width: meta.intrinsics.width ?? meta.intrinsics.widthPx ?? 1280,
-                      height: meta.intrinsics.height ?? meta.intrinsics.heightPx ?? 960,
+                      fx: Math.max(1e-3, meta.intrinsics.fx),
+                      fy: Math.max(1e-3, meta.intrinsics.fy),
+                      cx: Math.max(0, meta.intrinsics.cx),
+                      cy: Math.max(0, meta.intrinsics.cy),
+                      width: Math.min(
+                          16384,
+                          Math.max(1, Math.round(meta.intrinsics.width ?? meta.intrinsics.widthPx ?? 1280))
+                      ),
+                      height: Math.min(
+                          16384,
+                          Math.max(1, Math.round(meta.intrinsics.height ?? meta.intrinsics.heightPx ?? 960))
+                      ),
                   }
                 : {
                       fx: 960,
@@ -1483,33 +1622,65 @@ export async function persistCaptureSessionOffline(params: {
                       width: 1280,
                       height: 960,
                   },
-            timestampNs: meta?.timestampNs ?? capturedAt * 1_000_000 + i * 250_000_000,
-            azimuthDeg: meta?.azimuthDeg ?? meta?.angleDeg,
-            pitchDeg: meta?.pitchDeg ?? meta?.imuPitchDeg,
-            sharpnessScore: meta?.sharpnessScore ?? meta?.blurScore,
+            timestampNs: meta?.timestampNs ?? safeCapturedAt * 1_000_000 + i * 250_000_000,
+            ...(safeAzimuth !== undefined ? { azimuthDeg: safeAzimuth } : {}),
+            ...(safePitch !== undefined ? { pitchDeg: safePitch } : {}),
+            ...(safeSharpness !== undefined ? { sharpnessScore: safeSharpness } : {}),
         });
     }
 
+    const cachedCal = getCachedCalibration();
+    const validCachedCal = isCalibrationValid(cachedCal) ? cachedCal : null;
+    const resolvedCalibrationId =
+        scan.calibrationId?.trim() ||
+        inSituMetrology.calibrationId?.trim() ||
+        validCachedCal?.calibrationId?.trim() ||
+        undefined;
+    const rawScaleFactor =
+        typeof scan.calibrationScaleFactor === 'number' && Number.isFinite(scan.calibrationScaleFactor)
+            ? scan.calibrationScaleFactor
+            : typeof inSituMetrology.calibrationScaleFactor === 'number' &&
+                Number.isFinite(inSituMetrology.calibrationScaleFactor)
+              ? inSituMetrology.calibrationScaleFactor
+              : validCachedCal?.scaleFactor;
+    const resolvedCalibrationScaleFactor =
+        typeof rawScaleFactor === 'number' && rawScaleFactor >= 0.75 && rawScaleFactor <= 1.25
+            ? rawScaleFactor
+            : undefined;
+    const resolvedTargetAnchor = scan.targetAnchor ?? inSituMetrology.targetAnchor ?? undefined;
+    const sanitizedPointsM = sanitizePoint3DArray(scan.pointsM, 25_000) || [];
+    const sanitizedGroundSamplesM = sanitizePoint3DArray(scan.groundSamplesM, 8_000) || [];
+
     let rawSpatialBundle: CaptureSessionPackageV2['rawSpatialBundle'] = null;
     if (
-        (Array.isArray(scan.pointsM) && scan.pointsM.length > 0) ||
-        (Array.isArray(scan.walkRingPoses) && scan.walkRingPoses.length > 0)
+        sanitizedPointsM.length > 0 ||
+        sanitizedGroundSamplesM.length > 0 ||
+        (Array.isArray(scan.walkRingPoses) && scan.walkRingPoses.length > 0) ||
+        resolvedTargetAnchor
     ) {
         const bundlePayload = {
-            pointsM: scan.pointsM || [],
-            groundSamplesM: scan.groundSamplesM || [],
+            pointsM: sanitizedPointsM,
+            groundSamplesM: sanitizedGroundSamplesM,
             walkRingPoses: scan.walkRingPoses || [],
             anchorCenter: scan.anchorCenter || null,
-            targetAnchor: scan.targetAnchor || null,
+            targetAnchor: resolvedTargetAnchor ?? null,
             roiRadiusM: scan.roiRadiusM,
-            coveragePct: scan.coveragePct,
-            sectorsCovered: scan.sectorsCovered,
+            coveragePct: scan.coveragePct ?? inSituMetrology.coveragePct,
+            sectorsCovered: scan.sectorsCovered ?? inSituMetrology.sectorsCovered,
             sectorsTotal: scan.sectorsTotal,
-            loopClosed: scan.loopClosed,
+            loopClosed: scan.loopClosed ?? inSituMetrology.loopClosed,
+            ...(scan.deviceModel ? { deviceModel: scan.deviceModel } : {}),
+            ...(resolvedCalibrationId ? { calibrationId: resolvedCalibrationId } : {}),
+            ...(typeof resolvedCalibrationScaleFactor === 'number'
+                ? { calibrationScaleFactor: resolvedCalibrationScaleFactor }
+                : {}),
+            ...(scan.scannerEngineVersion
+                ? { scannerEngineVersion: scan.scannerEngineVersion }
+                : {}),
         };
         const bundleJson = JSON.stringify(bundlePayload);
         const bundleBlob = new Blob([bundleJson], { type: 'application/json' });
-        const bundleSha = await computeBlobSha256Hex(bundleBlob);
+        const bundleSha = (await computeBlobSha256Hex(bundleBlob)).toLowerCase();
         await localCasFilesystem.putBlob({
             sha256: bundleSha,
             blob: bundleBlob,
@@ -1517,7 +1688,7 @@ export async function persistCaptureSessionOffline(params: {
             profile: 'SPATIAL_SESSION_BUNDLE',
             scope: 'TENANT_PRIVATE',
             tenantId: resolvedTenant,
-            filename: `${sessionId}_bundle.json`,
+            filename: `${safeSessionId}_bundle.json`,
             extension: 'json',
             originalBytes: bundleBlob.size,
             optimizedBytes: bundleBlob.size,
@@ -1535,40 +1706,70 @@ export async function persistCaptureSessionOffline(params: {
 
     const totalSavingsPct =
         totalOriginalBytes > 0
-            ? Math.max(0, Math.round((1 - totalOptimizedBytes / totalOriginalBytes) * 1000) / 10)
+            ? Math.max(0, Math.min(100, Math.round((1 - totalOptimizedBytes / totalOriginalBytes) * 1000) / 10))
             : 0;
 
     const manifestBase = JSON.stringify({
-        sessionId,
+        sessionId: safeSessionId,
         assetId,
-        measurementId,
-        capturedAt,
+        measurementId: safeMeasurementId,
+        capturedAt: safeCapturedAt,
         keyframes: keyframes.map((k) => k.sha256),
         bundle: rawSpatialBundle?.sha256 || null,
     });
-    const manifestSha256 = await computeBlobSha256Hex(
-        new Blob([manifestBase], { type: 'application/json' })
-    );
+    const manifestSha256 = (
+        await computeBlobSha256Hex(new Blob([manifestBase], { type: 'application/json' }))
+    ).toLowerCase();
+
+    const normalizedInSituMetrology: InSituMetrology = {
+        ...inSituMetrology,
+        ...(resolvedTargetAnchor !== undefined && inSituMetrology.targetAnchor === undefined
+            ? { targetAnchor: resolvedTargetAnchor }
+            : {}),
+        ...(resolvedCalibrationId && !inSituMetrology.calibrationId
+            ? { calibrationId: resolvedCalibrationId }
+            : {}),
+        ...(typeof resolvedCalibrationScaleFactor === 'number' &&
+        inSituMetrology.calibrationScaleFactor === undefined
+            ? { calibrationScaleFactor: resolvedCalibrationScaleFactor }
+            : {}),
+    };
 
     const validated = CaptureSessionPackageV2Schema.parse({
-        sessionId,
+        sessionId: safeSessionId,
         schemaVersion: '2.0',
         tenantId: resolvedTenant,
         assetId,
-        measurementId,
-        capturedAt,
+        measurementId: safeMeasurementId,
+        capturedAt: safeCapturedAt,
         scannerEngineVersion: scan.scannerEngineVersion || '2.0-vio-mvs',
         orientationMode: scan.orientationMode || 'LANDSCAPE_4_3',
         depthMode: scan.depthMode || 'DISABLED',
         deviceModel: scan.deviceModel,
         lifecycle_status: 'CAPTURED_OFFLINE_VALID',
-        metrology_grade: inSituMetrology.metrologyGrade,
+        metrology_grade: normalizedInSituMetrology.metrologyGrade,
         reconciliation_status: 'PENDING_CLOUD',
         keyframes,
         walkRingPoses: scan.walkRingPoses,
         rawSpatialBundle,
-        inSituMetrology,
-        ...(scan.targetAnchor !== undefined ? { targetAnchor: scan.targetAnchor } : {}),
+        ...(normalizedInSituMetrology.wallConfinement
+            ? { wallConfinement: normalizedInSituMetrology.wallConfinement }
+            : {}),
+        ...(resolvedCalibrationId ? { calibrationId: resolvedCalibrationId } : {}),
+        ...(typeof resolvedCalibrationScaleFactor === 'number'
+            ? { calibrationScaleFactor: resolvedCalibrationScaleFactor }
+            : {}),
+        ...(scan.slopeProfile ?? normalizedInSituMetrology.slopeProfile
+            ? { slopeProfile: scan.slopeProfile ?? normalizedInSituMetrology.slopeProfile }
+            : {}),
+        ...(typeof (scan.sigmaGroundM ?? normalizedInSituMetrology.sigmaGroundM) === 'number'
+            ? { sigmaGroundM: scan.sigmaGroundM ?? normalizedInSituMetrology.sigmaGroundM }
+            : {}),
+        ...(typeof (scan.depthSamplesCount ?? normalizedInSituMetrology.depthSamplesCount) === 'number'
+            ? { depthSamplesCount: scan.depthSamplesCount ?? normalizedInSituMetrology.depthSamplesCount }
+            : {}),
+        inSituMetrology: normalizedInSituMetrology,
+        ...(resolvedTargetAnchor !== undefined ? { targetAnchor: resolvedTargetAnchor } : {}),
         localPreviewMesh,
         casIntegrity: {
             manifestSha256,
@@ -1577,7 +1778,7 @@ export async function persistCaptureSessionOffline(params: {
             totalSavingsPct,
         },
         reconciliation: {
-            offlineInSituM3: inSituMetrology.volumeM3,
+            offlineInSituM3: normalizedInSituMetrology.volumeM3,
         },
         locale,
     });

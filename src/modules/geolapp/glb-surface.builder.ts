@@ -779,7 +779,8 @@ export function buildSpatialPointCloudGlbMesh(
                     count++;
                 }
                 if (count > 0) {
-                    cornerH[cIdx] = hSum / count;
+                    // Promediar incluyendo 0 para celdas externas fuera del acopio (taper suave hacia h = 0 en el pie)
+                    cornerH[cIdx] = hSum / 4;
                     cornerR[cIdx] = rSum / count;
                     cornerG[cIdx] = gSum / count;
                     cornerB[cIdx] = bSum / count;

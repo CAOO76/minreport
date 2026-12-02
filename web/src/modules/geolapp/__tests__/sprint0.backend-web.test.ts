@@ -1,4 +1,7 @@
+import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { Capacitor } from '@capacitor/core';
 import * as THREE from 'three';
 import backendIndexSource from '../../../../../src/index.ts?raw';
 import backendMediaRoutesSource from '../../../../../src/api/media.routes.ts?raw';
@@ -8,13 +11,24 @@ import {
 } from '../../../contracts/acopios.contracts';
 import {
     CAPTURE_SESSION_CAS_UPLOAD_CONCURRENCY,
+    CAPTURE_SESSION_UPLOAD_TIMEOUT_MS,
+    buildCaptureSessionHttpPayload,
     syncQueueEngine,
 } from '../../../core/offline/SyncQueueEngine';
 import { localCasFilesystem } from '../../../core/offline/LocalCasFilesystemService';
 import { offlineStorage } from '../../../core/offline/OfflineStorage';
+import { mediaDigestorClient } from '../../../core/media/MediaDigestorClient';
 import * as CoreAuthFetchMod from '../../../core/network/coreAuthFetch';
 import { applyStockpileVisualMaterialState } from '../components/StockpileTwin3D';
-import { resolveMeasurementHardwareTelemetry } from '../components/MobileScanner';
+import {
+    MobileScanner,
+    resolveMeasurementHardwareTelemetry,
+} from '../components/MobileScanner';
+import { buildThreeGeometryFromDemGridV1 } from '../core/utils/demGridGeometry';
+import * as SpatialScannerServiceMod from '../core/services/spatialScannerService';
+import * as SpatialDeviceCapabilityMod from '../core/services/spatialDeviceCapability';
+import * as StorageServiceMod from '../core/services/StorageService';
+import { dataService } from '../core/services/DataService';
 import {
     CasPreflightBatchRequestSchema,
 } from '../../../../../src/contracts/media.contracts';
@@ -537,5 +551,531 @@ describe('Sprint 0 — StockpileTwin3D: Protección de Texturas Fotográficas Re
         texturedStdMat.dispose();
         untexturedStdMat.dispose();
         texturedBasicMat.dispose();
+    });
+});
+
+describe('v4.0.0 — Paridad CaptureSessionPackageV2 (36 KF + 8,000+ pts), Timeout >= 90s, Diagnóstico y DEM Suavizado', () => {
+    afterEach(() => {
+        vi.restoreAllMocks();
+    });
+
+    it('buildCaptureSessionHttpPayload con 36 keyframes + 8,200 pointsM + groundSamplesM + targetAnchor + calibrationScaleFactor pasa Backend CaptureSessionPackageV2Schema sin HTTP 400', () => {
+        const session = makePendingCaptureSession(36);
+        // Simular URLs CAS ya subidas y edge cases (hex mayúscula, pitch IMU fuera de rango, image/jpg)
+        session.keyframes = session.keyframes.map((kf, idx) => ({
+            ...kf,
+            sha256: idx === 0 ? kf.sha256.toUpperCase() : kf.sha256,
+            mimeType: idx === 1 ? 'image/jpg' : 'image/webp',
+            pitchDeg: idx === 2 ? -94.2 : -15.4,
+            remoteCasUrl: `/api/media/blob/tenant/${session.tenantId}/${kf.sha256.toLowerCase()}.webp`,
+        }));
+        session.rawSpatialBundle = {
+            ...session.rawSpatialBundle!,
+            remoteCasUrl: `/api/media/blob/tenant/${session.tenantId}/${session.rawSpatialBundle!.sha256}.json`,
+        };
+        session.calibrationId = 'cal_v40_001';
+        session.calibrationScaleFactor = 1.032;
+        session.targetAnchor = { x: 0.42, y: 0.08, z: -0.31, source: 'ARCORE_ANCHOR' };
+        session.inSituMetrology.loopDriftPct = 115;
+
+        const pointsM: Array<[number, number, number]> = Array.from({ length: 8200 }, (_, i) => {
+            const theta = (i / 8200) * Math.PI * 2 * 18;
+            const r = 3.5 * Math.sqrt((i % 820) / 820);
+            return [
+                Number((r * Math.cos(theta)).toFixed(3)),
+                Number((2.5 * (1 - r / 3.5)).toFixed(3)),
+                Number((r * Math.sin(theta)).toFixed(3)),
+            ];
+        });
+        const groundSamplesM: Array<[number, number, number]> = Array.from({ length: 360 }, (_, i) => {
+            const theta = (i / 360) * Math.PI * 2;
+            return [
+                Number((4.2 * Math.cos(theta)).toFixed(3)),
+                0.0,
+                Number((4.2 * Math.sin(theta)).toFixed(3)),
+            ];
+        });
+
+        const httpPayload = buildCaptureSessionHttpPayload(
+            session,
+            {
+                pointsM,
+                groundSamplesM,
+                targetAnchor: session.targetAnchor,
+                calibrationId: 'cal_v40_001',
+                calibrationScaleFactor: 1.032,
+            },
+            'es'
+        );
+
+        const parsed = BackendCaptureSessionPackageV2Schema.safeParse(httpPayload);
+        expect(parsed.success).toBe(true);
+        if (!parsed.success) {
+            throw new Error(JSON.stringify(parsed.error.flatten()));
+        }
+        expect(parsed.data.keyframes).toHaveLength(36);
+        expect(parsed.data.keyframes[0].sha256).toBe(session.keyframes[0].sha256.toLowerCase());
+        expect(parsed.data.keyframes[1].mimeType).toBe('image/jpeg');
+        expect(parsed.data.keyframes[2].imuPitchDeg).toBe(-90);
+        expect(parsed.data.pointsM).toHaveLength(8200);
+        expect(parsed.data.groundSamplesM).toHaveLength(360);
+        expect(parsed.data.targetAnchor).toEqual({
+            x: 0.42,
+            y: 0.08,
+            z: -0.31,
+            source: 'ARCORE_ANCHOR',
+        });
+        expect(parsed.data.calibrationId).toBe('cal_v40_001');
+        expect(parsed.data.calibrationScaleFactor).toBe(1.032);
+        expect(parsed.data.inSituMetrology.loopDriftPct).toBe(100);
+    });
+
+    it('SyncQueueEngine usa timeout >= 90_000 ms en POST capture-sessions y persiste diagnóstico explícito ante HTTP 400 / 500', async () => {
+        expect(CAPTURE_SESSION_UPLOAD_TIMEOUT_MS).toBeGreaterThanOrEqual(90_000);
+
+        const makeReadySession = (suffix: string) => {
+            const s = makePendingCaptureSession(4);
+            s.sessionId = `sess_diag_${suffix}`;
+            s.measurementId = `meas_diag_${suffix}`;
+            s.keyframes = s.keyframes.map((kf) => ({
+                ...kf,
+                remoteCasUrl: `/api/media/blob/tenant/${s.tenantId}/${kf.sha256}.webp`,
+            }));
+            s.rawSpatialBundle = null;
+            return s;
+        };
+
+        // Caso A: HTTP 400 con details Zod -> DEAD_LETTER + diagnóstico explícito en offlineStorage + evento UI
+        const session400 = makeReadySession('400');
+        let savedSession400: any = { ...session400, updatedAt: Date.now() };
+        let savedMeas400: any = {
+            id: session400.measurementId,
+            assetId: session400.assetId,
+            tenantId: session400.tenantId,
+            payload: { id: session400.measurementId, volumen_m3: 48.2 },
+            timestamp: session400.capturedAt,
+            synced: false,
+        };
+        const metaStore = new Map<string, any>();
+        const tasks400: any[] = [
+            {
+                id: 'task_diag_400',
+                type: 'CAPTURE_SESSION_UPLOAD',
+                payload: {
+                    sessionId: session400.sessionId,
+                    assetId: session400.assetId,
+                    measurementId: session400.measurementId,
+                    tenantId: session400.tenantId,
+                },
+                timestamp: new Date().toISOString(),
+                attempts: 0,
+                status: 'PENDING',
+            },
+        ];
+
+        vi.spyOn(offlineStorage, 'getCaptureSession').mockImplementation(async () => savedSession400);
+        vi.spyOn(offlineStorage, 'saveCaptureSession').mockImplementation(async (s) => {
+            savedSession400 = { ...s, updatedAt: Date.now() };
+        });
+        vi.spyOn(offlineStorage, 'getStockpileMeasurement').mockImplementation(async () => savedMeas400);
+        vi.spyOn(offlineStorage, 'saveStockpileMeasurement').mockImplementation(async (m) => {
+            savedMeas400 = m;
+        });
+        vi.spyOn(offlineStorage, 'getOfflineMetadata').mockResolvedValue(null);
+        vi.spyOn(offlineStorage, 'putOfflineMetadata').mockImplementation(async (k, v) => {
+            metaStore.set(k, v);
+        });
+        vi.spyOn(offlineStorage, 'getAllSyncTasks').mockImplementation(async () => [...tasks400]);
+        vi.spyOn(offlineStorage, 'putSyncTask').mockImplementation(async (t) => {
+            const idx = tasks400.findIndex((x) => x.id === t.id);
+            if (idx >= 0) tasks400[idx] = t;
+            else tasks400.push(t);
+        });
+        vi.spyOn(offlineStorage, 'deleteSyncTask').mockImplementation(async (id) => {
+            const idx = tasks400.findIndex((x) => x.id === id);
+            if (idx >= 0) tasks400.splice(idx, 1);
+        });
+
+        let seenAbortSignal = false;
+        const syncErrorEvents: any[] = [];
+        const onSyncErr = (ev: Event) => {
+            syncErrorEvents.push((ev as CustomEvent).detail);
+        };
+        window.addEventListener('minreport:capture-session-sync-error', onSyncErr);
+
+        vi.spyOn(CoreAuthFetchMod, 'coreAuthFetch').mockImplementation(async (_url, init) => {
+            seenAbortSignal = init?.signal instanceof AbortSignal;
+            return new Response(
+                JSON.stringify({
+                    error: 'Payload CaptureSessionPackageV2 inválido.',
+                    details: { fieldErrors: { pointsM: ['Array must contain at most 25000 element(s)'] } },
+                }),
+                { status: 400, headers: { 'Content-Type': 'application/json' } }
+            );
+        });
+
+        const origFetch = globalThis.fetch;
+        globalThis.fetch = vi.fn().mockResolvedValue(new Response('{}', { status: 200 }));
+        try {
+            await syncQueueEngine.drainQueue();
+        } finally {
+            globalThis.fetch = origFetch;
+            window.removeEventListener('minreport:capture-session-sync-error', onSyncErr);
+        }
+
+        expect(seenAbortSignal).toBe(true);
+        expect(tasks400[0].status).toBe('DEAD_LETTER');
+        expect(tasks400[0].httpStatus).toBe(400);
+        expect(tasks400[0].lastError).toContain('pointsM');
+        expect(savedSession400.reconciliation.rejectionReason).toContain('pointsM');
+        expect(savedSession400.syncDiagnostic.httpStatus).toBe(400);
+        expect(savedMeas400.payload.sync_http_status).toBe(400);
+        expect(savedMeas400.payload.sync_error_message).toContain('pointsM');
+        expect(metaStore.get(`capture_session_sync_error_${session400.sessionId}`)).toMatchObject({
+            httpStatus: 400,
+        });
+        expect(syncErrorEvents).toHaveLength(1);
+        expect(syncErrorEvents[0].httpStatus).toBe(400);
+
+        // Caso B: HTTP 500 -> FAILED reintentable + diagnóstico guardado en offlineStorage + SyncState.lastError
+        const session500 = makeReadySession('500');
+        let savedSession500: any = { ...session500, updatedAt: Date.now() };
+        let savedMeas500: any = {
+            id: session500.measurementId,
+            assetId: session500.assetId,
+            tenantId: session500.tenantId,
+            payload: { id: session500.measurementId, volumen_m3: 48.2 },
+            timestamp: session500.capturedAt,
+            synced: false,
+        };
+        const tasks500: any[] = [
+            {
+                id: 'task_diag_500',
+                type: 'CAPTURE_SESSION_UPLOAD',
+                payload: {
+                    sessionId: session500.sessionId,
+                    assetId: session500.assetId,
+                    measurementId: session500.measurementId,
+                    tenantId: session500.tenantId,
+                },
+                timestamp: new Date().toISOString(),
+                attempts: 0,
+                status: 'PENDING',
+            },
+        ];
+
+        vi.spyOn(offlineStorage, 'getCaptureSession').mockImplementation(async () => savedSession500);
+        vi.spyOn(offlineStorage, 'saveCaptureSession').mockImplementation(async (s) => {
+            savedSession500 = { ...s, updatedAt: Date.now() };
+        });
+        vi.spyOn(offlineStorage, 'getStockpileMeasurement').mockImplementation(async () => savedMeas500);
+        vi.spyOn(offlineStorage, 'saveStockpileMeasurement').mockImplementation(async (m) => {
+            savedMeas500 = m;
+        });
+        vi.spyOn(offlineStorage, 'getAllSyncTasks').mockImplementation(async () => [...tasks500]);
+        vi.spyOn(offlineStorage, 'putSyncTask').mockImplementation(async (t) => {
+            const idx = tasks500.findIndex((x) => x.id === t.id);
+            if (idx >= 0) tasks500[idx] = t;
+            else tasks500.push(t);
+        });
+        vi.spyOn(CoreAuthFetchMod, 'coreAuthFetch').mockResolvedValue(
+            new Response(
+                JSON.stringify({ error: 'Cloud Run SfM/MVS worker sobrecargado' }),
+                { status: 500, headers: { 'Content-Type': 'application/json' } }
+            )
+        );
+        const origFetch500 = globalThis.fetch;
+        globalThis.fetch = vi.fn().mockResolvedValue(new Response('{}', { status: 200 }));
+        try {
+            await syncQueueEngine.drainQueue();
+        } finally {
+            globalThis.fetch = origFetch500;
+        }
+
+        expect(tasks500[0].status).toBe('FAILED');
+        expect(tasks500[0].httpStatus).toBe(500);
+        expect(tasks500[0].lastError).toContain('500');
+        expect(syncQueueEngine.getState().lastError).toContain('500');
+        expect(savedSession500.syncDiagnostic.httpStatus).toBe(500);
+        expect(savedMeas500.payload.sync_http_status).toBe(500);
+        expect(metaStore.get(`capture_session_sync_error_${session500.sessionId}`)).toMatchObject({
+            httpStatus: 500,
+        });
+    });
+
+    it('MobileScanner encola CAPTURE_SESSION_UPLOAD con 36 keyframes + 8,200 pointsM + groundSamplesM + targetAnchor en flujo offline->cloud', async () => {
+        vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+        const optimalCap: SpatialDeviceCapabilityMod.SpatialDeviceCapabilityReport = {
+            platform: 'android',
+            manufacturer: 'Samsung',
+            model: 'SM-G556B',
+            device: 'xcover7',
+            sdkInt: 34,
+            arCoreAvailability: 'SUPPORTED_INSTALLED',
+            arCoreSupported: true,
+            depthApiSupported: true,
+            rawDepthSupported: true,
+            hasGyroscope: true,
+            hasAccelerometer: true,
+            camera2Level: 'FULL',
+            tier: 'OPTIMAL_SPATIAL',
+            reasons: [],
+        };
+        vi.spyOn(SpatialDeviceCapabilityMod, 'getCachedSpatialDeviceCapability').mockReturnValue(
+            optimalCap
+        );
+        vi.spyOn(SpatialDeviceCapabilityMod, 'useSpatialDeviceCapability').mockReturnValue({
+            capability: optimalCap,
+            loading: false,
+            refresh: vi.fn(),
+            requestInstall: vi.fn(),
+        });
+
+        const pointsM: Array<[number, number, number]> = Array.from({ length: 8200 }, (_, i) => [
+            Number(((i % 100) * 0.05).toFixed(3)),
+            Number((1.2 * Math.sin((i % 50) * 0.06)).toFixed(3)),
+            Number((Math.floor(i / 100) * 0.05).toFixed(3)),
+        ]);
+        const groundSamplesM: Array<[number, number, number]> = Array.from({ length: 120 }, (_, i) => [
+            Number((4.5 * Math.cos((i / 120) * Math.PI * 2)).toFixed(3)),
+            0,
+            Number((4.5 * Math.sin((i / 120) * Math.PI * 2)).toFixed(3)),
+        ]);
+        const pairedKeyframes = Array.from({ length: 36 }, (_, i) => ({
+            blob: new Blob([new Uint8Array([0x52, 0x49, 0x46, 0x46, i])], { type: 'image/webp' }),
+            meta: {
+                index: i,
+                mimeType: 'image/webp',
+                originalBytes: 350_000,
+                optimizedBytes: 55_000,
+                savingsPct: 84.3,
+                displayRotationDeg: 0,
+                poseSE3: { r: [1, 0, 0, 0, 1, 0, 0, 0, 1], t: [i * 0.2, 1.5, 4.0] as [number, number, number] },
+                intrinsics: { fx: 960, fy: 960, cx: 640, cy: 480, width: 1280, height: 960 },
+                timestampNs: (i + 1) * 1_000_000_000,
+                azimuthDeg: i * 10,
+                pitchDeg: -14,
+                sharpnessScore: 150,
+            },
+        }));
+
+        const scanResult: SpatialScannerServiceMod.SpatialScanNativeResult = {
+            scanId: 'scan_v40_mobile_36kf',
+            scannerEngineVersion: '4.0.0-sfm-mvs-sovereign-java',
+            orientationMode: 'LANDSCAPE_4_3',
+            depthMode: 'VIO_MVS_OFFLINE',
+            deviceModel: 'Samsung SM-G556B',
+            coveragePct: 96.0,
+            sectorsCovered: 15,
+            sectorsTotal: 16,
+            loopClosed: true,
+            calibrationScaleFactor: 1.02,
+            targetAnchor: { x: 0.35, y: 0.05, z: -0.25, source: 'ARCORE_ANCHOR' },
+            pointsM,
+            groundSamplesM,
+            walkRingPoses: [
+                { x: 0, y: 1.5, z: 4.5, ts: 1000 },
+                { x: 4.5, y: 1.5, z: 0, ts: 2000 },
+            ],
+            keyframesV2: pairedKeyframes.map((p) => p.meta),
+            inSituMetrology: {
+                volumeM3: 32.07,
+                footprintAreaM2: 38.5,
+                heightMaxM: 2.5,
+                baseLengthM: 7.0,
+                baseWidthM: 7.0,
+                groundPlane: { a: 0, b: 0, d: 0, slopeDeg: 0.5, toeScore: 92 },
+                uncertaintyPct: 4.8,
+                coveragePct: 96.0,
+                sectorsCovered: 15,
+                toeScore: 92,
+                metrologyGrade: 'VALID_IN_SITU',
+                targetAnchor: { x: 0.35, y: 0.05, z: -0.25, source: 'ARCORE_ANCHOR' },
+            },
+        };
+
+        vi.spyOn(SpatialScannerServiceMod, 'startNativeSpatialScan').mockResolvedValue({
+            scan: scanResult,
+            photoBlobs: pairedKeyframes.map((p) => p.blob),
+            pairedKeyframes,
+        });
+        vi.spyOn(StorageServiceMod.storageService, 'uploadStockpileImage').mockResolvedValue({
+            url: `offline-cas://${makeHexHash(1)}.webp`,
+            path: 'offline',
+            size: 55_000,
+            uploadedAt: new Date().toISOString(),
+            sha256: makeHexHash(1),
+            originalBytes: 350_000,
+            optimizedBytes: 55_000,
+            savingsPct: 84.3,
+        });
+        vi.spyOn(dataService, 'addMeasurement').mockResolvedValue('meas_v40_001');
+        vi.spyOn(mediaDigestorClient, 'digestFile').mockImplementation(async (blob) => {
+            const bytes = new Uint8Array(await blob.arrayBuffer());
+            const tag = (bytes[4] ?? 0) + 10;
+            return {
+                blob,
+                sha256: makeHexHash(tag),
+                mimeType: 'image/webp',
+                extension: 'webp',
+                originalBytes: 350_000,
+                optimizedBytes: blob.size,
+                savingsPct: 84.3,
+            } as any;
+        });
+
+        const casSaved = new Map<string, Blob>();
+        vi.spyOn(localCasFilesystem, 'putBlob').mockImplementation(async (rec) => {
+            casSaved.set(rec.sha256, rec.blob);
+            return {} as any;
+        });
+        let persistedSession: CaptureSessionPackageV2 | null = null;
+        vi.spyOn(offlineStorage, 'saveCaptureSession').mockImplementation(async (s) => {
+            persistedSession = s;
+        });
+        const enqueuedTasks: Array<{ type: string; payload: any }> = [];
+        vi.spyOn(syncQueueEngine, 'enqueueTask').mockImplementation(async (type, payload) => {
+            enqueuedTasks.push({ type, payload });
+            return `task_${enqueuedTasks.length}`;
+        });
+        vi.spyOn(syncQueueEngine, 'triggerReconnectSync').mockResolvedValue(undefined);
+
+        const onSuccess = vi.fn();
+        const onBack = vi.fn();
+        render(
+            React.createElement(MobileScanner, {
+                assetId: 'asset_ac1254',
+                assetName: 'AC-1254',
+                autoStartScan: true,
+                onBack,
+                onSuccess,
+            })
+        );
+
+        await waitFor(() => {
+            expect(screen.getByText(/32\.1 m³|32\.07 m³/)).toBeInTheDocument();
+        });
+
+        const saveBtn = screen.getByRole('button', { name: 'GUARDAR MEDICIÓN' });
+        fireEvent.click(saveBtn);
+
+        await waitFor(() => {
+            expect(onSuccess).toHaveBeenCalledWith('meas_v40_001', undefined);
+        });
+
+        expect(persistedSession).not.toBeNull();
+        expect(persistedSession!.keyframes).toHaveLength(36);
+        expect(persistedSession!.targetAnchor).toEqual({
+            x: 0.35,
+            y: 0.05,
+            z: -0.25,
+            source: 'ARCORE_ANCHOR',
+        });
+        expect(persistedSession!.rawSpatialBundle?.sha256).toBeDefined();
+        const bundleBlob = casSaved.get(persistedSession!.rawSpatialBundle!.sha256);
+        expect(bundleBlob).toBeDefined();
+        const bundleJson = JSON.parse(await bundleBlob!.text());
+        expect(bundleJson.pointsM).toHaveLength(8200);
+        expect(bundleJson.groundSamplesM).toHaveLength(120);
+        expect(bundleJson.targetAnchor).toEqual(scanResult.targetAnchor);
+
+        expect(enqueuedTasks.some((t) => t.type === 'CAPTURE_SESSION_UPLOAD')).toBe(true);
+        expect(enqueuedTasks.some((t) => t.type === 'GEOLAPP_SPATIAL_ANALYZE')).toBe(false);
+    });
+
+    it('demGridGeometry en dem_grid_v2 suaviza el borde a h = 0 sin faldones acantilados verticales, mantiene cierre watertight y tinVolumeM3 preciso', () => {
+        // Cono Ø 7 m × H 2.5 m (V analítico = 32.07 m³) con margen exterior de ceros
+        const cellSizeM = 0.25;
+        const nx = 33;
+        const nz = 33;
+        const radiusM = 3.5;
+        const heightM = 2.5;
+        const originX = -(nx * cellSizeM) * 0.5;
+        const originZ = -(nz * cellSizeM) * 0.5;
+        const heightsM = new Array<number>(nx * nz).fill(0);
+        const confidenceMask = new Array<number>(nx * nz).fill(0);
+        const rgbBytes = new Uint8Array(nx * nz * 3);
+
+        for (let iz = 0; iz < nz; iz++) {
+            for (let ix = 0; ix < nx; ix++) {
+                const x = originX + (ix + 0.5) * cellSizeM;
+                const z = originZ + (iz + 0.5) * cellSizeM;
+                const r = Math.hypot(x, z);
+                const idx = iz * nx + ix;
+                if (r < radiusM) {
+                    const h = heightM * (1 - r / radiusM);
+                    if (h > 0.015) {
+                        heightsM[idx] = Number(h.toFixed(4));
+                        confidenceMask[idx] = 2;
+                        rgbBytes[idx * 3] = 175;
+                        rgbBytes[idx * 3 + 1] = 118;
+                        rgbBytes[idx * 3 + 2] = 68;
+                    }
+                }
+            }
+        }
+
+        let bin = '';
+        for (let i = 0; i < rgbBytes.length; i++) bin += String.fromCharCode(rgbBytes[i]);
+        const rgbB64 = btoa(bin);
+
+        const built = buildThreeGeometryFromDemGridV1({
+            format: 'dem_grid_v2',
+            nx,
+            nz,
+            cellSizeM,
+            originX,
+            originZ,
+            heightsM,
+            confidenceMask,
+            rgbB64,
+            groundPlane: { a: 0, b: 0, d: 0, slopeDeg: 0 },
+        });
+
+        expect(built).not.toBeNull();
+        expect(built!.hasPhotoVertexColors).toBe(true);
+
+        // 1. tinVolumeM3 dentro de ±3% del volumen analítico 32.07 m³
+        const analyticVol = (Math.PI * radiusM * radiusM * heightM) / 3;
+        const relErrPct = (Math.abs(built!.tinVolumeM3 - analyticVol) / analyticVol) * 100;
+        expect(relErrPct).toBeLessThanOrEqual(3.0);
+
+        // 2. Sin faldones verticales (ningún vértice vertical con normal puramente horizontal |ny| < 0.05)
+        const pos = built!.geometry.getAttribute('position');
+        const norm = built!.geometry.getAttribute('normal');
+        const idxAttr = built!.geometry.getIndex()!;
+        let verticalSkirtVerts = 0;
+        for (let i = 0; i < pos.count; i++) {
+            const ny = norm.getY(i);
+            if (Math.abs(ny) < 0.05) {
+                verticalSkirtVerts++;
+            }
+        }
+        expect(verticalSkirtVerts).toBe(0);
+
+        // 3. Cierre watertight estricto: cada arista dirigida A->B tiene su opuesta exacta B->A por posición 3D
+        const keyAt = (vi: number) =>
+            `${Math.round(pos.getX(vi) * 10000)},${Math.round(pos.getY(vi) * 10000)},${Math.round(pos.getZ(vi) * 10000)}`;
+        const edgeCounts = new Map<string, number>();
+        for (let t = 0; t < idxAttr.count; t += 3) {
+            const tri = [idxAttr.getX(t), idxAttr.getX(t + 1), idxAttr.getX(t + 2)];
+            for (let e = 0; e < 3; e++) {
+                const a = keyAt(tri[e]);
+                const b = keyAt(tri[(e + 1) % 3]);
+                const edgeKey = `${a}->${b}`;
+                edgeCounts.set(edgeKey, (edgeCounts.get(edgeKey) || 0) + 1);
+            }
+        }
+        let openEdges = 0;
+        for (const [edgeKey, count] of edgeCounts.entries()) {
+            const [a, b] = edgeKey.split('->');
+            const oppositeCount = edgeCounts.get(`${b}->${a}`) || 0;
+            if (oppositeCount !== count) {
+                openEdges++;
+            }
+        }
+        expect(openEdges).toBe(0);
+
+        built!.geometry.dispose();
     });
 });

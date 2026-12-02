@@ -208,6 +208,7 @@ function dispatchSyncSuccessEvent(task: SyncTask, eventName: string | undefined,
 }
 
 export const CAPTURE_SESSION_CAS_UPLOAD_CONCURRENCY = 5;
+export const CAPTURE_SESSION_UPLOAD_TIMEOUT_MS = 120_000;
 const CAS_PREFLIGHT_BATCH_MAX_HASHES = 64;
 
 async function runWithBoundedConcurrency<T>(
@@ -251,12 +252,51 @@ export interface HydratedRawSpatialBundle {
     sectorsTotal?: number;
     loopClosed?: boolean;
     anchorCenter?: { x: number; y: number; z: number } | null;
+    targetAnchor?: CaptureSessionPackageV2['targetAnchor'];
     roiRadiusM?: number;
     coveragePct?: number;
     deviceModel?: string;
     calibrationId?: string;
     calibrationScaleFactor?: number;
     scannerEngineVersion?: string;
+}
+
+function normalizeCapturePayloadMimeType(rawMime?: string | null): 'image/webp' | 'image/jpeg' | 'image/png' {
+    const lower = String(rawMime || '').toLowerCase().split(';')[0].trim();
+    if (lower === 'image/png') return 'image/png';
+    if (lower === 'image/jpeg' || lower === 'image/jpg') return 'image/jpeg';
+    return 'image/webp';
+}
+
+function clampFiniteRange(value: unknown, min: number, max: number): number | undefined {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
+    return Math.min(max, Math.max(min, value));
+}
+
+function sanitizeFinitePoints3D(
+    raw: unknown,
+    maxPoints: number
+): Array<[number, number, number]> | undefined {
+    if (!Array.isArray(raw) || raw.length === 0) return undefined;
+    const valid: Array<[number, number, number]> = [];
+    for (const pt of raw) {
+        if (
+            Array.isArray(pt) &&
+            pt.length >= 3 &&
+            typeof pt[0] === 'number' &&
+            Number.isFinite(pt[0]) &&
+            typeof pt[1] === 'number' &&
+            Number.isFinite(pt[1]) &&
+            typeof pt[2] === 'number' &&
+            Number.isFinite(pt[2])
+        ) {
+            valid.push([pt[0], pt[1], pt[2]]);
+        }
+    }
+    if (valid.length === 0) return undefined;
+    if (valid.length <= maxPoints) return valid;
+    const step = (valid.length - 1) / (maxPoints - 1);
+    return Array.from({ length: maxPoints }, (_, i) => valid[Math.min(valid.length - 1, Math.round(i * step))]);
 }
 
 /**
@@ -268,26 +308,53 @@ export function buildCaptureSessionHttpPayload(
     hydratedBundle: HydratedRawSpatialBundle | null,
     locale: 'es' | 'en' | 'pt' = 'es'
 ): Record<string, unknown> {
-    const keyframes = session.keyframes.map((kf) => {
-        const resolvedUrl = kf.remoteCasUrl || kf.downloadUrl;
-        const w = kf.intrinsics.width ?? kf.intrinsics.widthPx ?? 1280;
-        const h = kf.intrinsics.height ?? kf.intrinsics.heightPx ?? 960;
+    const keyframes = session.keyframes.slice(0, 72).map((kf, idx) => {
+        const resolvedUrl =
+            isRemoteMediaUrl(kf.remoteCasUrl)
+                ? kf.remoteCasUrl
+                : isRemoteMediaUrl(kf.downloadUrl)
+                  ? kf.downloadUrl
+                  : kf.remoteCasUrl || kf.downloadUrl;
+        const w = Math.min(
+            16384,
+            Math.max(1, Math.round(kf.intrinsics.width ?? kf.intrinsics.widthPx ?? 1280))
+        );
+        const h = Math.min(
+            16384,
+            Math.max(1, Math.round(kf.intrinsics.height ?? kf.intrinsics.heightPx ?? 960))
+        );
+        const safeSha = String(kf.sha256 || '').trim().toLowerCase();
+        const safePitch = clampFiniteRange(kf.pitchDeg ?? kf.imuPitchDeg, -90, 90);
+        const safeAngle = clampFiniteRange(kf.azimuthDeg, -360, 360);
+        const safeDisplayRot = clampFiniteRange(kf.displayRotationDeg ?? 0, -360, 360) ?? 0;
+        const safeBlur =
+            typeof kf.sharpnessScore === 'number' && Number.isFinite(kf.sharpnessScore) && kf.sharpnessScore >= 0
+                ? kf.sharpnessScore
+                : undefined;
+
         return {
             ...kf,
+            index: Number.isInteger(kf.index) && kf.index >= 0 ? Math.min(512, kf.index) : idx,
+            sha256: safeSha,
+            mimeType: normalizeCapturePayloadMimeType(kf.mimeType),
+            originalBytes: Math.max(0, Math.round(kf.originalBytes || 0)),
+            optimizedBytes: Math.max(0, Math.round(kf.optimizedBytes || 0)),
+            savingsPct: clampFiniteRange(kf.savingsPct, 0, 100) ?? 0,
+            displayRotationDeg: safeDisplayRot,
             ...(resolvedUrl ? { downloadUrl: resolvedUrl, remoteCasUrl: resolvedUrl } : {}),
             intrinsics: {
-                fx: kf.intrinsics.fx,
-                fy: kf.intrinsics.fy,
-                cx: kf.intrinsics.cx,
-                cy: kf.intrinsics.cy,
+                fx: Math.max(1e-3, Number.isFinite(kf.intrinsics.fx) ? kf.intrinsics.fx : 960),
+                fy: Math.max(1e-3, Number.isFinite(kf.intrinsics.fy) ? kf.intrinsics.fy : 960),
+                cx: Math.max(0, Number.isFinite(kf.intrinsics.cx) ? kf.intrinsics.cx : w * 0.5),
+                cy: Math.max(0, Number.isFinite(kf.intrinsics.cy) ? kf.intrinsics.cy : h * 0.5),
                 width: w,
                 height: h,
                 widthPx: w,
                 heightPx: h,
             },
-            ...(typeof kf.pitchDeg === 'number'
-                ? { pitchDeg: kf.pitchDeg, imuPitchDeg: kf.pitchDeg }
-                : {}),
+            ...(safeAngle !== undefined ? { angleDeg: safeAngle, azimuthDeg: safeAngle } : {}),
+            ...(safeBlur !== undefined ? { blurScore: safeBlur, sharpnessScore: safeBlur } : {}),
+            ...(safePitch !== undefined ? { pitchDeg: safePitch, imuPitchDeg: safePitch } : {}),
         };
     });
 
@@ -297,19 +364,52 @@ export function buildCaptureSessionHttpPayload(
             : Array.isArray(hydratedBundle?.walkRingPoses)
               ? hydratedBundle.walkRingPoses
               : [];
-    const walkRing = sourceWalkRing.map((pose) => normalizeWalkRingPoseToXyz(pose));
+    const normalizedWalkRing = sourceWalkRing.map((pose) => normalizeWalkRingPoseToXyz(pose));
+    const walkRing =
+        normalizedWalkRing.length > 2048
+            ? Array.from({ length: 2048 }, (_, i) =>
+                  normalizedWalkRing[
+                      Math.min(
+                          normalizedWalkRing.length - 1,
+                          Math.round((i * (normalizedWalkRing.length - 1)) / 2047)
+                      )
+                  ]
+              )
+            : normalizedWalkRing;
 
     const inSitu = session.inSituMetrology;
     const groundSlopeDeg =
-        typeof inSitu.groundSlopeDeg === 'number' && Number.isFinite(inSitu.groundSlopeDeg)
-            ? inSitu.groundSlopeDeg
-            : inSitu.groundPlane.slopeDeg;
-    const sectorsCovered =
-        typeof inSitu.sectorsCovered === 'number'
-            ? inSitu.sectorsCovered
-            : typeof hydratedBundle?.sectorsCovered === 'number'
-              ? hydratedBundle.sectorsCovered
-              : Math.min(16, Math.max(0, Math.round((inSitu.coveragePct / 100) * 16)));
+        clampFiniteRange(inSitu.groundSlopeDeg, 0, 90) ??
+        clampFiniteRange(inSitu.groundPlane.slopeDeg, 0, 90) ??
+        0;
+    const sectorsCovered = Math.min(
+        64,
+        Math.max(
+            0,
+            Math.round(
+                typeof inSitu.sectorsCovered === 'number' && Number.isFinite(inSitu.sectorsCovered)
+                    ? inSitu.sectorsCovered
+                    : typeof hydratedBundle?.sectorsCovered === 'number' &&
+                        Number.isFinite(hydratedBundle.sectorsCovered)
+                      ? hydratedBundle.sectorsCovered
+                      : Math.round((inSitu.coveragePct / 100) * 16)
+            )
+        )
+    );
+    const sectorsTotal = Math.min(
+        64,
+        Math.max(
+            1,
+            Math.round(
+                typeof inSitu.sectorsTotal === 'number' && Number.isFinite(inSitu.sectorsTotal)
+                    ? inSitu.sectorsTotal
+                    : typeof hydratedBundle?.sectorsTotal === 'number' &&
+                        Number.isFinite(hydratedBundle.sectorsTotal)
+                      ? hydratedBundle.sectorsTotal
+                      : 16
+            )
+        )
+    );
     const loopClosed =
         typeof inSitu.loopClosed === 'boolean'
             ? inSitu.loopClosed
@@ -317,24 +417,72 @@ export function buildCaptureSessionHttpPayload(
               ? hydratedBundle.loopClosed
               : inSitu.coveragePct >= 75;
     const computedAt =
-        typeof inSitu.computedAt === 'number' && inSitu.computedAt > 0
-            ? inSitu.computedAt
+        typeof inSitu.computedAt === 'number' && Number.isFinite(inSitu.computedAt) && inSitu.computedAt > 0
+            ? Math.round(inSitu.computedAt)
             : session.capturedAt;
+
+    const resolvedTargetAnchor =
+        session.targetAnchor !== undefined
+            ? session.targetAnchor
+            : inSitu.targetAnchor !== undefined
+              ? inSitu.targetAnchor
+              : hydratedBundle?.targetAnchor !== undefined
+                ? hydratedBundle.targetAnchor
+                : undefined;
 
     const inSituMetrology = {
         ...inSitu,
+        volumeM3: Number.isFinite(inSitu.volumeM3) ? Math.max(0, inSitu.volumeM3) : 0,
+        uncertaintyPct: clampFiniteRange(inSitu.uncertaintyPct, 0, 100) ?? 15,
+        toeScore: clampFiniteRange(inSitu.toeScore, 0, 100) ?? 0,
+        occludedVolumePct: clampFiniteRange(inSitu.occludedVolumePct, 0, 100) ?? 0,
+        zeroCellsInside:
+            typeof inSitu.zeroCellsInside === 'number' && Number.isFinite(inSitu.zeroCellsInside)
+                ? Math.max(0, Math.round(inSitu.zeroCellsInside))
+                : 0,
+        loopDriftPct: clampFiniteRange(inSitu.loopDriftPct, 0, 100) ?? 0,
+        coveragePct: clampFiniteRange(inSitu.coveragePct, 0, 100) ?? 0,
+        slopeAngleAvgDeg:
+            inSitu.slopeAngleAvgDeg === null || inSitu.slopeAngleAvgDeg === undefined
+                ? null
+                : (clampFiniteRange(inSitu.slopeAngleAvgDeg, 0, 90) ?? null),
+        slopeAngleLeftDeg:
+            inSitu.slopeAngleLeftDeg === null || inSitu.slopeAngleLeftDeg === undefined
+                ? null
+                : (clampFiniteRange(inSitu.slopeAngleLeftDeg, 0, 90) ?? null),
+        slopeAngleRightDeg:
+            inSitu.slopeAngleRightDeg === null || inSitu.slopeAngleRightDeg === undefined
+                ? null
+                : (clampFiniteRange(inSitu.slopeAngleRightDeg, 0, 90) ?? null),
         dimensionsM: inSitu.dimensionsM ?? {
             a: Number(inSitu.baseLengthM.toFixed(2)),
             b: Number(inSitu.baseWidthM.toFixed(2)),
             h: Number(inSitu.heightMaxM.toFixed(2)),
         },
+        groundPlane: {
+            a: Number.isFinite(inSitu.groundPlane.a) ? inSitu.groundPlane.a : 0,
+            b: Number.isFinite(inSitu.groundPlane.b) ? inSitu.groundPlane.b : 0,
+            d: Number.isFinite(inSitu.groundPlane.d) ? inSitu.groundPlane.d : 0,
+            slopeDeg: groundSlopeDeg,
+        },
         groundSlopeDeg,
         sectorsCovered,
+        sectorsTotal,
         loopClosed,
         computedAt,
+        depthMode: String(inSitu.depthMode || session.depthMode || 'KNOWN_POSE_MVS_OFFLINE').slice(0, 48),
+        engineVersion: String(inSitu.engineVersion || session.scannerEngineVersion || 'acopios-offline-v2').slice(0, 64),
+        ...(resolvedTargetAnchor !== undefined ? { targetAnchor: resolvedTargetAnchor } : {}),
     };
 
     const rawMesh = session.localPreviewMesh;
+    const sanitizedRgbB64 =
+        typeof rawMesh?.rgbB64 === 'string' &&
+        rawMesh.rgbB64.length > 0 &&
+        rawMesh.rgbB64.length <= 120_000 &&
+        !rawMesh.rgbB64.toLowerCase().startsWith('data:')
+            ? rawMesh.rgbB64
+            : undefined;
     const localPreviewMesh = rawMesh
         ? {
               ...rawMesh,
@@ -342,11 +490,14 @@ export function buildCaptureSessionHttpPayload(
               nz: rawMesh.nz,
               cols: rawMesh.nx,
               rows: rawMesh.nz,
+              heightsM: rawMesh.heightsM.map((h) => (Number.isFinite(h) && h >= 0 ? h : 0)),
+              ...(sanitizedRgbB64 ? { rgbB64: sanitizedRgbB64 } : { rgbB64: undefined }),
               groundPlane: {
                   a: rawMesh.groundPlane?.a ?? inSitu.groundPlane.a,
                   b: rawMesh.groundPlane?.b ?? inSitu.groundPlane.b,
                   d: rawMesh.groundPlane?.d ?? inSitu.groundPlane.d,
-                  slopeDeg: rawMesh.groundPlane?.slopeDeg ?? groundSlopeDeg,
+                  slopeDeg:
+                      clampFiniteRange(rawMesh.groundPlane?.slopeDeg, 0, 90) ?? groundSlopeDeg,
               },
               interpolatedMask: Array.isArray(rawMesh.confidenceMask)
                   ? rawMesh.confidenceMask.map((c) => (c === 1 ? 1 : 0))
@@ -357,45 +508,52 @@ export function buildCaptureSessionHttpPayload(
           }
         : null;
 
-    const rawBundle = session.rawSpatialBundle;
-    const pointsM =
-        Array.isArray(hydratedBundle?.pointsM) && hydratedBundle.pointsM.length > 0
-            ? hydratedBundle.pointsM
-            : undefined;
-    const groundSamplesM =
-        Array.isArray(hydratedBundle?.groundSamplesM) && hydratedBundle.groundSamplesM.length > 0
-            ? hydratedBundle.groundSamplesM
-            : undefined;
-
+    const rawBundle = session.rawSpatialBundle
+        ? {
+              ...session.rawSpatialBundle,
+              sha256: String(session.rawSpatialBundle.sha256 || '').trim().toLowerCase(),
+              ...(session.rawSpatialBundle.remoteCasUrl
+                  ? { remoteCasUrl: session.rawSpatialBundle.remoteCasUrl }
+                  : {}),
+          }
+        : null;
     const sessionRecord = session as Record<string, unknown>;
+    const pointsM =
+        sanitizeFinitePoints3D(hydratedBundle?.pointsM, 25_000) ??
+        sanitizeFinitePoints3D(sessionRecord.pointsM, 25_000);
+    const groundSamplesM =
+        sanitizeFinitePoints3D(hydratedBundle?.groundSamplesM, 8_000) ??
+        sanitizeFinitePoints3D(sessionRecord.groundSamplesM, 8_000);
+
     const resolvedDeviceModel =
         (typeof session.deviceModel === 'string' && session.deviceModel.trim()
-            ? session.deviceModel.trim()
+            ? session.deviceModel.trim().slice(0, 120)
             : typeof hydratedBundle?.deviceModel === 'string' && hydratedBundle.deviceModel.trim()
-              ? hydratedBundle.deviceModel.trim()
+              ? hydratedBundle.deviceModel.trim().slice(0, 120)
               : undefined);
     const resolvedCalibrationId =
         (typeof sessionRecord.calibrationId === 'string' && sessionRecord.calibrationId.trim()
-            ? sessionRecord.calibrationId.trim()
+            ? sessionRecord.calibrationId.trim().slice(0, 128)
             : typeof hydratedBundle?.calibrationId === 'string' &&
                 hydratedBundle.calibrationId.trim()
-              ? hydratedBundle.calibrationId.trim()
+              ? hydratedBundle.calibrationId.trim().slice(0, 128)
               : undefined);
     const resolvedCalibrationScaleFactor =
-        typeof sessionRecord.calibrationScaleFactor === 'number' &&
-        Number.isFinite(sessionRecord.calibrationScaleFactor)
-            ? sessionRecord.calibrationScaleFactor
-            : typeof hydratedBundle?.calibrationScaleFactor === 'number' &&
-                Number.isFinite(hydratedBundle.calibrationScaleFactor)
-              ? hydratedBundle.calibrationScaleFactor
-              : undefined;
+        clampFiniteRange(sessionRecord.calibrationScaleFactor, 0.75, 1.25) ??
+        clampFiniteRange(hydratedBundle?.calibrationScaleFactor, 0.75, 1.25) ??
+        clampFiniteRange(inSitu.calibrationScaleFactor, 0.75, 1.25);
     const resolvedScannerEngineVersion =
         (typeof session.scannerEngineVersion === 'string' && session.scannerEngineVersion.trim()
-            ? session.scannerEngineVersion.trim()
+            ? session.scannerEngineVersion.trim().slice(0, 64)
             : typeof hydratedBundle?.scannerEngineVersion === 'string' &&
                 hydratedBundle.scannerEngineVersion.trim()
-              ? hydratedBundle.scannerEngineVersion.trim()
+              ? hydratedBundle.scannerEngineVersion.trim().slice(0, 64)
               : undefined);
+    const resolvedAnchorCenter =
+        hydratedBundle?.anchorCenter ?? (sessionRecord.anchorCenter as HydratedRawSpatialBundle['anchorCenter']);
+    const resolvedRoiRadiusM =
+        clampFiniteRange(sessionRecord.roiRadiusM, 0.01, 150) ??
+        clampFiniteRange(hydratedBundle?.roiRadiusM, 0.01, 150);
 
     return {
         ...session,
@@ -412,6 +570,7 @@ export function buildCaptureSessionHttpPayload(
         ...(walkRing.length > 0 ? { walkRingPoses: walkRing } : {}),
         inSituMetrology,
         localPreviewMesh,
+        ...(rawBundle ? { rawSpatialBundle: rawBundle } : {}),
         ...(rawBundle
             ? {
                   rawBundleSha256: rawBundle.sha256,
@@ -423,10 +582,9 @@ export function buildCaptureSessionHttpPayload(
             : {}),
         ...(pointsM ? { pointsM } : {}),
         ...(groundSamplesM ? { groundSamplesM } : {}),
-        ...(hydratedBundle?.anchorCenter ? { anchorCenter: hydratedBundle.anchorCenter } : {}),
-        ...(typeof hydratedBundle?.roiRadiusM === 'number'
-            ? { roiRadiusM: hydratedBundle.roiRadiusM }
-            : {}),
+        ...(resolvedAnchorCenter ? { anchorCenter: resolvedAnchorCenter } : {}),
+        ...(resolvedTargetAnchor !== undefined ? { targetAnchor: resolvedTargetAnchor } : {}),
+        ...(typeof resolvedRoiRadiusM === 'number' ? { roiRadiusM: resolvedRoiRadiusM } : {}),
         locale,
     };
 }
@@ -1031,83 +1189,103 @@ class SyncQueueEngine {
 
             await this.probeBackendHealth();
 
-            const refreshedTasks: SyncTask[] = await offlineStorage.getAllSyncTasks();
-            // Excluye tareas en DEAD_LETTER (errores cliente 400/403/404/409/422) para evitar loops infinitos
-            const pendingTasks = refreshedTasks
-                .filter((t) => t.status === 'PENDING' || t.status === 'FAILED')
-                .sort((a, b) => {
-                    const pa = TASK_PRIORITY[a.type] ?? 9;
-                    const pb = TASK_PRIORITY[b.type] ?? 9;
-                    if (pa !== pb) return pa - pb;
-                    return String(a.timestamp || '').localeCompare(String(b.timestamp || ''));
-                });
+            const processedInCycle = new Set<string>();
+            for (let pass = 0; pass < 4; pass++) {
+                const refreshedTasks: SyncTask[] = await offlineStorage.getAllSyncTasks();
+                // Excluye tareas en DEAD_LETTER (errores cliente 400/403/404/409/422) para evitar loops infinitos
+                const pendingTasks = refreshedTasks
+                    .filter(
+                        (t) =>
+                            !processedInCycle.has(t.id) &&
+                            (t.status === 'PENDING' || t.status === 'FAILED')
+                    )
+                    .sort((a, b) => {
+                        const pa = TASK_PRIORITY[a.type] ?? 9;
+                        const pb = TASK_PRIORITY[b.type] ?? 9;
+                        if (pa !== pb) return pa - pb;
+                        return String(a.timestamp || '').localeCompare(String(b.timestamp || ''));
+                    });
 
-            for (const task of pendingTasks) {
-                if (!this.isOnline) {
+                if (pendingTasks.length === 0 || !this.isOnline) {
                     break;
                 }
 
-                task.status = 'SYNCING';
-                task.attempts += 1;
-                await offlineStorage.putSyncTask(task);
-
-                try {
-                    await this.executeTask(task);
-                    await offlineStorage.deleteSyncTask(task.id);
-                } catch (err: any) {
-                    const nonRetryableStatus = extractNonRetryableHttpStatus(err);
-                    if (nonRetryableStatus !== null) {
-                        console.error(
-                            `[SYNC-ENGINE] Dead-letter HTTP ${nonRetryableStatus} en tarea ${task.id}:`,
-                            err
-                        );
-                        task.status = 'DEAD_LETTER';
-                        task.httpStatus = nonRetryableStatus;
-                        task.deadLetterAt = new Date().toISOString();
-                        const deadLetterError: string =
-                            typeof err?.message === 'string' && err.message.trim().length > 0
-                                ? err.message
-                                : `HTTP ${nonRetryableStatus}`;
-                        task.lastError = deadLetterError;
-                        this.lastError = deadLetterError;
-                        await offlineStorage.putSyncTask(task);
-
-                        if (
-                            typeof window !== 'undefined' &&
-                            typeof window.dispatchEvent === 'function'
-                        ) {
-                            const payloadObj =
-                                task.payload && typeof task.payload === 'object'
-                                    ? (task.payload as Record<string, unknown>)
-                                    : null;
-                            window.dispatchEvent(
-                                new CustomEvent('minreport:sync-dead-letter', {
-                                    detail: {
-                                        taskId: task.id,
-                                        type: task.type,
-                                        status: nonRetryableStatus,
-                                        taskStatus: task.status,
-                                        error: task.lastError,
-                                        eventName:
-                                            typeof payloadObj?.eventName === 'string'
-                                                ? payloadObj.eventName
-                                                : undefined,
-                                    },
-                                })
-                            );
-                        }
-                        continue;
+                for (const task of pendingTasks) {
+                    if (!this.isOnline) {
+                        break;
                     }
+                    processedInCycle.add(task.id);
 
-                    console.error(`[SYNC-ENGINE] Fallo al procesar tarea ${task.id}:`, err);
-                    task.status = 'FAILED';
-                    task.lastError = err?.message || 'Error desconocido de red/servidor';
-                    maxFailedAttempts = Math.max(maxFailedAttempts, task.attempts);
+                    task.status = 'SYNCING';
+                    task.attempts += 1;
                     await offlineStorage.putSyncTask(task);
 
-                    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-                        this.isOnline = false;
-                        break;
+                    try {
+                        await this.executeTask(task);
+                        await offlineStorage.deleteSyncTask(task.id);
+                    } catch (err: any) {
+                        const nonRetryableStatus = extractNonRetryableHttpStatus(err);
+                        if (nonRetryableStatus !== null) {
+                            console.error(
+                                `[SYNC-ENGINE] Dead-letter HTTP ${nonRetryableStatus} en tarea ${task.id}:`,
+                                err
+                            );
+                            task.status = 'DEAD_LETTER';
+                            task.httpStatus = nonRetryableStatus;
+                            task.deadLetterAt = new Date().toISOString();
+                            const deadLetterError: string =
+                                typeof err?.message === 'string' && err.message.trim().length > 0
+                                    ? err.message
+                                    : `HTTP ${nonRetryableStatus}`;
+                            task.lastError = deadLetterError;
+                            this.lastError = deadLetterError;
+                            await offlineStorage.putSyncTask(task);
+
+                            if (
+                                typeof window !== 'undefined' &&
+                                typeof window.dispatchEvent === 'function'
+                            ) {
+                                const payloadObj =
+                                    task.payload && typeof task.payload === 'object'
+                                        ? (task.payload as Record<string, unknown>)
+                                        : null;
+                                window.dispatchEvent(
+                                    new CustomEvent('minreport:sync-dead-letter', {
+                                        detail: {
+                                            taskId: task.id,
+                                            type: task.type,
+                                            status: nonRetryableStatus,
+                                            taskStatus: task.status,
+                                            error: task.lastError,
+                                            eventName:
+                                                typeof payloadObj?.eventName === 'string'
+                                                    ? payloadObj.eventName
+                                                    : undefined,
+                                        },
+                                    })
+                                );
+                            }
+                            continue;
+                        }
+
+                        console.error(`[SYNC-ENGINE] Fallo al procesar tarea ${task.id}:`, err);
+                        task.status = 'FAILED';
+                        if (typeof err?.httpStatus === 'number' && Number.isFinite(err.httpStatus)) {
+                            task.httpStatus = err.httpStatus;
+                        }
+                        const failedMsg =
+                            typeof err?.message === 'string' && err.message.trim().length > 0
+                                ? err.message
+                                : 'Error desconocido de red/servidor';
+                        task.lastError = failedMsg;
+                        this.lastError = failedMsg;
+                        maxFailedAttempts = Math.max(maxFailedAttempts, task.attempts);
+                        await offlineStorage.putSyncTask(task);
+
+                        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+                            this.isOnline = false;
+                            break;
+                        }
                     }
                 }
             }
@@ -1736,45 +1914,29 @@ class SyncQueueEngine {
                     (payload.locale || session.locale || 'es') as 'es' | 'en' | 'pt'
                 );
 
-                // Etapa 2: Envío idempotente de sesión completa a southamerica-west1
-                const res = await coreAuthFetch(
-                    `/api/geolapp/stockpiles/${encodeURIComponent(session.assetId)}/capture-sessions`,
-                    {
-                        method: 'POST',
-                        headers: {
-                            'Content-Type': 'application/json',
-                            'X-Active-Account-Id': activeTenantId,
-                            'Idempotency-Key': session.sessionId,
-                        },
-                        body: JSON.stringify(requestBody),
+                // Etapa 2: Envío idempotente de sesión completa a southamerica-west1 (timeout >= 90s para SfM+BA+MVS)
+                const persistSyncErrorDiagnostic = async (diag: {
+                    httpStatus: number;
+                    code: string;
+                    message: string;
+                    markRejectedMetrology?: boolean;
+                }) => {
+                    const failedAt = Date.now();
+                    const trimmedReason = diag.message.slice(0, 320);
+                    if (diag.markRejectedMetrology) {
+                        session.lifecycle_status = 'REJECTED_METROLOGY';
+                        session.metrology_grade = 'REJECTED';
                     }
-                );
-
-                if (res.status === 404) {
-                    if (await this.hasPendingStockpileSurvey(session.assetId)) {
-                        throw new Error('WAIT_STOCKPILE_SURVEY_SYNC');
-                    }
-                    throw new NonRetryableSyncError(
-                        404,
-                        `Acopio ${session.assetId} no existe en servidor para sesión ${session.sessionId}`
-                    );
-                }
-
-                const resBody = (await parseResponseBodySafe(res)) as Record<string, any> | null;
-
-                if (res.status === 422) {
-                    const rejectionCode = String(
-                        resBody?.rejectionCode || resBody?.error || 'METROLOGY_REJECTED'
-                    );
-                    const rejectionReason = String(
-                        resBody?.message || resBody?.error || 'Rechazado por validación metrológica (HTTP 422)'
-                    );
-                    session.lifecycle_status = 'REJECTED_METROLOGY';
-                    session.metrology_grade = 'REJECTED';
                     session.reconciliation = {
                         offlineInSituM3: session.inSituMetrology.volumeM3,
-                        rejectionCode,
-                        rejectionReason,
+                        rejectionCode: diag.code.slice(0, 64),
+                        rejectionReason: trimmedReason,
+                    };
+                    (session as unknown as Record<string, unknown>).syncDiagnostic = {
+                        httpStatus: diag.httpStatus,
+                        code: diag.code.slice(0, 64),
+                        message: trimmedReason,
+                        failedAt,
                     };
                     await offlineStorage.saveCaptureSession(session).catch(() => {});
 
@@ -1787,25 +1949,156 @@ class SyncQueueEngine {
                                 ...existingMeas,
                                 payload: {
                                     ...existingMeas.payload,
-                                    lifecycle_status: 'REJECTED_METROLOGY',
-                                    metrology_grade: 'REJECTED',
-                                    rejection_code: rejectionCode,
-                                    rejection_reason: rejectionReason,
+                                    ...(diag.markRejectedMetrology
+                                        ? {
+                                              lifecycle_status: 'REJECTED_METROLOGY',
+                                              metrology_grade: 'REJECTED',
+                                              rejection_code: diag.code.slice(0, 64),
+                                              rejection_reason: trimmedReason,
+                                          }
+                                        : {
+                                              sync_error_code: diag.code.slice(0, 64),
+                                              sync_error_message: trimmedReason,
+                                              sync_http_status: diag.httpStatus,
+                                              sync_failed_at: failedAt,
+                                          }),
                                 },
-                                synced: true,
+                                synced: Boolean(diag.markRejectedMetrology),
                             })
                             .catch(() => {});
                     }
+
+                    await offlineStorage
+                        .putOfflineMetadata(`capture_session_sync_error_${session.sessionId}`, {
+                            sessionId: session.sessionId,
+                            assetId: session.assetId,
+                            measurementId: session.measurementId,
+                            httpStatus: diag.httpStatus,
+                            code: diag.code,
+                            message: trimmedReason,
+                            failedAt,
+                        })
+                        .catch(() => {});
+
+                    if (
+                        typeof window !== 'undefined' &&
+                        typeof window.dispatchEvent === 'function'
+                    ) {
+                        window.dispatchEvent(
+                            new CustomEvent('minreport:capture-session-sync-error', {
+                                detail: {
+                                    taskId: task.id,
+                                    sessionId: session.sessionId,
+                                    assetId: session.assetId,
+                                    measurementId: session.measurementId,
+                                    httpStatus: diag.httpStatus,
+                                    code: diag.code,
+                                    message: trimmedReason,
+                                },
+                            })
+                        );
+                    }
+                };
+
+                const controller =
+                    typeof AbortController !== 'undefined' ? new AbortController() : null;
+                const timeoutHandle = controller
+                    ? setTimeout(() => controller.abort(), CAPTURE_SESSION_UPLOAD_TIMEOUT_MS)
+                    : null;
+
+                let res: Response;
+                try {
+                    res = await coreAuthFetch(
+                        `/api/geolapp/stockpiles/${encodeURIComponent(session.assetId)}/capture-sessions`,
+                        {
+                            method: 'POST',
+                            headers: {
+                                'Content-Type': 'application/json',
+                                'X-Active-Account-Id': activeTenantId,
+                                'Idempotency-Key': session.sessionId,
+                            },
+                            body: JSON.stringify(requestBody),
+                            ...(controller ? { signal: controller.signal } : {}),
+                        }
+                    );
+                } catch (fetchErr: any) {
+                    const isTimeout =
+                        fetchErr?.name === 'AbortError' ||
+                        /abort|timeout/i.test(String(fetchErr?.message || ''));
+                    const code = isTimeout
+                        ? 'TIMEOUT_CAPTURE_SESSION_UPLOAD'
+                        : 'NETWORK_CAPTURE_SESSION_UPLOAD';
+                    const message = isTimeout
+                        ? `Timeout (>=${Math.round(CAPTURE_SESSION_UPLOAD_TIMEOUT_MS / 1000)}s) esperando reconstrucción 3D en Cloud Run`
+                        : String(fetchErr?.message || 'Error de red enviando CAPTURE_SESSION_UPLOAD');
+                    await persistSyncErrorDiagnostic({
+                        httpStatus: isTimeout ? 504 : 0,
+                        code,
+                        message,
+                    });
+                    const wrapped = new Error(`${code}: ${message}`) as Error & { httpStatus?: number };
+                    wrapped.httpStatus = isTimeout ? 504 : 0;
+                    throw wrapped;
+                } finally {
+                    if (timeoutHandle !== null) {
+                        clearTimeout(timeoutHandle);
+                    }
+                }
+
+                if (res.status === 404) {
+                    if (await this.hasPendingStockpileSurvey(session.assetId)) {
+                        throw new Error('WAIT_STOCKPILE_SURVEY_SYNC');
+                    }
+                    const notFoundMsg = `Acopio ${session.assetId} no existe en servidor para sesión ${session.sessionId}`;
+                    await persistSyncErrorDiagnostic({
+                        httpStatus: 404,
+                        code: 'ASSET_NOT_FOUND_404',
+                        message: notFoundMsg,
+                    });
+                    throw new NonRetryableSyncError(404, notFoundMsg);
+                }
+
+                const resBody = (await parseResponseBodySafe(res)) as Record<string, any> | null;
+
+                if (res.status === 422) {
+                    const rejectionCode = String(
+                        resBody?.rejectionCode || resBody?.error || 'METROLOGY_REJECTED'
+                    );
+                    const rejectionReason = String(
+                        resBody?.message || resBody?.error || 'Rechazado por validación metrológica (HTTP 422)'
+                    );
+                    await persistSyncErrorDiagnostic({
+                        httpStatus: 422,
+                        code: rejectionCode,
+                        message: rejectionReason,
+                        markRejectedMetrology: true,
+                    });
                     throw new NonRetryableSyncError(422, `${rejectionCode}: ${rejectionReason}`);
                 }
 
                 if (!res.ok) {
-                    const detail = resBody?.message || resBody?.error || `HTTP ${res.status}`;
-                    const errMsg = `HTTP ${res.status} al sincronizar CAPTURE_SESSION_UPLOAD: ${String(detail)}`;
+                    const baseDetail = resBody?.message || resBody?.error || `HTTP ${res.status}`;
+                    const zodDetails =
+                        resBody?.details && typeof resBody.details === 'object'
+                            ? ` (${JSON.stringify(resBody.details).slice(0, 220)})`
+                            : '';
+                    const fullDetail = `${String(baseDetail)}${zodDetails}`;
+                    const errMsg = `HTTP ${res.status} al sincronizar CAPTURE_SESSION_UPLOAD: ${fullDetail}`;
+                    const errCode =
+                        typeof resBody?.code === 'string' && resBody.code.trim()
+                            ? resBody.code.trim()
+                            : `HTTP_${res.status}_CAPTURE_SESSION_UPLOAD`;
+                    await persistSyncErrorDiagnostic({
+                        httpStatus: res.status,
+                        code: errCode,
+                        message: fullDetail,
+                    });
                     if (NON_RETRYABLE_HTTP_STATUSES.has(res.status)) {
                         throw new NonRetryableSyncError(res.status, errMsg);
                     }
-                    throw new Error(errMsg);
+                    const retryableErr = new Error(errMsg) as Error & { httpStatus?: number };
+                    retryableErr.httpStatus = res.status;
+                    throw retryableErr;
                 }
 
                 // Cachear .glb remoto localmente para disponibilidad offline inmediata

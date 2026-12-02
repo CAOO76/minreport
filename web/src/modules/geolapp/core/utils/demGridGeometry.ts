@@ -118,7 +118,7 @@ function resolveCellConfidenceColor(
     cellSizeM: number,
     heightsM: number[],
     activeCell: Uint8Array,
-    confidenceMask?: number[]
+    confidenceMask?: number[] | null
 ): [number, number, number] {
     const idx = iz * nx + ix;
     const h = Math.max(0, heightsM[idx] || 0);
@@ -157,7 +157,7 @@ function finalizeGeometryBuild(
     confidenceColorsArr: number[],
     photoColorsArr: number[] | null,
     indices: number[],
-    declaredVolumeM3?: number
+    declaredVolumeM3?: number | null
 ): DemGridGeometryBuildResult | null {
     const vertexCount = positions.length / 3;
     const triangleCount = indices.length / 3;
@@ -520,6 +520,9 @@ export function buildThreeGeometryFromDemGridV1(
     }
 
     // Dominio real por celda activa (Dual Grid `(nx+1) x (nz+1)`): CERO expansión exterior "carpa"
+    // En `dem_grid_v2`, los vértices del perímetro activo (count < 4, adyacentes a celdas externas inactivas)
+    // llevan su altura suavemente a `h = 0` promediando el exterior sin generar acantilados verticales.
+    const isTaperedToe = grid.format === 'dem_grid_v2';
     const rawMinX = originX + minIx * cellSizeM;
     const rawMaxX = originX + (maxIx + 1) * cellSizeM;
     const rawMinZ = originZ + minIz * cellSizeM;
@@ -619,7 +622,7 @@ export function buildThreeGeometryFromDemGridV1(
 
             if (count > 0) {
                 cornerDeg[cIdx] = count;
-                cornerH[cIdx] = hSum / count;
+                cornerH[cIdx] = isTaperedToe && count < 4 ? 0 : hSum / count;
                 const cc = hasCopper
                     ? COLOR_EXCEPTION_COPPER
                     : hasCyan

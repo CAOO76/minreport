@@ -285,4 +285,123 @@ public class Topography3DSolverTest {
             Math.hypot(res.anchorX - cxB, res.anchorZ) <= 0.65
         );
     }
+
+    @Test
+    public void testAc1254ClosedWalkRingIgnoresOffCenterTargetAnchorAndExportsPreSegCloud() {
+        // Reproduce AC-1254: Cono real Ø 7 m (r = 3.5 m) x H 2.5 m -> 32.0704 m^3
+        // 162 poses at R_med = 4.62 m around walkCenterXZ = (-0.69, -7.21)
+        // Off-center targetAnchor displaced 3.22 m onto a frontal bump/orange cone with a 20 cm saddle
+        final float cx = -0.69f;
+        final float cz = -7.21f;
+        final float coneR = 3.50f;
+        final float coneH = 2.50f;
+        final double exactVolM3 = (Math.PI * coneR * coneR * coneH) / 3.0; // ~32.0704 m^3
+        final float groundY = -0.88f;
+        final float walkR = 4.62f;
+
+        final List<float[]> points = new ArrayList<>();
+        final List<float[]> groundSamples = new ArrayList<>();
+        final List<WalkRingToeSolver.WalkPose> walkPoses = new ArrayList<>();
+
+        // Off-center frontal bump at (cx, cz + 3.22) rising 0.90 m with a 20 cm saddle toward main cone
+        final float bumpX = cx;
+        final float bumpZ = cz + 3.22f;
+        final float[] targetAnchorXZ = new float[] { bumpX, bumpZ };
+
+        for (float dx = -4.8f; dx <= 4.8f; dx += 0.16f) {
+            for (float dz = -4.8f; dz <= 4.8f; dz += 0.16f) {
+                final float wx = cx + dx;
+                final float wz = cz + dz;
+                final float rMain = (float) Math.hypot(dx, dz);
+                final float rBump = (float) Math.hypot(wx - bumpX, wz - bumpZ);
+
+                float hMain = rMain <= coneR ? coneH * (1.0f - rMain / coneR) : 0.0f;
+                // Mild occluded apex patch (r < 0.45 m) to exercise smooth interior summit fill
+                final boolean occludedTop = rMain < 0.45f;
+                final float hBump = rBump <= 0.70f ? 0.90f * (1.0f - rBump / 0.70f) : 0.0f;
+                float h = Math.max(hMain, hBump);
+                // Carve 20 cm saddle between frontal bump and main cone flank (< 25% of peak height)
+                if (rBump >= 0.45f && rBump <= 0.95f && hMain > 0.35f) {
+                    h = Math.max(0.15f, h - 0.20f);
+                }
+
+                if (h > 0.02f) {
+                    if (!occludedTop) {
+                        points.add(new float[] { wx, groundY + h, wz, 2.0f });
+                    }
+                } else {
+                    groundSamples.add(new float[] { wx, groundY, wz });
+                }
+            }
+        }
+
+        // Inject perimeter ring ground samples (r >= 0.78 * 4.62 = 3.60 m) plus positive outliers > +0.15 m inside
+        for (int i = 0; i < 48; i++) {
+            final double ang = (2.0 * Math.PI * i) / 48.0;
+            final float gx = cx + (float) (Math.cos(ang) * 4.10);
+            final float gz = cz + (float) (Math.sin(ang) * 4.10);
+            groundSamples.add(new float[] { gx, groundY, gz });
+        }
+        // Polluting positive outliers on inner flank (+0.45 m above ground)
+        for (int i = 0; i < 12; i++) {
+            final double ang = (2.0 * Math.PI * i) / 12.0;
+            groundSamples.add(new float[] {
+                cx + (float) (Math.cos(ang) * 2.2),
+                groundY + 0.45f,
+                cz + (float) (Math.sin(ang) * 2.2)
+            });
+        }
+
+        // 162 walk poses 360 deg at R_med = 4.62 m
+        for (int i = 0; i < 162; i++) {
+            final double ang = (2.0 * Math.PI * i) / 162.0;
+            final float wx = cx + (float) (Math.cos(ang) * walkR);
+            final float wz = cz + (float) (Math.sin(ang) * walkR);
+            walkPoses.add(new WalkRingToeSolver.WalkPose(
+                wx, 0.34f, wz,
+                (float) (-Math.cos(ang)), -0.25f, (float) (-Math.sin(ang)),
+                i * 100_000_000L
+            ));
+        }
+
+        final WalkRingToeSolver.MetrologyResult res = WalkRingToeSolver.solve(
+            points, walkPoses, groundSamples, true, -1.0, targetAnchorXZ
+        );
+
+        assertEquals(0, res.zeroCellsInside);
+        final double relErrPct = Math.abs(res.volumeM3 - exactVolM3) / exactVolM3 * 100.0;
+        assertTrue(
+            "AC-1254 must resolve ~32.07 m^3 (+/-8%), got " + res.volumeM3 + " m^3 (err=" + relErrPct + "%)",
+            relErrPct <= 8.0
+        );
+        assertTrue(
+            "AC-1254 talud slope must be 30..42 deg, got " + res.slopeAngleAvgDeg,
+            res.slopeAngleAvgDeg >= 30.0 && res.slopeAngleAvgDeg <= 42.0
+        );
+        assertTrue(
+            "AC-1254 ground plane must reject +0.45 m flank outliers (groundSlopeDeg <= 2.0), got " + res.groundSlopeDeg,
+            res.groundSlopeDeg <= 2.0
+        );
+
+        // Pre-segmentation export cloud must NOT be amputated and must stay deduplicated vs filteredGroundM
+        assertTrue(
+            "preSegmentationPointsM must export full un-amputated cone (> 500 pts), got " + res.preSegmentationPointsM.size(),
+            res.preSegmentationPointsM.size() > 500 && res.preSegmentationPointsM.size() <= 8000
+        );
+        int nearMainCenterCount = 0;
+        for (float[] p : res.preSegmentationPointsM) {
+            if (Math.hypot(p[0] - cx, p[2] - cz) <= 2.5) {
+                nearMainCenterCount++;
+            }
+            for (float[] g : res.filteredGroundM) {
+                final double d = Math.sqrt(
+                    (p[0] - g[0]) * (p[0] - g[0]) +
+                    (p[1] - g[1]) * (p[1] - g[1]) +
+                    (p[2] - g[2]) * (p[2] - g[2])
+                );
+                assertTrue("preSegmentationPointsM must be deduplicated against groundSamplesM (d=" + d + ")", d > 0.03);
+            }
+        }
+        assertTrue("preSegmentationPointsM must cover main cone interior", nearMainCenterCount > 100);
+    }
 }

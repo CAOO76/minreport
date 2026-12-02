@@ -319,6 +319,70 @@ public class OfflineVioMvsEngineTest {
         assertEquals("VALID_IN_SITU", res.metrologyGrade);
     }
 
+    @Test
+    public void testStereoBaselineGateAndStatisticalOutlierRemoval() {
+        final int w = 160;
+        final int h = 120;
+        final float fx = 140.0f;
+        final float fy = 140.0f;
+        final float cx = 80.0f;
+        final float cy = 60.0f;
+        final float[] identityR = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+
+        final List<float[]> worldMarkers = new ArrayList<>();
+        for (int iy = -2; iy <= 2; iy++) {
+            for (int ix = -3; ix <= 3; ix++) {
+                worldMarkers.add(new float[] { ix * 0.45f, iy * 0.35f, -4.0f });
+            }
+        }
+
+        final OfflineVioMvsEngine.KeyframeFrame kf0 = new OfflineVioMvsEngine.KeyframeFrame(
+            0, w, h, renderSyntheticLuma(w, h, fx, fy, cx, cy, 0.0f, worldMarkers),
+            fx, fy, cx, cy, identityR, new float[] { 0.0f, 0.0f, 0.0f }, 100L
+        );
+        final OfflineVioMvsEngine.KeyframeFrame kfClose = new OfflineVioMvsEngine.KeyframeFrame(
+            1, w, h, renderSyntheticLuma(w, h, fx, fy, cx, cy, 0.18f, worldMarkers),
+            fx, fy, cx, cy, identityR, new float[] { 0.18f, 0.0f, 0.0f }, 200L
+        );
+        final OfflineVioMvsEngine.KeyframeFrame kfWide = new OfflineVioMvsEngine.KeyframeFrame(
+            2, w, h, renderSyntheticLuma(w, h, fx, fy, cx, cy, 0.50f, worldMarkers),
+            fx, fy, cx, cy, identityR, new float[] { 0.50f, 0.0f, 0.0f }, 300L
+        );
+        OfflineVioMvsEngine.extractFastOrientedBrief(kf0);
+        OfflineVioMvsEngine.extractFastOrientedBrief(kfClose);
+        OfflineVioMvsEngine.extractFastOrientedBrief(kfWide);
+
+        final List<float[]> shortBaselinePts = new ArrayList<>();
+        assertEquals(
+            "Baseline < 0.25 m must be rejected",
+            0,
+            OfflineVioMvsEngine.triangulatePair(kf0, kfClose, shortBaselinePts)
+        );
+        assertEquals(0, shortBaselinePts.size());
+
+        final List<float[]> wideBaselinePts = new ArrayList<>();
+        assertTrue(
+            "Baseline >= 0.25 m must triangulate",
+            OfflineVioMvsEngine.triangulatePair(kf0, kfWide, wideBaselinePts) >= 4
+        );
+
+        // Statistical Outlier Removal (SOR): dense cluster + 2 isolated spikes 6 m away
+        final List<float[]> noisy = new ArrayList<>();
+        for (int ix = 0; ix < 6; ix++) {
+            for (int iz = 0; iz < 6; iz++) {
+                noisy.add(new float[] { ix * 0.15f, 0.5f, iz * 0.15f, 2.0f });
+            }
+        }
+        noisy.add(new float[] { 8.5f, 5.0f, 8.5f, 2.0f });
+        noisy.add(new float[] { -9.0f, 4.0f, -7.0f, 2.0f });
+
+        final List<float[]> cleaned = OfflineVioMvsEngine.applyStatisticalOutlierRemoval(noisy, 6, 2.0f);
+        assertEquals(36, cleaned.size());
+        for (float[] p : cleaned) {
+            assertTrue("Outlier spike must be removed by SOR", Math.abs(p[0]) < 2.0f && Math.abs(p[2]) < 2.0f);
+        }
+    }
+
     private static byte[] renderSyntheticLuma(
         final int w,
         final int h,

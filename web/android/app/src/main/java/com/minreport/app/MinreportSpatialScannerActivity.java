@@ -117,8 +117,8 @@ public class MinreportSpatialScannerActivity
     public static final String PREFS_CALIBRATION_NAME = "minreport_spatial_calibration";
 
     private static final String TAG = "MinreportSpatialScanner";
-    private static final String SCANNER_ENGINE_VERSION = "3.1.0-target-locked-3d-java";
-    private static final String HUD_APP_VERSION = "3.1.0";
+    private static final String SCANNER_ENGINE_VERSION = "4.0.0-sfm-mvs-sovereign-java";
+    private static final String HUD_APP_VERSION = "4.0.0";
     private static final String ANCHOR_SOURCE_ARCORE = "ARCORE_ANCHOR";
     private static final String ANCHOR_SOURCE_RAY_HIT = "RAY_HIT";
     private static final String ANCHOR_SOURCE_WALK_CENTER = "WALK_CENTER";
@@ -543,6 +543,9 @@ public class MinreportSpatialScannerActivity
             CapturePipelineHelper.SpatialVoxelCloud.DEFAULT_MAX_VOXELS
         );
     private int depthSamplesCollectedCount = 0;
+    private boolean depthFramingEvaluated = false;
+    private boolean depthHasPeakPoints = false;
+    private boolean depthHasToePoints = false;
     private final CapturePipelineHelper.LivePointCloudAccumulator livePointAccumulator =
         new CapturePipelineHelper.LivePointCloudAccumulator(Live3DOverlayRenderer.MAX_LIVE_POINTS);
 
@@ -1357,6 +1360,9 @@ public class MinreportSpatialScannerActivity
         }
         spatialVoxelCloud.clear();
         depthSamplesCollectedCount = 0;
+        depthFramingEvaluated = false;
+        depthHasPeakPoints = false;
+        depthHasToePoints = false;
         lastDepthTimestampNs = 0L;
         hasScaleAnchor = hasActiveCalibration || Math.abs(calibrationScaleFactor - 1.0f) > 1e-4f;
         Arrays.fill(sectorStates, 0);
@@ -1699,10 +1705,11 @@ public class MinreportSpatialScannerActivity
             calHitResult = resolveCalibrationFloorHit(frame, camera);
         }
 
-        // CAPTURING_WALK off-lock work (ground plane batch, Raw Depth unprojection dispatch, burst candidate)
+        // CAPTURING_WALK off-lock work (ground plane batch, stratified Raw/Fused Depth unprojection, burst candidate)
         List<float[]> groundBatch = null;
         BurstEvalOutcome burstOutcome = null;
         DepthPollDispatch depthDispatch = null;
+        CapturePipelineHelper.StratifiedDepthResult preExtractedRawDepth = null;
         boolean depthPollAttempted = false;
 
         if (stepSnapshot == FlowStep.CAPTURING_WALK) {
@@ -1710,21 +1717,51 @@ public class MinreportSpatialScannerActivity
                 groundBatch = collectFilteredGroundPlanesOffLock(activeSession, camPos[1] - LOCAL_GROUND_CLEARANCE_M);
             }
 
-            // Continuous Raw Depth 3D unprojection (0.3-6.5 m without any 2D mask)
+            // Continuous stratified Raw Depth 3D unprojection (0.3-8.5 m, ~1200 pts) with Fused Depth fallback if < 80 pts
             if (shouldPollDepth && !isThermallyThrottled()) {
                 depthPollAttempted = true;
+                final float[] depthCamToWorld16 = new float[16];
+                camPose.toMatrix(depthCamToWorld16, 0);
                 final DepthSnapshot rawDepthSnap = acquireDepthSnapshotOnDemand(frame, true, false);
                 if (rawDepthSnap != null) {
-                    final float[] depthCamToWorld16 = new float[16];
-                    camPose.toMatrix(depthCamToWorld16, 0);
-                    final float[] depthIntr = resolveCameraIntrinsics(
+                    final float[] rawIntr = resolveCameraIntrinsics(
                         camera,
                         rawDepthSnap.width,
                         rawDepthSnap.height,
                         false
                     );
-                    if (depthIntr != null) {
-                        depthDispatch = new DepthPollDispatch(rawDepthSnap, depthCamToWorld16, depthIntr);
+                    if (rawIntr != null) {
+                        preExtractedRawDepth = extractRawDepthPoints3DStratified(
+                            rawDepthSnap.depthMm,
+                            rawDepthSnap.depthConf,
+                            rawDepthSnap.width,
+                            rawDepthSnap.height,
+                            rawIntr[0],
+                            rawIntr[1],
+                            rawIntr[2],
+                            rawIntr[3],
+                            depthCamToWorld16,
+                            4,
+                            1200
+                        );
+                    }
+                }
+                if (preExtractedRawDepth == null || preExtractedRawDepth.points.size() < 80) {
+                    final DepthSnapshot fusedDepthSnap = acquireDepthSnapshotOnDemand(
+                        frame,
+                        false,
+                        rawDepthSnap != null
+                    );
+                    if (fusedDepthSnap != null) {
+                        final float[] fusedIntr = resolveCameraIntrinsics(
+                            camera,
+                            fusedDepthSnap.width,
+                            fusedDepthSnap.height,
+                            false
+                        );
+                        if (fusedIntr != null) {
+                            depthDispatch = new DepthPollDispatch(fusedDepthSnap, depthCamToWorld16, fusedIntr);
+                        }
                     }
                 }
             }
@@ -1757,34 +1794,47 @@ public class MinreportSpatialScannerActivity
             }
         }
 
-        // Dispatch Raw Depth 3D unprojection to visionExecutor -> SpatialVoxelCloud (never blocks stateLock)
-        if (depthDispatch != null && visionExecutor != null && !visionExecutor.isShutdown()) {
+        // Dispatch Depth 3D unprojection / voxel ingestion to visionExecutor (never blocks stateLock)
+        if ((preExtractedRawDepth != null || depthDispatch != null) && visionExecutor != null && !visionExecutor.isShutdown()) {
+            final CapturePipelineHelper.StratifiedDepthResult rawRes = preExtractedRawDepth;
             final DepthPollDispatch d = depthDispatch;
             visionExecutor.execute(() -> {
                 try {
-                    final List<float[]> pts = extractRawDepthPoints3D(
-                        d.snap.depthMm,
-                        d.snap.depthConf,
-                        d.snap.width,
-                        d.snap.height,
-                        d.intr[0],
-                        d.intr[1],
-                        d.intr[2],
-                        d.intr[3],
-                        d.camToWorld16,
-                        4,
-                        360
-                    );
-                    if (!pts.isEmpty()) {
-                        final int added = spatialVoxelCloud.addAll(pts, 2.0f);
-                        if (added > 0) {
-                            synchronized (stateLock) {
-                                depthSamplesCollectedCount += added;
-                            }
+                    CapturePipelineHelper.StratifiedDepthResult chosen = rawRes;
+                    if (d != null) {
+                        final CapturePipelineHelper.StratifiedDepthResult fusedRes = extractRawDepthPoints3DStratified(
+                            d.snap.depthMm,
+                            d.snap.depthConf,
+                            d.snap.width,
+                            d.snap.height,
+                            d.intr[0],
+                            d.intr[1],
+                            d.intr[2],
+                            d.intr[3],
+                            d.camToWorld16,
+                            4,
+                            1200
+                        );
+                        if (chosen == null || fusedRes.points.size() >= chosen.points.size()) {
+                            chosen = fusedRes;
+                        }
+                    }
+                    if (chosen != null) {
+                        int added = 0;
+                        if (!chosen.points.isEmpty()) {
+                            added = spatialVoxelCloud.addAll(chosen.points, 2.0f);
+                        }
+                        final boolean hasPeak = chosen.peakHalfCount >= 4;
+                        final boolean hasToe = chosen.toeHalfCount >= 4;
+                        synchronized (stateLock) {
+                            depthSamplesCollectedCount += added;
+                            depthFramingEvaluated = true;
+                            depthHasPeakPoints = hasPeak;
+                            depthHasToePoints = hasToe;
                         }
                     }
                 } catch (Throwable t) {
-                    Log.w(TAG, "Raw Depth voxel ingest failed", t);
+                    Log.w(TAG, "Stratified Depth voxel ingest failed", t);
                 }
             });
         }
@@ -1913,6 +1963,22 @@ public class MinreportSpatialScannerActivity
                         : (camPos[1] - 1.35f);
                     walkPolylineToRender = buildWalkRingPolylineVerts(walkRingPoses, floorYForWalk);
                     pushWalkPolyline = true;
+                    if (walkRingPoses.size() >= 6) {
+                        final float[] ringCenterXZ = WalkRingToeSolver.estimateAutoCenterXZ(
+                            walkRingPoses,
+                            Collections.emptyList()
+                        );
+                        final float[] rs = new float[walkRingPoses.size()];
+                        for (int ri = 0; ri < walkRingPoses.size(); ri++) {
+                            final WalkRingToeSolver.WalkPose wp = walkRingPoses.get(ri);
+                            rs[ri] = (float) Math.hypot(wp.x - ringCenterXZ[0], wp.z - ringCenterXZ[1]);
+                        }
+                        Arrays.sort(rs);
+                        final float targetVoxelSize = CapturePipelineHelper.adaptVoxelSizeForRadius(rs[rs.length / 2]);
+                        if (targetVoxelSize > spatialVoxelCloud.getVoxelSizeM() + 1e-4f) {
+                            spatialVoxelCloud.ensureMinVoxelSize(targetVoxelSize);
+                        }
+                    }
                 }
 
                 // 2. Continuous Walk-Ring + Keyframe 24-sector coverage (0% -> 100%, anchored to targetAnchor when pinned)
@@ -2394,8 +2460,8 @@ public class MinreportSpatialScannerActivity
     }
 
     /**
-     * Unprojects ARCore Raw/Smooth Depth 16-bit millimeter pixels (0.3-6.5 m) into world 3D points
-     * WITHOUT any 2D mask or flood-fill crop.
+     * Unprojects ARCore Raw/Fused Depth 16-bit millimeter pixels (0.3-8.5 m) using a uniform 2D
+     * spatial grid covering 100% of frame width and height (~1200 pts) with confidence weighting.
      */
     private static List<float[]> extractRawDepthPoints3D(
         final short[] depthMm,
@@ -2410,47 +2476,37 @@ public class MinreportSpatialScannerActivity
         final int stride,
         final int maxPoints
     ) {
-        final List<float[]> out = new ArrayList<>(Math.min(maxPoints, 512));
-        if (
-            depthMm == null ||
-            width <= 0 ||
-            height <= 0 ||
-            depthMm.length < width * height ||
-            camToWorld16 == null ||
-            camToWorld16.length < 16 ||
-            fx <= 1.0f ||
-            fy <= 1.0f
-        ) {
-            return out;
-        }
-        final int safeStride = Math.max(1, stride);
-        for (int v = 0; v < height && out.size() < maxPoints; v += safeStride) {
-            final int rowOff = v * width;
-            for (int u = 0; u < width && out.size() < maxPoints; u += safeStride) {
-                final int idx = rowOff + u;
-                final int mm = depthMm[idx] & 0xFFFF;
-                if (mm < 300 || mm > 6500) {
-                    continue;
-                }
-                if (depthConf != null && idx < depthConf.length) {
-                    final int conf = depthConf[idx] & 0xFF;
-                    if (conf < 64) {
-                        continue;
-                    }
-                }
-                final float dM = mm * 0.001f;
-                final float xc = ((u - cx) / fx) * dM;
-                final float yc = -((v - cy) / fy) * dM;
-                final float zc = -dM;
-                final float wx = camToWorld16[0] * xc + camToWorld16[4] * yc + camToWorld16[8] * zc + camToWorld16[12];
-                final float wy = camToWorld16[1] * xc + camToWorld16[5] * yc + camToWorld16[9] * zc + camToWorld16[13];
-                final float wz = camToWorld16[2] * xc + camToWorld16[6] * yc + camToWorld16[10] * zc + camToWorld16[14];
-                if (Float.isFinite(wx) && Float.isFinite(wy) && Float.isFinite(wz)) {
-                    out.add(new float[] { wx, wy, wz, 2.0f });
-                }
-            }
-        }
-        return out;
+        return extractRawDepthPoints3DStratified(
+            depthMm, depthConf, width, height, fx, fy, cx, cy, camToWorld16, stride, maxPoints
+        ).points;
+    }
+
+    private static CapturePipelineHelper.StratifiedDepthResult extractRawDepthPoints3DStratified(
+        final short[] depthMm,
+        final byte[] depthConf,
+        final int width,
+        final int height,
+        final float fx,
+        final float fy,
+        final float cx,
+        final float cy,
+        final float[] camToWorld16,
+        final int stride,
+        final int maxPoints
+    ) {
+        return CapturePipelineHelper.extractStratifiedDepthPoints3D(
+            depthMm,
+            depthConf,
+            width,
+            height,
+            fx,
+            fy,
+            cx,
+            cy,
+            camToWorld16,
+            stride,
+            maxPoints > 0 ? maxPoints : 1200
+        );
     }
 
     private List<float[]> sampleLivePointCloudOffLock(
@@ -3144,6 +3200,7 @@ public class MinreportSpatialScannerActivity
                 final JSONObject payload = buildScanResultJsonV2(
                     engineOut,
                     walkSnap,
+                    voxelSnap,
                     kfSnap,
                     coveredSnap,
                     blurSnap,
@@ -3195,6 +3252,7 @@ public class MinreportSpatialScannerActivity
     private JSONObject buildScanResultJsonV2(
         final OfflineVioMvsEngine.EngineOutput engineOut,
         final List<WalkRingToeSolver.WalkPose> walkSnap,
+        final List<float[]> voxelSnap,
         final List<KeyframeRecord> kfSnap,
         final int covered,
         final int blurRejected,
@@ -3257,8 +3315,11 @@ public class MinreportSpatialScannerActivity
             root.put("targetAnchor", targetAnchorJson);
         }
 
+        final List<float[]> exportPoints = (m.preSegmentationPointsM != null && !m.preSegmentationPointsM.isEmpty())
+            ? m.preSegmentationPointsM
+            : WalkRingToeSolver.buildPreSegmentationExportCloud(voxelSnap, walkSnap, m.filteredGroundM, 8000);
         final JSONArray pointsArr = new JSONArray();
-        for (float[] p : m.stratifiedPointsM) {
+        for (float[] p : exportPoints) {
             final JSONArray pt = new JSONArray();
             pt.put(round3(p[0]));
             pt.put(round3(p[1]));
@@ -3758,6 +3819,9 @@ public class MinreportSpatialScannerActivity
         final float distM;
         final int livePtsCount;
         final long frameCount;
+        final boolean depthEvalSnap;
+        final boolean hasPeakSnap;
+        final boolean hasToeSnap;
         final boolean centerSurfaceSnap = centerSurfaceDetected;
         final long nowMs = SystemClock.elapsedRealtime();
 
@@ -3793,10 +3857,14 @@ public class MinreportSpatialScannerActivity
             distM = walkDistanceM;
             livePtsCount = Math.max(livePointAccumulator.size(), spatialVoxelCloud.size());
             frameCount = arFrameCounter;
+            depthEvalSnap = depthFramingEvaluated;
+            hasPeakSnap = depthHasPeakPoints;
+            hasToeSnap = depthHasToePoints;
         }
 
+        final boolean missingPeakOrToe = (step == FlowStep.CAPTURING_WALK) && depthEvalSnap && (!hasPeakSnap || !hasToeSnap);
         imuHorizonView.updateImu(liveImuPitchDeg, liveImuRollDeg);
-        trackingIcon.setColorFilter(isTracking ? COLOR_CYAN : COLOR_COPPER);
+        trackingIcon.setColorFilter((isTracking && !missingPeakOrToe) ? COLOR_CYAN : COLOR_COPPER);
         if (!isTracking) {
             trackingCodeText.setText(mapTrackingFailureCode(failureReason));
             trackingCodeText.setTextColor(COLOR_COPPER);
@@ -3828,8 +3896,12 @@ public class MinreportSpatialScannerActivity
         final Live3DOverlayRenderer.FramingStatus framing = renderer != null
             ? renderer.getLastFramingStatus()
             : new Live3DOverlayRenderer.FramingStatus(false, false);
-        final boolean showCrownGuard = step == FlowStep.CAPTURING_WALK && framing.crownClipped;
-        final boolean showToeGuard = step == FlowStep.CAPTURING_WALK && framing.toeClipped;
+        final boolean showCrownGuard = step == FlowStep.CAPTURING_WALK &&
+            (framing.crownClipped || (depthEvalSnap && !hasPeakSnap));
+        final boolean showToeGuard = step == FlowStep.CAPTURING_WALK &&
+            (framing.toeClipped || (depthEvalSnap && !hasToeSnap));
+        crownGuardIcon.setColorFilter(COLOR_COPPER);
+        toeGuardIcon.setColorFilter(COLOR_COPPER);
         crownBorderLine.setVisibility(showCrownGuard ? View.VISIBLE : View.GONE);
         crownGuardIcon.setVisibility(showCrownGuard ? View.VISIBLE : View.GONE);
         toeBorderLine.setVisibility(showToeGuard ? View.VISIBLE : View.GONE);

@@ -27,6 +27,20 @@ export const ReconciliationStatusSchema = z.enum([
 ]);
 export type ReconciliationStatus = z.infer<typeof ReconciliationStatusSchema>;
 
+export const AprilTagScaleSchema = z.object({
+    detected: z.boolean(),
+    tagFamily: z.enum(['36h11', '16h5']),
+    tagCount: z.number().int().nonnegative(),
+    detectedTagIds: z.array(z.number().int().nonnegative()),
+    referencePhysicalDistanceM: z.number().finite().nonnegative(),
+    reconstructedDistanceM: z.number().finite().nonnegative(),
+    scaleFactor: z.number().finite().positive(),
+    confidence: z.number().finite().min(0).max(1),
+    reprojectionErrorPx: z.number().finite().nonnegative(),
+    evidenceKeyframeIndices: z.array(z.number().int().nonnegative()),
+});
+export type AprilTagScale = z.infer<typeof AprilTagScaleSchema>;
+
 export const UnifiedBoundingBoxMSchema = z.object({
     widthX: z.number().finite().nonnegative(),
     heightY: z.number().finite().nonnegative(),
@@ -185,7 +199,11 @@ export const DemGridV1Schema = z.preprocess(
                 .nullable()
                 .optional(),
             /** 0 = vacío/exterior, 1 = interpolado/ocluido (#C68346), 2 = observado verificado (#00AEEF) */
-            confidenceMask: z.array(z.number().int().min(0).max(2)).optional(),
+            confidenceMask: z.array(z.number().int().min(0).max(2)).max(16384).nullable().optional(),
+            interpolatedMask: z.array(z.number().int().min(0).max(1)).max(16384).nullable().optional(),
+            observedMask: z.array(z.number().int().min(0).max(1)).max(16384).nullable().optional(),
+            observationCount: z.array(z.number().int().nonnegative()).max(16384).nullable().optional(),
+            slopeDegGrid: z.array(z.number().finite().nonnegative()).max(16384).nullable().optional(),
             groundPlane: z
                 .object({
                     a: z.number().finite(),
@@ -193,10 +211,11 @@ export const DemGridV1Schema = z.preprocess(
                     d: z.number().finite(),
                     slopeDeg: z.number().finite().optional(),
                 })
+                .nullable()
                 .optional(),
-            volumeM3: z.number().finite().nonnegative().optional(),
-            maxHeightM: z.number().finite().nonnegative().optional(),
-            sha256: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
+            volumeM3: z.number().finite().nonnegative().nullable().optional(),
+            maxHeightM: z.number().finite().nonnegative().nullable().optional(),
+            sha256: z.string().regex(/^[a-f0-9]{64}$/i).nullable().optional(),
         })
         .superRefine((grid, ctx) => {
             if (grid.heightsM.length !== grid.nx * grid.nz) {
@@ -234,12 +253,12 @@ export const targetAnchorSchema = SpatialTargetAnchorSchema;
 export type SpatialTargetAnchor = z.infer<typeof SpatialTargetAnchorSchema>;
 
 export const InSituMetrologySchema = z.object({
-    volumeM3: z.number().finite().positive(),
+    volumeM3: z.number().finite().nonnegative(),
     footprintAreaM2: z.number().finite().nonnegative(),
     footprint_area_m2: z.number().finite().nonnegative().optional(),
-    heightMaxM: z.number().finite().positive(),
-    baseLengthM: z.number().finite().positive(),
-    baseWidthM: z.number().finite().positive(),
+    heightMaxM: z.number().finite().nonnegative(),
+    baseLengthM: z.number().finite().nonnegative(),
+    baseWidthM: z.number().finite().nonnegative(),
     dimensionsM: z
         .object({
             a: z.number().finite().nonnegative(),
@@ -255,19 +274,28 @@ export const InSituMetrologySchema = z.object({
     slopeWarning: z.string().max(320).nullable().optional(),
     uncertaintyPct: z.number().finite().min(0).max(100),
     coveragePct: z.number().finite().min(0).max(100),
-    sectorsCovered: z.number().int().nonnegative().optional(),
+    sectorsCovered: z.number().int().min(0).max(64).optional(),
+    sectorsTotal: z.number().int().min(1).max(64).optional(),
     toeScore: z.number().finite().min(0).max(100),
     occludedVolumePct: z.number().finite().min(0).max(100).optional(),
     loopClosureDriftM: z.number().finite().nonnegative().optional(),
+    loopDriftPct: z.number().finite().min(0).max(100).optional(),
     loopClosed: z.boolean().optional(),
-    computedAt: z.number().int().positive().optional(),
+    computedAt: z.number().int().nonnegative().optional(),
     zeroCellsInside: z.number().int().nonnegative().optional(),
-    slopeProfile: z.enum(['NATURAL_REPOSE', 'STEEP_ALERT', 'VERTICAL_STRUCTURE']).optional(),
-    sigmaGroundM: z.number().finite().nonnegative().optional(),
-    depthSamplesCount: z.number().int().nonnegative().optional(),
+    slopeProfile: z.enum(['NATURAL_REPOSE', 'STEEP_ALERT', 'VERTICAL_STRUCTURE']).nullable().optional(),
+    sigmaGroundM: z.number().finite().nonnegative().nullable().optional(),
+    depthSamplesCount: z.number().int().nonnegative().nullable().optional(),
     wallConfinement: z.enum(['NONE', 'SINGLE_WALL', 'BUNKER_3_WALLS']).optional(),
-    calibrationId: z.string().trim().max(128).optional(),
-    calibrationScaleFactor: z.number().finite().min(0.85).max(1.15).optional(),
+    depthMode: z.string().trim().max(64).optional(),
+    hasScaleAnchor: z.boolean().optional(),
+    engineVersion: z.string().trim().max(64).optional(),
+    metrologyReasons: z.array(z.string().trim().max(200)).max(20).optional(),
+    calibrationId: z.string().trim().max(128).nullable().optional(),
+    calibrationScaleFactor: z.number().finite().min(0.75).max(1.25).nullable().optional(),
+    aprilTagScale: AprilTagScaleSchema.nullable().optional(),
+    calibrationProfileId: z.string().trim().max(128).nullable().optional(),
+    calibrationFactorApplied: z.number().finite().min(0.75).max(1.25).nullable().optional(),
     metrologyGrade: MetrologyGradeSchema,
     targetAnchor: SpatialTargetAnchorSchema.nullable().optional(),
 });
@@ -372,14 +400,14 @@ export const CaptureSessionPackageV2Schema = z.object({
     assetId: z.string().trim().min(1).max(128),
     measurementId: z.string().trim().min(1).max(128),
     capturedAt: z.number().int().positive(),
-    scannerEngineVersion: z.string().trim().max(64).optional(),
-    orientationMode: z.string().trim().max(32).optional(),
-    depthMode: z.string().trim().max(32).optional(),
-    deviceModel: z.string().trim().max(120).optional(),
+    scannerEngineVersion: z.string().trim().max(64).nullable().optional(),
+    orientationMode: z.string().trim().max(32).nullable().optional(),
+    depthMode: z.string().trim().max(64).nullable().optional(),
+    deviceModel: z.string().trim().max(120).nullable().optional(),
     lifecycle_status: MeasurementLifecycleStatusSchema,
     metrology_grade: MetrologyGradeSchema,
     reconciliation_status: ReconciliationStatusSchema,
-    keyframes: z.array(CaptureKeyframeV2Schema).min(1).max(48),
+    keyframes: z.array(CaptureKeyframeV2Schema).min(1).max(72),
     walkRingPoses: z
         .array(WalkRingPoseSchema)
         .max(4096)
@@ -390,14 +418,37 @@ export const CaptureSessionPackageV2Schema = z.object({
                   )
                 : poses
         )
+        .nullable()
         .optional(),
+    pointsM: z
+        .array(z.tuple([z.number().finite(), z.number().finite(), z.number().finite()]))
+        .max(25000)
+        .nullable()
+        .optional(),
+    groundSamplesM: z
+        .array(z.tuple([z.number().finite(), z.number().finite(), z.number().finite()]))
+        .max(8000)
+        .nullable()
+        .optional(),
+    anchorCenter: z
+        .object({
+            x: z.number().finite(),
+            y: z.number().finite(),
+            z: z.number().finite(),
+        })
+        .nullable()
+        .optional(),
+    roiRadiusM: z.number().finite().positive().max(150).nullable().optional(),
     rawSpatialBundle: CasBundleRefSchema.nullable().optional(),
     wallConfinement: z.enum(['NONE', 'SINGLE_WALL', 'BUNKER_3_WALLS']).optional(),
-    calibrationId: z.string().trim().max(128).optional(),
-    calibrationScaleFactor: z.number().finite().min(0.85).max(1.15).optional(),
-    slopeProfile: z.enum(['NATURAL_REPOSE', 'STEEP_ALERT', 'VERTICAL_STRUCTURE']).optional(),
-    sigmaGroundM: z.number().finite().nonnegative().optional(),
-    depthSamplesCount: z.number().int().nonnegative().optional(),
+    calibrationId: z.string().trim().max(128).nullable().optional(),
+    calibrationScaleFactor: z.number().finite().min(0.75).max(1.25).nullable().optional(),
+    aprilTagScale: AprilTagScaleSchema.nullable().optional(),
+    calibrationProfileId: z.string().trim().max(128).nullable().optional(),
+    calibrationFactorApplied: z.number().finite().min(0.75).max(1.25).nullable().optional(),
+    slopeProfile: z.enum(['NATURAL_REPOSE', 'STEEP_ALERT', 'VERTICAL_STRUCTURE']).nullable().optional(),
+    sigmaGroundM: z.number().finite().nonnegative().nullable().optional(),
+    depthSamplesCount: z.number().int().nonnegative().nullable().optional(),
     inSituMetrology: InSituMetrologySchema,
     targetAnchor: SpatialTargetAnchorSchema.nullable().optional(),
     localPreviewMesh: DemGridV1Schema.nullable().optional(),
@@ -540,7 +591,7 @@ export const CalibrationProfileSchema = z.object({
     profileId: z.string().trim().min(1).max(128),
     tenantId: z.string().trim().min(1).max(128),
     deviceModel: z.string().trim().min(1).max(120),
-    status: z.enum(['DRAFT', 'ACTIVE', 'SUPERSEDED']),
+    status: z.enum(['DRAFT', 'ACTIVE', 'APPROVED', 'SUPERSEDED']),
     sampleCount: z.number().int().nonnegative(),
     outliersExcluded: z.number().int().nonnegative().optional().default(0),
     volumeScaleFactor: z.number().finite().min(0.75).max(1.25),

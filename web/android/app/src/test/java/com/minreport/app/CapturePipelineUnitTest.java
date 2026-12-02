@@ -780,4 +780,66 @@ public class CapturePipelineUnitTest {
         assertEquals(0, emptySplit[0].length);
         assertEquals(0, emptySplit[1].length);
     }
+
+    @Test
+    public void testAdaptVoxelSizeForRadiusAndStratifiedDepthGrid() {
+        assertEquals(0.03f, CapturePipelineHelper.SpatialVoxelCloud.DEFAULT_VOXEL_SIZE_M, 1e-6f);
+        assertEquals(0.03f, CapturePipelineHelper.adaptVoxelSizeForRadius(0.75f), 1e-6f);
+        assertEquals(0.03f, CapturePipelineHelper.adaptVoxelSizeForRadius(2.0f), 1e-6f);
+        assertEquals(0.03f, CapturePipelineHelper.adaptVoxelSizeForRadius(Float.NaN), 1e-6f);
+        assertEquals(0.06f, CapturePipelineHelper.adaptVoxelSizeForRadius(2.01f), 1e-6f);
+        assertEquals(0.06f, CapturePipelineHelper.adaptVoxelSizeForRadius(4.62f), 1e-6f);
+        assertEquals(0.06f, CapturePipelineHelper.adaptVoxelSizeForRadius(6.0f), 1e-6f);
+        assertEquals(0.10f, CapturePipelineHelper.adaptVoxelSizeForRadius(6.01f), 1e-6f);
+        assertEquals(0.10f, CapturePipelineHelper.adaptVoxelSizeForRadius(13.0f), 1e-6f);
+
+        // ensureMinVoxelSize coarsens cleanly when radius grows from 0.03 -> 0.06
+        final CapturePipelineHelper.SpatialVoxelCloud cloud =
+            new CapturePipelineHelper.SpatialVoxelCloud(
+                CapturePipelineHelper.SpatialVoxelCloud.DEFAULT_VOXEL_SIZE_M,
+                CapturePipelineHelper.SpatialVoxelCloud.DEFAULT_MAX_VOXELS
+            );
+        for (int i = 0; i < 400; i++) {
+            cloud.addPoint((i % 20) * 0.05f, 0.2f, (i / 20) * 0.05f, 1.5f);
+        }
+        assertTrue(cloud.ensureMinVoxelSize(CapturePipelineHelper.adaptVoxelSizeForRadius(4.62f)));
+        assertEquals(0.06f, cloud.getVoxelSizeM(), 1e-6f);
+        assertTrue(cloud.size() > 0);
+
+        // Stratified 2D depth grid must cover 100% of frame (upper peak + lower toe) up to 8500 mm
+        final int w = 160;
+        final int h = 120;
+        final short[] depthMm = new short[w * h];
+        final byte[] depthConf = new byte[w * h];
+        for (int v = 0; v < h; v++) {
+            for (int u = 0; u < w; u++) {
+                // Upper half at 7800 mm (beyond old 6500 mm cap), lower half at 3500 mm
+                depthMm[v * w + u] = (short) (v < h / 2 ? 7800 : 3500);
+                depthConf[v * w + u] = (byte) (v < h / 2 ? 128 : 240);
+            }
+        }
+        final float[] identityM = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+        final CapturePipelineHelper.StratifiedDepthResult res =
+            CapturePipelineHelper.extractStratifiedDepthPoints3D(
+                depthMm, depthConf, w, h, 140.0f, 140.0f, 80.0f, 60.0f, identityM, 4, 1200
+            );
+        assertTrue("Expected ~1200 stratified points, got " + res.points.size(), res.points.size() >= 1100);
+        assertTrue("Upper half (peak at 7.8 m) must be sampled", res.peakHalfCount >= 500);
+        assertTrue("Lower half (toe at 3.5 m) must be sampled", res.toeHalfCount >= 500);
+
+        // Verify far 7.8 m point is unprojected and confidence-weighted (> 1.0f, < 2.5f)
+        boolean sawFarUpper = false;
+        boolean sawNearLower = false;
+        for (float[] p : res.points) {
+            if (p[2] < -7.5f) {
+                sawFarUpper = true;
+                assertTrue(p[3] > 1.5f && p[3] < 2.0f);
+            } else if (p[2] > -3.8f) {
+                sawNearLower = true;
+                assertTrue(p[3] >= 2.3f);
+            }
+        }
+        assertTrue("7.8 m peak depth must NOT be truncated at 6.5 m", sawFarUpper);
+        assertTrue("3.5 m toe depth must be present", sawNearLower);
+    }
 }

@@ -2,6 +2,9 @@ package com.minreport.app;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.PriorityQueue;
 
@@ -252,6 +255,7 @@ public final class WalkRingToeSolver {
         public final List<float[]> stratifiedPointsM;
         public final List<float[]> filteredGroundM;
         public final LiveOverlaySnapshot liveOverlay;
+        public final List<float[]> preSegmentationPointsM;
 
         public MetrologyResult(
             final double volumeM3,
@@ -287,6 +291,78 @@ public final class WalkRingToeSolver {
             final List<float[]> filteredGroundM,
             final LiveOverlaySnapshot liveOverlay
         ) {
+            this(
+                volumeM3,
+                footprintAreaM2,
+                dimA,
+                dimB,
+                dimH,
+                groundSlopeDeg,
+                slopeAngleAvgDeg,
+                slopeProfile,
+                sigmaGroundM,
+                toeScore,
+                occludedVolumePct,
+                loopDriftPct,
+                planeMismatchDeg,
+                uncertaintyPct,
+                zeroCellsInside,
+                observedCells,
+                totalFootprintCells,
+                densePointsCount,
+                loopClosed,
+                metrologyGrade,
+                wallConfinement,
+                anchorX,
+                anchorY,
+                anchorZ,
+                roiRadiusM,
+                planeA,
+                planeB,
+                planeD,
+                previewMesh,
+                stratifiedPointsM,
+                filteredGroundM,
+                liveOverlay,
+                Collections.emptyList()
+            );
+        }
+
+        public MetrologyResult(
+            final double volumeM3,
+            final double footprintAreaM2,
+            final double dimA,
+            final double dimB,
+            final double dimH,
+            final double groundSlopeDeg,
+            final double slopeAngleAvgDeg,
+            final String slopeProfile,
+            final double sigmaGroundM,
+            final double toeScore,
+            final double occludedVolumePct,
+            final double loopDriftPct,
+            final double planeMismatchDeg,
+            final double uncertaintyPct,
+            final int zeroCellsInside,
+            final int observedCells,
+            final int totalFootprintCells,
+            final int densePointsCount,
+            final boolean loopClosed,
+            final String metrologyGrade,
+            final String wallConfinement,
+            final float anchorX,
+            final float anchorY,
+            final float anchorZ,
+            final float roiRadiusM,
+            final double planeA,
+            final double planeB,
+            final double planeD,
+            final LocalPreviewMesh previewMesh,
+            final List<float[]> stratifiedPointsM,
+            final List<float[]> filteredGroundM,
+            final LiveOverlaySnapshot liveOverlay,
+            final List<float[]> preSegmentationPointsM
+        ) {
             this.volumeM3 = volumeM3;
             this.footprintAreaM2 = footprintAreaM2;
             this.dimA = dimA;
@@ -319,6 +395,7 @@ public final class WalkRingToeSolver {
             this.stratifiedPointsM = stratifiedPointsM;
             this.filteredGroundM = filteredGroundM;
             this.liveOverlay = liveOverlay;
+            this.preSegmentationPointsM = preSegmentationPointsM != null ? preSegmentationPointsM : Collections.emptyList();
         }
     }
 
@@ -586,6 +663,11 @@ public final class WalkRingToeSolver {
         final float medianCamY = computeMedianCamY(poses);
         final float walkMedianRadius = computeWalkRingMedianRadius(poses, cx, cz);
         final double arcSpanDeg = computeWalkArcSpanDeg(poses, cx, cz);
+        final boolean isClosedWalkRing = poses.size() >= 12 && arcSpanDeg >= 270.0;
+        final boolean targetAnchorOffCenter =
+            hasExplicitTargetAnchor &&
+            walkMedianRadius > 0.40f &&
+            Math.hypot(targetAnchorXZ[0] - cx, targetAnchorXZ[1] - cz) > 0.35 * walkMedianRadius;
         final boolean loopClosed = computeLoopClosed(poses, cx, cz, arcSpanDeg);
         final double loopDriftPct = explicitLoopDriftPct >= 0.0
             ? explicitLoopDriftPct
@@ -619,6 +701,31 @@ public final class WalkRingToeSolver {
             }
             if (g[1] <= localMaxGroundY) {
                 filteredGround.add(new float[] { g[0], g[1], g[2] });
+            }
+        }
+
+        // Filter groundSamplesM to perimeter ring (r >= 0.78 * R_walk) when R_walk >= 2.0 m and coverage is sufficient
+        List<float[]> planeGroundSamples = filteredGround;
+        if (walkMedianRadius >= 2.0f && !poses.isEmpty() && filteredGround.size() >= 16) {
+            final List<float[]> perimGround = new ArrayList<>(filteredGround.size());
+            final boolean[] perimSectorVisited = new boolean[SECTOR_COUNT];
+            int perimSectors = 0;
+            final float minPerimR = 0.78f * walkMedianRadius;
+            for (float[] g : filteredGround) {
+                final double dx = g[0] - cx;
+                final double dz = g[2] - cz;
+                if (Math.hypot(dx, dz) >= minPerimR) {
+                    perimGround.add(g);
+                    final int s = sectorOf(dx, dz);
+                    if (!perimSectorVisited[s]) {
+                        perimSectorVisited[s] = true;
+                        perimSectors++;
+                    }
+                }
+            }
+            final int minPerimSectors = isClosedWalkRing ? 10 : 6;
+            if (perimGround.size() >= 16 && perimSectors >= minPerimSectors) {
+                planeGroundSamples = perimGround;
             }
         }
 
@@ -661,7 +768,7 @@ public final class WalkRingToeSolver {
         final double walkRingSlopeDeg = walkPlane != null ? walkPlane[3] : 0.0;
         final double[] groundPlaneOut = fitGravityRegularizedGroundPlane(
             inEnvelopePoints,
-            filteredGround,
+            planeGroundSamples,
             walkPlane,
             cx,
             cz,
@@ -675,6 +782,17 @@ public final class WalkRingToeSolver {
         final double groundSlopeDeg = Math.toDegrees(Math.atan(Math.hypot(planeA, planeB)));
         final double planeMismatchDeg = Math.abs(groundSlopeDeg - walkRingSlopeDeg);
 
+        // Prune positive outliers (> +0.15 m above RANSAC/Huber plane) from exported groundSamplesM
+        final double invPlaneNorm = 1.0 / Math.sqrt(1.0 + planeA * planeA + planeB * planeB);
+        final List<float[]> cleanGround = new ArrayList<>(planeGroundSamples.size());
+        for (float[] g : planeGroundSamples) {
+            final double signedErr = (g[1] - (planeA * g[0] + planeB * g[2] + planeD)) * invPlaneNorm;
+            if (signedErr <= 0.15) {
+                cleanGround.add(g);
+            }
+        }
+        final List<float[]> exportedGround = cleanGround.size() >= 3 ? cleanGround : planeGroundSamples;
+
         // 5. Detect wall confinement (SINGLE_WALL / BUNKER_3_WALLS) for partial arcs
         final String wallConfinement = detectWallConfinement(
             inEnvelopePoints,
@@ -686,34 +804,76 @@ public final class WalkRingToeSolver {
 
         // 6. Estimate peak height & dual-hysteresis thresholds BEFORE building DEM so small targets get crisp resolution
         final float[] posHeightsTmp = new float[inEnvelopePoints.size()];
-        final float[] localHeightsTmp = new float[inEnvelopePoints.size()];
         int posCount = 0;
-        int localPosCount = 0;
-        final float localProbeRadiusM = 1.50f;
         for (float[] p : inEnvelopePoints) {
             final float h = (float) (p[1] - (planeA * p[0] + planeB * p[2] + planeD));
             if (h > 0.0f) {
                 posHeightsTmp[posCount++] = h;
-                if (Math.hypot(p[0] - effectiveAnchorXZ[0], p[2] - effectiveAnchorXZ[1]) <= localProbeRadiusM) {
-                    localHeightsTmp[localPosCount++] = h;
-                }
             }
         }
         if (posCount < 8) {
-            return buildRejectedResult(inEnvelopePoints, filteredGround, poses, loopDriftPct);
+            return buildRejectedResult(inEnvelopePoints, exportedGround, poses, loopDriftPct);
         }
         Arrays.sort(posHeightsTmp, 0, posCount);
         final float hPeakGlobal = posHeightsTmp[Math.min(posCount - 1, (int) Math.floor(posCount * 0.995))];
+
+        // On closed Walk-Ring (>= 12 poses, >= 270 deg), refine primary anchor to mass centroid inside 0.95*R_walk[sector].
+        // Off-center targetAnchorXZ (> 0.35 * R_walk) is NEVER allowed to override hPeakGlobal or split a single cone.
+        float[] refinedWalkCenterXZ = walkCenterXZ;
+        if (isClosedWalkRing) {
+            final double minMassH = Math.max(0.10, Math.max(3.0 * sigmaGround, 0.10 * hPeakGlobal));
+            double sumW = 0.0;
+            double sumWX = 0.0;
+            double sumWZ = 0.0;
+            for (float[] p : inEnvelopePoints) {
+                final double h = p[1] - (planeA * p[0] + planeB * p[2] + planeD);
+                if (h >= minMassH) {
+                    sumW += h;
+                    sumWX += h * p[0];
+                    sumWZ += h * p[2];
+                }
+            }
+            if (sumW > 1e-4) {
+                refinedWalkCenterXZ = new float[] { (float) (sumWX / sumW), (float) (sumWZ / sumW) };
+            }
+        }
+
+        final float[] segAnchorXZ;
+        final boolean segUseExplicitTarget;
+        if (isClosedWalkRing) {
+            if (targetAnchorOffCenter || !hasExplicitTargetAnchor) {
+                segAnchorXZ = refinedWalkCenterXZ;
+                segUseExplicitTarget = false;
+            } else {
+                segAnchorXZ = new float[] { targetAnchorXZ[0], targetAnchorXZ[1] };
+                segUseExplicitTarget = true;
+            }
+        } else {
+            segAnchorXZ = effectiveAnchorXZ;
+            segUseExplicitTarget = hasExplicitTargetAnchor;
+        }
+
         float hPeakForThresholds = hPeakGlobal;
-        if (hasExplicitTargetAnchor && localPosCount >= 6) {
-            Arrays.sort(localHeightsTmp, 0, localPosCount);
-            final float hPeakLocal = localHeightsTmp[Math.min(localPosCount - 1, (int) Math.floor(localPosCount * 0.995))];
-            if (hPeakLocal >= 0.08f) {
-                hPeakForThresholds = hPeakLocal;
+        if (segUseExplicitTarget && !isClosedWalkRing && !targetAnchorOffCenter) {
+            final float[] localHeightsTmp = new float[inEnvelopePoints.size()];
+            int localPosCount = 0;
+            final float localProbeRadiusM = 1.50f;
+            for (float[] p : inEnvelopePoints) {
+                final float h = (float) (p[1] - (planeA * p[0] + planeB * p[2] + planeD));
+                if (h > 0.0f && Math.hypot(p[0] - segAnchorXZ[0], p[2] - segAnchorXZ[1]) <= localProbeRadiusM) {
+                    localHeightsTmp[localPosCount++] = h;
+                }
+            }
+            if (localPosCount >= 6) {
+                Arrays.sort(localHeightsTmp, 0, localPosCount);
+                final float hPeakLocal = localHeightsTmp[Math.min(localPosCount - 1, (int) Math.floor(localPosCount * 0.995))];
+                if (hPeakLocal >= 0.08f) {
+                    hPeakForThresholds = hPeakLocal;
+                }
             }
         }
         if (hPeakForThresholds < 0.05f) {
-            return buildRejectedResult(inEnvelopePoints, filteredGround, poses, loopDriftPct);
+            return buildRejectedResult(inEnvelopePoints, exportedGround, poses, loopDriftPct);
         }
 
         final float hSeed = (float) Math.max(0.08, Math.max(3.5 * sigmaGround, 0.15 * hPeakForThresholds));
@@ -826,9 +986,9 @@ public final class WalkRingToeSolver {
             hToe,
             (float) sigmaGround,
             true,
-            effectiveAnchorXZ[0],
-            effectiveAnchorXZ[1],
-            hasExplicitTargetAnchor
+            segAnchorXZ[0],
+            segAnchorXZ[1],
+            segUseExplicitTarget
         );
 
         // Restrict observedMask strictly to objectMask cells above hToe, then fill ONLY enclosed interior holes
@@ -843,13 +1003,18 @@ public final class WalkRingToeSolver {
             }
         }
         if (observedCells == 0) {
-            return buildRejectedResult(inEnvelopePoints, filteredGround, poses, loopDriftPct);
+            return buildRejectedResult(inEnvelopePoints, exportedGround, poses, loopDriftPct);
         }
 
-        // Interior-only hole filling via exterior flood-fill (eliminates global H/V scanline bridges)
-        final byte[] footprintMask = fillEnclosedInteriorHolesOnly(objectMask, cols, rows);
+        // Close narrow 1-cell talud ring gaps before enclosed-interior flood-fill when Walk-Ring is closed
+        final byte[] bridgedObjectMask = isClosedWalkRing
+            ? bridgeSmallRingGaps(objectMask, inAllowedRegion, cols, rows)
+            : objectMask;
 
-        // 8. Crater-Free Multiscale / Harmonic IDW interpolation (guarantees zeroCellsInside == 0)
+        // Interior-only hole filling via exterior flood-fill (eliminates global H/V scanline bridges)
+        final byte[] footprintMask = fillEnclosedInteriorHolesOnly(bridgedObjectMask, cols, rows);
+
+        // 8. Crater-Free Multiscale / Harmonic IDW + Radial Summit interpolation (guarantees zeroCellsInside == 0)
         final float[] heights = Arrays.copyOf(rawHeights, cellCount);
         for (int i = 0; i < cellCount; i++) {
             if (footprintMask[i] == 0) {
@@ -894,7 +1059,7 @@ public final class WalkRingToeSolver {
         }
 
         if (fpCount == 0 || totalVol <= 1e-4) {
-            return buildRejectedResult(inEnvelopePoints, filteredGround, poses, loopDriftPct);
+            return buildRejectedResult(inEnvelopePoints, exportedGround, poses, loopDriftPct);
         }
 
         final float objCx = (float) (objCenterSumX / totalFootprintCells);
@@ -953,7 +1118,7 @@ public final class WalkRingToeSolver {
 
         // 11. Toe coverage score across 24 sectors + honest uncertainty formula
         final boolean[] toeSectorAnchored = computeToeSectorAnchored(
-            filteredGround,
+            exportedGround,
             inEnvelopePoints,
             objCx,
             objCz,
@@ -1039,15 +1204,23 @@ public final class WalkRingToeSolver {
             planeB,
             planeD,
             inEnvelopePoints,
-            filteredGround,
+            exportedGround,
             cx,
             cz,
-            effectiveAnchorXZ[0],
-            effectiveAnchorXZ[1],
+            segAnchorXZ[0],
+            segAnchorXZ[1],
             sectorFence,
             hasWalkFence,
             isClosedWalkFence,
             partialSectorFallbackR
+        );
+
+        // 13b. Full pre-segmentation export cloud within 1.05 * R_walk (up to 8,000 pts), strictly deduplicated vs groundSamplesM
+        final List<float[]> preSegmentationPointsM = buildPreSegmentationExportCloud(
+            allFinitePoints,
+            poses,
+            exportedGround,
+            8000
         );
 
         // 14. Build pure-3D topographic GLES 2.0 live overlay snapshot (points + wireframe/contours + toe, zero solid fills)
@@ -1104,8 +1277,9 @@ public final class WalkRingToeSolver {
             planeD,
             previewMesh,
             stratifiedPoints,
-            filteredGround,
-            overlay
+            exportedGround,
+            overlay,
+            preSegmentationPointsM
         );
     }
 
@@ -1120,13 +1294,14 @@ public final class WalkRingToeSolver {
             c[0], c[1], 0.25f, 1, 1, new float[] { 0.0f }, new byte[] { 0 }, new byte[] { 0 },
             0.0, 0.0, 0.0, 0.0f, 0.0f, 0.0f
         );
+        final List<float[]> preSegFallback = buildPreSegmentationExportCloud(points, poses, ground, 8000);
         return new MetrologyResult(
             0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, SLOPE_PROFILE_NATURAL_REPOSE, MIN_SIGMA_GROUND_M,
             0.0, 100.0, Math.max(0.0, driftPct), 0.0, 45.0, 0, 0, 0, points.size(),
             false, "REJECTED", "NONE",
             c[0], 0.0f, c[1], 1.0f,
             0.0, 0.0, 0.0,
-            emptyMesh, points, ground, null
+            emptyMesh, points, ground, null, preSegFallback
         );
     }
 
@@ -1238,6 +1413,8 @@ public final class WalkRingToeSolver {
                 final double err = (c[1] - (a * c[0] + b * c[2] + d)) * invNorm;
                 if (Math.abs(err) <= 0.06) {
                     inliers++;
+                } else if (err > 0.15) {
+                    outliers += 2;
                 } else {
                     outliers++;
                 }
@@ -1253,16 +1430,22 @@ public final class WalkRingToeSolver {
             }
         }
 
-        // Collect inliers around RANSAC plane and refine with Huber IRLS (unbiased symmetric M-estimator)
+        // Collect inliers around RANSAC plane (discarding positive outliers > +0.15 m) and refine with Huber IRLS
         final double invBestNorm = 1.0 / Math.sqrt(1.0 + bestA * bestA + bestB * bestB);
         final List<float[]> inliers = new ArrayList<>();
+        final List<float[]> nonPositiveOutliers = new ArrayList<>();
         for (float[] c : candidates) {
             final double err = (c[1] - (bestA * c[0] + bestB * c[2] + bestD)) * invBestNorm;
-            if (Math.abs(err) <= 0.10) {
-                inliers.add(c);
+            if (err <= 0.15) {
+                nonPositiveOutliers.add(c);
+                if (Math.abs(err) <= 0.10) {
+                    inliers.add(c);
+                }
             }
         }
-        final List<float[]> fitList = inliers.size() >= 3 ? inliers : candidates;
+        final List<float[]> fitList = inliers.size() >= 3
+            ? inliers
+            : (nonPositiveOutliers.size() >= 3 ? nonPositiveOutliers : candidates);
         final double[] huber = fitPlaneHuberIRLS(fitList, bestA, bestB, bestD, 0.035, 6);
         if (huber != null) {
             bestA = huber[0];
@@ -1792,9 +1975,8 @@ public final class WalkRingToeSolver {
         final float hTarget = smoothH[targetPeak];
         final float minCompH = Math.max(0.15f, 0.25f * hTarget);
         final float minSepM = Math.max(2.0f * cellSizeM, 0.35f);
-        final float minValleyDrop = Math.max(0.08f, 2.5f * sigmaGround);
 
-        // Filter genuine competitor peaks (sufficient height, separation > cellSize, and valley dip)
+        // Filter genuine competitor peaks (sufficient height, separation > cellSize, and valley dip >= 25% of lower peak)
         final List<Integer> competitors = new ArrayList<>();
         final int tr = targetPeak / cols;
         final int tc = targetPeak % cols;
@@ -1821,6 +2003,7 @@ public final class WalkRingToeSolver {
                 }
             }
             final float lowerPeak = Math.min(hTarget, smoothH[pIdx]);
+            final float minValleyDrop = Math.max(0.08f, Math.max(2.5f * sigmaGround, 0.25f * lowerPeak));
             if ((lowerPeak - minLineH) >= minValleyDrop) {
                 competitors.add(pIdx);
             }
@@ -1871,6 +2054,36 @@ public final class WalkRingToeSolver {
             }
         }
         return labels;
+    }
+
+    /**
+     * Bridges narrow 1-cell talud ring gaps inside the allowed walk envelope where opposite
+     * neighbors are already active, without expanding the outer toe perimeter.
+     */
+    private static byte[] bridgeSmallRingGaps(
+        final byte[] objectMask,
+        final boolean[] inAllowedRegion,
+        final int cols,
+        final int rows
+    ) {
+        final byte[] bridged = Arrays.copyOf(objectMask, cols * rows);
+        for (int r = 1; r < rows - 1; r++) {
+            final int rowOff = r * cols;
+            for (int c = 1; c < cols - 1; c++) {
+                final int idx = rowOff + c;
+                if (bridged[idx] != 0 || !inAllowedRegion[idx]) {
+                    continue;
+                }
+                final boolean ns = objectMask[idx - cols] != 0 && objectMask[idx + cols] != 0;
+                final boolean ew = objectMask[idx - 1] != 0 && objectMask[idx + 1] != 0;
+                final boolean d1 = objectMask[idx - cols - 1] != 0 && objectMask[idx + cols + 1] != 0;
+                final boolean d2 = objectMask[idx - cols + 1] != 0 && objectMask[idx + cols - 1] != 0;
+                if (ns || ew || d1 || d2) {
+                    bridged[idx] = 1;
+                }
+            }
+        }
+        return bridged;
     }
 
     /**
@@ -1940,7 +2153,8 @@ public final class WalkRingToeSolver {
     }
 
     /**
-     * Multiscale IDW seed + Gauss-Seidel harmonic relaxation on all unobserved interior footprint cells.
+     * Multiscale IDW seed + slope-preserving radial summit extrapolation (when the apex is occluded
+     * inside a closed talud ring) + Gauss-Seidel harmonic relaxation on unobserved interior cells.
      * Guarantees zeroCellsInside == 0 without mutating directly observed cells.
      */
     private static void fillInteriorHolesCraterFree(
@@ -1953,16 +2167,84 @@ public final class WalkRingToeSolver {
         final int n = cols * rows;
         final int[] obsIdx = new int[n];
         int obsCount = 0;
+        float maxObsH = 0.0f;
         for (int i = 0; i < n; i++) {
             if (observedMask[i] != 0 && heights[i] > 0.0f) {
                 obsIdx[obsCount++] = i;
+                if (heights[i] > maxObsH) {
+                    maxObsH = heights[i];
+                }
             }
         }
         if (obsCount == 0) {
             return;
         }
 
+        // Euclidean distance (in cell units) from every footprint cell to the exterior toe perimeter
+        final float[] dCells = computeDistanceToExteriorM(footprintMask, cols, rows, 1.0f);
+        float maxObsD = 0.0f;
+        float maxFootprintD = 0.0f;
+        for (int i = 0; i < n; i++) {
+            if (footprintMask[i] != 0 && dCells[i] > maxFootprintD) {
+                maxFootprintD = dCells[i];
+            }
+            if (observedMask[i] != 0 && heights[i] > 0.0f && dCells[i] > maxObsD) {
+                maxObsD = dCells[i];
+            }
+        }
+
+        boolean hasSummitOcclusion = false;
+        for (int i = 0; i < n; i++) {
+            if (footprintMask[i] != 0 && observedMask[i] == 0 && dCells[i] > maxObsD + 0.5f) {
+                hasSummitOcclusion = true;
+                break;
+            }
+        }
+
+        double inwardSlopePerCell = 0.0;
+        if (hasSummitOcclusion && maxObsH > 0.05f) {
+            final double[] slopes = new double[Math.min(n, obsCount * 4)];
+            int sCount = 0;
+            final float minFlankH = 0.25f * maxObsH;
+            for (int k = 0; k < obsCount && sCount < slopes.length; k++) {
+                final int idx = obsIdx[k];
+                if (heights[idx] < minFlankH) {
+                    continue;
+                }
+                final int r = idx / cols;
+                final int c = idx % cols;
+                for (int dr = -1; dr <= 1; dr++) {
+                    final int nr = r + dr;
+                    if (nr < 0 || nr >= rows) continue;
+                    for (int dc = -1; dc <= 1; dc++) {
+                        if (dr == 0 && dc == 0) continue;
+                        final int nc = c + dc;
+                        if (nc < 0 || nc >= cols) continue;
+                        final int ni = nr * cols + nc;
+                        if (observedMask[ni] != 0 && dCells[ni] > dCells[idx] + 0.35f) {
+                            final double sl = (heights[ni] - heights[idx]) / (dCells[ni] - dCells[idx]);
+                            if (sl > 0.0 && sl < 2.5 && sCount < slopes.length) {
+                                slopes[sCount++] = sl;
+                            }
+                        }
+                    }
+                }
+            }
+            if (sCount >= 4) {
+                inwardSlopePerCell = Math.max(0.0, Math.min(1.5, medianDouble(slopes, sCount)));
+            }
+        }
+        final boolean useRadialSummitFill = hasSummitOcclusion && inwardSlopePerCell > 0.12;
+        final float maxRadialCapH = useRadialSummitFill
+            ? Math.min(
+                maxObsH * 1.65f,
+                maxObsH + (float) (inwardSlopePerCell * Math.max(0.0f, maxFootprintD - maxObsD))
+            )
+            : maxObsH;
+        final float[] radialTarget = useRadialSummitFill ? new float[n] : null;
+
         // Seed every unobserved footprint cell via local inverse-distance weighting (IDW)
+        // plus radial slope extrapolation for occluded interior summit caps
         for (int r = 0; r < rows; r++) {
             for (int c = 0; c < cols; c++) {
                 final int idx = r * cols + c;
@@ -1982,8 +2264,9 @@ public final class WalkRingToeSolver {
                         sumWH += w * heights[oi];
                     }
                 }
+                float seedH;
                 if (sumW > 0.0) {
-                    heights[idx] = (float) (sumWH / sumW);
+                    seedH = (float) (sumWH / sumW);
                 } else {
                     int bestDistSq = Integer.MAX_VALUE;
                     float bestH = 0.05f;
@@ -1997,12 +2280,39 @@ public final class WalkRingToeSolver {
                             bestH = heights[oi];
                         }
                     }
-                    heights[idx] = bestH;
+                    seedH = bestH;
                 }
+                if (useRadialSummitFill && dCells[idx] > maxObsD) {
+                    double rSumW = 0.0;
+                    double rSumTarget = 0.0;
+                    final float minRingD = Math.max(0.5f, maxObsD * 0.65f);
+                    for (int k = 0; k < obsCount; k++) {
+                        final int oi = obsIdx[k];
+                        if (dCells[oi] < minRingD) {
+                            continue;
+                        }
+                        final int dr = (oi / cols) - r;
+                        final int dc = (oi % cols) - c;
+                        final int distSq = dr * dr + dc * dc;
+                        if (distSq <= 225) {
+                            final double w = 1.0 / Math.max(1, distSq);
+                            final double projH = heights[oi] + inwardSlopePerCell * (dCells[idx] - dCells[oi]);
+                            rSumW += w;
+                            rSumTarget += w * projH;
+                        }
+                    }
+                    if (rSumW > 0.0) {
+                        final float radialH = Math.min(maxRadialCapH, Math.max(seedH, (float) (rSumTarget / rSumW)));
+                        seedH = radialH;
+                        radialTarget[idx] = radialH;
+                    }
+                }
+                heights[idx] = seedH;
             }
         }
 
-        // Harmonic Gauss-Seidel relaxation (preserves observed Dirichlet boundaries, smooths interior)
+        // Harmonic Gauss-Seidel relaxation (preserves observed Dirichlet boundaries, smooths interior;
+        // occluded summit cells blend softly with radial cone extrapolation to prevent flat craters)
         for (int iter = 0; iter < 32; iter++) {
             for (int r = 1; r < rows - 1; r++) {
                 for (int c = 1; c < cols - 1; c++) {
@@ -2025,11 +2335,152 @@ public final class WalkRingToeSolver {
                         }
                     }
                     if (weight > 0.0f) {
-                        heights[idx] = sum / weight;
+                        final float lapH = sum / weight;
+                        if (radialTarget != null && radialTarget[idx] > 0.0f) {
+                            heights[idx] = 0.55f * lapH + 0.45f * radialTarget[idx];
+                        } else {
+                            heights[idx] = lapH;
+                        }
                     }
                 }
             }
         }
+    }
+
+    /**
+     * Builds the full pre-segmentation voxelized point cloud within 1.05 * R_walk (capped at maxPoints),
+     * strictly deduplicated against groundSamplesM so Cloud Run receives the un-amputated stockpile.
+     */
+    public static List<float[]> buildPreSegmentationExportCloud(
+        final List<float[]> rawPoints,
+        final List<WalkPose> walkPoses,
+        final List<float[]> groundSamplesM,
+        final int maxPoints
+    ) {
+        if (rawPoints == null || rawPoints.isEmpty() || maxPoints <= 0) {
+            return new ArrayList<>();
+        }
+        final List<WalkPose> poses = walkPoses != null ? walkPoses : Collections.emptyList();
+        final float[] walkCenterXZ = estimateAutoCenterXZ(poses, rawPoints);
+        final float cx = walkCenterXZ[0];
+        final float cz = walkCenterXZ[1];
+        final float walkMedianRadius = computeWalkRingMedianRadius(poses, cx, cz);
+        final double arcSpanDeg = computeWalkArcSpanDeg(poses, cx, cz);
+        final boolean hasWalkFence = poses.size() >= 6;
+        final boolean isClosedWalkFence = hasWalkFence && arcSpanDeg >= 270.0;
+        final float[] sectorFence105 = new float[SECTOR_COUNT];
+        if (hasWalkFence) {
+            final float[] fence095 = buildWalkRingSectorFence(poses, cx, cz);
+            final float scale = 1.05f / 0.95f;
+            for (int s = 0; s < SECTOR_COUNT; s++) {
+                sectorFence105[s] = fence095[s] > 0.0f ? fence095[s] * scale : 0.0f;
+            }
+        }
+        final float fallbackRadius105 = (walkMedianRadius > 0.40f)
+            ? Math.max(0.80f, walkMedianRadius * 1.05f)
+            : 25.0f;
+
+        // Build ground deduplication index (3 cm spatial proximity + exact round3 match)
+        final float groundCellSize = 0.05f;
+        final float dupDistSq = 0.035f * 0.035f;
+        final HashMap<Long, ArrayList<float[]>> groundGrid = new HashMap<>();
+        final HashSet<String> groundRoundKeys = new HashSet<>();
+        if (groundSamplesM != null) {
+            for (float[] g : groundSamplesM) {
+                if (g == null || g.length < 3 || !Float.isFinite(g[0]) || !Float.isFinite(g[1]) || !Float.isFinite(g[2])) {
+                    continue;
+                }
+                final long key = preSegGroundKey(
+                    (long) Math.floor(g[0] / groundCellSize),
+                    (long) Math.floor(g[1] / groundCellSize),
+                    (long) Math.floor(g[2] / groundCellSize)
+                );
+                groundGrid.computeIfAbsent(key, ignored -> new ArrayList<>(2)).add(g);
+                groundRoundKeys.add(round3Key(g[0], g[1], g[2]));
+            }
+        }
+
+        final float voxelSize = CapturePipelineHelper.adaptVoxelSizeForRadius(walkMedianRadius);
+        final CapturePipelineHelper.SpatialVoxelCloud exportCloud =
+            new CapturePipelineHelper.SpatialVoxelCloud(voxelSize, Math.max(64, maxPoints));
+
+        for (float[] p : rawPoints) {
+            if (p == null || p.length < 3 || !Float.isFinite(p[0]) || !Float.isFinite(p[1]) || !Float.isFinite(p[2])) {
+                continue;
+            }
+            if (!isPointInsideWalkFence(
+                p[0], p[2], cx, cz, cx, cz,
+                sectorFence105, hasWalkFence, isClosedWalkFence,
+                fallbackRadius105, 0.0f
+            )) {
+                continue;
+            }
+            if (!groundGrid.isEmpty() && isDuplicateOfGround(p, groundGrid, groundRoundKeys, groundCellSize, dupDistSq)) {
+                continue;
+            }
+            final float w = (p.length >= 4 && Float.isFinite(p[3]) && p[3] > 0.0f) ? p[3] : 1.0f;
+            exportCloud.addPoint(p[0], p[1], p[2], w);
+        }
+
+        final List<float[]> voxelized = exportCloud.snapshotMetrologyPoints();
+        if (groundGrid.isEmpty() && voxelized.size() <= maxPoints) {
+            return voxelized;
+        }
+        final List<float[]> deduped = new ArrayList<>(Math.min(maxPoints, voxelized.size()));
+        for (float[] p : voxelized) {
+            if (deduped.size() >= maxPoints) {
+                break;
+            }
+            if (!groundGrid.isEmpty() && isDuplicateOfGround(p, groundGrid, groundRoundKeys, groundCellSize, dupDistSq)) {
+                continue;
+            }
+            deduped.add(p);
+        }
+        return deduped;
+    }
+
+    private static boolean isDuplicateOfGround(
+        final float[] p,
+        final HashMap<Long, ArrayList<float[]>> groundGrid,
+        final HashSet<String> groundRoundKeys,
+        final float cellSize,
+        final float dupDistSq
+    ) {
+        if (groundRoundKeys.contains(round3Key(p[0], p[1], p[2]))) {
+            return true;
+        }
+        final long gx = (long) Math.floor(p[0] / cellSize);
+        final long gy = (long) Math.floor(p[1] / cellSize);
+        final long gz = (long) Math.floor(p[2] / cellSize);
+        for (long dx = -1; dx <= 1; dx++) {
+            for (long dy = -1; dy <= 1; dy++) {
+                for (long dz = -1; dz <= 1; dz++) {
+                    final ArrayList<float[]> bucket = groundGrid.get(preSegGroundKey(gx + dx, gy + dy, gz + dz));
+                    if (bucket == null) continue;
+                    for (int i = 0; i < bucket.size(); i++) {
+                        final float[] g = bucket.get(i);
+                        final float ex = p[0] - g[0];
+                        final float ey = p[1] - g[1];
+                        final float ez = p[2] - g[2];
+                        if (ex * ex + ey * ey + ez * ez <= dupDistSq) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static String round3Key(final float x, final float y, final float z) {
+        return Math.round(x * 1000.0f) + ":" + Math.round(y * 1000.0f) + ":" + Math.round(z * 1000.0f);
+    }
+
+    private static long preSegGroundKey(final long vx, final long vy, final long vz) {
+        final long cx = Math.max(-0xFFFFFL, Math.min(0xFFFFFL, vx));
+        final long cy = Math.max(-0xFFFFFL, Math.min(0xFFFFFL, vy));
+        final long cz = Math.max(-0xFFFFFL, Math.min(0xFFFFFL, vz));
+        return ((cx + 0x100000L) << 42) | ((cy + 0x100000L) << 21) | (cz + 0x100000L);
     }
 
     private static double[] computeFootprintDimensionsAB(

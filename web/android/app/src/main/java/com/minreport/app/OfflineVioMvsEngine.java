@@ -2,6 +2,7 @@ package com.minreport.app;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
@@ -19,6 +20,10 @@ public final class OfflineVioMvsEngine {
 
     private static final float MIN_DEPTH_M = 0.40f;
     private static final float MAX_DEPTH_M = 30.0f;
+    private static final float MIN_STEREO_BASELINE_M = 0.25f;
+    private static final float MAX_MVS_CONSISTENCY_REL_DIFF = 0.06f;
+    private static final int MVS_DEPTH_STEPS_NORMAL = 64;
+    private static final int MVS_DEPTH_STEPS_THERMAL = 40;
     private static final float MIN_PARALLAX_COS = 0.99939f; // ~2.0 degrees
     private static final float MAX_REPROJ_ERR_PX = 2.5f;
     private static final int MAX_HAMMING_DIST = 14;
@@ -244,13 +249,10 @@ public final class OfflineVioMvsEngine {
     ) {
         final long startMs = System.currentTimeMillis();
         final List<KeyframeFrame> kfSnapshot;
-        final List<float[]> sparsePoints;
+        final List<float[]> triangulatedPoints;
         synchronized (this) {
             kfSnapshot = new ArrayList<>(keyframes);
-            sparsePoints = new ArrayList<>(incrementalPoints);
-        }
-        if (extraVioPoints != null && !extraVioPoints.isEmpty()) {
-            sparsePoints.addAll(extraVioPoints);
+            triangulatedPoints = new ArrayList<>(incrementalPoints);
         }
 
         // Loop closure check between first and last keyframes ONLY if dist <= 2.5m && angle < 45 deg
@@ -258,18 +260,37 @@ public final class OfflineVioMvsEngine {
             kfSnapshot.size() >= 6 &&
             isLoopClosurePair(kfSnapshot.get(0), kfSnapshot.get(kfSnapshot.size() - 1));
         if (loopClosedForSweep) {
-            triangulatePair(kfSnapshot.get(0), kfSnapshot.get(kfSnapshot.size() - 1), sparsePoints);
+            triangulatePair(kfSnapshot.get(0), kfSnapshot.get(kfSnapshot.size() - 1), triangulatedPoints);
         }
 
-        // Stage 1A: Fast initial center from Walk-Ring + VIO cloud (or explicit Target Anchor)
+        final List<float[]> sparsePoints = applyStatisticalOutlierRemoval(triangulatedPoints, 6, 2.0f);
+        if (extraVioPoints != null && !extraVioPoints.isEmpty()) {
+            sparsePoints.addAll(extraVioPoints);
+        }
+
+        // Stage 1A: Fast initial center from Walk-Ring (or Target Anchor only if partial arc / centered)
+        final float[] walkEstCenterXZ = WalkRingToeSolver.estimateAutoCenterXZ(walkPoses, sparsePoints);
         final boolean hasTargetAnchor =
             targetAnchorXZ != null &&
             targetAnchorXZ.length >= 2 &&
             Float.isFinite(targetAnchorXZ[0]) &&
             Float.isFinite(targetAnchorXZ[1]);
-        final float[] centerXZ = hasTargetAnchor
+        boolean useTargetForMvsCenter = hasTargetAnchor;
+        if (hasTargetAnchor && walkPoses != null && walkPoses.size() >= 12) {
+            final float[] rs = new float[walkPoses.size()];
+            for (int i = 0; i < walkPoses.size(); i++) {
+                rs[i] = (float) Math.hypot(walkPoses.get(i).x - walkEstCenterXZ[0], walkPoses.get(i).z - walkEstCenterXZ[1]);
+            }
+            Arrays.sort(rs);
+            final float walkMedR = rs[rs.length / 2];
+            final double anchorOffset = Math.hypot(targetAnchorXZ[0] - walkEstCenterXZ[0], targetAnchorXZ[1] - walkEstCenterXZ[1]);
+            if (walkMedR > 0.40f && anchorOffset > 0.35 * walkMedR) {
+                useTargetForMvsCenter = false;
+            }
+        }
+        final float[] centerXZ = useTargetForMvsCenter
             ? new float[] { targetAnchorXZ[0], targetAnchorXZ[1] }
-            : WalkRingToeSolver.estimateAutoCenterXZ(walkPoses, sparsePoints);
+            : walkEstCenterXZ;
 
         // Stage 1B: Multi-view dense plane-sweep (Census + ZNCC) on 4 threads inside Walk-Ring ROI
         final List<float[]> denseMvsPoints = runDenseCensusZnccSweep(
@@ -439,7 +460,7 @@ public final class OfflineVioMvsEngine {
         final float bdy = kf2.tWc[1] - kf1.tWc[1];
         final float bdz = kf2.tWc[2] - kf1.tWc[2];
         final float baseline = (float) Math.sqrt(bdx * bdx + bdy * bdy + bdz * bdz);
-        if (baseline < 0.12f) {
+        if (baseline < MIN_STEREO_BASELINE_M) {
             return 0;
         }
 
@@ -599,7 +620,7 @@ public final class OfflineVioMvsEngine {
         final int maxRef = thermalDegraded ? 8 : 14;
         final int refStep = Math.max(1, totalKf / maxRef);
         final int pixelStride = thermalDegraded ? 4 : 3;
-        final int depthSteps = thermalDegraded ? 20 : 28;
+        final int depthSteps = thermalDegraded ? MVS_DEPTH_STEPS_THERMAL : MVS_DEPTH_STEPS_NORMAL;
 
         // Estimate search depth range from walk ring radius
         float medDist = 4.0f;
@@ -620,18 +641,11 @@ public final class OfflineVioMvsEngine {
 
         for (int idx = 0; idx < totalKf; idx += refStep) {
             final KeyframeFrame ref = keyframes.get(idx);
-            final KeyframeFrame nbPrev;
-            final KeyframeFrame nbNext;
-            if (loopClosed) {
-                nbPrev = keyframes.get((idx - 1 + totalKf) % totalKf);
-                nbNext = keyframes.get((idx + 1) % totalKf);
-            } else {
-                final int prevIdx = Math.max(0, idx - 1);
-                final int nextIdx = Math.min(totalKf - 1, idx + 1);
-                nbPrev = prevIdx != idx ? keyframes.get(prevIdx) : null;
-                nbNext = nextIdx != idx ? keyframes.get(nextIdx) : null;
+            final KeyframeFrame nbPrev = selectNeighborWithBaseline(keyframes, idx, -1, totalKf, loopClosed, MIN_STEREO_BASELINE_M);
+            final KeyframeFrame nbNext = selectNeighborWithBaseline(keyframes, idx, 1, totalKf, loopClosed, MIN_STEREO_BASELINE_M);
+            if (nbPrev != null || nbNext != null) {
+                tasks.add(() -> sweepReferenceFrame(ref, nbPrev, nbNext, dMin, dMax, depthSteps, pixelStride));
             }
-            tasks.add(() -> sweepReferenceFrame(ref, nbPrev, nbNext, dMin, dMax, depthSteps, pixelStride));
         }
 
         final List<float[]> denseOut = new ArrayList<>(4096);
@@ -651,7 +665,173 @@ public final class OfflineVioMvsEngine {
         } finally {
             pool.shutdownNow();
         }
-        return denseOut;
+        return applyStatisticalOutlierRemoval(denseOut, 6, 2.0f);
+    }
+
+    private static KeyframeFrame selectNeighborWithBaseline(
+        final List<KeyframeFrame> keyframes,
+        final int refIdx,
+        final int dir,
+        final int totalKf,
+        final boolean loopClosed,
+        final float minBaselineM
+    ) {
+        final KeyframeFrame ref = keyframes.get(refIdx);
+        final int maxHop = Math.min(4, totalKf - 1);
+        for (int hop = 1; hop <= maxHop; hop++) {
+            final int nbIdx;
+            if (loopClosed) {
+                nbIdx = ((refIdx + dir * hop) % totalKf + totalKf) % totalKf;
+            } else {
+                nbIdx = refIdx + dir * hop;
+                if (nbIdx < 0 || nbIdx >= totalKf) {
+                    return null;
+                }
+            }
+            if (nbIdx == refIdx) {
+                continue;
+            }
+            final KeyframeFrame nb = keyframes.get(nbIdx);
+            final float dx = nb.tWc[0] - ref.tWc[0];
+            final float dy = nb.tWc[1] - ref.tWc[1];
+            final float dz = nb.tWc[2] - ref.tWc[2];
+            if (dx * dx + dy * dy + dz * dz >= minBaselineM * minBaselineM) {
+                return nb;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Statistical Outlier Removal (SOR): computes mean distance to k nearest neighbors and discards
+     * isolated spikes exceeding mean + stdMul * std. Uses O(N) spatial buckets for large clouds.
+     */
+    static List<float[]> applyStatisticalOutlierRemoval(
+        final List<float[]> pts,
+        final int kNeighbors,
+        final float stdMul
+    ) {
+        if (pts == null || pts.size() < 24) {
+            return pts != null ? new ArrayList<>(pts) : new ArrayList<>();
+        }
+        final int n = pts.size();
+        final int k = Math.max(2, Math.min(kNeighbors, n - 1));
+        final float[] meanKDist = new float[n];
+        final float[] topK = new float[k];
+
+        if (n <= 1500) {
+            for (int i = 0; i < n; i++) {
+                final float[] pi = pts.get(i);
+                Arrays.fill(topK, Float.MAX_VALUE);
+                for (int j = 0; j < n; j++) {
+                    if (i == j) continue;
+                    final float[] pj = pts.get(j);
+                    final float dx = pi[0] - pj[0];
+                    final float dy = pi[1] - pj[1];
+                    final float dz = pi[2] - pj[2];
+                    final float dSq = dx * dx + dy * dy + dz * dz;
+                    if (dSq < topK[k - 1]) {
+                        int pos = k - 1;
+                        while (pos > 0 && dSq < topK[pos - 1]) {
+                            topK[pos] = topK[pos - 1];
+                            pos--;
+                        }
+                        topK[pos] = dSq;
+                    }
+                }
+                double sumD = 0.0;
+                for (int m = 0; m < k; m++) {
+                    sumD += Math.sqrt(topK[m]);
+                }
+                meanKDist[i] = (float) (sumD / k);
+            }
+        } else {
+            final float cellSize = 0.50f;
+            final HashMap<Long, ArrayList<Integer>> grid = new HashMap<>(Math.max(64, n / 4));
+            for (int i = 0; i < n; i++) {
+                final float[] p = pts.get(i);
+                final long key = sorCellKey(
+                    (long) Math.floor(p[0] / cellSize),
+                    (long) Math.floor(p[1] / cellSize),
+                    (long) Math.floor(p[2] / cellSize)
+                );
+                grid.computeIfAbsent(key, ignored -> new ArrayList<>(4)).add(i);
+            }
+            for (int i = 0; i < n; i++) {
+                final float[] pi = pts.get(i);
+                final long cx = (long) Math.floor(pi[0] / cellSize);
+                final long cy = (long) Math.floor(pi[1] / cellSize);
+                final long cz = (long) Math.floor(pi[2] / cellSize);
+                Arrays.fill(topK, Float.MAX_VALUE);
+                int found = 0;
+                for (int radius = 1; radius <= 2; radius++) {
+                    if (radius == 2 && found >= k) {
+                        break;
+                    }
+                    Arrays.fill(topK, Float.MAX_VALUE);
+                    found = 0;
+                    for (long dxC = -radius; dxC <= radius; dxC++) {
+                        for (long dyC = -radius; dyC <= radius; dyC++) {
+                            for (long dzC = -radius; dzC <= radius; dzC++) {
+                                final ArrayList<Integer> bucket = grid.get(sorCellKey(cx + dxC, cy + dyC, cz + dzC));
+                                if (bucket == null) continue;
+                                for (int bi = 0; bi < bucket.size(); bi++) {
+                                    final int j = bucket.get(bi);
+                                    if (j == i) continue;
+                                    final float[] pj = pts.get(j);
+                                    final float dx = pi[0] - pj[0];
+                                    final float dy = pi[1] - pj[1];
+                                    final float dz = pi[2] - pj[2];
+                                    final float dSq = dx * dx + dy * dy + dz * dz;
+                                    found++;
+                                    if (dSq < topK[k - 1]) {
+                                        int pos = k - 1;
+                                        while (pos > 0 && dSq < topK[pos - 1]) {
+                                            topK[pos] = topK[pos - 1];
+                                            pos--;
+                                        }
+                                        topK[pos] = dSq;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                double sumD = 0.0;
+                for (int m = 0; m < k; m++) {
+                    sumD += (topK[m] < Float.MAX_VALUE * 0.5f) ? Math.sqrt(topK[m]) : 1.75;
+                }
+                meanKDist[i] = (float) (sumD / k);
+            }
+        }
+
+        double sum = 0.0;
+        for (int i = 0; i < n; i++) {
+            sum += meanKDist[i];
+        }
+        final double mean = sum / n;
+        double varSum = 0.0;
+        for (int i = 0; i < n; i++) {
+            final double diff = meanKDist[i] - mean;
+            varSum += diff * diff;
+        }
+        final double std = Math.sqrt(varSum / n);
+        final double maxAllowed = mean + stdMul * Math.max(std, 0.05);
+
+        final List<float[]> kept = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            if (meanKDist[i] <= maxAllowed) {
+                kept.add(pts.get(i));
+            }
+        }
+        return kept.isEmpty() ? new ArrayList<>(pts) : kept;
+    }
+
+    private static long sorCellKey(final long vx, final long vy, final long vz) {
+        final long cx = Math.max(-0xFFFFFL, Math.min(0xFFFFFL, vx));
+        final long cy = Math.max(-0xFFFFFL, Math.min(0xFFFFFL, vy));
+        final long cz = Math.max(-0xFFFFFL, Math.min(0xFFFFFL, vz));
+        return ((cx + 0x100000L) << 42) | ((cy + 0x100000L) << 21) | (cz + 0x100000L);
     }
 
     private static List<float[]> sweepReferenceFrame(
@@ -735,7 +915,7 @@ public final class OfflineVioMvsEngine {
                 if (prev != null && next != null) {
                     if (bestScorePrev >= 0.58f && bestScoreNext >= 0.58f && bestDepthPrev > 0.0f && bestDepthNext > 0.0f) {
                         final float avgD = 0.5f * (bestDepthPrev + bestDepthNext);
-                        if (Math.abs(bestDepthPrev - bestDepthNext) / avgD <= 0.09f) {
+                        if (Math.abs(bestDepthPrev - bestDepthNext) / avgD <= MAX_MVS_CONSISTENCY_REL_DIFF) {
                             final float wx = tRef[0] + rayWorldX * avgD;
                             final float wy = tRef[1] + rayWorldY * avgD;
                             final float wz = tRef[2] + rayWorldZ * avgD;

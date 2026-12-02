@@ -32,8 +32,22 @@ export type AcopiosReconciliationStatus = z.infer<typeof AcopiosReconciliationSt
 export const WallConfinementModeSchema = z.enum(['NONE', 'SINGLE_WALL', 'BUNKER_3_WALLS']);
 export type WallConfinementMode = z.infer<typeof WallConfinementModeSchema>;
 
-const SAFE_SHA256_REGEX = /^[a-f0-9]{64}$/;
+const SAFE_SHA256_REGEX = /^[a-f0-9]{64}$/i;
 const SAFE_SESSION_ID_REGEX = /^[A-Za-z0-9._-]{4,128}$/;
+
+export const AprilTagScaleSchema = z.object({
+    detected: z.boolean(),
+    tagFamily: z.enum(['36h11', '16h5']),
+    tagCount: z.number().int().nonnegative(),
+    detectedTagIds: z.array(z.number().int().nonnegative()),
+    referencePhysicalDistanceM: z.number().finite().nonnegative(),
+    reconstructedDistanceM: z.number().finite().nonnegative(),
+    scaleFactor: z.number().finite().positive(),
+    confidence: z.number().finite().min(0).max(1),
+    reprojectionErrorPx: z.number().finite().nonnegative(),
+    evidenceKeyframeIndices: z.array(z.number().int().nonnegative()),
+});
+export type AprilTagScale = z.infer<typeof AprilTagScaleSchema>;
 
 const NonBase64UrlSchema = z
     .string()
@@ -209,18 +223,34 @@ export type CameraIntrinsics = z.infer<typeof CameraIntrinsicsSchema>;
 export const KeyframeCasEntrySchema = z
     .object({
         index: z.number().int().nonnegative().max(512),
-        sha256: z.string().regex(SAFE_SHA256_REGEX),
+        sha256: z
+            .string()
+            .regex(SAFE_SHA256_REGEX)
+            .transform((val) => val.toLowerCase()),
+        phashHex: z
+            .string()
+            .regex(/^[a-f0-9]{16}$/i)
+            .nullable()
+            .optional(),
+        offlineCasRef: z.string().max(512).nullable().optional(),
         downloadUrl: NonBase64UrlSchema.optional(),
         remoteCasUrl: NonBase64UrlSchema.optional(),
-        mimeType: z.enum(['image/webp', 'image/jpeg', 'image/png']).default('image/webp'),
+        mimeType: z
+            .preprocess(
+                (val) => (val === 'image/jpg' ? 'image/jpeg' : val),
+                z.enum(['image/webp', 'image/jpeg', 'image/png']).default('image/webp')
+            ),
         originalBytes: z.number().int().nonnegative(),
         optimizedBytes: z.number().int().nonnegative(),
         savingsPct: z.number().finite().min(0).max(100),
-        blurScore: z.number().finite().nonnegative().optional(),
-        angleDeg: z.number().finite().min(-360).max(360).optional(),
-        displayRotationDeg: z.number().finite().min(-360).max(360).optional(),
-        imuPitchDeg: z.number().finite().min(-90).max(90).optional(),
-        pitchDeg: z.number().finite().min(-90).max(90).optional(),
+        blurScore: z.number().finite().nonnegative().nullable().optional(),
+        sharpnessScore: z.number().finite().nonnegative().nullable().optional(),
+        angleDeg: z.number().finite().min(-360).max(360).nullable().optional(),
+        azimuthDeg: z.number().finite().min(-360).max(360).nullable().optional(),
+        displayRotationDeg: z.number().finite().min(-360).max(360).nullable().optional(),
+        imuPitchDeg: z.number().finite().min(-180).max(180).nullable().optional(),
+        pitchDeg: z.number().finite().min(-180).max(180).nullable().optional(),
+        timestampNs: z.number().finite().nonnegative().nullable().optional(),
         poseSE3: PoseSE3Schema,
         intrinsics: CameraIntrinsicsSchema,
     })
@@ -234,20 +264,34 @@ export const KeyframeCasEntrySchema = z
     })
     .transform((v) => {
         const downloadUrl = (v.downloadUrl ?? v.remoteCasUrl)!;
+        const resolvedAngleDeg = v.angleDeg ?? v.azimuthDeg ?? undefined;
+        const resolvedBlurScore = v.blurScore ?? v.sharpnessScore ?? undefined;
+        const resolvedImuPitch = v.imuPitchDeg ?? v.pitchDeg ?? undefined;
         return {
             index: v.index,
             sha256: v.sha256,
+            ...(v.phashHex ? { phashHex: v.phashHex.toLowerCase() } : {}),
+            ...(v.offlineCasRef ? { offlineCasRef: v.offlineCasRef } : {}),
             downloadUrl,
             remoteCasUrl: downloadUrl,
             mimeType: v.mimeType,
             originalBytes: v.originalBytes,
             optimizedBytes: v.optimizedBytes,
             savingsPct: v.savingsPct,
-            ...(v.blurScore !== undefined ? { blurScore: v.blurScore } : {}),
-            ...(v.angleDeg !== undefined ? { angleDeg: v.angleDeg } : {}),
-            ...(v.displayRotationDeg !== undefined ? { displayRotationDeg: v.displayRotationDeg } : {}),
-            ...(v.imuPitchDeg !== undefined || v.pitchDeg !== undefined
-                ? { imuPitchDeg: v.imuPitchDeg ?? v.pitchDeg }
+            ...(resolvedBlurScore !== undefined && resolvedBlurScore !== null
+                ? { blurScore: resolvedBlurScore }
+                : {}),
+            ...(resolvedAngleDeg !== undefined && resolvedAngleDeg !== null
+                ? { angleDeg: resolvedAngleDeg }
+                : {}),
+            ...(v.displayRotationDeg !== undefined && v.displayRotationDeg !== null
+                ? { displayRotationDeg: v.displayRotationDeg }
+                : {}),
+            ...(resolvedImuPitch !== undefined && resolvedImuPitch !== null
+                ? { imuPitchDeg: resolvedImuPitch }
+                : {}),
+            ...(v.timestampNs !== undefined && v.timestampNs !== null
+                ? { timestampNs: v.timestampNs }
                 : {}),
             poseSE3: v.poseSE3,
             intrinsics: v.intrinsics,
@@ -368,10 +412,11 @@ export const InSituMetrologySchema = z
         heightMaxM: z.number().finite().nonnegative().optional(),
         footprintAreaM2: z.number().finite().nonnegative().optional(),
         footprint_area_m2: z.number().finite().nonnegative().optional(),
-        visualHullViews: z.number().int().nonnegative().optional(),
-        depthSamplesCount: z.number().int().nonnegative().optional(),
-        sigmaGroundM: z.number().finite().nonnegative().optional(),
-        slopeProfile: z.enum(['NATURAL_REPOSE', 'STEEP_ALERT', 'VERTICAL_STRUCTURE']).optional(),
+        visualHullViews: z.number().int().nonnegative().nullable().optional(),
+        depthSamplesCount: z.number().int().nonnegative().nullable().optional(),
+        sigmaGroundM: z.number().finite().nonnegative().nullable().optional(),
+        slopeProfile: z.enum(['NATURAL_REPOSE', 'STEEP_ALERT', 'VERTICAL_STRUCTURE']).nullable().optional(),
+        slopeWarning: z.string().max(320).nullable().optional(),
         metrologyGrade: AcopiosMetrologyGradeSchema,
         metrologyReasons: z.array(z.string().trim().max(200)).max(20).optional().default([]),
         coveragePct: z.number().finite().min(0).max(100).optional().default(100),
@@ -379,11 +424,16 @@ export const InSituMetrologySchema = z
         sectorsTotal: z.number().int().min(1).max(64).optional().default(8),
         loopClosed: z.boolean().optional().default(true),
         wallConfinement: WallConfinementModeSchema.optional().default('NONE'),
-        depthMode: z.string().trim().max(48).optional().default('KNOWN_POSE_MVS_OFFLINE'),
+        depthMode: z.string().trim().max(64).optional().default('KNOWN_POSE_MVS_OFFLINE'),
         hasScaleAnchor: z.boolean().optional().default(false),
         computedAt: z.number().finite().nonnegative().optional(),
         engineVersion: z.string().trim().min(1).max(64).optional().default('acopios-offline-v2'),
         targetAnchor: SpatialTargetAnchorSchema.nullable().optional(),
+        calibrationId: z.string().trim().max(128).nullable().optional(),
+        calibrationScaleFactor: z.number().finite().min(0.75).max(1.25).nullable().optional(),
+        aprilTagScale: AprilTagScaleSchema.nullable().optional(),
+        calibrationProfileId: z.string().trim().max(128).nullable().optional(),
+        calibrationFactorApplied: z.number().finite().min(0.75).max(1.25).nullable().optional(),
     })
     .transform((m) => {
         const a = m.dimensionsM?.a ?? m.baseLengthM ?? 0;
@@ -416,10 +466,19 @@ export const InSituMetrologySchema = z
             dimensionsM: { a, b, h },
             footprintAreaM2: m.footprintAreaM2 ?? m.footprint_area_m2,
             footprint_area_m2: m.footprint_area_m2 ?? m.footprintAreaM2,
-            ...(m.visualHullViews !== undefined ? { visualHullViews: m.visualHullViews } : {}),
-            ...(m.depthSamplesCount !== undefined ? { depthSamplesCount: m.depthSamplesCount } : {}),
-            ...(m.sigmaGroundM !== undefined ? { sigmaGroundM: m.sigmaGroundM } : {}),
-            ...(m.slopeProfile !== undefined ? { slopeProfile: m.slopeProfile } : {}),
+            ...(m.visualHullViews !== undefined && m.visualHullViews !== null
+                ? { visualHullViews: m.visualHullViews }
+                : {}),
+            ...(m.depthSamplesCount !== undefined && m.depthSamplesCount !== null
+                ? { depthSamplesCount: m.depthSamplesCount }
+                : {}),
+            ...(m.sigmaGroundM !== undefined && m.sigmaGroundM !== null
+                ? { sigmaGroundM: m.sigmaGroundM }
+                : {}),
+            ...(m.slopeProfile !== undefined && m.slopeProfile !== null
+                ? { slopeProfile: m.slopeProfile }
+                : {}),
+            ...(m.slopeWarning !== undefined ? { slopeWarning: m.slopeWarning } : {}),
             metrologyGrade: m.metrologyGrade,
             metrologyReasons: m.metrologyReasons,
             coveragePct: m.coveragePct,
@@ -432,6 +491,17 @@ export const InSituMetrologySchema = z
             computedAt: m.computedAt ?? Date.now(),
             engineVersion: m.engineVersion,
             ...(m.targetAnchor !== undefined ? { targetAnchor: m.targetAnchor } : {}),
+            ...(m.calibrationId ? { calibrationId: m.calibrationId } : {}),
+            ...(typeof m.calibrationScaleFactor === 'number'
+                ? { calibrationScaleFactor: m.calibrationScaleFactor }
+                : {}),
+            ...(m.aprilTagScale !== undefined ? { aprilTagScale: m.aprilTagScale } : {}),
+            ...(m.calibrationProfileId !== undefined
+                ? { calibrationProfileId: m.calibrationProfileId }
+                : {}),
+            ...(m.calibrationFactorApplied !== undefined
+                ? { calibrationFactorApplied: m.calibrationFactorApplied }
+                : {}),
         };
     });
 export type InSituMetrology = z.infer<typeof InSituMetrologySchema>;
@@ -456,20 +526,21 @@ export const LocalPreviewMeshSchema = z
             )
             .nullable()
             .optional(),
-        interpolatedMask: z.array(z.number().int().min(0).max(1)).max(16384).optional(),
-        observedMask: z.array(z.number().int().min(0).max(1)).max(16384).optional(),
-        confidenceMask: z.array(z.number().int().min(0).max(2)).max(16384).optional(),
-        observationCount: z.array(z.number().int().nonnegative()).max(16384).optional(),
-        slopeDegGrid: z.array(z.number().finite().nonnegative()).max(16384).optional(),
+        interpolatedMask: z.array(z.number().int().min(0).max(1)).max(16384).nullable().optional(),
+        observedMask: z.array(z.number().int().min(0).max(1)).max(16384).nullable().optional(),
+        confidenceMask: z.array(z.number().int().min(0).max(2)).max(16384).nullable().optional(),
+        observationCount: z.array(z.number().int().nonnegative()).max(16384).nullable().optional(),
+        slopeDegGrid: z.array(z.number().finite().nonnegative()).max(16384).nullable().optional(),
         groundPlane: z
             .object({
                 a: z.number().finite(),
                 b: z.number().finite(),
                 d: z.number().finite(),
             })
+            .nullable()
             .optional(),
-        groundSlopeDeg: z.number().finite().min(0).max(90).optional(),
-        byteLength: z.number().int().nonnegative().optional(),
+        groundSlopeDeg: z.number().finite().min(0).max(90).nullable().optional(),
+        byteLength: z.number().int().nonnegative().nullable().optional(),
     })
     .superRefine((grid, ctx) => {
         const nx = grid.nx ?? grid.cols;
@@ -509,7 +580,7 @@ export const LocalPreviewMeshSchema = z
                   ? grid.observedMask.map((obs) => (obs === 1 ? 2 : 0))
                   : undefined);
         const fallbackTanA =
-            grid.groundSlopeDeg !== undefined && grid.groundSlopeDeg > 0
+            typeof grid.groundSlopeDeg === 'number' && grid.groundSlopeDeg > 0
                 ? Number(Math.tan((grid.groundSlopeDeg * Math.PI) / 180).toFixed(6))
                 : 0;
         const groundPlane = grid.groundPlane ?? { a: fallbackTanA, b: 0, d: 0 };
@@ -529,7 +600,7 @@ export const LocalPreviewMeshSchema = z
             ...(observationCount ? { observationCount } : {}),
             ...(grid.slopeDegGrid ? { slopeDegGrid: grid.slopeDegGrid } : {}),
             groundPlane,
-            ...(grid.byteLength !== undefined ? { byteLength: grid.byteLength } : {}),
+            ...(typeof grid.byteLength === 'number' ? { byteLength: grid.byteLength } : {}),
         };
     });
 export type LocalPreviewMesh = z.infer<typeof LocalPreviewMeshSchema>;
@@ -548,26 +619,26 @@ export const CaptureSessionPackageV2Schema = z
         schemaVersion: z.literal('2.0').optional().default('2.0'),
         sessionId: z.string().trim().regex(SAFE_SESSION_ID_REGEX),
         measurementId: z.string().trim().regex(SAFE_SESSION_ID_REGEX).optional(),
-        tenantId: z.string().trim().max(128).optional(),
-        deviceModel: z.string().trim().max(120).optional(),
-        device_model: z.string().trim().max(120).optional(),
-        calibrationId: z.string().trim().max(128).optional(),
-        calibration_id: z.string().trim().max(128).optional(),
-        scannerEngineVersion: z.string().trim().max(64).optional(),
-        scanner_engine_version: z.string().trim().max(64).optional(),
-        rawBundleSha256: z.string().regex(SAFE_SHA256_REGEX).optional(),
-        rawBundleUrl: NonBase64UrlSchema.optional(),
-        rawBundleOriginalBytes: z.number().int().nonnegative().optional(),
-        rawBundleOptimizedBytes: z.number().int().nonnegative().optional(),
-        rawBundleSavingsPct: z.number().finite().min(0).max(100).optional(),
+        tenantId: z.string().trim().max(128).nullable().optional(),
+        deviceModel: z.string().trim().max(120).nullable().optional(),
+        device_model: z.string().trim().max(120).nullable().optional(),
+        calibrationId: z.string().trim().max(128).nullable().optional(),
+        calibration_id: z.string().trim().max(128).nullable().optional(),
+        scannerEngineVersion: z.string().trim().max(64).nullable().optional(),
+        scanner_engine_version: z.string().trim().max(64).nullable().optional(),
+        rawBundleSha256: z.string().regex(SAFE_SHA256_REGEX).nullable().optional(),
+        rawBundleUrl: NonBase64UrlSchema.nullable().optional(),
+        rawBundleOriginalBytes: z.number().int().nonnegative().nullable().optional(),
+        rawBundleOptimizedBytes: z.number().int().nonnegative().nullable().optional(),
+        rawBundleSavingsPct: z.number().finite().min(0).max(100).nullable().optional(),
         rawSpatialBundle: RawSpatialBundleAliasSchema.nullable().optional(),
         capturedAt: z.number().finite().nonnegative(),
         locale: z.enum(['es', 'en', 'pt']).optional().default('es'),
-        keyframes: z.array(KeyframeCasEntrySchema).max(64).optional().default([]),
-        walkRing: z.array(WalkRingPoseSchema).max(4096).optional(),
-        walkRingPoses: z.array(WalkRingPoseSchema).max(4096).optional(),
-        pointsM: z.array(SpatialPoint3DSchema).max(20000).optional(),
-        groundSamplesM: z.array(SpatialPoint3DSchema).max(4000).optional(),
+        keyframes: z.array(KeyframeCasEntrySchema).max(72).optional().default([]),
+        walkRing: z.array(WalkRingPoseSchema).max(4096).nullable().optional(),
+        walkRingPoses: z.array(WalkRingPoseSchema).max(4096).nullable().optional(),
+        pointsM: z.array(SpatialPoint3DSchema).max(25000).nullable().optional(),
+        groundSamplesM: z.array(SpatialPoint3DSchema).max(8000).nullable().optional(),
         anchorCenter: z
             .object({
                 x: z.number().finite(),
@@ -577,7 +648,7 @@ export const CaptureSessionPackageV2Schema = z
             .nullable()
             .optional(),
         targetAnchor: SpatialTargetAnchorSchema.nullable().optional(),
-        roiRadiusM: z.number().finite().positive().max(100).optional(),
+        roiRadiusM: z.number().finite().positive().max(150).nullable().optional(),
         targetConstraint: z
             .object({
                 anchorXZ: z.tuple([z.number().finite(), z.number().finite()]).optional(),
@@ -587,17 +658,23 @@ export const CaptureSessionPackageV2Schema = z
             })
             .nullable()
             .optional(),
-        visualHullViews: z.number().int().nonnegative().optional(),
-        footprint_area_m2: z.number().finite().nonnegative().optional(),
-        calibrationScaleFactor: z.number().finite().min(0.85).max(1.15).optional(),
-        calibration_scale_factor: z.number().finite().min(0.85).max(1.15).optional(),
+        visualHullViews: z.number().int().nonnegative().nullable().optional(),
+        footprint_area_m2: z.number().finite().nonnegative().nullable().optional(),
+        calibrationScaleFactor: z.number().finite().min(0.75).max(1.25).nullable().optional(),
+        calibration_scale_factor: z.number().finite().min(0.75).max(1.25).nullable().optional(),
+        aprilTagScale: AprilTagScaleSchema.nullable().optional(),
+        apriltag_scale: AprilTagScaleSchema.nullable().optional(),
+        calibrationProfileId: z.string().trim().max(128).nullable().optional(),
+        calibration_profile_id: z.string().trim().max(128).nullable().optional(),
+        calibrationFactorApplied: z.number().finite().min(0.75).max(1.25).nullable().optional(),
+        calibration_factor_applied: z.number().finite().min(0.75).max(1.25).nullable().optional(),
         wallConfinement: WallConfinementModeSchema.optional().default('NONE'),
         inSituMetrology: InSituMetrologySchema,
         localPreviewMesh: LocalPreviewMeshSchema.nullable().optional(),
-        primaryPhotoUrl: NonBase64UrlSchema.optional(),
-        primaryPhotoSha256: z.string().regex(SAFE_SHA256_REGEX).optional(),
-        primaryImageBase64: z.string().min(8).max(4_000_000).optional(),
-        primaryImageMimeType: z.enum(['image/webp', 'image/jpeg', 'image/png']).optional(),
+        primaryPhotoUrl: NonBase64UrlSchema.nullable().optional(),
+        primaryPhotoSha256: z.string().regex(SAFE_SHA256_REGEX).nullable().optional(),
+        primaryImageBase64: z.string().min(8).max(4_000_000).nullable().optional(),
+        primaryImageMimeType: z.enum(['image/webp', 'image/jpeg', 'image/png']).nullable().optional(),
     })
     .transform((pkg) => {
         const rawWalkRing =
@@ -617,30 +694,35 @@ export const CaptureSessionPackageV2Schema = z
                 : rawWalkRing;
         const rawSpatialBundle = pkg.rawSpatialBundle ?? undefined;
         const localPreviewMesh = pkg.localPreviewMesh ?? undefined;
-        const rawBundleSha256 = pkg.rawBundleSha256 ?? rawSpatialBundle?.sha256;
+        const rawBundleSha256 = (pkg.rawBundleSha256 ?? rawSpatialBundle?.sha256)?.toLowerCase();
         const rawBundleUrl =
             pkg.rawBundleUrl ??
             rawSpatialBundle?.downloadUrl ??
             rawSpatialBundle?.remoteCasUrl;
         const rawBundleOriginalBytes =
-            pkg.rawBundleOriginalBytes ?? rawSpatialBundle?.originalBytes;
+            pkg.rawBundleOriginalBytes ?? rawSpatialBundle?.originalBytes ?? undefined;
         const rawBundleOptimizedBytes =
-            pkg.rawBundleOptimizedBytes ?? rawSpatialBundle?.optimizedBytes;
+            pkg.rawBundleOptimizedBytes ?? rawSpatialBundle?.optimizedBytes ?? undefined;
         const rawBundleSavingsPct =
-            pkg.rawBundleSavingsPct ?? rawSpatialBundle?.savingsPct;
+            pkg.rawBundleSavingsPct ?? rawSpatialBundle?.savingsPct ?? undefined;
 
-        const deviceModel = pkg.deviceModel ?? pkg.device_model;
-        const calibrationId = pkg.calibrationId ?? pkg.calibration_id;
+        const deviceModel = (pkg.deviceModel ?? pkg.device_model) ?? undefined;
+        const calibrationId = (pkg.calibrationId ?? pkg.calibration_id) ?? undefined;
         const calibrationScaleFactor =
-            pkg.calibrationScaleFactor ?? pkg.calibration_scale_factor;
+            (pkg.calibrationScaleFactor ?? pkg.calibration_scale_factor) ?? undefined;
         const scannerEngineVersion =
-            pkg.scannerEngineVersion ?? pkg.scanner_engine_version;
+            (pkg.scannerEngineVersion ?? pkg.scanner_engine_version) ?? undefined;
+        const aprilTagScale = pkg.aprilTagScale ?? pkg.apriltag_scale ?? undefined;
+        const calibrationProfileId =
+            (pkg.calibrationProfileId ?? pkg.calibration_profile_id) ?? undefined;
+        const calibrationFactorApplied =
+            (pkg.calibrationFactorApplied ?? pkg.calibration_factor_applied) ?? undefined;
 
         return {
             schemaVersion: pkg.schemaVersion,
             sessionId: pkg.sessionId,
             measurementId: pkg.measurementId,
-            tenantId: pkg.tenantId,
+            tenantId: pkg.tenantId ?? undefined,
             deviceModel,
             calibrationId,
             scannerEngineVersion,
@@ -653,22 +735,25 @@ export const CaptureSessionPackageV2Schema = z
             locale: pkg.locale,
             keyframes: pkg.keyframes,
             walkRing,
-            pointsM: pkg.pointsM,
-            groundSamplesM: pkg.groundSamplesM,
+            pointsM: pkg.pointsM ?? undefined,
+            groundSamplesM: pkg.groundSamplesM ?? undefined,
             anchorCenter: pkg.anchorCenter,
             ...(pkg.targetAnchor !== undefined ? { targetAnchor: pkg.targetAnchor } : {}),
-            roiRadiusM: pkg.roiRadiusM,
+            roiRadiusM: pkg.roiRadiusM ?? undefined,
             targetConstraint: pkg.targetConstraint ?? undefined,
             visualHullViews: pkg.visualHullViews ?? pkg.inSituMetrology.visualHullViews,
             footprint_area_m2: pkg.footprint_area_m2 ?? pkg.inSituMetrology.footprintAreaM2,
             calibrationScaleFactor,
+            ...(aprilTagScale !== undefined ? { aprilTagScale } : {}),
+            ...(calibrationProfileId !== undefined ? { calibrationProfileId } : {}),
+            ...(calibrationFactorApplied !== undefined ? { calibrationFactorApplied } : {}),
             wallConfinement: pkg.wallConfinement,
             inSituMetrology: pkg.inSituMetrology,
             localPreviewMesh,
-            primaryPhotoUrl: pkg.primaryPhotoUrl,
-            primaryPhotoSha256: pkg.primaryPhotoSha256,
-            primaryImageBase64: pkg.primaryImageBase64,
-            primaryImageMimeType: pkg.primaryImageMimeType,
+            primaryPhotoUrl: pkg.primaryPhotoUrl ?? undefined,
+            primaryPhotoSha256: pkg.primaryPhotoSha256?.toLowerCase() ?? undefined,
+            primaryImageBase64: pkg.primaryImageBase64 ?? undefined,
+            primaryImageMimeType: pkg.primaryImageMimeType ?? undefined,
         };
     });
 export type CaptureSessionPackageV2 = z.infer<typeof CaptureSessionPackageV2Schema>;
@@ -692,6 +777,9 @@ export const CloudRefinedMetrologySchema = z.object({
     meshUrl: NonBase64UrlSchema,
     meshSha256: z.string().regex(SAFE_SHA256_REGEX),
     meshSource: z.string().trim().min(1).max(80),
+    aprilTagScale: AprilTagScaleSchema.nullable().optional(),
+    calibrationProfileId: z.string().trim().max(128).nullable().optional(),
+    calibrationFactorApplied: z.number().finite().min(0.75).max(1.25).nullable().optional(),
     computedAt: z.number().finite().nonnegative(),
     engineVersion: z.string().trim().min(1).max(64),
 });
@@ -858,7 +946,7 @@ export const CalibrationProfileSchema = z.object({
     profileId: z.string().trim().min(1).max(128),
     tenantId: z.string().trim().min(1).max(128),
     deviceModel: z.string().trim().min(1).max(120),
-    status: z.enum(['DRAFT', 'ACTIVE', 'SUPERSEDED']),
+    status: z.enum(['DRAFT', 'ACTIVE', 'APPROVED', 'SUPERSEDED']),
     sampleCount: z.number().int().nonnegative(),
     outliersExcluded: z.number().int().nonnegative().optional().default(0),
     volumeScaleFactor: z.number().finite().min(0.75).max(1.25),

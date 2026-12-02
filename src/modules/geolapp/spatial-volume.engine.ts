@@ -692,7 +692,9 @@ function selectGroundCandidates(
     groundSamples: ReadonlyArray<SpatialPoint3D>,
     cx: number,
     cz: number,
-    walkPlane?: { a: number; b: number; d: number } | null
+    walkPlane?: { a: number; b: number; d: number } | null,
+    walkCenterXZ?: [number, number] | null,
+    rWalkM = 0
 ): SpatialPoint3D[] {
     const candidates: SpatialPoint3D[] = [];
     const seenKeys = new Set<string>();
@@ -710,7 +712,48 @@ function selectGroundCandidates(
                   (pt) => Math.abs(pt[1] - (walkPlane.a * pt[0] + walkPlane.b * pt[2] + walkPlane.d)) <= 0.45
               )
             : groundSamples;
-        const effectiveGround = filteredGround.length >= 6 ? filteredGround : groundSamples;
+        let effectiveGround = filteredGround.length >= 6 ? filteredGround : groundSamples;
+
+        // Filtrado perimetral del plano base: r >= 0.78 * R_walk cuando R_walk >= 2.0 m,
+        // excluyendo outliers positivos > +0.15 m sobre la referencia base
+        if (rWalkM >= 2.0 && walkCenterXZ) {
+            const minPerimR = 0.78 * rWalkM;
+            const perimeterPool = effectiveGround.filter(
+                (pt) => Math.hypot(pt[0] - walkCenterXZ[0], pt[2] - walkCenterXZ[1]) >= minPerimR
+            );
+            if (perimeterPool.length >= 8) {
+                const refA = walkPlane ? walkPlane.a : 0;
+                const refB = walkPlane ? walkPlane.b : 0;
+                const refD = median(perimeterPool.map((pt) => pt[1] - (refA * pt[0] + refB * pt[2])));
+                const cleanPerimeter = perimeterPool.filter(
+                    (pt) => pt[1] - (refA * pt[0] + refB * pt[2] + refD) <= 0.15
+                );
+                const coveredQuads = new Set<number>();
+                for (const pt of cleanPerimeter) {
+                    const q =
+                        (pt[0] >= walkCenterXZ[0] ? 1 : 0) +
+                        (pt[2] >= walkCenterXZ[1] ? 2 : 0);
+                    coveredQuads.add(q);
+                }
+                if (cleanPerimeter.length >= 8 && coveredQuads.size >= 3) {
+                    effectiveGround = cleanPerimeter;
+                }
+            }
+        }
+
+        // Excluir outliers positivos > +0.15 m cuando hay suficientes muestras de suelo
+        if (effectiveGround.length >= 12) {
+            const refA = walkPlane ? walkPlane.a : 0;
+            const refB = walkPlane ? walkPlane.b : 0;
+            const refD = median(effectiveGround.map((pt) => pt[1] - (refA * pt[0] + refB * pt[2])));
+            const withoutPosOutliers = effectiveGround.filter(
+                (pt) => pt[1] - (refA * pt[0] + refB * pt[2] + refD) <= 0.15
+            );
+            if (withoutPosOutliers.length >= 8) {
+                effectiveGround = withoutPosOutliers;
+            }
+        }
+
         const stride = Math.max(1, Math.floor(effectiveGround.length / 240));
         for (let i = 0; i < effectiveGround.length; i += stride) {
             pushUnique(effectiveGround[i]);
@@ -922,25 +965,47 @@ export function fitInclinedGroundPlane(
     }
 
     const walkPlane = fitWalkRingGroundPlane(walkRingPoses, operatorHeightM);
+    const walkCenterXZ =
+        walkRingPoses.length >= 6 ? computeWalkCenterXZ(walkRingPoses) : null;
+    const rWalkM =
+        walkCenterXZ && walkRingPoses.length >= 6
+            ? median(
+                  walkRingPoses.map((p) =>
+                      Math.hypot(p.x - walkCenterXZ[0], p.z - walkCenterXZ[1])
+                  )
+              )
+            : 0;
 
     const cx =
         anchorCenter && Number.isFinite(anchorCenter.x) && walkRingPoses.length === 0 && points.length === 0
             ? anchorCenter.x
-            : walkRingPoses.length >= 4
-              ? median(walkRingPoses.map((p) => p.x))
-              : points.length > 0
-                ? median(points.map((p) => p[0]))
-                : median(refPoints.map((p) => p[0]));
+            : walkCenterXZ
+              ? walkCenterXZ[0]
+              : walkRingPoses.length >= 4
+                ? median(walkRingPoses.map((p) => p.x))
+                : points.length > 0
+                  ? median(points.map((p) => p[0]))
+                  : median(refPoints.map((p) => p[0]));
     const cz =
         anchorCenter && Number.isFinite(anchorCenter.z) && walkRingPoses.length === 0 && points.length === 0
             ? anchorCenter.z
-            : walkRingPoses.length >= 4
-              ? median(walkRingPoses.map((p) => p.z))
-              : points.length > 0
-                ? median(points.map((p) => p[2]))
-                : median(refPoints.map((p) => p[2]));
+            : walkCenterXZ
+              ? walkCenterXZ[1]
+              : walkRingPoses.length >= 4
+                ? median(walkRingPoses.map((p) => p.z))
+                : points.length > 0
+                  ? median(points.map((p) => p[2]))
+                  : median(refPoints.map((p) => p[2]));
 
-    const candidates = selectGroundCandidates(points, groundSamples, cx, cz, walkPlane);
+    const candidates = selectGroundCandidates(
+        points,
+        groundSamples,
+        cx,
+        cz,
+        walkPlane,
+        walkCenterXZ,
+        rWalkM
+    );
 
     const horizontalFallback = (): InclinedGroundPlaneResult => {
         const baseA = walkPlane ? walkPlane.a : 0;
@@ -1374,14 +1439,19 @@ function buildWatershedTargetMask(
         return false;
     };
 
-    // Consolidar picos secundarios en el flanco de un pico mayor sin silla >= 15%
+    // Consolidar picos secundarios sin silla >= 25% (o >= 25% de altura pico global cuando es flanco/bulto del mismo cono)
     const sortedLocalMax = [...localMaxIndices].sort((a, b) => smoothH[b] - smoothH[a]);
     const acceptedPeaks: number[] = [];
     for (const pIdx of sortedLocalMax) {
         const hp = smoothH[pIdx];
         let absorbedByTaller = false;
         for (const tallerIdx of acceptedPeaks) {
-            if (isConnectedAbove(pIdx, tallerIdx, 0.85 * hp)) {
+            const hTaller = smoothH[tallerIdx];
+            const absorbThreshold = Math.max(
+                0.25 * hp,
+                Math.min(0.75 * hp, hp - 0.25 * hTaller)
+            );
+            if (isConnectedAbove(pIdx, tallerIdx, absorbThreshold)) {
                 absorbedByTaller = true;
                 break;
             }
@@ -1516,6 +1586,7 @@ function segmentTargetObjectMask(params: {
     sigmaGroundM: number;
     anchorXZ: [number, number] | null;
     isExplicitAnchor?: boolean;
+    allowLocalProbePeakOverride?: boolean;
 }): {
     objectObservedMask: Uint8Array;
     allowedMask: Uint8Array;
@@ -1534,13 +1605,14 @@ function segmentTargetObjectMask(params: {
         sigmaGroundM,
         anchorXZ,
         isExplicitAnchor = true,
+        allowLocalProbePeakOverride = true,
     } = params;
 
     const total = nx * nz;
     const allowedMask = new Uint8Array(total);
     allowedMask.fill(1);
 
-    // Estimar hPeak en la región objetivo (priorizando proximidad al anchorXZ si existe)
+    // Estimar hPeak en la región objetivo (solo priorizar sonda local 1.50 m cuando el anchor es centrado)
     let hPeakLocal = 0;
     let hPeakGlobal = 0;
     const localProbeR = 1.5;
@@ -1552,7 +1624,7 @@ function segmentTargetObjectMask(params: {
             if (!observed[idx] || !allowedMask[idx]) continue;
             const h = heightsM[idx];
             if (h > hPeakGlobal) hPeakGlobal = h;
-            if (anchorXZ) {
+            if (anchorXZ && allowLocalProbePeakOverride) {
                 const wx = originX + (ix + 0.5) * cellSizeM;
                 if (Math.hypot(wx - anchorXZ[0], wz - anchorXZ[1]) <= localProbeR && h > hPeakLocal) {
                     hPeakLocal = h;
@@ -1561,7 +1633,8 @@ function segmentTargetObjectMask(params: {
         }
     }
 
-    const hPeak = hPeakLocal > 0.08 ? hPeakLocal : hPeakGlobal;
+    const hPeak =
+        allowLocalProbePeakOverride && hPeakLocal > 0.08 ? hPeakLocal : hPeakGlobal;
     const hSeed = Math.max(0.08, 3.5 * sigmaGroundM, 0.15 * hPeak);
     const hToe = Math.max(0.03, 2.0 * sigmaGroundM, 0.04 * hPeak);
 
@@ -2591,7 +2664,7 @@ export function computeSpatialStockpileVolume(input: SpatialVolumeInput): Spatia
     const scaleFactor =
         typeof input.calibrationScaleFactor === 'number' &&
         Number.isFinite(input.calibrationScaleFactor)
-            ? clamp(input.calibrationScaleFactor, 0.85, 1.15)
+            ? clamp(input.calibrationScaleFactor, 0.75, 1.25)
             : 1.0;
 
     const scaledPoints: SpatialPoint3D[] =
@@ -2659,11 +2732,15 @@ export function computeSpatialStockpileVolume(input: SpatialVolumeInput): Spatia
     const walkCenterXZ =
         scaledWalkRing.length >= 6 ? computeWalkCenterXZ(scaledWalkRing) : null;
 
-    const effectiveAnchorXZ: [number, number] | null = scaledTargetAnchor
+    const rawAnchorXZ: [number, number] | null = scaledTargetAnchor
         ? [scaledTargetAnchor.x, scaledTargetAnchor.z]
         : scaledAnchorCenter
           ? [scaledAnchorCenter.x, scaledAnchorCenter.z]
-          : walkCenterXZ;
+          : null;
+
+    let effectiveAnchorXZ: [number, number] | null = rawAnchorXZ ?? walkCenterXZ;
+    let isClosedWalkRing = false;
+    let rWalkMedianM = 0;
 
     let walkFenceApplied = false;
     let points: SpatialPoint3D[] = scaledPoints;
@@ -2676,6 +2753,7 @@ export function computeSpatialStockpileVolume(input: SpatialVolumeInput): Spatia
             walkCenterXZ[1]
         );
         const probeCovered = probeFence.filter((r) => r > 0).length;
+        isClosedWalkRing = scaledWalkRing.length >= 12 && probeCovered >= 18;
         const fenceCenter: [number, number] =
             probeCovered >= 18 || !effectiveAnchorXZ ? walkCenterXZ : effectiveAnchorXZ;
         const sectorFence =
@@ -2685,6 +2763,7 @@ export function computeSpatialStockpileVolume(input: SpatialVolumeInput): Spatia
         const positiveRadii = sectorFence.filter((r) => r > 0);
         if (positiveRadii.length > 0) {
             walkFenceApplied = true;
+            rWalkMedianM = median(positiveRadii) / 0.95;
             const conservativeFallbackR = median(positiveRadii);
             const isInsideWalkFence = (x: number, z: number, marginScale = 1.0): boolean => {
                 const dx = x - fenceCenter[0];
@@ -2758,6 +2837,48 @@ export function computeSpatialStockpileVolume(input: SpatialVolumeInput): Spatia
             : 0;
     const hSeedPre = Math.max(0.08, 3.5 * sigmaGroundM, 0.15 * hPeakPre);
     const hToePre = Math.max(0.03, 2.0 * sigmaGroundM, 0.04 * hPeakPre);
+
+    // Para Walk-Ring cerrado (>= 12 poses y >= 270°), refinar walkCenterXZ al centroide de masa
+    // dentro de 0.95 * R_walk[sector] y rechazar targetAnchor descentrado (> 0.35 * R_walk).
+    let refinedWalkCenterXZ: [number, number] | null = walkCenterXZ;
+    if (isClosedWalkRing && walkCenterXZ) {
+        const massPool = activeRelPoints.filter((p) => p.h >= Math.max(0.08, 0.12 * hPeakPre));
+        const fallbackMassPool =
+            massPool.length >= 6 ? massPool : activeRelPoints.filter((p) => p.h > 0.03);
+        if (fallbackMassPool.length >= 6) {
+            let sumWX = 0;
+            let sumWZ = 0;
+            let sumW = 0;
+            for (const p of fallbackMassPool) {
+                const w = Math.max(0.01, p.h);
+                sumWX += p.x * w;
+                sumWZ += p.z * w;
+                sumW += w;
+            }
+            if (sumW > 1e-6) {
+                refinedWalkCenterXZ = [sumWX / sumW, sumWZ / sumW];
+            }
+        }
+    }
+
+    const isOffCenterTargetAnchor = Boolean(
+        isClosedWalkRing &&
+            rawAnchorXZ &&
+            walkCenterXZ &&
+            rWalkMedianM > 0 &&
+            Math.hypot(rawAnchorXZ[0] - walkCenterXZ[0], rawAnchorXZ[1] - walkCenterXZ[1]) >
+                0.35 * rWalkMedianM
+    );
+
+    const useExplicitAnchor = Boolean(
+        rawAnchorXZ && (!isClosedWalkRing || !isOffCenterTargetAnchor)
+    );
+    const allowLocalProbePeakOverride = Boolean(
+        rawAnchorXZ && (!isClosedWalkRing || !isOffCenterTargetAnchor)
+    );
+    if (isClosedWalkRing && (!rawAnchorXZ || isOffCenterTargetAnchor)) {
+        effectiveAnchorXZ = refinedWalkCenterXZ ?? walkCenterXZ;
+    }
 
     const seedPoints = activeRelPoints.filter((p) => p.h >= hSeedPre);
     let boundSource: Array<{ x: number; z: number; h: number }>;
@@ -2856,7 +2977,8 @@ export function computeSpatialStockpileVolume(input: SpatialVolumeInput): Spatia
         cellSizeM,
         sigmaGroundM,
         anchorXZ: effectiveAnchorXZ,
-        isExplicitAnchor: Boolean(scaledTargetAnchor || scaledAnchorCenter),
+        isExplicitAnchor: useExplicitAnchor,
+        allowLocalProbePeakOverride,
     });
 
     for (let idx = 0; idx < totalCells; idx++) {

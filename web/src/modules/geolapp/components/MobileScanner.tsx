@@ -808,8 +808,11 @@ export const MobileScanner: React.FC<MobileScannerProps> = ({
             const latestDraft = draftAssetRef.current;
             const targetAssetId = isNewAssetMode ? `asset_${now}` : assetId!;
             const activeTenantId = getActiveTenantId() || 'offline-local';
+            const rawScanId = spatialScan?.scanId?.trim().replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 128) || '';
             const captureSessionId =
-                spatialScan?.scanId?.trim() || `sess_${now}_${Math.random().toString(36).slice(2, 8)}`;
+                rawScanId.length >= 4
+                    ? rawScanId
+                    : `sess_${now}_${Math.random().toString(36).slice(2, 8)}`;
 
             const cachedPrimaryDigest =
                 photoBlob && primaryDigestCacheRef.current?.sourceBlob === photoBlob
@@ -1080,10 +1083,12 @@ export const MobileScanner: React.FC<MobileScannerProps> = ({
                 const blobsToPersist =
                     allKeyframeBlobs.length > 0
                         ? allKeyframeBlobs
-                        : [
-                              ...(photoBlob ? [photoBlob] : []),
-                              ...extraPhotos.map((p) => p.blob),
-                          ];
+                        : pairedKeyframes.length > 0
+                          ? pairedKeyframes.map((k) => k.blob)
+                          : [
+                                ...(photoBlob ? [photoBlob] : []),
+                                ...extraPhotos.map((p) => p.blob),
+                            ];
                 if (blobsToPersist.length > 0) {
                     await persistCaptureSessionOffline({
                         sessionId: captureSessionId,
@@ -1106,6 +1111,9 @@ export const MobileScanner: React.FC<MobileScannerProps> = ({
                             : {}),
                         locale: resolvedLocale,
                     });
+                    if (isOnline) {
+                        void syncQueueEngine.triggerReconnectSync();
+                    }
                 } else {
                     const spatialPayloadSha256 = await saveOfflineSpatialPayload(
                         spatialScan,
@@ -1156,6 +1164,7 @@ export const MobileScanner: React.FC<MobileScannerProps> = ({
         hasSpatialPoints,
         inSituMetrology,
         isNewAssetMode,
+        isOnline,
         isSaving,
         isScanningSpatial,
         localPreviewMesh,

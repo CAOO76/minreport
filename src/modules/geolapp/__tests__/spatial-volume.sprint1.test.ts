@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+    AprilTagScaleSchema,
     CaptureSessionPackageV2Schema,
     SpatialTargetAnchorSchema,
 } from '../../../contracts/acopios.contracts';
@@ -12,6 +13,7 @@ import {
     type SpatialPoint3D,
     type WalkRingPose,
 } from '../spatial-volume.engine';
+import { buildSpatialPointCloudGlbMesh } from '../glb-surface.builder';
 
 function createPrng(seed = 0x1337c0de): () => number {
     let state = seed >>> 0;
@@ -898,4 +900,165 @@ test('(i) Contrato compartido targetAnchor (SpatialTargetAnchorSchema & CaptureS
 
     const withoutAnchor = CaptureSessionPackageV2Schema.parse(basePkg);
     assert.equal(withoutAnchor.targetAnchor, undefined);
+});
+
+test('(j) Regresión AC-1254 v4.0: Cono Ø 7 m × H 2.5 m (32.07 m³) con targetAnchor desplazado 3.22 m sobre bulto con silla 20 cm + GLB tapered ±5%', () => {
+    const radiusM = 3.5;
+    const heightM = 2.5;
+    const exactVol = (1 / 3) * Math.PI * radiusM * radiusM * heightM; // 32.0704 m³
+    const pointsM: SpatialPoint3D[] = [];
+    const groundSamplesM: SpatialPoint3D[] = [];
+    const step = 0.16;
+
+    for (let x = -4.8; x <= 4.8 + 1e-6; x += step) {
+        for (let z = -4.8; z <= 4.8 + 1e-6; z += step) {
+            const r = Math.hypot(x, z);
+            const dBump = Math.hypot(x - 0, z - 3.22);
+            const hCone = r <= radiusM ? heightM * (1 - r / radiusM) : 0;
+            // Bulto frontal en z=3.22 m con pico 0.55 m separado por silla de 20 cm
+            const hBump = dBump <= 0.55 ? 0.55 * (1 - dBump / 0.55) : 0;
+            let h = Math.max(hCone, hBump);
+            // Excavar silla explícita de ~20 cm en z ≈ 2.85 m entre cono y bulto
+            if (Math.abs(x) <= 0.5 && z >= 2.72 && z <= 2.98 && h > 0.35) {
+                h = 0.35;
+            }
+            const pt: SpatialPoint3D = [Number(x.toFixed(4)), Number(h.toFixed(4)), Number(z.toFixed(4))];
+            pointsM.push(pt);
+            if (r >= 3.65 && r <= 4.8) {
+                groundSamplesM.push(pt);
+            }
+        }
+    }
+
+    // Inyectar outliers positivos interiores (> +0.15 m) en groundSamplesM (r < 0.78 * R_walk)
+    // para validar filtrado perimetral del plano base
+    for (let i = 0; i < 12; i++) {
+        const a = (i / 12) * Math.PI * 2;
+        groundSamplesM.push([
+            Number((1.8 * Math.cos(a)).toFixed(4)),
+            0.48,
+            Number((1.8 * Math.sin(a)).toFixed(4)),
+        ]);
+    }
+
+    const walkRingPoses: WalkRingPose[] = [];
+    const walkR = 4.6;
+    for (let i = 0; i < 24; i++) {
+        const theta = (i / 24) * Math.PI * 2;
+        walkRingPoses.push({
+            x: Number((walkR * Math.cos(theta)).toFixed(4)),
+            y: 1.45,
+            z: Number((walkR * Math.sin(theta)).toFixed(4)),
+            floorY: 0,
+        });
+    }
+
+    const spatial = computeSpatialStockpileVolume({
+        pointsM,
+        groundSamplesM,
+        walkRingPoses,
+        targetAnchor: { x: 0, y: 0.55, z: 3.22, source: 'ARCORE_ANCHOR' },
+        coveragePct: 100,
+        sectorsCovered: 24,
+        sectorsTotal: 24,
+        loopClosed: true,
+        depthMode: 'ARCORE_DEPTH_TRIMODAL',
+    });
+
+    const volErrPct = (Math.abs(spatial.volumeM3 - exactVol) / exactVol) * 100;
+    assert.ok(
+        volErrPct <= 8,
+        `AC-1254 debe recuperar ~32.07 m³ (±8%), obtenido=${spatial.volumeM3} m³ (err=${volErrPct.toFixed(2)}%)`
+    );
+    assert.ok(
+        spatial.slopeAngleAvgDeg !== null &&
+            spatial.slopeAngleAvgDeg >= 30 &&
+            spatial.slopeAngleAvgDeg <= 42,
+        `Talud AC-1254 debe estar en [30°, 42°], obtenido=${spatial.slopeAngleAvgDeg}°`
+    );
+    assert.equal(spatial.zeroCellsInside, 0);
+
+    const glb = buildSpatialPointCloudGlbMesh(spatial.surfaceGrid);
+    const glbDiffPct = (Math.abs(glb.tinVolumeM3 - spatial.volumeM3) / spatial.volumeM3) * 100;
+    assert.ok(
+        glbDiffPct <= 5,
+        `tinVolumeM3 GLB (${glb.tinVolumeM3}) debe estar dentro de ±5% respecto a spatial.volumeM3 (${spatial.volumeM3}), diff=${glbDiffPct.toFixed(2)}%`
+    );
+});
+
+test('(k) Contratos v4.0: AprilTagScaleSchema y CaptureSessionPackageV2Schema aceptan 10,000 puntos + 48 keyframes + calibración LOOCV', () => {
+    const aprilTag = AprilTagScaleSchema.parse({
+        detected: true,
+        tagFamily: '36h11',
+        tagCount: 2,
+        detectedTagIds: [0, 1],
+        referencePhysicalDistanceM: 1.0,
+        reconstructedDistanceM: 0.901,
+        scaleFactor: 1.1099,
+        confidence: 0.94,
+        reprojectionErrorPx: 0.42,
+        evidenceKeyframeIndices: [0, 1, 2, 3],
+    });
+    assert.equal(aprilTag.detected, true);
+    assert.equal(aprilTag.tagFamily, '36h11');
+
+    const sha = 'a'.repeat(64);
+    const keyframes = Array.from({ length: 48 }, (_, idx) => ({
+        index: idx,
+        sha256: sha,
+        remoteCasUrl: `/api/media/blob/tenant/tenant-v40/${sha}.webp`,
+        mimeType: 'image/webp' as const,
+        originalBytes: 350_000,
+        optimizedBytes: 62_000,
+        savingsPct: 82.3,
+        azimuthDeg: idx * 7.5,
+        sharpnessScore: 145,
+        poseSE3: {
+            r: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+            t: [4.6 * Math.cos((idx * Math.PI) / 24), 1.45, 4.6 * Math.sin((idx * Math.PI) / 24)] as [
+                number,
+                number,
+                number,
+            ],
+        },
+        intrinsics: {
+            fx: 920,
+            fy: 920,
+            cx: 640,
+            cy: 480,
+            width: 1280,
+            height: 960,
+        },
+    }));
+
+    const pointsM: SpatialPoint3D[] = Array.from({ length: 10_000 }, (_, i) => [
+        Number((((i % 100) - 50) * 0.06).toFixed(3)),
+        Number((Math.max(0, 2.5 - (i % 50) * 0.05)).toFixed(3)),
+        Number((Math.floor(i / 100) * 0.06 - 3.0).toFixed(3)),
+    ]);
+
+    const parsedPkg = CaptureSessionPackageV2Schema.parse({
+        schemaVersion: '2.0',
+        sessionId: 'sess_v40_ac1254_stress',
+        measurementId: 'meas_v40_ac1254_stress',
+        deviceModel: 'Samsung SM-G556B',
+        capturedAt: Date.now(),
+        keyframes,
+        pointsM,
+        aprilTagScale: aprilTag,
+        calibrationProfileId: 'calprof_smg556b_v40',
+        calibrationFactorApplied: 1.08,
+        inSituMetrology: {
+            volumeM3: 32.1,
+            uncertaintyPct: 4.5,
+            toeScore: 91,
+            metrologyGrade: 'VALID_IN_SITU' as const,
+        },
+    });
+
+    assert.equal(parsedPkg.keyframes.length, 48);
+    assert.equal(parsedPkg.pointsM?.length, 10_000);
+    assert.equal(parsedPkg.aprilTagScale?.scaleFactor, 1.1099);
+    assert.equal(parsedPkg.calibrationProfileId, 'calprof_smg556b_v40');
+    assert.equal(parsedPkg.calibrationFactorApplied, 1.08);
 });
