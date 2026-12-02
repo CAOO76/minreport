@@ -1685,7 +1685,7 @@ async function runTests(): Promise<void> {
                     minOrderQty: 50,
                     maxAvailableQty: 500,
                     leadTimeDays: 2,
-                    validUntilIso: '2026-12-01T00:00:00Z',
+                    validUntilIso: new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString(),
                 }),
             });
             assert.equal(rfqResp.status, 201);
