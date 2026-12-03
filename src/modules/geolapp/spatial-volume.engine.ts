@@ -332,33 +332,116 @@ function percentile(sortedAsc: number[], p: number): number {
 }
 
 /**
- * Envolvente superior robusta para columna ordenada ascendente de alturas en celda DEM
- * (paridad 1:1 con WalkRingToeSolver.java):
- * rechaza outliers superiores > p85 + 2.5*MAD y toma p90 (count >= 5), p80 (count == 3..4) o max (<= 2).
+ * Agregador robusto por celda DEM (`p50` con manejo de bimodalidad roca+cielo y poda MAD):
+ * - Si `count >= 4` y `p85 - p25 > 0.80` (celda bimodal contaminada por cielo), selecciona el grupo inferior antes de podar.
+ * - Poda outliers superiores `> med + Math.max(0.25, 2.0 * mad)` y retorna `p50` (mediana robusta).
  */
-function computeRobustUpperEnvelope(sortedAsc: number[]): number {
+function computeRobustCellHeight(sortedAsc: number[]): number {
     const n = sortedAsc.length;
     if (n === 0) return 0;
     if (n === 1) return sortedAsc[0];
-    let cleanLen = n;
+
+    let pool = sortedAsc;
     if (n >= 4) {
-        const med = percentile(sortedAsc, 0.5);
-        const devs = sortedAsc.map((v) => Math.abs(v - med)).sort((a, b) => a - b);
-        const mad = Math.max(percentile(devs, 0.5), 0.015);
+        const p25 = percentile(sortedAsc, 0.25);
         const p85 = percentile(sortedAsc, 0.85);
-        const upperFence = p85 + 2.5 * mad;
-        while (cleanLen > 1 && sortedAsc[cleanLen - 1] > upperFence) {
-            cleanLen--;
+        if (p85 - p25 > 0.8) {
+            const split = 0.5 * (p25 + p85);
+            const lowerGroup = sortedAsc.filter((v) => v <= split);
+            if (lowerGroup.length >= 2) {
+                pool = lowerGroup;
+            }
         }
     }
-    const clean = cleanLen === n ? sortedAsc : sortedAsc.slice(0, cleanLen);
-    if (clean.length >= 5) {
-        return percentile(clean, 0.9);
+
+    if (pool.length >= 4) {
+        const med = percentile(pool, 0.5);
+        const devs = pool.map((v) => Math.abs(v - med)).sort((a, b) => a - b);
+        const mad = Math.max(percentile(devs, 0.5), 0.015);
+        const upperFence = med + Math.max(0.25, 2.0 * mad);
+        const pruned = pool.filter((v) => v <= upperFence);
+        return pruned.length >= 1 ? percentile(pruned, 0.5) : med;
     }
-    if (clean.length >= 3) {
-        return percentile(clean, 0.8);
+
+    return percentile(pool, 0.5);
+}
+
+/**
+ * Despike Espacial 3×3 simétrico sobre celdas activas observadas:
+ * toda celda cuya altura exceda la mediana de sus hasta 8 vecinas observadas en más de
+ * `max(0.45, cellSizeM * tan(55°))` se recorta suavemente a `neighborMedian + max(0.20, 0.35 * cellSizeM)`.
+ */
+function despikeSpatialGrid3x3(
+    heightsM: number[],
+    activeObservedMask: Uint8Array,
+    nx: number,
+    nz: number,
+    cellSizeM: number
+): void {
+    const maxDelta = Math.max(0.45, cellSizeM * Math.tan((55 * Math.PI) / 180));
+    const softCapOffset = Math.max(0.2, 0.35 * cellSizeM);
+    const snapshot = [...heightsM];
+
+    for (let iz = 1; iz < nz - 1; iz++) {
+        for (let ix = 1; ix < nx - 1; ix++) {
+            const idx = iz * nx + ix;
+            if (!activeObservedMask[idx]) continue;
+
+            const neighbors: number[] = [];
+            for (let dz = -1; dz <= 1; dz++) {
+                for (let dx = -1; dx <= 1; dx++) {
+                    if (dx === 0 && dz === 0) continue;
+                    const nIdx = (iz + dz) * nx + (ix + dx);
+                    if (activeObservedMask[nIdx]) {
+                        neighbors.push(snapshot[nIdx]);
+                    }
+                }
+            }
+
+            if (neighbors.length === 0) continue;
+            const neighborMedian = median(neighbors);
+            if (snapshot[idx] - neighborMedian > maxDelta) {
+                heightsM[idx] = round4(neighborMedian + softCapOffset);
+            }
+        }
     }
-    return clean[clean.length - 1];
+}
+
+/**
+ * Rechaza puntos que corresponden a rayos ascendentes cercanos al cielo sobre Walk-Ring (`length >= 12`):
+ * evalúa distancia 3D y ángulo de elevación respecto a la `walkPose` más cercana.
+ */
+function isCloseSkyRayPoint(
+    x: number,
+    y: number,
+    z: number,
+    heightAboveGround: number,
+    walkPoses: ReadonlyArray<WalkRingPose>
+): boolean {
+    let minDistSq = Infinity;
+    let nearestPose: WalkRingPose | null = null;
+    for (let i = 0; i < walkPoses.length; i++) {
+        const pose = walkPoses[i];
+        const dx = x - pose.x;
+        const dy = y - pose.y;
+        const dz = z - pose.z;
+        const dSq = dx * dx + dy * dy + dz * dz;
+        if (dSq < minDistSq) {
+            minDistSq = dSq;
+            nearestPose = pose;
+        }
+    }
+    if (!nearestPose) return false;
+
+    const camDistM = Math.sqrt(minDistSq);
+    const dyCam = y - nearestPose.y;
+    const horizDist = Math.hypot(x - nearestPose.x, z - nearestPose.z);
+    const elevDeg = (Math.atan2(dyCam, Math.max(1e-4, horizDist)) * 180) / Math.PI;
+
+    return (
+        (elevDeg > 38 && camDistM < 4.2 && heightAboveGround > 2.8) ||
+        (camDistM < 4.0 && heightAboveGround > 3.2)
+    );
 }
 
 function median(values: number[]): number {
@@ -2814,10 +2897,14 @@ export function computeSpatialStockpileVolume(input: SpatialVolumeInput): Spatia
             ? clamp(groundPlane.sigmaGroundM, 0.012, 0.06)
             : clamp(groundPlane.residualRmsM, 0.012, 0.06);
 
+    const applyAntiSkyWalkFilter = scaledWalkRing.length >= 12;
     const relativePoints: Array<{ x: number; z: number; h: number }> = [];
     for (const [x, y, z] of points) {
         const h = y - (groundPlane.a * x + groundPlane.b * z + groundPlane.d);
         if (h < -0.25 || h > 60) continue;
+        if (applyAntiSkyWalkFilter && isCloseSkyRayPoint(x, y, z, h, scaledWalkRing)) {
+            continue;
+        }
         relativePoints.push({ x, z, h });
     }
 
@@ -2956,7 +3043,7 @@ export function computeSpatialStockpileVolume(input: SpatialVolumeInput): Spatia
             observed[idx] = 1;
             observationCount[idx] = bucket.length;
             const sorted = [...bucket].sort((a, b) => a - b);
-            const repHeight = Math.max(0, computeRobustUpperEnvelope(sorted));
+            const repHeight = Math.max(0, computeRobustCellHeight(sorted));
             const isGridBorder = ix === 0 || ix === nx - 1 || iz === 0 || iz === nz - 1;
             heightsM[idx] = isGridBorder ? 0 : Number(repHeight.toFixed(4));
         }
@@ -2987,6 +3074,9 @@ export function computeSpatialStockpileVolume(input: SpatialVolumeInput): Spatia
             observationCount[idx] = 0;
         }
     }
+
+    // Despike Espacial 3×3 sobre celdas activas antes de fillInteriorHolesDelaunay, volumen, dimH, talud y .glb
+    despikeSpatialGrid3x3(heightsM, objectObservedMask, nx, nz, cellSizeM);
 
     // Relleno Delaunay solo de huecos interiores (zeroCellsInside = 0, sin puentes globales)
     const { interpolatedMask, zeroCellsInside } = fillInteriorHolesDelaunay(

@@ -1096,6 +1096,42 @@ public final class CapturePipelineHelper {
         final int scanStride,
         final int maxPoints
     ) {
+        return extractStratifiedDepthPoints3D(
+            depthMm,
+            depthConf,
+            width,
+            height,
+            fx,
+            fy,
+            cx,
+            cy,
+            camToWorld16,
+            scanStride,
+            maxPoints,
+            false,
+            8500
+        );
+    }
+
+    /**
+     * Unprojects 16-bit ARCore Depth (Raw or Fused fallback) with anti-sky, flying-pixel 4-neighbor
+     * discontinuity rejection, distance-gated confidence thresholds, and reduced weight (0.4f) for Fused fallback.
+     */
+    public static StratifiedDepthResult extractStratifiedDepthPoints3D(
+        final short[] depthMm,
+        final byte[] depthConf,
+        final int width,
+        final int height,
+        final float fx,
+        final float fy,
+        final float cx,
+        final float cy,
+        final float[] camToWorld16,
+        final int scanStride,
+        final int maxPoints,
+        final boolean isFusedFallback,
+        final int maxDepthMm
+    ) {
         final int target = Math.max(1, maxPoints);
         final List<float[]> out = new ArrayList<>(Math.min(target, 1280));
         if (
@@ -1111,11 +1147,16 @@ public final class CapturePipelineHelper {
             return new StratifiedDepthResult(out, 0, 0);
         }
 
+        final int effectiveMaxMm = isFusedFallback
+            ? Math.min(Math.max(300, maxDepthMm), 4500)
+            : Math.min(Math.max(300, maxDepthMm), 8500);
         final double aspect = width / (double) height;
         final int gridRows = Math.max(1, Math.min(height, (int) Math.round(Math.sqrt(target / Math.max(0.25, aspect)))));
         final int gridCols = Math.max(1, Math.min(width, (int) Math.round(target / (double) gridRows)));
         final int safeStride = Math.max(1, scanStride);
         final int halfV = height / 2;
+        final float skyTopVThreshold = height * 0.40f;
+        final float camY = camToWorld16[13];
         int peakCount = 0;
         int toeCount = 0;
 
@@ -1141,17 +1182,21 @@ public final class CapturePipelineHelper {
                     for (int u = u0; u < u1; u += stepU) {
                         final int idx = rowOff + u;
                         final int mm = depthMm[idx] & 0xFFFF;
-                        if (mm < 300 || mm > 8500) {
+                        if (mm < 300 || mm > effectiveMaxMm) {
                             continue;
                         }
                         final int conf;
                         if (depthConf != null && idx < depthConf.length) {
                             conf = depthConf[idx] & 0xFF;
-                            if (conf < 64) {
+                            final int minConf = (mm > 3500) ? 128 : 64;
+                            if (conf < minConf) {
                                 continue;
                             }
                         } else {
                             conf = 192;
+                        }
+                        if (hasValidNeighborDiscontinuity(depthMm, depthConf, width, height, u, v, stepU, stepV, mm)) {
+                            continue;
                         }
                         if (conf > bestConf) {
                             bestConf = conf;
@@ -1169,29 +1214,89 @@ public final class CapturePipelineHelper {
                 }
 
                 if (bestU >= 0) {
+                    final float rxRaw = (bestU - cx) / fx;
+                    final float ryRaw = -((bestV - cy) / fy);
+                    final float rzRaw = -1.0f;
+                    final float rNorm = (float) Math.sqrt(rxRaw * rxRaw + ryRaw * ryRaw + rzRaw * rzRaw);
+                    final float rx = rNorm > 1e-6f ? (rxRaw / rNorm) : 0.0f;
+                    final float ry = rNorm > 1e-6f ? (ryRaw / rNorm) : 0.0f;
+                    final float rz = rNorm > 1e-6f ? (rzRaw / rNorm) : -1.0f;
+                    final float worldDirX = camToWorld16[0] * rx + camToWorld16[4] * ry + camToWorld16[8] * rz;
+                    final float worldDirY = camToWorld16[1] * rx + camToWorld16[5] * ry + camToWorld16[9] * rz;
+                    final float worldDirZ = camToWorld16[2] * rx + camToWorld16[6] * ry + camToWorld16[10] * rz;
+                    final float worldDirNorm = (float) Math.sqrt(
+                        worldDirX * worldDirX + worldDirY * worldDirY + worldDirZ * worldDirZ
+                    );
+                    final float rayDirY = worldDirNorm > 1e-6f ? (worldDirY / worldDirNorm) : worldDirY;
+
                     final float dM = bestMm * 0.001f;
-                    final float xc = ((bestU - cx) / fx) * dM;
-                    final float yc = -((bestV - cy) / fy) * dM;
+                    final float xc = rxRaw * dM;
+                    final float yc = ryRaw * dM;
                     final float zc = -dM;
                     final float wx = camToWorld16[0] * xc + camToWorld16[4] * yc + camToWorld16[8] * zc + camToWorld16[12];
                     final float wy = camToWorld16[1] * xc + camToWorld16[5] * yc + camToWorld16[9] * zc + camToWorld16[13];
                     final float wz = camToWorld16[2] * xc + camToWorld16[6] * yc + camToWorld16[10] * zc + camToWorld16[14];
-                    if (Float.isFinite(wx) && Float.isFinite(wy) && Float.isFinite(wz)) {
-                        final float confNorm = bestConf / 255.0f;
-                        final float weight = (depthConf != null)
-                            ? (1.0f + 1.5f * confNorm)
-                            : 1.8f;
-                        out.add(new float[] { wx, wy, wz, weight });
-                        if (bestV < halfV) {
-                            peakCount++;
-                        } else {
-                            toeCount++;
-                        }
+
+                    if (!Float.isFinite(wx) || !Float.isFinite(wy) || !Float.isFinite(wz)) {
+                        continue;
+                    }
+                    // Anti-sky filter: discard near ascending rays / sky spikes without clipping real > 4.5 m crests
+                    if (Float.isFinite(camY) && wy > camY + 2.8f && dM < 4.0f) {
+                        continue;
+                    }
+                    if (rayDirY > 0.55f && bestV < skyTopVThreshold && dM < 4.5f) {
+                        continue;
+                    }
+
+                    final float confNorm = bestConf / 255.0f;
+                    final float weight = isFusedFallback
+                        ? 0.4f
+                        : ((depthConf != null) ? (1.0f + 1.5f * confNorm) : 1.8f);
+                    out.add(new float[] { wx, wy, wz, weight });
+                    if (bestV < halfV) {
+                        peakCount++;
+                    } else {
+                        toeCount++;
                     }
                 }
             }
         }
         return new StratifiedDepthResult(out, peakCount, toeCount);
+    }
+
+    private static boolean hasValidNeighborDiscontinuity(
+        final short[] depthMm,
+        final byte[] depthConf,
+        final int width,
+        final int height,
+        final int u,
+        final int v,
+        final int stepU,
+        final int stepV,
+        final int mm
+    ) {
+        final float denom = (float) Math.max(mm, 300);
+        final int[] du = { -stepU, stepU, 0, 0 };
+        final int[] dv = { 0, 0, -stepV, stepV };
+        for (int i = 0; i < 4; i++) {
+            final int nu = u + du[i];
+            final int nv = v + dv[i];
+            if (nu < 0 || nu >= width || nv < 0 || nv >= height) {
+                continue;
+            }
+            final int nIdx = nv * width + nu;
+            final int dNeighbor = depthMm[nIdx] & 0xFFFF;
+            if (dNeighbor < 300 || dNeighbor > 15000) {
+                continue;
+            }
+            if (depthConf != null && nIdx < depthConf.length && (depthConf[nIdx] & 0xFF) < 64) {
+                continue;
+            }
+            if (Math.abs(dNeighbor - mm) / denom > 0.12f) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

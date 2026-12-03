@@ -117,8 +117,8 @@ public class MinreportSpatialScannerActivity
     public static final String PREFS_CALIBRATION_NAME = "minreport_spatial_calibration";
 
     private static final String TAG = "MinreportSpatialScanner";
-    private static final String SCANNER_ENGINE_VERSION = "4.0.0-sfm-mvs-sovereign-java";
-    private static final String HUD_APP_VERSION = "4.0.0";
+    private static final String SCANNER_ENGINE_VERSION = "4.1.0-antisky-p50-java";
+    private static final String HUD_APP_VERSION = "4.1.0";
     private static final String ANCHOR_SOURCE_ARCORE = "ARCORE_ANCHOR";
     private static final String ANCHOR_SOURCE_RAY_HIT = "RAY_HIT";
     private static final String ANCHOR_SOURCE_WALK_CENTER = "WALK_CENTER";
@@ -1513,6 +1513,7 @@ public class MinreportSpatialScannerActivity
         final boolean shouldProbeCenter;
         final boolean burstAlreadyActive;
         final boolean canEvaluateGyroBurst;
+        final boolean allowDepthOnGyro;
         final boolean shouldClearAnchor;
         final boolean shouldRunTapPin;
         final float tapPinX;
@@ -1578,8 +1579,10 @@ public class MinreportSpatialScannerActivity
             shouldProbeCenter = stepSnapshot == FlowStep.READY_TRACKING &&
                 (nowMs - lastCenterHitProbeAtMs) >= 150L;
             burstAlreadyActive = burstState.isActive();
-            canEvaluateGyroBurst = liveGyroNormRadS <= MAX_CAPTURE_GYRO_RAD_S ||
+            final float gyroNormSnap = liveGyroNormRadS;
+            canEvaluateGyroBurst = gyroNormSnap <= MAX_CAPTURE_GYRO_RAD_S ||
                 burstState.shouldBypassGyroForDeadlock(nowMs, 450L);
+            allowDepthOnGyro = canEvaluateGyroBurst && gyroNormSnap <= MAX_CAPTURE_GYRO_RAD_S;
         }
 
         // Consume any GL fallback frame once per onArFrame outside stateLock
@@ -1717,8 +1720,9 @@ public class MinreportSpatialScannerActivity
                 groundBatch = collectFilteredGroundPlanesOffLock(activeSession, camPos[1] - LOCAL_GROUND_CLEARANCE_M);
             }
 
-            // Continuous stratified Raw Depth 3D unprojection (0.3-8.5 m, ~1200 pts) with Fused Depth fallback if < 80 pts
-            if (shouldPollDepth && !isThermallyThrottled()) {
+            // Continuous stratified Raw Depth 3D unprojection (0.3-8.5 m, ~1200 pts) with Fused Depth fallback if < 80 pts;
+            // skipped whenever the fast-rotation / IMG · GYR gyro gate is active.
+            if (shouldPollDepth && allowDepthOnGyro && !isThermallyThrottled()) {
                 depthPollAttempted = true;
                 final float[] depthCamToWorld16 = new float[16];
                 camPose.toMatrix(depthCamToWorld16, 0);
@@ -1742,7 +1746,9 @@ public class MinreportSpatialScannerActivity
                             rawIntr[3],
                             depthCamToWorld16,
                             4,
-                            1200
+                            1200,
+                            false,
+                            8500
                         );
                     }
                 }
@@ -1801,7 +1807,8 @@ public class MinreportSpatialScannerActivity
             visionExecutor.execute(() -> {
                 try {
                     CapturePipelineHelper.StratifiedDepthResult chosen = rawRes;
-                    if (d != null) {
+                    final boolean needsFusedFallback = chosen == null || chosen.points.size() < 80;
+                    if (d != null && needsFusedFallback) {
                         final CapturePipelineHelper.StratifiedDepthResult fusedRes = extractRawDepthPoints3DStratified(
                             d.snap.depthMm,
                             d.snap.depthConf,
@@ -1813,16 +1820,19 @@ public class MinreportSpatialScannerActivity
                             d.intr[3],
                             d.camToWorld16,
                             4,
-                            1200
+                            1200,
+                            true,
+                            4500
                         );
-                        if (chosen == null || fusedRes.points.size() >= chosen.points.size()) {
+                        if (chosen == null || (chosen.points.size() < 80 && fusedRes.points.size() > chosen.points.size())) {
                             chosen = fusedRes;
                         }
                     }
                     if (chosen != null) {
                         int added = 0;
                         if (!chosen.points.isEmpty()) {
-                            added = spatialVoxelCloud.addAll(chosen.points, 2.0f);
+                            final float fallbackW = (chosen == rawRes) ? 2.0f : 0.4f;
+                            added = spatialVoxelCloud.addAll(chosen.points, fallbackW);
                         }
                         final boolean hasPeak = chosen.peakHalfCount >= 4;
                         final boolean hasToe = chosen.toeHalfCount >= 4;
@@ -2494,6 +2504,26 @@ public class MinreportSpatialScannerActivity
         final int stride,
         final int maxPoints
     ) {
+        return extractRawDepthPoints3DStratified(
+            depthMm, depthConf, width, height, fx, fy, cx, cy, camToWorld16, stride, maxPoints, false, 8500
+        );
+    }
+
+    private static CapturePipelineHelper.StratifiedDepthResult extractRawDepthPoints3DStratified(
+        final short[] depthMm,
+        final byte[] depthConf,
+        final int width,
+        final int height,
+        final float fx,
+        final float fy,
+        final float cx,
+        final float cy,
+        final float[] camToWorld16,
+        final int stride,
+        final int maxPoints,
+        final boolean isFusedFallback,
+        final int maxDepthMm
+    ) {
         return CapturePipelineHelper.extractStratifiedDepthPoints3D(
             depthMm,
             depthConf,
@@ -2505,7 +2535,9 @@ public class MinreportSpatialScannerActivity
             cy,
             camToWorld16,
             stride,
-            maxPoints > 0 ? maxPoints : 1200
+            maxPoints > 0 ? maxPoints : 1200,
+            isFusedFallback,
+            maxDepthMm
         );
     }
 

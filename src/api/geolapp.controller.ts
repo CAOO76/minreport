@@ -1514,6 +1514,31 @@ async function runSpatialStockpileAnalyze(params: {
             ? descriptor.savingsPct
             : Number((descriptor.savingsRatio * 100).toFixed(1));
 
+    const effectiveAnalyzeWall = body.wallConfinement || visual.wallConfinement || 'NONE';
+    const analyzeHitlReasons: string[] = [];
+    if (
+        spatial.metrologyGrade === 'LOW_CONFIDENCE_RECAPTURE' ||
+        spatial.metrologyGrade === 'REJECTED'
+    ) {
+        analyzeHitlReasons.push(
+            `Grado metrológico Cloud ${spatial.metrologyGrade} prohíbe conciliación automática.`
+        );
+    }
+    if (
+        spatial.slopeAngleAvgDeg !== null &&
+        Number.isFinite(spatial.slopeAngleAvgDeg) &&
+        spatial.slopeAngleAvgDeg > 46 &&
+        effectiveAnalyzeWall === 'NONE'
+    ) {
+        analyzeHitlReasons.push(
+            `Talud Cloud (${spatial.slopeAngleAvgDeg}° > 46° sin muro) prohíbe conciliación automática.`
+        );
+    }
+    const analyzeReconciliationStatus =
+        analyzeHitlReasons.length > 0
+            ? ('REQUIRES_HITL_REVIEW' as const)
+            : ('AUTO_CONCILIATED' as const);
+
     return {
         result: {
             verified: true,
@@ -1526,6 +1551,15 @@ async function runSpatialStockpileAnalyze(params: {
             coveragePct: body.coveragePct,
             depthMode: body.depthMode,
             groundSlopeDeg: spatial.groundSlopeDeg,
+            metrologyGrade: spatial.metrologyGrade,
+            metrologyReasons: spatial.metrologyReasons,
+            reconciliationStatus: analyzeReconciliationStatus,
+            ...(analyzeHitlReasons.length > 0
+                ? {
+                      hitlGateReasons: analyzeHitlReasons,
+                      hitlGateReason: analyzeHitlReasons.join(' '),
+                  }
+                : {}),
             geometryType: visual.geometryType,
             wallConfinement: visual.wallConfinement,
             copperDomain: null,
@@ -1751,6 +1785,9 @@ router.post(
                     calibrationProfileId: result.calibrationProfileId,
                     calibrationFactorApplied: result.calibrationFactorApplied,
                     isNonStockpile: result.isNonStockpile,
+                    metrologyGrade: result.metrologyGrade,
+                    reconciliationStatus: result.reconciliationStatus,
+                    ...(result.hitlGateReasons ? { hitlGateReasons: result.hitlGateReasons } : {}),
                 },
                 ipAddress: extractClientIp(req),
             }).catch(() => {});
@@ -1866,8 +1903,15 @@ router.post(
                 ...(effectiveBody.targetAnchor ? { target_anchor: effectiveBody.targetAnchor } : {}),
             };
 
+            const analyzeStatus =
+                result.reconciliationStatus === 'REQUIRES_HITL_REVIEW'
+                    ? 'REQUIRES_HITL_REVIEW'
+                    : 'AI_VERIFIED';
+
             const assetPatch: Record<string, unknown> = {
-                analysis_status: 'AI_VERIFIED',
+                analysis_status: analyzeStatus,
+                reconciliation_status: result.reconciliationStatus,
+                ...(result.hitlGateReason ? { reconciliation_hitl_reason: result.hitlGateReason } : {}),
                 scale_anchor_type: 'ARCORE_VIO_DEPTH',
                 volumen_m3: result.volumeM3,
                 last_volume_m3: result.volumeM3,
@@ -1905,7 +1949,11 @@ router.post(
                 const measRef = docRef.collection('measurements').doc(effectiveBody.measurementId);
                 await measRef.set(
                     {
-                        analysis_status: 'AI_VERIFIED',
+                        analysis_status: analyzeStatus,
+                        reconciliation_status: result.reconciliationStatus,
+                        ...(result.hitlGateReason
+                            ? { reconciliation_hitl_reason: result.hitlGateReason }
+                            : {}),
                         scale_anchor_type: 'ARCORE_VIO_DEPTH',
                         volumen_m3: result.volumeM3,
                         peso_t: resolvedWeightT,
@@ -1956,6 +2004,14 @@ router.post(
                     calibrationProfileId: persistence.calProfile.profileId,
                     calibrationFactorApplied: persistence.calProfile.volumeScaleFactor,
                     isNonStockpile: result.isNonStockpile,
+                    metrologyGrade: result.metrologyGrade,
+                    reconciliationStatus: result.reconciliationStatus,
+                    ...(result.hitlGateReasons
+                        ? {
+                              hitlGateReasons: result.hitlGateReasons,
+                              hitlGateReason: result.hitlGateReason,
+                          }
+                        : {}),
                 },
                 ipAddress: extractClientIp(req),
             }).catch(() => {});
@@ -2757,12 +2813,44 @@ router.post(
                 visualChoices = parseStockpileDecisionChoices(decisionRes);
             }
 
-            const reconciliation = evaluateStockpileReconciliation({
+            const rawReconciliation = evaluateStockpileReconciliation({
                 offlineInSituM3: inSituOffline.volume_m3,
                 inSituUncertaintyPct: inSituOffline.uncertainty_pct,
                 cloudRefinedM3: cloudVolumeM3,
                 evaluatedAt: now,
             });
+
+            const effectiveWallConfinement = body.wallConfinement || 'NONE';
+            const hitlGateReasons: string[] = [];
+            if (
+                cloudMetrologyGrade === 'LOW_CONFIDENCE_RECAPTURE' ||
+                cloudMetrologyGrade === 'REJECTED'
+            ) {
+                hitlGateReasons.push(
+                    `Grado metrológico Cloud ${cloudMetrologyGrade} prohíbe AUTO_CONCILIATED.`
+                );
+            }
+            if (
+                cloudSlopeAvgDeg !== null &&
+                Number.isFinite(cloudSlopeAvgDeg) &&
+                cloudSlopeAvgDeg > 46 &&
+                effectiveWallConfinement === 'NONE'
+            ) {
+                hitlGateReasons.push(
+                    `Talud Cloud (${cloudSlopeAvgDeg}° > 46° sin muro) prohíbe AUTO_CONCILIATED.`
+                );
+            }
+
+            const reconciliation =
+                hitlGateReasons.length > 0
+                    ? {
+                          ...rawReconciliation,
+                          status: 'REQUIRES_HITL_REVIEW' as const,
+                          activeSource: 'IN_SITU_OFFLINE' as const,
+                          hitlGateReasons,
+                          hitlGateReason: hitlGateReasons.join(' '),
+                      }
+                    : rawReconciliation;
 
             const effectiveVolumeM3 =
                 reconciliation.activeSource === 'CLOUD_REFINED'
@@ -2986,6 +3074,12 @@ router.post(
                     apriltag_scale: aprilTagScaleResult,
                     ...(sfmTelemetry ? { sfm_mvs_telemetry: sfmTelemetry } : {}),
                     ...(sfmPartialDiagnostic ? { partialDiagnostic: sfmPartialDiagnostic } : {}),
+                    ...(hitlGateReasons.length > 0
+                        ? {
+                              hitlGateReasons,
+                              hitlGateReason: hitlGateReasons.join(' '),
+                          }
+                        : {}),
                     rawBundleSha256: body.rawBundleSha256 || null,
                 },
                 ipAddress: extractClientIp(req),

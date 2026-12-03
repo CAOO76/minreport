@@ -842,4 +842,114 @@ public class CapturePipelineUnitTest {
         assertTrue("7.8 m peak depth must NOT be truncated at 6.5 m", sawFarUpper);
         assertTrue("3.5 m toe depth must be present", sawNearLower);
     }
+
+    @Test
+    public void testAntiskyFlyingPixelConfidenceAndFusedFallbackFilters() {
+        final int w = 160;
+        final int h = 120;
+        final float fx = 140.0f;
+        final float fy = 140.0f;
+        final float cx = 80.0f;
+        final float cy = 60.0f;
+        final float[] identityM = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+
+        // 1. 4-neighbor silhouette discontinuity (|dNeighbor - d| / max(d, 300) > 0.12)
+        final short[] depthCliff = new short[w * h];
+        final byte[] confCliff = new byte[w * h];
+        for (int v = 0; v < h; v++) {
+            for (int u = 0; u < w; u++) {
+                depthCliff[v * w + u] = 3000;
+                confCliff[v * w + u] = (byte) 200;
+            }
+        }
+        for (int v = 56; v < 60; v++) {
+            for (int u = 76; u < 80; u++) {
+                depthCliff[v * w + u] = (short) (((u + v) % 2 == 0) ? 1800 : 3000);
+                confCliff[v * w + u] = (byte) 250;
+            }
+        }
+        final CapturePipelineHelper.StratifiedDepthResult cliffRes =
+            CapturePipelineHelper.extractStratifiedDepthPoints3D(
+                depthCliff, confCliff, w, h, fx, fy, cx, cy, identityM, 1, 1200
+            );
+        for (float[] p : cliffRes.points) {
+            assertTrue("Flying pixel at 1.8 m must be rejected by 4-neighbor filter, got z=" + p[2], p[2] < -2.7f);
+        }
+
+        // 2. Distance-gated Raw Depth confidence: >= 128 for > 3500 mm, >= 64 for <= 3500 mm
+        final short[] depthConfTest = new short[w * h];
+        final byte[] confGate = new byte[w * h];
+        for (int v = 0; v < h; v++) {
+            for (int u = 0; u < w; u++) {
+                if (v < h / 2) {
+                    depthConfTest[v * w + u] = 4200;
+                    confGate[v * w + u] = (byte) 100;
+                } else {
+                    depthConfTest[v * w + u] = 2800;
+                    confGate[v * w + u] = (byte) 80;
+                }
+            }
+        }
+        final CapturePipelineHelper.StratifiedDepthResult gateRes =
+            CapturePipelineHelper.extractStratifiedDepthPoints3D(
+                depthConfTest, confGate, w, h, fx, fy, cx, cy, identityM, 4, 1200
+            );
+        assertTrue("Lower half <= 3.5 m with conf=80 must pass", gateRes.toeHalfCount >= 500);
+        assertEquals("Upper half > 3.5 m with conf=100 (< 128) must be rejected", 0, gateRes.peakHalfCount);
+
+        // 3. Fused fallback (isFusedFallback=true, maxDepthMm=4500, depthConf=null): cap 4500 mm & weight 0.4f
+        final short[] fusedDepth = new short[w * h];
+        for (int v = 0; v < h; v++) {
+            for (int u = 0; u < w; u++) {
+                fusedDepth[v * w + u] = (short) (v < h / 2 ? 6000 : 3200);
+            }
+        }
+        final CapturePipelineHelper.StratifiedDepthResult fusedRes =
+            CapturePipelineHelper.extractStratifiedDepthPoints3D(
+                fusedDepth, null, w, h, fx, fy, cx, cy, identityM, 4, 1200, true, 4500
+            );
+        assertTrue("Fused fallback must accept valid <= 4.5 m lower points", fusedRes.toeHalfCount >= 500);
+        assertEquals("Fused fallback must cap at 4500 mm (reject 6000 mm)", 0, fusedRes.peakHalfCount);
+        for (float[] p : fusedRes.points) {
+            assertEquals("Fused fallback weight must be 0.4f", 0.4f, p[3], 1e-5f);
+            assertTrue("Fused fallback z must be <= 4.5 m", -p[2] <= 4.55f);
+        }
+
+        // 4. Ascending ray / sky filter: discard near ascending rays without clipping > 4.5 m crests
+        final float cos35 = (float) Math.cos(Math.toRadians(35.0));
+        final float sin35 = (float) Math.sin(Math.toRadians(35.0));
+        final float[] pitchedUp35 = {
+            1, 0, 0, 0,
+            0, cos35, sin35, 0,
+            0, -sin35, cos35, 0,
+            0, 0, 0, 1
+        };
+        final short[] skyNear = new short[w * h];
+        final byte[] skyConf = new byte[w * h];
+        for (int i = 0; i < skyNear.length; i++) {
+            skyNear[i] = 3200;
+            skyConf[i] = (byte) 220;
+        }
+        final CapturePipelineHelper.StratifiedDepthResult skyRes =
+            CapturePipelineHelper.extractStratifiedDepthPoints3D(
+                skyNear, skyConf, w, h, fx, fy, cx, cy, pitchedUp35, 4, 1200, false, 8500
+            );
+        assertTrue(
+            "Upper 40% ascending sky rays at 3.2 m must be discarded (peakHalfCount=" + skyRes.peakHalfCount + ")",
+            skyRes.peakHalfCount < 250
+        );
+        for (float[] p : skyRes.points) {
+            assertTrue("Near sky ray worldY must stay bounded below camY + 2.8 m, got " + p[1], p[1] <= 2.8f);
+        }
+
+        final short[] farCrest = new short[w * h];
+        for (int i = 0; i < farCrest.length; i++) {
+            farCrest[i] = 5500;
+        }
+        final CapturePipelineHelper.StratifiedDepthResult crestRes =
+            CapturePipelineHelper.extractStratifiedDepthPoints3D(
+                farCrest, skyConf, w, h, fx, fy, cx, cy, pitchedUp35, 4, 1200, false, 8500
+            );
+        assertTrue("Real stockpile crest at 5.5 m must be preserved in upper frame", crestRes.peakHalfCount >= 300);
+    }
 }

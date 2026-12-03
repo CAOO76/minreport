@@ -1062,3 +1062,127 @@ test('(k) Contratos v4.0: AprilTagScaleSchema y CaptureSessionPackageV2Schema ac
     assert.equal(parsedPkg.calibrationProfileId, 'calprof_smg556b_v40');
     assert.equal(parsedPkg.calibrationFactorApplied, 1.08);
 });
+
+test('(l) Reproducción AC-4141: cono Ø 7.7 m × H 3.0 m con 48% celdas bimodales por picos de cielo (+3.2..4.8 m) recupera dimH < 3.4 m, talud ∈ [30°, 42°], V ±6% y GLB maxY < 3.4 m', () => {
+    const rand = createPrng(0xac4141);
+    const radiusM = 3.85; // Ø 7.7 m
+    const heightM = 3.0;
+    const exactVol = (1 / 3) * Math.PI * radiusM * radiusM * heightM; // ~46.566 m³
+    const cleanPoints: SpatialPoint3D[] = [];
+    const groundSamplesM: SpatialPoint3D[] = [];
+    const step = 0.18;
+
+    const coneCells: Array<{ x: number; z: number; h: number }> = [];
+    for (let x = -4.7; x <= 4.7 + 1e-6; x += step) {
+        for (let z = -4.7; z <= 4.7 + 1e-6; z += step) {
+            const r = Math.hypot(x, z);
+            if (r <= radiusM) {
+                const h = heightM * (1 - r / radiusM);
+                // 3 puntos de roca reales por celda para poder formar celdas bimodales 48%
+                for (let k = 0; k < 3; k++) {
+                    const jx = (rand() * 2 - 1) * 0.03;
+                    const jz = (rand() * 2 - 1) * 0.03;
+                    const jh = (rand() * 2 - 1) * 0.02;
+                    cleanPoints.push([
+                        Number((x + jx).toFixed(4)),
+                        Number(Math.max(0, h + jh).toFixed(4)),
+                        Number((z + jz).toFixed(4)),
+                    ]);
+                }
+                coneCells.push({ x, z, h });
+            } else if (r <= 4.7) {
+                const gp: SpatialPoint3D = [
+                    Number(x.toFixed(4)),
+                    Number(((rand() * 2 - 1) * 0.015).toFixed(4)),
+                    Number(z.toFixed(4)),
+                ];
+                cleanPoints.push(gp);
+                groundSamplesM.push(gp);
+            }
+        }
+    }
+
+    const walkRingPoses: WalkRingPose[] = [];
+    const walkR = 4.65;
+    for (let i = 0; i < 24; i++) {
+        const theta = (i / 24) * Math.PI * 2;
+        walkRingPoses.push({
+            x: Number((walkR * Math.cos(theta)).toFixed(4)),
+            y: 1.45,
+            z: Number((walkR * Math.sin(theta)).toFixed(4)),
+            floorY: 0,
+        });
+    }
+
+    const cleanResult = computeSpatialStockpileVolume({
+        pointsM: cleanPoints,
+        groundSamplesM,
+        walkRingPoses,
+        coveragePct: 100,
+        sectorsCovered: 24,
+        sectorsTotal: 24,
+        loopClosed: true,
+        depthMode: 'AUTOMATIC',
+    });
+
+    // Contaminar ~48% de las celdas del cono uniformemente con picos bimodales de cielo (+3.2..4.8 m, elev > 38°, camDist < 4.2 m)
+    const contaminatedPoints: SpatialPoint3D[] = [...cleanPoints];
+    for (let idx = 0; idx < coneCells.length; idx++) {
+        if (idx % 25 >= 12) continue;
+        const cell = coneCells[idx];
+        const skyY1 = Number((3.35 + rand() * 1.45).toFixed(4)); // 3.35..4.80 m
+        const skyY2 = Number((3.55 + rand() * 1.25).toFixed(4));
+        contaminatedPoints.push([
+            Number((cell.x + (rand() * 2 - 1) * 0.02).toFixed(4)),
+            skyY1,
+            Number((cell.z + (rand() * 2 - 1) * 0.02).toFixed(4)),
+        ]);
+        contaminatedPoints.push([
+            Number((cell.x + (rand() * 2 - 1) * 0.02).toFixed(4)),
+            skyY2,
+            Number((cell.z + (rand() * 2 - 1) * 0.02).toFixed(4)),
+        ]);
+    }
+
+    const contaminatedResult = computeSpatialStockpileVolume({
+        pointsM: contaminatedPoints,
+        groundSamplesM,
+        walkRingPoses,
+        coveragePct: 100,
+        sectorsCovered: 24,
+        sectorsTotal: 24,
+        loopClosed: true,
+        depthMode: 'AUTOMATIC',
+    });
+
+    assert.ok(
+        contaminatedResult.dimensionsM.h < 3.4 && contaminatedResult.heightM < 3.4,
+        `AC-4141 dimH debe ser < 3.4 m sin torres al cielo, obtenido dimH=${contaminatedResult.dimensionsM.h} m`
+    );
+    assert.ok(
+        contaminatedResult.slopeAngleAvgDeg !== null &&
+            contaminatedResult.slopeAngleAvgDeg >= 30 &&
+            contaminatedResult.slopeAngleAvgDeg <= 42,
+        `AC-4141 talud debe estar en [30°, 42°], obtenido=${contaminatedResult.slopeAngleAvgDeg}°`
+    );
+
+    const errVsCleanPct =
+        (Math.abs(contaminatedResult.volumeM3 - cleanResult.volumeM3) / cleanResult.volumeM3) * 100;
+    assert.ok(
+        errVsCleanPct <= 6,
+        `AC-4141 volumen (${contaminatedResult.volumeM3} m³) debe estar dentro de ±6% del cono limpio (${cleanResult.volumeM3} m³), diff=${errVsCleanPct.toFixed(2)}%`
+    );
+
+    const errVsExactPct =
+        (Math.abs(contaminatedResult.volumeM3 - exactVol) / exactVol) * 100;
+    assert.ok(
+        errVsExactPct <= 8,
+        `AC-4141 volumen (${contaminatedResult.volumeM3} m³) debe mantenerse cercano al analítico (${exactVol.toFixed(2)} m³), diff=${errVsExactPct.toFixed(2)}%`
+    );
+
+    const glb = buildSpatialPointCloudGlbMesh(contaminatedResult.surfaceGrid);
+    assert.ok(
+        glb.boundingBoxM.maxY < 3.4,
+        `Vértices .glb AC-4141 deben tener maxY < 3.4 m (cero torres al cielo), obtenido maxY=${glb.boundingBoxM.maxY} m`
+    );
+});

@@ -963,9 +963,9 @@ public final class WalkRingToeSolver {
                         arr[k] = list.get(k);
                     }
                     Arrays.sort(arr);
-                    final float upperEnv = computeRobustUpperEnvelope(arr);
-                    if (upperEnv > 0.0f) {
-                        rawHeights[idx] = upperEnv;
+                    final float cellP50 = computeRobustCellP50(arr);
+                    if (cellP50 > 0.0f) {
+                        rawHeights[idx] = cellP50;
                         rawObserved[idx] = 1;
                     }
                 }
@@ -1021,6 +1021,7 @@ public final class WalkRingToeSolver {
                 heights[i] = 0.0f;
             }
         }
+        despikeSpatial3x3(heights, observedMask, footprintMask, cols, rows, cellSizeM);
         fillInteriorHolesCraterFree(heights, observedMask, footprintMask, cols, rows);
 
         // Verify zeroCellsInside and compute volume, occludedVolumePct, and p99 height
@@ -3145,7 +3146,8 @@ public final class WalkRingToeSolver {
             }
         }
 
-        // Supplement strictly with raw points falling inside the segmented object footprint
+        // Supplement strictly with non-outlier raw points falling inside the segmented object footprint
+        final float maxRawOvershootM = Math.max(0.25f, 0.50f * cellSizeM);
         if (out.size() < 3500 && !rawPoints.isEmpty()) {
             final int budget = 4000 - out.size();
             final int step = Math.max(1, rawPoints.size() / Math.max(1, budget));
@@ -3153,8 +3155,15 @@ public final class WalkRingToeSolver {
                 final float[] p = rawPoints.get(i);
                 final int col = (int) Math.floor((p[0] - originX) / cellSizeM);
                 final int row = (int) Math.floor((p[2] - originZ) / cellSizeM);
-                if (col >= 0 && col < cols && row >= 0 && row < rows && footprintMask[row * cols + col] != 0) {
-                    out.add(new float[] { p[0], p[1], p[2] });
+                if (col >= 0 && col < cols && row >= 0 && row < rows) {
+                    final int idx = row * cols + col;
+                    if (footprintMask[idx] != 0) {
+                        final double gy = planeA * p[0] + planeB * p[2] + planeD;
+                        final float relH = (float) (p[1] - gy);
+                        if (relH >= -0.15f && relH <= heights[idx] + maxRawOvershootM) {
+                            out.add(new float[] { p[0], p[1], p[2] });
+                        }
+                    }
                 }
             }
         }
@@ -3400,10 +3409,11 @@ public final class WalkRingToeSolver {
     }
 
     /**
-     * Robust upper envelope for a sorted ascending column of cell heights (replaces p50 median):
-     * rejects upper outliers > p85 + 2.5*MAD, then takes p90 (count >= 5), p80 (count == 3..4), or max (<= 2).
+     * Robust cell p50 median aggregator:
+     * - If bimodal (count >= 4 and p85 - p25 > 0.80 m), isolates the lower cluster to crush sky spikes.
+     * - Otherwise prunes upper outliers > med + max(0.25 m, 2.0 * MAD) and returns p50.
      */
-    private static float computeRobustUpperEnvelope(final float[] sorted) {
+    private static float computeRobustCellP50(final float[] sorted) {
         final int n = sorted.length;
         if (n == 0) {
             return 0.0f;
@@ -3413,6 +3423,39 @@ public final class WalkRingToeSolver {
         }
         int cleanLen = n;
         if (n >= 4) {
+            final float p25 = percentileSorted(sorted, n, 0.25);
+            final float p85 = percentileSorted(sorted, n, 0.85);
+            if ((p85 - p25) > 0.80f) {
+                int bestGapIdx = -1;
+                float bestGap = 0.0f;
+                for (int i = 0; i < n - 1; i++) {
+                    final float gap = sorted[i + 1] - sorted[i];
+                    if (gap > bestGap) {
+                        bestGap = gap;
+                        bestGapIdx = i;
+                    }
+                }
+                final int lowLen = (bestGapIdx >= 0 && bestGap >= 0.35f)
+                    ? (bestGapIdx + 1)
+                    : Math.max(1, n / 2);
+                if (lowLen >= 4) {
+                    final float lowMed = percentileSorted(sorted, lowLen, 0.50);
+                    final float[] lowDevs = new float[lowLen];
+                    for (int i = 0; i < lowLen; i++) {
+                        lowDevs[i] = Math.abs(sorted[i] - lowMed);
+                    }
+                    Arrays.sort(lowDevs);
+                    final float lowMad = Math.max(percentileSorted(lowDevs, lowLen, 0.50), 0.015f);
+                    final float lowFence = lowMed + Math.max(0.25f, 2.0f * lowMad);
+                    int lowClean = lowLen;
+                    while (lowClean > 1 && sorted[lowClean - 1] > lowFence) {
+                        lowClean--;
+                    }
+                    return percentileSorted(sorted, lowClean, 0.50);
+                }
+                return percentileSorted(sorted, lowLen, 0.50);
+            }
+
             final float med = percentileSorted(sorted, n, 0.50);
             final float[] devs = new float[n];
             for (int i = 0; i < n; i++) {
@@ -3420,19 +3463,70 @@ public final class WalkRingToeSolver {
             }
             Arrays.sort(devs);
             final float mad = Math.max(percentileSorted(devs, n, 0.50), 0.015f);
-            final float p85 = percentileSorted(sorted, n, 0.85);
-            final float upperFence = p85 + 2.5f * mad;
+            final float upperFence = med + Math.max(0.25f, 2.0f * mad);
             while (cleanLen > 1 && sorted[cleanLen - 1] > upperFence) {
                 cleanLen--;
             }
         }
-        if (cleanLen >= 5) {
-            return percentileSorted(sorted, cleanLen, 0.90);
+        return percentileSorted(sorted, cleanLen, 0.50);
+    }
+
+    /**
+     * 3x3 spatial despiking pass on observed heights before hole filling, volume, dimH, slope, and HUD overlay:
+     * any observed cell exceeding its valid observed 8-neighbor median by > max(0.45 m, cellSizeM * tan(55 deg))
+     * is smoothly clamped to neighborMedian + max(0.20 m, 0.35 * cellSizeM).
+     */
+    private static void despikeSpatial3x3(
+        final float[] heights,
+        final byte[] observedMask,
+        final byte[] footprintMask,
+        final int cols,
+        final int rows,
+        final float cellSizeM
+    ) {
+        final int cellCount = cols * rows;
+        final float[] orig = Arrays.copyOf(heights, cellCount);
+        final float[] nbrs = new float[8];
+        final float spikeDelta = Math.max(0.45f, cellSizeM * (float) Math.tan(Math.toRadians(55.0)));
+        final float capMargin = Math.max(0.20f, 0.35f * cellSizeM);
+
+        for (int r = 0; r < rows; r++) {
+            final int rowOff = r * cols;
+            for (int c = 0; c < cols; c++) {
+                final int idx = rowOff + c;
+                if (footprintMask[idx] == 0 || observedMask[idx] == 0 || orig[idx] <= 0.0f) {
+                    continue;
+                }
+                int nCount = 0;
+                for (int dr = -1; dr <= 1; dr++) {
+                    final int nr = r + dr;
+                    if (nr < 0 || nr >= rows) {
+                        continue;
+                    }
+                    final int nRowOff = nr * cols;
+                    for (int dc = -1; dc <= 1; dc++) {
+                        if (dr == 0 && dc == 0) {
+                            continue;
+                        }
+                        final int nc = c + dc;
+                        if (nc < 0 || nc >= cols) {
+                            continue;
+                        }
+                        final int nIdx = nRowOff + nc;
+                        if (observedMask[nIdx] != 0 && orig[nIdx] > 0.0f) {
+                            nbrs[nCount++] = orig[nIdx];
+                        }
+                    }
+                }
+                if (nCount >= 2) {
+                    Arrays.sort(nbrs, 0, nCount);
+                    final float neighborMedian = percentileSorted(nbrs, nCount, 0.50);
+                    if ((orig[idx] - neighborMedian) > spikeDelta) {
+                        heights[idx] = neighborMedian + capMargin;
+                    }
+                }
+            }
         }
-        if (cleanLen >= 3) {
-            return percentileSorted(sorted, cleanLen, 0.80);
-        }
-        return sorted[cleanLen - 1];
     }
 
     private static float percentileSorted(final float[] sorted, final int len, final double p) {

@@ -68,43 +68,43 @@ public class Topography3DSolverTest {
 
     @Test
     public void testJavaTsParityAcrossMultiScaleAndInclinedMineralStockpiles() {
-        // Case 1: ~1.0 m^3 flat mineral cone (TS ref = 1.04 m^3)
+        // Case 1: ~1.0 m^3 flat mineral cone (TS p50 ref = 1.01 m^3)
         final RefPileInput p1 = buildRefPile(1.1, 1.1, 0.8, 0.0, false);
         final WalkRingToeSolver.MetrologyResult r1 = WalkRingToeSolver.solve(
             p1.points, p1.walkPoses, p1.groundSamples, false, 0.4
         );
         assertEquals(0, r1.zeroCellsInside);
         assertTrue("Expected groundSlopeDeg <= 0.6 deg, got " + r1.groundSlopeDeg, r1.groundSlopeDeg <= 0.6);
-        final double tsRef1 = 1.04;
+        final double tsRef1 = 1.01;
         final double err1 = Math.abs(r1.volumeM3 - tsRef1) / tsRef1;
         assertTrue(
             "Case 1m3 Java (" + r1.volumeM3 + ") vs TS (" + tsRef1 + ") divergence " + (err1 * 100.0) + "% >= 0.5%",
             err1 < 0.005
         );
 
-        // Case 2: ~25 m^3 mineral pile on 8-degree inclined pad (TS ref = 25.45 m^3)
+        // Case 2: ~25 m^3 mineral pile on 8-degree inclined pad (TS p50 ref = 24.78 m^3)
         final RefPileInput p25 = buildRefPile(3.2, 3.2, 3.2 * Math.tan(Math.toRadians(36.0)), 8.0, false);
         final WalkRingToeSolver.MetrologyResult r25 = WalkRingToeSolver.solve(
             p25.points, p25.walkPoses, p25.groundSamples, false, 0.4
         );
         assertEquals(0, r25.zeroCellsInside);
         assertTrue("Expected groundSlopeDeg ~8 deg, got " + r25.groundSlopeDeg, Math.abs(r25.groundSlopeDeg - 8.0) <= 0.6);
-        final double err25 = Math.abs(r25.volumeM3 - 25.45) / 25.45;
+        final double err25 = Math.abs(r25.volumeM3 - 24.78) / 24.78;
         assertTrue(
-            "Case 25m3 (8 deg) Java (" + r25.volumeM3 + ") vs TS (25.45) divergence " + (err25 * 100.0) + "% >= 0.5%",
+            "Case 25m3 (8 deg) Java (" + r25.volumeM3 + ") vs TS (24.78) divergence " + (err25 * 100.0) + "% >= 0.5%",
             err25 < 0.005
         );
 
-        // Case 3: ~500 m^3 irregular 3-lobe mineral pile (TS ref = 505.5 m^3)
+        // Case 3: ~500 m^3 irregular 3-lobe mineral pile (TS p50 ref = 490.69 m^3)
         final RefPileInput p500 = buildRefPile(10.5, 8.0, 5.6, 0.0, true);
         final WalkRingToeSolver.MetrologyResult r500 = WalkRingToeSolver.solve(
             p500.points, p500.walkPoses, p500.groundSamples, false, 0.4
         );
         assertEquals(0, r500.zeroCellsInside);
         assertTrue("Expected groundSlopeDeg <= 0.6 deg, got " + r500.groundSlopeDeg, r500.groundSlopeDeg <= 0.6);
-        final double err500 = Math.abs(r500.volumeM3 - 505.5) / 505.5;
+        final double err500 = Math.abs(r500.volumeM3 - 490.69) / 490.69;
         assertTrue(
-            "Case 500m3 irregular Java (" + r500.volumeM3 + ") vs TS (505.5) divergence " + (err500 * 100.0) + "% >= 0.5%",
+            "Case 500m3 irregular Java (" + r500.volumeM3 + ") vs TS (490.69) divergence " + (err500 * 100.0) + "% >= 0.5%",
             err500 < 0.005
         );
     }
@@ -403,5 +403,94 @@ public class Topography3DSolverTest {
             }
         }
         assertTrue("preSegmentationPointsM must cover main cone interior", nearMainCenterCount > 100);
+    }
+
+    @Test
+    public void testAc4141BimodalSkySpikesPrunedByP50AndSpatialDespike() {
+        // Reproduce AC-4141: Cone Ø 7.7 m (r = 3.85 m) x H 3.0 m -> ~46.57 m^3 (slope ~37.9 deg)
+        // Contaminate 48% of cone DEM cells with bimodal sky spikes (+3.2..4.8 m) plus isolated sky towers.
+        final float cx = 12.35f;
+        final float cz = -5.31f;
+        final float coneR = 3.85f;
+        final float coneH = 3.00f;
+        final float groundY = -2.53f;
+        final float walkR = 5.53f;
+
+        final List<float[]> cleanPoints = new ArrayList<>();
+        final List<float[]> dirtyPoints = new ArrayList<>();
+        final List<float[]> groundSamples = new ArrayList<>();
+        final List<WalkRingToeSolver.WalkPose> walkPoses = new ArrayList<>();
+
+        int cellCounter = 0;
+        for (float dx = -4.2f; dx <= 4.2f; dx += 0.14f) {
+            for (float dz = -4.2f; dz <= 4.2f; dz += 0.14f) {
+                final float wx = cx + dx;
+                final float wz = cz + dz;
+                final float r = (float) Math.hypot(dx, dz);
+                if (r <= coneR) {
+                    final float h = coneH * (1.0f - r / coneR);
+                    final float[] pt = new float[] { wx, groundY + h, wz, 2.0f };
+                    cleanPoints.add(pt);
+                    dirtyPoints.add(pt);
+                    final int gxBin = (int) Math.floor((dx + 5.0f) / 0.35f);
+                    final int gzBin = (int) Math.floor((dz + 5.0f) / 0.35f);
+                    final boolean bimodalCell = ((gxBin * 31 + gzBin * 17) & 0xFF) % 100 < 48;
+                    if (bimodalCell && (cellCounter % 2 == 0)) {
+                        final float skyH = 3.2f + ((cellCounter % 17) / 16.0f) * 1.6f;
+                        dirtyPoints.add(new float[] { wx, groundY + skyH, wz, 1.8f });
+                    }
+                    cellCounter++;
+                } else if (r >= coneR + 0.15f && r <= walkR - 0.10f) {
+                    groundSamples.add(new float[] { wx, groundY, wz });
+                }
+            }
+        }
+
+        // Inject isolated single-point sky towers on low flanks (exercising 3x3 spatial despiking)
+        dirtyPoints.add(new float[] { cx + 2.90f, groundY + 4.40f, cz + 0.10f, 1.8f });
+        dirtyPoints.add(new float[] { cx - 2.60f, groundY + 4.65f, cz - 1.10f, 1.8f });
+        dirtyPoints.add(new float[] { cx + 0.20f, groundY + 4.20f, cz + 3.00f, 1.8f });
+
+        for (int i = 0; i < 36; i++) {
+            final double ang = (2.0 * Math.PI * i) / 36.0;
+            final float wx = cx + (float) (Math.cos(ang) * walkR);
+            final float wz = cz + (float) (Math.sin(ang) * walkR);
+            walkPoses.add(new WalkRingToeSolver.WalkPose(
+                wx, groundY + 1.36f, wz,
+                (float) (-Math.cos(ang)), -0.25f, (float) (-Math.sin(ang)),
+                i * 100_000_000L
+            ));
+        }
+
+        final WalkRingToeSolver.MetrologyResult cleanRes = WalkRingToeSolver.solve(
+            cleanPoints, walkPoses, groundSamples, true, 0.5, null
+        );
+        final WalkRingToeSolver.MetrologyResult dirtyRes = WalkRingToeSolver.solve(
+            dirtyPoints, walkPoses, groundSamples, true, 0.5, null
+        );
+
+        assertEquals(0, dirtyRes.zeroCellsInside);
+        assertTrue("AC-4141 dimH must be < 3.4 m, got " + dirtyRes.dimH, dirtyRes.dimH < 3.4);
+        assertTrue(
+            "AC-4141 slope must stay in [30, 42] deg, got " + dirtyRes.slopeAngleAvgDeg,
+            dirtyRes.slopeAngleAvgDeg >= 30.0 && dirtyRes.slopeAngleAvgDeg <= 42.0
+        );
+        final double relDiffPct = Math.abs(dirtyRes.volumeM3 - cleanRes.volumeM3) / cleanRes.volumeM3 * 100.0;
+        assertTrue(
+            "AC-4141 dirty volume (" + dirtyRes.volumeM3 + ") must match clean (" + cleanRes.volumeM3 +
+                ") within +/-6% (got " + relDiffPct + "%)",
+            relDiffPct <= 6.0
+        );
+
+        for (float[] sp : dirtyRes.stratifiedPointsM) {
+            final float relH = sp[1] - groundY;
+            assertTrue("Stratified point must have 0 towers > 3.4 m, got relH=" + relH, relH <= 3.4f);
+        }
+        if (dirtyRes.liveOverlay != null && dirtyRes.liveOverlay.contourLineVerts != null) {
+            for (int i = 1; i < dirtyRes.liveOverlay.contourLineVerts.length; i += 3) {
+                final float relH = dirtyRes.liveOverlay.contourLineVerts[i] - groundY;
+                assertTrue("Live HUD wireframe must have 0 sky spikes > 3.4 m, got relH=" + relH, relH <= 3.4f);
+            }
+        }
     }
 }
