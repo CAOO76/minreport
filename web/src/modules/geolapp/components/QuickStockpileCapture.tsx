@@ -13,11 +13,13 @@ import type {
     StockpileAsset,
 } from '../core/types/GeolappTypes';
 import { MobileScanner } from './MobileScanner';
+import type { RecoveredSpatialScan } from '../core/services/spatialScannerService';
 
 export interface QuickStockpileCaptureProps {
     existingAsset?: StockpileAsset | null;
     sites?: MiningSiteProfile[];
     selectedFaenaId?: string | null;
+    initialRecoveredScan?: RecoveredSpatialScan | null;
     onComplete: (result: {
         assetId: string;
         measurementId: string;
@@ -31,6 +33,7 @@ export const QuickStockpileCapture: React.FC<QuickStockpileCaptureProps> = ({
     existingAsset,
     sites = [],
     selectedFaenaId = null,
+    initialRecoveredScan = null,
     onComplete,
     onCancel,
     hideCancelButton = false,
@@ -42,6 +45,7 @@ export const QuickStockpileCapture: React.FC<QuickStockpileCaptureProps> = ({
     const [defaultCode] = useState(() => `AC-${String(Date.now()).slice(-4)}`);
     const [stockpileName, setStockpileName] = useState<string>(() => {
         if (existingAsset?.name) return existingAsset.name;
+        if (initialRecoveredScan?.target?.assetName) return initialRecoveredScan.target.assetName;
         const saved = loadCaptureDraft<{ stockpileName?: string }>('new_stockpile');
         return saved?.stockpileName || defaultCode;
     });
@@ -167,18 +171,36 @@ export const QuickStockpileCapture: React.FC<QuickStockpileCaptureProps> = ({
         [draftKey, existingAsset, onComplete]
     );
 
+    const effectiveSite = useMemo<MiningSiteProfile | null>(() => {
+        if (resolvedSite) return resolvedSite;
+        if (!initialRecoveredScan) return null;
+        const targetProjectId = initialRecoveredScan.target?.projectId?.trim() || '';
+        const matched = targetProjectId ? sites.find((s) => s.id === targetProjectId) : undefined;
+        if (matched) return matched;
+        return {
+            id: targetProjectId,
+            tenantId: '',
+            accountId: '',
+            name: initialRecoveredScan.target?.projectName?.trim() || targetProjectId,
+            status: 'ACTIVE',
+            source: 'MINREPORT_PROJECTS_MODULE',
+            createdAt: Date.now(),
+            createdBy: '',
+        };
+    }, [initialRecoveredScan, resolvedSite, sites]);
+
     const draftAssetPayload = useMemo(
         () =>
-            isNewAsset && resolvedSite
+            isNewAsset && effectiveSite
                 ? {
                       name: stockpileName.trim() || defaultCode,
-                      projectId: resolvedSite.id,
-                      projectName: resolvedSite.name,
+                      ...(effectiveSite.id ? { projectId: effectiveSite.id } : {}),
+                      ...(effectiveSite.name ? { projectName: effectiveSite.name } : {}),
                       geoPoint,
                       gnssStatus,
                   }
                 : undefined,
-        [defaultCode, geoPoint, gnssStatus, isNewAsset, resolvedSite, stockpileName]
+        [defaultCode, effectiveSite, geoPoint, gnssStatus, isNewAsset, stockpileName]
     );
 
     if (existingAsset) {
@@ -186,7 +208,8 @@ export const QuickStockpileCapture: React.FC<QuickStockpileCaptureProps> = ({
             <MobileScanner
                 assetId={existingAsset.id}
                 assetName={existingAsset.name}
-                autoStartScan
+                autoStartScan={!initialRecoveredScan}
+                initialRecoveredScan={initialRecoveredScan}
                 initialCopperDomain={existingAsset.copper_domain ?? null}
                 initialGranulometry={existingAsset.tipo_granulometria ?? null}
                 initialDensityFactor={existingAsset.density_factor ?? null}
@@ -196,7 +219,7 @@ export const QuickStockpileCapture: React.FC<QuickStockpileCaptureProps> = ({
         );
     }
 
-    if (isNewAsset && !resolvedSite) {
+    if (isNewAsset && !effectiveSite) {
         return (
             <div className="h-full w-full flex-1 flex flex-col bg-[#FFFFFF] dark:bg-[#000000] text-[#0F172A] dark:text-[#F3F4F6] font-atkinson overflow-hidden rounded-none shadow-none select-none">
                 <header className="shrink-0 min-h-[56px] pt-[env(safe-area-inset-top)] px-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000] flex items-center gap-fib-8">
@@ -229,7 +252,8 @@ export const QuickStockpileCapture: React.FC<QuickStockpileCaptureProps> = ({
         <MobileScanner
             assetName={stockpileName}
             draftAsset={draftAssetPayload}
-            autoStartScan
+            autoStartScan={!initialRecoveredScan}
+            initialRecoveredScan={initialRecoveredScan}
             onDraftNameChange={setStockpileName}
             onSuccess={handleChildSuccess}
             onBack={onCancel}

@@ -6,8 +6,10 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import java.io.File;
 import java.nio.ByteBuffer;
 import java.nio.FloatBuffer;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -951,5 +953,129 @@ public class CapturePipelineUnitTest {
                 farCrest, skyConf, w, h, fx, fy, cx, cy, pitchedUp35, 4, 1200, false, 8500
             );
         assertTrue("Real stockpile crest at 5.5 m must be preserved in upper frame", crestRes.peakHalfCount >= 300);
+    }
+
+    @Test
+    public void testCloseGuardBlocksFinalizingAndEnforcesDoubleTapInCapturingWalk() {
+        final MinreportSpatialScannerActivity.CloseGuardState guard =
+            new MinreportSpatialScannerActivity.CloseGuardState();
+
+        // 1. FINALIZING or finishing -> IGNORE regardless of kfCount
+        assertEquals(
+            MinreportSpatialScannerActivity.CloseGuardState.Action.IGNORE,
+            guard.onCloseOrBackRequested(false, true, false, 12, 1000L)
+        );
+        assertEquals(
+            MinreportSpatialScannerActivity.CloseGuardState.Action.IGNORE,
+            guard.onCloseOrBackRequested(true, false, true, 12, 1000L)
+        );
+        assertFalse(guard.isArmed(1000L));
+
+        // 2. READY_TRACKING (not CAPTURING_WALK) -> immediate EXIT
+        assertEquals(
+            MinreportSpatialScannerActivity.CloseGuardState.Action.EXIT,
+            guard.onCloseOrBackRequested(false, false, false, 0, 2000L)
+        );
+
+        // 3. CAPTURING_WALK with kfCount < 4 -> immediate EXIT
+        assertEquals(
+            MinreportSpatialScannerActivity.CloseGuardState.Action.EXIT,
+            guard.onCloseOrBackRequested(false, false, true, 3, 3000L)
+        );
+
+        // 4. CAPTURING_WALK with kfCount >= 4 -> 1st tap arms 2500 ms window, 2nd tap within window exits
+        assertEquals(
+            MinreportSpatialScannerActivity.CloseGuardState.Action.ARM_CONFIRM,
+            guard.onCloseOrBackRequested(false, false, true, 4, 10_000L)
+        );
+        assertTrue(guard.isArmed(10_000L));
+        assertEquals(12_500L, guard.getPendingCancelConfirmUntilMs());
+        assertTrue(guard.isArmed(12_500L));
+        assertEquals(
+            MinreportSpatialScannerActivity.CloseGuardState.Action.EXIT,
+            guard.onCloseOrBackRequested(false, false, true, 4, 12_500L)
+        );
+        assertFalse(guard.isArmed(12_500L));
+
+        // 5. Window expiry (> 2500 ms): re-arms on tap after timeout instead of exiting
+        assertEquals(
+            MinreportSpatialScannerActivity.CloseGuardState.Action.ARM_CONFIRM,
+            guard.onCloseOrBackRequested(false, false, true, 8, 20_000L)
+        );
+        assertFalse(guard.isArmed(22_501L));
+        assertEquals(
+            MinreportSpatialScannerActivity.CloseGuardState.Action.ARM_CONFIRM,
+            guard.onCloseOrBackRequested(false, false, true, 8, 22_501L)
+        );
+        assertEquals(25_001L, guard.getPendingCancelConfirmUntilMs());
+        assertEquals(
+            MinreportSpatialScannerActivity.CloseGuardState.Action.EXIT,
+            guard.onCloseOrBackRequested(false, false, true, 8, 23_000L)
+        );
+    }
+
+    @Test
+    public void testScanRecoveryStoreAtomicWriteReadTtlAndConfirmConsumed() throws Exception {
+        final File tempDir = Files.createTempDirectory("minreport-recovery-test").toFile();
+        try {
+            // Empty directory -> not found, nothing cleared
+            final MinreportSpatialScannerPlugin.ScanRecoveryStore.ReadResult emptyRead =
+                MinreportSpatialScannerPlugin.ScanRecoveryStore.readPending(tempDir, 1_000_000L);
+            assertFalse(emptyRead.found);
+            assertNull(emptyRead.jsonText);
+            assertFalse(MinreportSpatialScannerPlugin.ScanRecoveryStore.confirmConsumed(tempDir, "scan-42"));
+
+            // Atomic write -> recovery file exists and .tmp does not linger
+            final String payloadJson = "{\"cancelled\":false,\"scanId\":\"scan-42\",\"volumeM3\":29.5}";
+            final File written = MinreportSpatialScannerPlugin.ScanRecoveryStore.writeAtomic(tempDir, payloadJson);
+            assertTrue(written.exists());
+            assertEquals("pending_scan_recovery.json", written.getName());
+            assertFalse(
+                new File(tempDir, MinreportSpatialScannerPlugin.ScanRecoveryStore.RECOVERY_TMP_NAME).exists()
+            );
+
+            // Read within 24h TTL
+            final long nowMs = written.lastModified() + 60_000L;
+            final MinreportSpatialScannerPlugin.ScanRecoveryStore.ReadResult hit =
+                MinreportSpatialScannerPlugin.ScanRecoveryStore.readPending(tempDir, nowMs);
+            assertTrue(hit.found);
+            assertEquals(payloadJson, hit.jsonText);
+
+            // Mismatched scanId MUST preserve pending_scan_recovery.json
+            assertFalse(MinreportSpatialScannerPlugin.ScanRecoveryStore.confirmConsumed(tempDir, "scan-other"));
+            assertTrue(written.exists());
+
+            // Matching scanId deletes pending_scan_recovery.json
+            assertTrue(MinreportSpatialScannerPlugin.ScanRecoveryStore.confirmConsumed(tempDir, "scan-42"));
+            assertFalse(written.exists());
+
+            // Empty scanId also clears an existing recovery file
+            final String payloadJson2 = "{\"cancelled\":false,\"scanId\":\"scan-43\"}";
+            final File written2 = MinreportSpatialScannerPlugin.ScanRecoveryStore.writeAtomic(tempDir, payloadJson2);
+            assertTrue(written2.exists());
+            assertTrue(MinreportSpatialScannerPlugin.ScanRecoveryStore.confirmConsumed(tempDir, ""));
+            assertFalse(written2.exists());
+
+            // Expired (> 24h) recovery file is deleted on readPending and returns found=false
+            final String payloadJson3 = "{\"cancelled\":false,\"scanId\":\"scan-44\"}";
+            final File written3 = MinreportSpatialScannerPlugin.ScanRecoveryStore.writeAtomic(tempDir, payloadJson3);
+            assertTrue(written3.exists());
+            final long expiredNowMs =
+                written3.lastModified() + MinreportSpatialScannerPlugin.ScanRecoveryStore.RECOVERY_TTL_MS + 1000L;
+            final MinreportSpatialScannerPlugin.ScanRecoveryStore.ReadResult expiredRead =
+                MinreportSpatialScannerPlugin.ScanRecoveryStore.readPending(tempDir, expiredNowMs);
+            assertFalse(expiredRead.found);
+            assertFalse(written3.exists());
+        } finally {
+            final File[] files = tempDir.listFiles();
+            if (files != null) {
+                for (File f : files) {
+                    //noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                }
+            }
+            //noinspection ResultOfMethodCallIgnored
+            tempDir.delete();
+        }
     }
 }

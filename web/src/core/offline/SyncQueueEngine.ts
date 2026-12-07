@@ -648,7 +648,7 @@ const StockpileSurveySyncSchema = z.object({
     timestamp: z.number().nonnegative(),
 }).passthrough();
 
-const StockpileMeasurementSyncSchema = z.object({
+export const StockpileMeasurementSyncSchema = z.object({
     id: z.string().min(1),
     assetId: z.string().min(1, 'assetId es obligatorio en STOCKPILE_MEASUREMENT'),
     tenantId: z.string().min(1, 'tenantId es obligatorio en STOCKPILE_MEASUREMENT'),
@@ -657,7 +657,7 @@ const StockpileMeasurementSyncSchema = z.object({
     shape: z.enum(['elliptic-cone', 'truncated-elliptic-cone', 'perimeter-cone', 'windrow', 'toe-wall']).optional(),
     device_model: z.string().trim().max(120).optional(),
     calibration_id: z.string().trim().max(128).optional(),
-    calibration_scale_factor: z.number().finite().min(0.85).max(1.15).optional(),
+    calibration_scale_factor: z.number().finite().min(0.75).max(1.25).optional(),
     scanner_engine_version: z.string().trim().max(64).optional(),
     timestamp: z.number().nonnegative(),
 }).passthrough();

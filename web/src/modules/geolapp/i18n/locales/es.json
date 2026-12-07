@@ -232,7 +232,10 @@
     "ai_granulometry_optin": "IA",
     "density_optional_placeholder": "DENSIDAD (t/m³, OPCIONAL)",
     "ready_cal_factor_prefix": "CAL",
-    "ready_uncalibrated": "SIN CALIBRAR"
+    "ready_uncalibrated": "SIN CALIBRAR",
+    "discard_capture_confirm": "¿DESCARTAR MEDICIÓN?",
+    "discard_confirm_btn": "DESCARTAR",
+    "keep_capture_btn": "CONSERVAR CAPTURA"
   },
   "geometries": {
     "kicker": "GEOMETRÍA",

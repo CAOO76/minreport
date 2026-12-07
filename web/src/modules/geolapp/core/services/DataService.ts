@@ -631,12 +631,12 @@ export class DataService {
                 await offlineStorage.deleteSyncTask(surveyTaskId).catch(() => {});
                 await syncQueueEngine.refreshPendingCount().catch(() => {});
             } catch (err) {
-                console.error(
-                    '[DataService] Error crítico escribiendo documento padre en stockpiles:',
+                console.warn(
+                    '[DataService] Escritura remota en stockpiles diferida a cola offline:',
                     err
                 );
                 await syncQueueEngine.refreshPendingCount().catch(() => {});
-                throw err;
+                return;
             }
         }
     }
@@ -689,12 +689,12 @@ export class DataService {
                 await offlineStorage.deleteSyncTask(measTaskId).catch(() => {});
                 await syncQueueEngine.refreshPendingCount().catch(() => {});
             } catch (err) {
-                console.error(
-                    '[DataService] Error crítico escribiendo subcolección measurements:',
+                console.warn(
+                    '[DataService] Escritura remota en subcolección measurements diferida a cola offline:',
                     err
                 );
                 await syncQueueEngine.refreshPendingCount().catch(() => {});
-                throw err;
+                return;
             }
         }
     }
@@ -857,6 +857,42 @@ export class DataService {
         };
 
         const st = this.safeTenant;
+        const existingLocal = await this.readMeta<StockpileAsset>(K.asset(st, asset.id));
+        if (existingLocal) {
+            let hasPendingTaskForAsset = false;
+            try {
+                const tasks = await offlineStorage.getAllSyncTasks();
+                hasPendingTaskForAsset = tasks.some((t) => {
+                    if (t?.status !== 'PENDING' && t?.status !== 'SYNCING') {
+                        return false;
+                    }
+                    if (
+                        t?.type !== 'STOCKPILE_SURVEY' &&
+                        t?.type !== 'STOCKPILE_MEASUREMENT' &&
+                        t?.type !== 'CAPTURE_SESSION_UPLOAD'
+                    ) {
+                        return false;
+                    }
+                    const payload = t?.payload as Record<string, unknown> | undefined;
+                    return (
+                        payload?.id === asset.id ||
+                        payload?.assetId === asset.id ||
+                        payload?.stockpileId === asset.id
+                    );
+                });
+            } catch {
+                // Entorno sin IndexedDB o fallo consultando cola de sincronización
+            }
+
+            const isLocalNewer =
+                (existingLocal.updatedAt ?? 0) > (asset.updatedAt ?? 0) ||
+                (existingLocal.last_measured_at ?? 0) > (asset.last_measured_at ?? 0);
+
+            if (hasPendingTaskForAsset || isLocalNewer) {
+                return existingLocal;
+            }
+        }
+
         await this.writeMeta(K.asset(st, asset.id), asset);
         await this.addToList(K.assetIds(st), asset.id);
 
@@ -1573,6 +1609,7 @@ export class DataService {
                 ...asset,
                 tenantId: activeTenant || asset.tenantId,
                 accountId: activeTenant || asset.accountId,
+                updatedAt: Date.now(),
                 status: isZeroClosure ? 'CLOSED' : asset.status || 'ACTIVE',
                 last_volume_m3: isZeroClosure
                     ? 0
@@ -1618,10 +1655,10 @@ export class DataService {
                     newM.ground_slope_deg !== undefined
                         ? newM.ground_slope_deg
                         : asset.ground_slope_deg,
-                mesh_url: newM.mesh_url,
-                mesh_sha256: newM.mesh_sha256,
-                mesh_source: newM.mesh_source,
-                tin_volume_m3: newM.tin_volume_m3,
+                mesh_url: (newM.mesh_url ?? null) as unknown as StockpileAsset['mesh_url'],
+                mesh_sha256: (newM.mesh_sha256 ?? null) as unknown as StockpileAsset['mesh_sha256'],
+                mesh_source: (newM.mesh_source ?? null) as unknown as StockpileAsset['mesh_source'],
+                tin_volume_m3: (newM.tin_volume_m3 ?? null) as unknown as StockpileAsset['tin_volume_m3'],
                 mesh_original_bytes: newM.mesh_original_bytes,
                 mesh_optimized_bytes: newM.mesh_optimized_bytes,
                 mesh_savings_pct: newM.mesh_savings_pct,
@@ -1633,10 +1670,25 @@ export class DataService {
                 metrology_grade: newM.metrology_grade ?? asset.metrology_grade,
                 reconciliation_status: newM.reconciliation_status ?? asset.reconciliation_status,
                 capture_session_id: newM.capture_session_id ?? asset.capture_session_id,
-                offline_in_situ_m3: newM.offline_in_situ_m3 ?? asset.offline_in_situ_m3,
-                cloud_refined_m3: newM.cloud_refined_m3 ?? asset.cloud_refined_m3,
-                reconciliation_delta_pct:
-                    newM.reconciliation_delta_pct ?? asset.reconciliation_delta_pct,
+                offline_in_situ_m3: isZeroClosure
+                    ? 0
+                    : isPendingAi
+                      ? (typeof newM.offline_in_situ_m3 === 'number'
+                          ? newM.offline_in_situ_m3
+                          : asset.offline_in_situ_m3)
+                      : (typeof newM.offline_in_situ_m3 === 'number'
+                          ? newM.offline_in_situ_m3
+                          : newM.volumen_m3),
+                cloud_refined_m3: isPendingAi
+                    ? asset.cloud_refined_m3
+                    : newM.cloud_refined_m3 !== undefined
+                      ? newM.cloud_refined_m3
+                      : null,
+                reconciliation_delta_pct: isPendingAi
+                    ? asset.reconciliation_delta_pct
+                    : newM.reconciliation_delta_pct !== undefined
+                      ? newM.reconciliation_delta_pct
+                      : null,
                 local_preview_mesh: newM.local_preview_mesh ?? null,
                 rejection_code: newM.rejection_code ?? null,
                 rejection_reason: newM.rejection_reason ?? null,
@@ -1690,23 +1742,23 @@ export class DataService {
                     : {}),
             };
             await this.writeMeta(K.asset(st, measurement.assetId), updated);
-            // Padre en Firestore debe existir/actualizarse antes que subcolección measurements
-            await this.persistAssetToCloudAndQueue(updated, allAssetMeasurements);
             await this.saveMeasurementLocal(newM, false);
-            await this.persistMeasurementToCloudAndQueue(newM);
             await this.persistChainMeasurementUpdates(
                 existingMeasurements,
                 chain.enrichedMeasurements
             );
+            // Padre en Firestore debe existir/actualizarse antes que subcolección measurements
+            await this.persistAssetToCloudAndQueue(updated, allAssetMeasurements);
+            await this.persistMeasurementToCloudAndQueue(newM);
             bus.emit(`asset:${measurement.assetId}`, updated);
             this.getAllAssetsLocal().then((all) => bus.emit('assets', all));
         } else {
             await this.saveMeasurementLocal(newM, false);
-            await this.persistMeasurementToCloudAndQueue(newM);
             await this.persistChainMeasurementUpdates(
                 existingMeasurements,
                 chain.enrichedMeasurements
             );
+            await this.persistMeasurementToCloudAndQueue(newM);
         }
 
         bus.emit(`meas:${measurement.assetId}`, allAssetMeasurements);

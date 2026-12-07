@@ -49,6 +49,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
+import androidx.activity.OnBackPressedCallback;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.ContextCompat;
 import androidx.core.content.res.ResourcesCompat;
@@ -117,8 +118,8 @@ public class MinreportSpatialScannerActivity
     public static final String PREFS_CALIBRATION_NAME = "minreport_spatial_calibration";
 
     private static final String TAG = "MinreportSpatialScanner";
-    private static final String SCANNER_ENGINE_VERSION = "4.1.0-antisky-p50-java";
-    private static final String HUD_APP_VERSION = "4.1.0";
+    private static final String SCANNER_ENGINE_VERSION = "4.2.0-resilient-persist-java";
+    private static final String HUD_APP_VERSION = "4.2.0";
     private static final String ANCHOR_SOURCE_ARCORE = "ARCORE_ANCHOR";
     private static final String ANCHOR_SOURCE_RAY_HIT = "RAY_HIT";
     private static final String ANCHOR_SOURCE_WALK_CENTER = "WALK_CENTER";
@@ -527,6 +528,7 @@ public class MinreportSpatialScannerActivity
     private String configuredDepthMode = "VIO_MVS_OFFLINE";
     private boolean finishing = false;
     private boolean pendingStartCapture = false;
+    private final CloseGuardState closeGuardState = new CloseGuardState();
 
     private TrackingState lastTrackingState = TrackingState.PAUSED;
     private TrackingFailureReason lastTrackingFailureReason = TrackingFailureReason.NONE;
@@ -637,6 +639,13 @@ public class MinreportSpatialScannerActivity
         }
 
         buildLandscapeGoldenHudLayout();
+
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                handleCloseOrBackRequested();
+            }
+        });
 
         this.renderer = new ArCoreCameraRenderer(this, this);
         this.overlayRenderer = Live3DOverlayRenderer.getLatestInstance();
@@ -1050,7 +1059,14 @@ public class MinreportSpatialScannerActivity
         this.closeButton.setScaleType(ImageView.ScaleType.FIT_CENTER);
         this.closeButton.setPadding(dp(12), dp(12), dp(12), dp(12));
         this.closeButton.setContentDescription("CLOSE");
-        this.closeButton.setOnClickListener(v -> cancelAndExit());
+        this.closeButton.setOnClickListener(v -> {
+            synchronized (stateLock) {
+                if (finishing || currentStep == FlowStep.FINALIZING) {
+                    return;
+                }
+            }
+            handleCloseOrBackRequested();
+        });
         topStrip.addView(this.closeButton, new LinearLayout.LayoutParams(dp(48), dp(48)));
 
         final View spacer = new View(this);
@@ -1278,6 +1294,7 @@ public class MinreportSpatialScannerActivity
                 if (canFinish) {
                     finishing = true;
                     currentStep = FlowStep.FINALIZING;
+                    closeGuardState.reset();
                     shouldFinishScan = true;
                     hapticDouble = true;
                 } else {
@@ -1386,6 +1403,7 @@ public class MinreportSpatialScannerActivity
         lastLiveOverlaySolveAtMs = 0L;
         livePointAccumulator.clear();
         burstState.resetAll(nowMs);
+        closeGuardState.reset();
         if (renderer != null) {
             renderer.clearLiveOverlay();
             renderer.updateWalkRingPolyline(null);
@@ -1436,6 +1454,29 @@ public class MinreportSpatialScannerActivity
             updateHudFromState(true);
         } else if (requestedCenterPin) {
             triggerShortHaptic();
+        }
+    }
+
+    private void handleCloseOrBackRequested() {
+        final CloseGuardState.Action action;
+        synchronized (stateLock) {
+            final long nowMs = SystemClock.elapsedRealtime();
+            action = closeGuardState.onCloseOrBackRequested(
+                finishing,
+                currentStep == FlowStep.FINALIZING,
+                currentStep == FlowStep.CAPTURING_WALK,
+                keyframeReservoir.size(),
+                nowMs
+            );
+        }
+        if (action == CloseGuardState.Action.EXIT) {
+            cancelAndExit();
+        } else if (action == CloseGuardState.Action.ARM_CONFIRM) {
+            if (closeButton != null) {
+                closeButton.setColorFilter(COLOR_COPPER);
+            }
+            triggerShortHaptic();
+            mainHandler.postDelayed(() -> updateHudFromState(false), CloseGuardState.DOUBLE_TAP_WINDOW_MS + 50L);
         }
     }
 
@@ -3242,9 +3283,19 @@ public class MinreportSpatialScannerActivity
                     targetAnchorSourceSnap
                 );
 
+                final String resultJsonText = payload.toString();
+                final byte[] resultJsonBytes = resultJsonText.getBytes(StandardCharsets.UTF_8);
+
+                // LMK-proof persistence in filesDir (survives process kill across Activity boundary)
+                try {
+                    MinreportSpatialScannerPlugin.ScanRecoveryStore.writeAtomic(getFilesDir(), resultJsonText);
+                } catch (Throwable recoveryErr) {
+                    Log.w(TAG, "Failed to persist LMK recovery scan payload", recoveryErr);
+                }
+
                 final File resultFile = new File(getCacheDir(), scanId + "_result.json");
                 try (FileOutputStream fos = new FileOutputStream(resultFile)) {
-                    fos.write(payload.toString().getBytes(StandardCharsets.UTF_8));
+                    fos.write(resultJsonBytes);
                     fos.flush();
                 }
 
@@ -3595,14 +3646,15 @@ public class MinreportSpatialScannerActivity
         final int kfCount = kfSnap.size();
         final int kfStep = Math.max(1, (kfCount + maxLoadedKfs - 1) / maxLoadedKfs);
 
-        final List<Bitmap> decodedBitmaps = new ArrayList<>(maxLoadedKfs);
-        final List<int[]> kfPixels = new ArrayList<>(maxLoadedKfs);
+        final List<KeyframeRecord> candidateRecs = new ArrayList<>(maxLoadedKfs);
+        final List<Integer> candidateSampleSizes = new ArrayList<>(maxLoadedKfs);
         final List<int[]> kfDims = new ArrayList<>(maxLoadedKfs);
         final List<float[]> kfIntr = new ArrayList<>(maxLoadedKfs);
         final List<float[]> kfW2C = new ArrayList<>(maxLoadedKfs);
         final List<float[]> kfCamPos = new ArrayList<>(maxLoadedKfs);
 
         try {
+            // Phase 1: Metadata-only bounds inspection (0 Bitmaps allocated in RAM)
             for (int i = 0; i < kfCount; i += kfStep) {
                 final KeyframeRecord rec = kfSnap.get(i);
                 if (rec == null || rec.photoPath == null || rec.imgWidth <= 0 || rec.imgHeight <= 0) {
@@ -3618,37 +3670,26 @@ public class MinreportSpatialScannerActivity
                 if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) {
                     continue;
                 }
-                int sampleSize = 1;
-                while ((boundsOpts.outWidth / sampleSize) > 360) {
-                    sampleSize *= 2;
-                }
-                final BitmapFactory.Options decodeOpts = new BitmapFactory.Options();
-                decodeOpts.inSampleSize = sampleSize;
-                decodeOpts.inPreferredConfig = Bitmap.Config.ARGB_8888;
-                final Bitmap bmp = BitmapFactory.decodeFile(rec.photoPath, decodeOpts);
-                if (bmp == null) {
+                final int maxDim = Math.max(boundsOpts.outWidth, boundsOpts.outHeight);
+                final int sampleSize = maxDim < 640 ? 2 : 4;
+                final int estBw = Math.max(1, boundsOpts.outWidth / sampleSize);
+                final int estBh = Math.max(1, boundsOpts.outHeight / sampleSize);
+                if (estBw < 6 || estBh < 6) {
                     continue;
                 }
-                final int bw = bmp.getWidth();
-                final int bh = bmp.getHeight();
-                if (bw < 6 || bh < 6) {
-                    bmp.recycle();
-                    continue;
-                }
-                final int[] px = new int[bw * bh];
-                bmp.getPixels(px, 0, bw, 0, 0, bw, bh);
-                decodedBitmaps.add(bmp);
-                kfPixels.add(px);
-                kfDims.add(new int[] { bw, bh });
 
-                final float sx = bw / (float) rec.imgWidth;
-                final float sy = bh / (float) rec.imgHeight;
+                candidateRecs.add(rec);
+                candidateSampleSizes.add(sampleSize);
+                kfDims.add(new int[] { estBw, estBh });
+
+                final float sx = estBw / (float) rec.imgWidth;
+                final float sy = estBh / (float) rec.imgHeight;
                 kfIntr.add(new float[] { rec.fx * sx, rec.fy * sy, rec.cx * sx, rec.cy * sy });
                 kfW2C.add(buildWorldToCamColMajor16(rec.rWc, rec.tWc));
                 kfCamPos.add(rec.tWc);
             }
 
-            final int loadedCount = kfPixels.size();
+            final int loadedCount = candidateRecs.size();
             if (loadedCount == 0) {
                 return null;
             }
@@ -3657,11 +3698,13 @@ public class MinreportSpatialScannerActivity
             final int rows = pm.rows;
             final int nCells = cols * rows;
             final byte[] rgbBytes = new byte[nCells * 3];
-            final int[] rs = new int[9];
-            final int[] gs = new int[9];
-            final int[] bs = new int[9];
+            final int[] cellBestKf = new int[nCells];
+            Arrays.fill(cellBestKf, -1);
+            final float[] cellBestUNorm = new float[nCells];
+            final float[] cellBestVNorm = new float[nCells];
+            final int[] assignedCounts = new int[loadedCount];
+
             final float twoCell = 2.0f * Math.max(0.01f, pm.cellSizeM);
-            int sampledActive = 0;
 
             for (int r = 0; r < rows; r++) {
                 final float wz = pm.originZ + (r + 0.5f) * pm.cellSizeM;
@@ -3675,6 +3718,12 @@ public class MinreportSpatialScannerActivity
                     if (!active) {
                         continue;
                     }
+
+                    // Neutral fallback for active cell until sampled from its best frontal keyframe
+                    final int outOff = idx * 3;
+                    rgbBytes[outOff] = (byte) 140;
+                    rgbBytes[outOff + 1] = (byte) 146;
+                    rgbBytes[outOff + 2] = (byte) 156;
 
                     final float wx = pm.originX + (c + 0.5f) * pm.cellSizeM;
                     final float planeY = (float) (pm.planeA * wx + pm.planeB * wz + pm.planeD);
@@ -3696,8 +3745,8 @@ public class MinreportSpatialScannerActivity
                     }
 
                     int bestKf = -1;
-                    int bestU = 0;
-                    int bestV = 0;
+                    float bestUNorm = 0.0f;
+                    float bestVNorm = 0.0f;
                     float bestScore = -1.0f;
 
                     for (int k = 0; k < loadedCount; k++) {
@@ -3738,20 +3787,55 @@ public class MinreportSpatialScannerActivity
                         if (score > bestScore) {
                             bestScore = score;
                             bestKf = k;
-                            bestU = ui;
-                            bestV = vi;
+                            bestUNorm = u / (float) dims[0];
+                            bestVNorm = v / (float) dims[1];
                         }
                     }
 
-                    final int outOff = idx * 3;
                     if (bestKf >= 0) {
-                        final int[] px = kfPixels.get(bestKf);
-                        final int bw = kfDims.get(bestKf)[0];
+                        cellBestKf[idx] = bestKf;
+                        cellBestUNorm[idx] = bestUNorm;
+                        cellBestVNorm[idx] = bestVNorm;
+                        assignedCounts[bestKf]++;
+                    }
+                }
+            }
+
+            // Phase 2: Sequential 1-by-1 bitmap decode + immediate recycle() in finally (max 1 Bitmap live in RAM)
+            final int[] rs = new int[9];
+            final int[] gs = new int[9];
+            final int[] bs = new int[9];
+            int sampledActive = 0;
+
+            for (int k = 0; k < loadedCount; k++) {
+                if (assignedCounts[k] <= 0) {
+                    continue;
+                }
+                final KeyframeRecord rec = candidateRecs.get(k);
+                final BitmapFactory.Options decodeOpts = new BitmapFactory.Options();
+                decodeOpts.inSampleSize = candidateSampleSizes.get(k);
+                decodeOpts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+                Bitmap bmp = null;
+                try {
+                    bmp = BitmapFactory.decodeFile(rec.photoPath, decodeOpts);
+                    if (bmp == null) {
+                        continue;
+                    }
+                    final int bw = bmp.getWidth();
+                    final int bh = bmp.getHeight();
+                    if (bw < 6 || bh < 6) {
+                        continue;
+                    }
+                    for (int idx = 0; idx < nCells; idx++) {
+                        if (cellBestKf[idx] != k) {
+                            continue;
+                        }
+                        final int bestU = Math.max(1, Math.min(bw - 2, Math.round(cellBestUNorm[idx] * bw)));
+                        final int bestV = Math.max(1, Math.min(bh - 2, Math.round(cellBestVNorm[idx] * bh)));
                         int pCount = 0;
                         for (int dy = -1; dy <= 1; dy++) {
-                            final int rowBase = (bestV + dy) * bw;
                             for (int dx = -1; dx <= 1; dx++) {
-                                final int argb = px[rowBase + (bestU + dx)];
+                                final int argb = bmp.getPixel(bestU + dx, bestV + dy);
                                 rs[pCount] = (argb >> 16) & 0xFF;
                                 gs[pCount] = (argb >> 8) & 0xFF;
                                 bs[pCount] = argb & 0xFF;
@@ -3762,15 +3846,15 @@ public class MinreportSpatialScannerActivity
                         Arrays.sort(gs, 0, pCount);
                         Arrays.sort(bs, 0, pCount);
                         final int mid = pCount / 2;
+                        final int outOff = idx * 3;
                         rgbBytes[outOff] = (byte) rs[mid];
                         rgbBytes[outOff + 1] = (byte) gs[mid];
                         rgbBytes[outOff + 2] = (byte) bs[mid];
                         sampledActive++;
-                    } else {
-                        // Neutral fallback for unprojected active cell (never solid black)
-                        rgbBytes[outOff] = (byte) 140;
-                        rgbBytes[outOff + 1] = (byte) 146;
-                        rgbBytes[outOff + 2] = (byte) 156;
+                    }
+                } finally {
+                    if (bmp != null && !bmp.isRecycled()) {
+                        bmp.recycle();
                     }
                 }
             }
@@ -3782,12 +3866,6 @@ public class MinreportSpatialScannerActivity
         } catch (Throwable t) {
             Log.w(TAG, "Failed to sample dem_grid_v2 RGB texture from keyframes", t);
             return null;
-        } finally {
-            for (Bitmap b : decodedBitmaps) {
-                if (b != null && !b.isRecycled()) {
-                    b.recycle();
-                }
-            }
         }
     }
 
@@ -3854,6 +3932,7 @@ public class MinreportSpatialScannerActivity
         final boolean depthEvalSnap;
         final boolean hasPeakSnap;
         final boolean hasToeSnap;
+        final boolean closeArmed;
         final boolean centerSurfaceSnap = centerSurfaceDetected;
         final long nowMs = SystemClock.elapsedRealtime();
 
@@ -3892,6 +3971,23 @@ public class MinreportSpatialScannerActivity
             depthEvalSnap = depthFramingEvaluated;
             hasPeakSnap = depthHasPeakPoints;
             hasToeSnap = depthHasToePoints;
+            closeArmed = closeGuardState.isArmed(nowMs);
+        }
+
+        if (closeButton != null) {
+            if (step == FlowStep.FINALIZING) {
+                closeButton.setEnabled(false);
+                closeButton.setAlpha(0.28f);
+                closeButton.setColorFilter(COLOR_PRIMARY);
+            } else {
+                closeButton.setEnabled(true);
+                closeButton.setAlpha(1.0f);
+                closeButton.setColorFilter(
+                    (step == FlowStep.CAPTURING_WALK && kfCount >= 4 && closeArmed)
+                        ? COLOR_COPPER
+                        : COLOR_PRIMARY
+                );
+            }
         }
 
         final boolean missingPeakOrToe = (step == FlowStep.CAPTURING_WALK) && depthEvalSnap && (!hasPeakSnap || !hasToeSnap);
@@ -4453,5 +4549,70 @@ public class MinreportSpatialScannerActivity
                 getResources().getDisplayMetrics()
             )
         );
+    }
+
+    /**
+     * Pure testable close/back guard state machine:
+     * - FINALIZING or finishing -> IGNORE
+     * - CAPTURING_WALK with kfCount >= 4 -> double-tap within 2500 ms (ARM_CONFIRM then EXIT)
+     * - Other states -> EXIT on first tap
+     */
+    static final class CloseGuardState {
+        static final long DOUBLE_TAP_WINDOW_MS = 2500L;
+
+        enum Action {
+            IGNORE,
+            ARM_CONFIRM,
+            EXIT
+        }
+
+        private boolean armed = false;
+        private long pendingCancelConfirmUntilMs = 0L;
+
+        synchronized void reset() {
+            armed = false;
+            pendingCancelConfirmUntilMs = 0L;
+        }
+
+        synchronized long getPendingCancelConfirmUntilMs() {
+            return armed ? pendingCancelConfirmUntilMs : 0L;
+        }
+
+        synchronized boolean isArmed(final long nowMs) {
+            if (!armed) {
+                return false;
+            }
+            if (nowMs > pendingCancelConfirmUntilMs) {
+                armed = false;
+                pendingCancelConfirmUntilMs = 0L;
+                return false;
+            }
+            return true;
+        }
+
+        synchronized Action onCloseOrBackRequested(
+            final boolean finishing,
+            final boolean isFinalizing,
+            final boolean isCapturingWalk,
+            final int kfCount,
+            final long nowMs
+        ) {
+            if (finishing || isFinalizing) {
+                return Action.IGNORE;
+            }
+            if (isCapturingWalk && kfCount >= 4) {
+                if (armed && nowMs <= pendingCancelConfirmUntilMs) {
+                    armed = false;
+                    pendingCancelConfirmUntilMs = 0L;
+                    return Action.EXIT;
+                }
+                armed = true;
+                pendingCancelConfirmUntilMs = nowMs + DOUBLE_TAP_WINDOW_MS;
+                return Action.ARM_CONFIRM;
+            }
+            armed = false;
+            pendingCancelConfirmUntilMs = 0L;
+            return Action.EXIT;
+        }
     }
 }

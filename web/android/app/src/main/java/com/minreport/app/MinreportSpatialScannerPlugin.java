@@ -18,6 +18,8 @@ import com.getcapacitor.annotation.PermissionCallback;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import org.json.JSONObject;
 
@@ -85,6 +87,54 @@ public class MinreportSpatialScannerPlugin extends Plugin {
             result.put("calibratedAt", JSONObject.NULL);
         }
         call.resolve(result);
+    }
+
+    @PluginMethod
+    public void getPendingScanResult(final PluginCall call) {
+        final Context context = getContext();
+        if (context == null) {
+            call.reject("Android context unavailable", "CONTEXT_UNAVAILABLE");
+            return;
+        }
+
+        final ScanRecoveryStore.ReadResult readResult =
+            ScanRecoveryStore.readPending(context.getFilesDir(), System.currentTimeMillis());
+        final JSObject response = new JSObject();
+        if (!readResult.found || readResult.jsonText == null) {
+            response.put("found", false);
+            call.resolve(response);
+            return;
+        }
+
+        try {
+            final JSObject payload = new JSObject(readResult.jsonText);
+            response.put("found", true);
+            response.put("payload", payload);
+            call.resolve(response);
+        } catch (Exception e) {
+            final File recoveryFile = ScanRecoveryStore.getRecoveryFile(context.getFilesDir());
+            if (recoveryFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                recoveryFile.delete();
+            }
+            response.put("found", false);
+            call.resolve(response);
+        }
+    }
+
+    @PluginMethod
+    public void confirmScanResultConsumed(final PluginCall call) {
+        final Context context = getContext();
+        if (context == null) {
+            call.reject("Android context unavailable", "CONTEXT_UNAVAILABLE");
+            return;
+        }
+
+        final String scanId = call.getString("scanId");
+        final boolean cleared = ScanRecoveryStore.confirmConsumed(context.getFilesDir(), scanId);
+        final JSObject response = new JSObject();
+        response.put("cleared", cleared);
+        call.resolve(response);
     }
 
     @PermissionCallback
@@ -191,5 +241,223 @@ public class MinreportSpatialScannerPlugin extends Plugin {
 
     private static double round4(final double val) {
         return Math.round(val * 10000.0) / 10000.0;
+    }
+
+    /**
+     * LMK-proof persistent storage for the latest completed spatial scan payload
+     * under filesDir/pending_scan_recovery.json (24 h TTL, atomic write via .tmp rename,
+     * cleared only when JS explicitly confirms consumption with matching or empty scanId).
+     */
+    static final class ScanRecoveryStore {
+        static final String RECOVERY_FILE_NAME = "pending_scan_recovery.json";
+        static final String RECOVERY_TMP_NAME = "pending_scan_recovery.json.tmp";
+        static final long RECOVERY_TTL_MS = 24L * 60L * 60L * 1000L;
+
+        static final class ReadResult {
+            final boolean found;
+            final String jsonText;
+
+            ReadResult(final boolean found, final String jsonText) {
+                this.found = found;
+                this.jsonText = jsonText;
+            }
+        }
+
+        private ScanRecoveryStore() {}
+
+        static File getRecoveryFile(final File filesDir) {
+            return new File(filesDir, RECOVERY_FILE_NAME);
+        }
+
+        static File writeAtomic(final File filesDir, final String jsonText) throws Exception {
+            if (filesDir == null) {
+                throw new IllegalArgumentException("filesDir must not be null");
+            }
+            if (jsonText == null || jsonText.isEmpty()) {
+                throw new IllegalArgumentException("jsonText must not be empty");
+            }
+            if (!filesDir.exists() && !filesDir.mkdirs() && !filesDir.isDirectory()) {
+                throw new IOException("Unable to create filesDir: " + filesDir.getAbsolutePath());
+            }
+            final File tmpFile = new File(filesDir, RECOVERY_TMP_NAME);
+            final File targetFile = new File(filesDir, RECOVERY_FILE_NAME);
+            try {
+                try (FileOutputStream fos = new FileOutputStream(tmpFile)) {
+                    fos.write(jsonText.getBytes(StandardCharsets.UTF_8));
+                    fos.flush();
+                }
+                if (!tmpFile.renameTo(targetFile)) {
+                    if (targetFile.exists() && !targetFile.delete()) {
+                        throw new IOException("Failed to replace existing pending scan recovery file");
+                    }
+                    if (!tmpFile.renameTo(targetFile)) {
+                        throw new IOException("Failed to rename pending scan recovery temp file");
+                    }
+                }
+                return targetFile;
+            } catch (Exception e) {
+                if (tmpFile.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tmpFile.delete();
+                }
+                throw e;
+            }
+        }
+
+        static ReadResult readPending(final File filesDir, final long nowMs) {
+            if (filesDir == null) {
+                return new ReadResult(false, null);
+            }
+            final File recoveryFile = getRecoveryFile(filesDir);
+            if (!recoveryFile.exists() || !recoveryFile.isFile()) {
+                return new ReadResult(false, null);
+            }
+            final long ageMs = nowMs - recoveryFile.lastModified();
+            if (ageMs > RECOVERY_TTL_MS) {
+                //noinspection ResultOfMethodCallIgnored
+                recoveryFile.delete();
+                return new ReadResult(false, null);
+            }
+            if (recoveryFile.length() <= 0L) {
+                //noinspection ResultOfMethodCallIgnored
+                recoveryFile.delete();
+                return new ReadResult(false, null);
+            }
+            try {
+                final String jsonText = readUtf8File(recoveryFile);
+                if (jsonText == null || jsonText.trim().isEmpty()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    recoveryFile.delete();
+                    return new ReadResult(false, null);
+                }
+                return new ReadResult(true, jsonText);
+            } catch (Exception e) {
+                return new ReadResult(false, null);
+            }
+        }
+
+        static boolean confirmConsumed(final File filesDir, final String expectedScanId) {
+            if (filesDir == null) {
+                return false;
+            }
+            final File recoveryFile = getRecoveryFile(filesDir);
+            if (!recoveryFile.exists() || !recoveryFile.isFile()) {
+                return false;
+            }
+            final String trimmedExpected = expectedScanId != null ? expectedScanId.trim() : "";
+            if (trimmedExpected.isEmpty()) {
+                return recoveryFile.delete();
+            }
+            try {
+                final String jsonText = readUtf8File(recoveryFile);
+                final String storedScanId = extractTopLevelJsonStringField(jsonText, "scanId");
+                if (trimmedExpected.equals(storedScanId)) {
+                    return recoveryFile.delete();
+                }
+                return false;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        /**
+         * Pure-Java top-level JSON string field extractor (avoids Android org.json stub dependency in JVM tests).
+         */
+        static String extractTopLevelJsonStringField(final String jsonText, final String fieldName) {
+            if (jsonText == null || fieldName == null || fieldName.isEmpty()) {
+                return null;
+            }
+            final int n = jsonText.length();
+            int depth = 0;
+            String lastKeyAtDepth1 = null;
+            boolean expectingValueAtDepth1 = false;
+
+            for (int i = 0; i < n; i++) {
+                final char ch = jsonText.charAt(i);
+                if (ch == '"') {
+                    final StringBuilder sb = new StringBuilder();
+                    i++;
+                    boolean closed = false;
+                    while (i < n) {
+                        final char sc = jsonText.charAt(i);
+                        if (sc == '\\' && i + 1 < n) {
+                            i++;
+                            final char esc = jsonText.charAt(i);
+                            switch (esc) {
+                                case '"': sb.append('"'); break;
+                                case '\\': sb.append('\\'); break;
+                                case '/': sb.append('/'); break;
+                                case 'b': sb.append('\b'); break;
+                                case 'f': sb.append('\f'); break;
+                                case 'n': sb.append('\n'); break;
+                                case 'r': sb.append('\r'); break;
+                                case 't': sb.append('\t'); break;
+                                case 'u':
+                                    if (i + 4 < n) {
+                                        final String hex = jsonText.substring(i + 1, i + 5);
+                                        try {
+                                            sb.append((char) Integer.parseInt(hex, 16));
+                                            i += 4;
+                                        } catch (NumberFormatException ignored) {
+                                            sb.append("\\u");
+                                        }
+                                    } else {
+                                        sb.append("\\u");
+                                    }
+                                    break;
+                                default:
+                                    sb.append(esc);
+                                    break;
+                            }
+                        } else if (sc == '"') {
+                            closed = true;
+                            break;
+                        } else {
+                            sb.append(sc);
+                        }
+                        i++;
+                    }
+                    if (!closed) {
+                        return null;
+                    }
+                    if (depth == 1) {
+                        final String strVal = sb.toString();
+                        if (expectingValueAtDepth1) {
+                            if (fieldName.equals(lastKeyAtDepth1)) {
+                                return strVal;
+                            }
+                            expectingValueAtDepth1 = false;
+                            lastKeyAtDepth1 = null;
+                        } else {
+                            lastKeyAtDepth1 = strVal;
+                        }
+                    }
+                } else if (ch == '{' || ch == '[') {
+                    if (depth == 1 && expectingValueAtDepth1) {
+                        expectingValueAtDepth1 = false;
+                        lastKeyAtDepth1 = null;
+                    }
+                    depth++;
+                } else if (ch == '}' || ch == ']') {
+                    if (depth == 1) {
+                        expectingValueAtDepth1 = false;
+                        lastKeyAtDepth1 = null;
+                    }
+                    depth = Math.max(0, depth - 1);
+                } else if (depth == 1) {
+                    if (ch == ':') {
+                        expectingValueAtDepth1 = lastKeyAtDepth1 != null;
+                    } else if (ch == ',') {
+                        expectingValueAtDepth1 = false;
+                        lastKeyAtDepth1 = null;
+                    } else if (!Character.isWhitespace(ch) && expectingValueAtDepth1) {
+                        // Non-string value (number, boolean, null)
+                        expectingValueAtDepth1 = false;
+                        lastKeyAtDepth1 = null;
+                    }
+                }
+            }
+            return null;
+        }
     }
 }

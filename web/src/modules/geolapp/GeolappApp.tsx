@@ -1,5 +1,7 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Capacitor } from '@capacitor/core';
+import { App as CapacitorApp } from '@capacitor/app';
 import './i18n/config';
 import { MainLayout, type ViewState } from './layouts/MainLayout';
 import type {
@@ -9,6 +11,11 @@ import type {
     StockpileMeasurement,
 } from './core/types/GeolappTypes';
 import { dataService } from './core/services/DataService';
+import {
+    consumePendingRecoveredScan,
+    hydrateRestoredNativeScan,
+    type RecoveredSpatialScan,
+} from './core/services/spatialScannerService';
 import { warmSpatialDeviceCapability } from './core/services/spatialDeviceCapability';
 import { UNASSIGNED_FAENA_ID } from './core/services/stockpile-faena-metrics';
 import { usePlatform } from './core/hooks/usePlatform';
@@ -85,6 +92,9 @@ export const GeolappApp: React.FC<GeolappAppProps> = ({
     const [activeFaenaId, setActiveFaenaId] = useState<string | 'ALL'>('ALL');
     const [selectedAsset, setSelectedAsset] = useState<StockpileAsset | null>(null);
     const [captureTargetAsset, setCaptureTargetAsset] = useState<StockpileAsset | null>(null);
+    const [pendingRecoveredScan, setPendingRecoveredScan] = useState<RecoveredSpatialScan | null>(
+        null
+    );
     const [justCreatedAssetId, setJustCreatedAssetId] = useState<string | null>(null);
     const [assetMeasurements, setAssetMeasurements] = useState<StockpileMeasurement[]>([]);
     const [selectedMeasurement, setSelectedMeasurement] = useState<StockpileMeasurement | null>(
@@ -92,6 +102,102 @@ export const GeolappApp: React.FC<GeolappAppProps> = ({
     );
     const [mobileHomeFilterResetKey, setMobileHomeFilterResetKey] = useState<number>(0);
     const [isLoadingAssets, setIsLoadingAssets] = useState<boolean>(true);
+    const assetsRef = useRef<StockpileAsset[]>(assets);
+    const handledRecoveryKeyRef = useRef<string | null>(null);
+    useEffect(() => {
+        assetsRef.current = assets;
+    }, [assets]);
+
+    const applyRecoveredScan = useCallback(async (recovered: RecoveredSpatialScan | null) => {
+        if (!recovered || !recovered.scan || recovered.scan.cancelled) return;
+        const recoveryKey =
+            recovered.scan.scanId?.trim() ||
+            `rec_${recovered.scan.inSituMetrology?.computedAt || recovered.target?.startedAt || '1'}`;
+        if (handledRecoveryKeyRef.current === recoveryKey) return;
+        handledRecoveryKeyRef.current = recoveryKey;
+
+        const target = recovered.target;
+        if (target?.assetId) {
+            let loadedAsset: StockpileAsset | null = null;
+            try {
+                loadedAsset = await dataService.getAsset(target.assetId);
+            } catch {
+                loadedAsset = null;
+            }
+            if (!loadedAsset) {
+                loadedAsset = assetsRef.current.find((a) => a.id === target.assetId) ?? null;
+            }
+            if (loadedAsset) {
+                setSelectedAsset(loadedAsset);
+                setCaptureTargetAsset(loadedAsset);
+                if (loadedAsset.project_id) {
+                    setActiveFaenaId(loadedAsset.project_id);
+                }
+                setPendingRecoveredScan(recovered);
+                setView('quick-capture');
+                return;
+            }
+        }
+
+        setCaptureTargetAsset(null);
+        if (target?.projectId) {
+            setActiveFaenaId(target.projectId);
+        }
+        setPendingRecoveredScan(recovered);
+        setView('quick-capture');
+    }, []);
+
+    useEffect(() => {
+        if (!Capacitor.isNativePlatform()) return;
+        let cancelled = false;
+        let listenerHandle: { remove: () => Promise<void> } | null = null;
+
+        try {
+            void Promise.resolve(
+                CapacitorApp.addListener('appRestoredResult', (event) => {
+                    if (
+                        event.pluginId === 'MinreportSpatialScanner' &&
+                        event.methodName === 'startSpatialScan' &&
+                        event.success &&
+                        event.data
+                    ) {
+                        void hydrateRestoredNativeScan(event.data)
+                            .then((recovered) => {
+                                if (!cancelled && recovered) {
+                                    void applyRecoveredScan(recovered);
+                                }
+                            })
+                            .catch(() => {});
+                    }
+                })
+            )
+                .then((handle) => {
+                    if (cancelled) {
+                        void handle?.remove?.().catch(() => {});
+                    } else {
+                        listenerHandle = handle;
+                    }
+                })
+                .catch(() => {});
+        } catch {
+            // Entorno sin plugin App disponible
+        }
+
+        void consumePendingRecoveredScan()
+            .then((recovered) => {
+                if (!cancelled && recovered) {
+                    void applyRecoveredScan(recovered);
+                }
+            })
+            .catch(() => {});
+
+        return () => {
+            cancelled = true;
+            if (listenerHandle) {
+                void listenerHandle.remove().catch(() => {});
+            }
+        };
+    }, [applyRecoveredScan]);
 
     useEffect(() => {
         if (isDesktopLayout) return;
@@ -196,12 +302,14 @@ export const GeolappApp: React.FC<GeolappAppProps> = ({
     const handleStartNewStockpileInFaena = useCallback(() => {
         if (isDesktopLayout) return;
         if (activeFaenaId === 'ALL' || activeFaenaId === UNASSIGNED_FAENA_ID) return;
+        setPendingRecoveredScan(null);
         setCaptureTargetAsset(null);
         setView('quick-capture');
     }, [activeFaenaId, isDesktopLayout]);
 
     const handleTriggerNewMeasurement = useCallback(() => {
         if (!selectedAsset || selectedAsset.status === 'CLOSED') return;
+        setPendingRecoveredScan(null);
         setCaptureTargetAsset(selectedAsset);
         setView('quick-capture');
     }, [selectedAsset]);
@@ -289,6 +397,7 @@ export const GeolappApp: React.FC<GeolappAppProps> = ({
 
     const handleQuickCaptureComplete = useCallback(
         async (result: { assetId: string; measurementId: string; isNewAsset: boolean }) => {
+            setPendingRecoveredScan(null);
             const loadedAsset = await dataService.getAsset(result.assetId);
             if (loadedAsset) {
                 setSelectedAsset(loadedAsset);
@@ -458,16 +567,18 @@ export const GeolappApp: React.FC<GeolappAppProps> = ({
                         existingAsset={captureTargetAsset}
                         sites={miningSites}
                         selectedFaenaId={activeSiteIdForCapture}
+                        initialRecoveredScan={pendingRecoveredScan}
                         onComplete={(res) => void handleQuickCaptureComplete(res)}
-                        onCancel={() =>
+                        onCancel={() => {
+                            setPendingRecoveredScan(null);
                             setView(
                                 captureTargetAsset
                                     ? 'summary'
                                     : activeFaenaMeta
                                         ? 'home'
                                         : 'faenas'
-                            )
-                        }
+                            );
+                        }}
                     />
                 );
 
@@ -488,6 +599,7 @@ export const GeolappApp: React.FC<GeolappAppProps> = ({
                             setView(activeFaenaMeta ? 'home' : 'faenas');
                         }}
                         onNewMeasurement={() => {
+                            setPendingRecoveredScan(null);
                             setCaptureTargetAsset(selectedAsset);
                             setView('quick-capture');
                         }}

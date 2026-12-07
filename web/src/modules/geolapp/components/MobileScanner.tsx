@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Capacitor } from '@capacitor/core';
+import { App as CapacitorApp } from '@capacitor/app';
 import { Camera, CameraResultType, CameraSource } from '@capacitor/camera';
 import {
     mediaDigestorClient,
@@ -23,13 +24,17 @@ import {
 import {
     SpatialScanRejectedError,
     analyzeSpatialScan,
+    clearPendingScanTarget,
+    confirmNativeScanConsumed,
     formatStockpileVolumeM3,
     getCachedCalibration,
     isCalibrationValid,
     persistCaptureSessionOffline,
     saveOfflineSpatialPayload,
+    savePendingScanTarget,
     startNativeSpatialScan,
     type PairedSpatialKeyframe,
+    type RecoveredSpatialScan,
     type SpatialAnalyzeResult,
     type SpatialScanNativeResult,
 } from '../core/services/spatialScannerService';
@@ -77,6 +82,7 @@ export interface MobileScannerProps {
     onSuccess: (measurementId: string, createdAssetId?: string) => void;
     onBack: () => void;
     hideHeader?: boolean;
+    initialRecoveredScan?: RecoveredSpatialScan | null;
 }
 
 type ScannerStage = 'READY' | 'ANALYZING' | 'RESULT' | 'REJECTED' | 'ERROR';
@@ -337,6 +343,7 @@ export const MobileScanner: React.FC<MobileScannerProps> = ({
     onSuccess,
     onBack,
     hideHeader = false,
+    initialRecoveredScan = null,
 }) => {
     const { t, i18n } = useTranslation();
     const { isOnline } = useNetworkStatus();
@@ -366,9 +373,17 @@ export const MobileScanner: React.FC<MobileScannerProps> = ({
     } | null>(null);
 
     const [editableDraftName, setEditableDraftName] = useState<string>(
-        () => draftAsset?.name?.trim() || assetName?.trim() || ''
+        () =>
+            draftAsset?.name?.trim() ||
+            initialRecoveredScan?.target?.assetName?.trim() ||
+            assetName?.trim() ||
+            ''
     );
     const [isEditingDraftName, setIsEditingDraftName] = useState<boolean>(false);
+    const editableDraftNameRef = useRef<string>(editableDraftName);
+    useEffect(() => {
+        editableDraftNameRef.current = editableDraftName;
+    }, [editableDraftName]);
 
     const displayStockpileName =
         (isNewAssetMode ? editableDraftName.trim() : '') ||
@@ -389,6 +404,10 @@ export const MobileScanner: React.FC<MobileScannerProps> = ({
         stageRef.current = stage;
     }, [stage]);
     const autoTriggeredRef = useRef<boolean>(false);
+    const autoSavedScanIdRef = useRef<string | null>(null);
+    const saveSucceededRef = useRef<boolean>(false);
+    const recoveredAppliedRef = useRef<RecoveredSpatialScan | null>(null);
+    const [showDiscardConfirm, setShowDiscardConfirm] = useState<boolean>(false);
 
     const [photoBlob, setPhotoBlob] = useState<Blob | null>(null);
     const [photoPreview, setPhotoPreview] = useState<string | null>(null);
@@ -396,6 +415,10 @@ export const MobileScanner: React.FC<MobileScannerProps> = ({
     const [allKeyframeBlobs, setAllKeyframeBlobs] = useState<Blob[]>([]);
     const [pairedKeyframes, setPairedKeyframes] = useState<PairedSpatialKeyframe[]>([]);
     const [spatialScan, setSpatialScan] = useState<SpatialScanNativeResult | null>(null);
+    const spatialScanRef = useRef<SpatialScanNativeResult | null>(null);
+    useEffect(() => {
+        spatialScanRef.current = spatialScan;
+    }, [spatialScan]);
     const [inSituMetrology, setInSituMetrology] = useState<InSituMetrology | null>(null);
     const [localPreviewMesh, setLocalPreviewMesh] = useState<DemGridV1 | null>(null);
     const [spatialResult, setSpatialResult] = useState<SpatialAnalyzeResult | null>(null);
@@ -485,6 +508,9 @@ export const MobileScanner: React.FC<MobileScannerProps> = ({
         setRejectedDiagnostics(null);
         setErrorMessage(null);
         setStatusMessage(null);
+        setShowDiscardConfirm(false);
+        autoSavedScanIdRef.current = null;
+        saveSucceededRef.current = false;
         setStage('READY');
     }, [initialCopperDomain, initialDensityFactor, initialGranulometry]);
 
@@ -600,6 +626,9 @@ export const MobileScanner: React.FC<MobileScannerProps> = ({
     const handleStartSpatialScan = useCallback(async () => {
         if (isSaving || isScanningSpatial || scanningSpatialRef.current || !isSpatialCapable) return;
         autoTriggeredRef.current = true;
+        autoSavedScanIdRef.current = null;
+        saveSucceededRef.current = false;
+        setShowDiscardConfirm(false);
         scanningSpatialRef.current = true;
         setIsScanningSpatial(true);
         setRejectionMessage(null);
@@ -608,10 +637,34 @@ export const MobileScanner: React.FC<MobileScannerProps> = ({
         setStatusMessage(null);
         void triggerFieldImpact('MEDIUM');
 
+        const latestDraft = draftAssetRef.current;
+        savePendingScanTarget({
+            ...(assetId ? { assetId } : {}),
+            assetName: displayStockpileName,
+            isNewAssetMode,
+            ...(latestDraft?.projectId ? { projectId: latestDraft.projectId } : {}),
+            ...(latestDraft?.projectName ? { projectName: latestDraft.projectName } : {}),
+            startedAt: Date.now(),
+        });
+
         try {
             const { scan, photoBlobs, pairedKeyframes: nextPairedKeyframes } =
                 await startNativeSpatialScan();
             if (scan.cancelled) {
+                const errCode = typeof scan.errorCode === 'string' ? scan.errorCode.trim() : '';
+                const errMsg = typeof scan.errorMessage === 'string' ? scan.errorMessage.trim() : '';
+                if (errCode || errMsg) {
+                    const formattedMsg =
+                        errCode && errMsg && !errMsg.includes(errCode)
+                            ? `${errCode}: ${errMsg}`
+                            : errMsg || errCode;
+                    clearPendingScanTarget();
+                    setErrorMessage(formattedMsg);
+                    setStage('ERROR');
+                    void triggerFieldNotification('ERROR');
+                    return;
+                }
+                clearPendingScanTarget();
                 if (autoStartScan && stageRef.current === 'READY') {
                     onBack();
                 }
@@ -647,6 +700,7 @@ export const MobileScanner: React.FC<MobileScannerProps> = ({
 
             await runSpatialAnalysis(scan, primary, extraRawBlobs);
         } catch (err: unknown) {
+            clearPendingScanTarget();
             const errObj =
                 err && typeof err === 'object'
                     ? (err as { code?: unknown; message?: unknown })
@@ -670,7 +724,10 @@ export const MobileScanner: React.FC<MobileScannerProps> = ({
             setIsScanningSpatial(false);
         }
     }, [
+        assetId,
         autoStartScan,
+        displayStockpileName,
+        isNewAssetMode,
         isSaving,
         isScanningSpatial,
         isSpatialCapable,
@@ -681,6 +738,81 @@ export const MobileScanner: React.FC<MobileScannerProps> = ({
     ]);
 
     useEffect(() => {
+        if (!initialRecoveredScan) return;
+        if (recoveredAppliedRef.current === initialRecoveredScan) return;
+        recoveredAppliedRef.current = initialRecoveredScan;
+        autoTriggeredRef.current = true;
+
+        const { scan, photoBlobs, pairedKeyframes: nextPairedKeyframes, target } = initialRecoveredScan;
+        if (isNewAssetMode && target?.assetName && !editableDraftNameRef.current.trim()) {
+            setEditableDraftName(target.assetName);
+            onDraftNameChange?.(target.assetName);
+        }
+
+        if (scan.cancelled) {
+            const errCode = typeof scan.errorCode === 'string' ? scan.errorCode.trim() : '';
+            const errMsg = typeof scan.errorMessage === 'string' ? scan.errorMessage.trim() : '';
+            if (errCode || errMsg) {
+                const formattedMsg =
+                    errCode && errMsg && !errMsg.includes(errCode)
+                        ? `${errCode}: ${errMsg}`
+                        : errMsg || errCode;
+                clearPendingScanTarget();
+                setErrorMessage(formattedMsg);
+                setStage('ERROR');
+                void triggerFieldNotification('ERROR');
+            }
+            return;
+        }
+
+        let disposed = false;
+        void (async () => {
+            setSpatialScan(scan);
+            setAllKeyframeBlobs(photoBlobs);
+            setPairedKeyframes(nextPairedKeyframes);
+
+            const primary = photoBlobs.length > 0 ? photoBlobs[0] : null;
+            const extraRawBlobs = photoBlobs.slice(1, MAX_AUTO_THUMBS);
+
+            if (primary) {
+                await processPrimaryBlob(primary);
+            } else {
+                setPhotoBlob(null);
+                setPhotoPreview((prev) => {
+                    if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
+                    return null;
+                });
+            }
+
+            if (disposed) return;
+
+            const nextExtras = extraRawBlobs.map((blob) => ({
+                blob,
+                previewUrl: URL.createObjectURL(blob),
+            }));
+            setExtraPhotos((prev) => {
+                prev.forEach((p) => {
+                    if (p.previewUrl.startsWith('blob:')) URL.revokeObjectURL(p.previewUrl);
+                });
+                return nextExtras;
+            });
+
+            await runSpatialAnalysis(scan, primary, extraRawBlobs);
+        })();
+
+        return () => {
+            disposed = true;
+        };
+    }, [
+        initialRecoveredScan,
+        isNewAssetMode,
+        onDraftNameChange,
+        processPrimaryBlob,
+        runSpatialAnalysis,
+    ]);
+
+    useEffect(() => {
+        if (initialRecoveredScan) return;
         if (!autoStartScan) return;
         if (capabilityLoading && !effectiveCapability) return;
         if (!isSpatialCapable) return;
@@ -693,6 +825,7 @@ export const MobileScanner: React.FC<MobileScannerProps> = ({
         capabilityLoading,
         effectiveCapability,
         handleStartSpatialScan,
+        initialRecoveredScan,
         isSpatialCapable,
         stage,
     ]);
@@ -776,7 +909,7 @@ export const MobileScanner: React.FC<MobileScannerProps> = ({
     );
 
     const handleSaveCapture = useCallback(async () => {
-        if (isSaving || isScanningSpatial) return;
+        if (isSaving || isScanningSpatial || saveSucceededRef.current) return;
         if (!photoBlob && !hasSpatialPoints) {
             setErrorMessage(t('digital_v2.photo_required', 'CAPTURA REQUERIDA'));
             void triggerFieldNotification('ERROR');
@@ -1080,63 +1213,73 @@ export const MobileScanner: React.FC<MobileScannerProps> = ({
 
             // Encolar paquete inmutable V2 (keyframes WebP + poses SE(3) + bundle) para refinamiento GPU diferido
             if (isSpatialFlow && inSituMetrology && !hasCloudSpatial && spatialScan) {
-                const blobsToPersist =
-                    allKeyframeBlobs.length > 0
-                        ? allKeyframeBlobs
-                        : pairedKeyframes.length > 0
-                          ? pairedKeyframes.map((k) => k.blob)
-                          : [
-                                ...(photoBlob ? [photoBlob] : []),
-                                ...extraPhotos.map((p) => p.blob),
-                            ];
-                if (blobsToPersist.length > 0) {
-                    await persistCaptureSessionOffline({
-                        sessionId: captureSessionId,
-                        tenantId: activeTenantId,
-                        assetId: finalAssetId,
-                        measurementId: finalMeasurementId,
-                        capturedAt: now,
-                        scan: spatialScan,
-                        keyframeBlobs: blobsToPersist,
-                        pairedKeyframes: pairedKeyframes.length > 0 ? pairedKeyframes : undefined,
-                        inSituMetrology,
-                        localPreviewMesh,
-                        ...(photoBlob && cachedPrimaryDigest
-                            ? {
-                                  preDigestedPrimary: {
-                                      sourceBlob: photoBlob,
-                                      digested: cachedPrimaryDigest,
-                                  },
-                              }
-                            : {}),
-                        locale: resolvedLocale,
-                    });
-                    if (isOnline) {
-                        void syncQueueEngine.triggerReconnectSync();
-                    }
-                } else {
-                    const spatialPayloadSha256 = await saveOfflineSpatialPayload(
-                        spatialScan,
-                        activeTenantId
-                    );
-                    await syncQueueEngine.enqueueTask<GeolappSpatialSyncPayload>(
-                        'GEOLAPP_SPATIAL_ANALYZE',
-                        {
+                try {
+                    const blobsToPersist =
+                        allKeyframeBlobs.length > 0
+                            ? allKeyframeBlobs
+                            : pairedKeyframes.length > 0
+                              ? pairedKeyframes.map((k) => k.blob)
+                              : [
+                                    ...(photoBlob ? [photoBlob] : []),
+                                    ...extraPhotos.map((p) => p.blob),
+                                ];
+                    if (blobsToPersist.length > 0) {
+                        await persistCaptureSessionOffline({
+                            sessionId: captureSessionId,
+                            tenantId: activeTenantId,
                             assetId: finalAssetId,
                             measurementId: finalMeasurementId,
-                            tenantId: activeTenantId,
-                            sha256: primaryUpload?.sha256,
-                            extraSha256s: extraUploads
-                                .map((item) => item.sha256)
-                                .filter((s): s is string => Boolean(s)),
-                            photoUrl: primaryUpload?.url,
-                            spatialPayloadSha256,
+                            capturedAt: now,
+                            scan: spatialScan,
+                            keyframeBlobs: blobsToPersist,
+                            pairedKeyframes:
+                                pairedKeyframes.length > 0 ? pairedKeyframes : undefined,
+                            inSituMetrology,
+                            localPreviewMesh,
+                            ...(photoBlob && cachedPrimaryDigest
+                                ? {
+                                      preDigestedPrimary: {
+                                          sourceBlob: photoBlob,
+                                          digested: cachedPrimaryDigest,
+                                      },
+                                  }
+                                : {}),
                             locale: resolvedLocale,
+                        });
+                        if (isOnline) {
+                            void syncQueueEngine.triggerReconnectSync();
                         }
+                    } else {
+                        const spatialPayloadSha256 = await saveOfflineSpatialPayload(
+                            spatialScan,
+                            activeTenantId
+                        );
+                        await syncQueueEngine.enqueueTask<GeolappSpatialSyncPayload>(
+                            'GEOLAPP_SPATIAL_ANALYZE',
+                            {
+                                assetId: finalAssetId,
+                                measurementId: finalMeasurementId,
+                                tenantId: activeTenantId,
+                                sha256: primaryUpload?.sha256,
+                                extraSha256s: extraUploads
+                                    .map((item) => item.sha256)
+                                    .filter((s): s is string => Boolean(s)),
+                                photoUrl: primaryUpload?.url,
+                                spatialPayloadSha256,
+                                locale: resolvedLocale,
+                            }
+                        );
+                    }
+                } catch (sessionErr: unknown) {
+                    console.warn(
+                        '[MobileScanner] Error empaquetando sesión cloud V2 (medición ya persistida):',
+                        sessionErr
                     );
                 }
             }
 
+            saveSucceededRef.current = true;
+            await confirmNativeScanConsumed(spatialScan?.scanId);
             setUploadProgress(100);
             void triggerFieldNotification('SUCCESS');
             onSuccess(finalMeasurementId, createdId);
@@ -1188,6 +1331,89 @@ export const MobileScanner: React.FC<MobileScannerProps> = ({
         clearCapturedMedia();
     }, [clearCapturedMedia, handleStartSpatialScan, isSpatialCapable]);
 
+    useEffect(() => {
+        if (stage !== 'RESULT') return;
+        if (isNewAssetMode || !assetId) return;
+        if (!hasInSituVolume || !inSituMetrology) return;
+        if (!spatialScan || spatialScan.cancelled) return;
+        if (isSaving || isScanningSpatial || saveSucceededRef.current) return;
+
+        const scanKey =
+            spatialScan.scanId?.trim() ||
+            `scan_${inSituMetrology.computedAt || 'anon'}_${inSituMetrology.volumeM3}`;
+        if (autoSavedScanIdRef.current === scanKey) return;
+        autoSavedScanIdRef.current = scanKey;
+
+        void handleSaveCapture();
+    }, [
+        assetId,
+        handleSaveCapture,
+        hasInSituVolume,
+        inSituMetrology,
+        isNewAssetMode,
+        isSaving,
+        isScanningSpatial,
+        spatialScan,
+        stage,
+    ]);
+
+    const handleConfirmDiscard = useCallback(async () => {
+        setShowDiscardConfirm(false);
+        await confirmNativeScanConsumed(spatialScanRef.current?.scanId);
+        onBack();
+    }, [onBack]);
+
+    const handleRequestBack = useCallback(() => {
+        if (isSaving) return;
+        if (showDiscardConfirm) {
+            setShowDiscardConfirm(false);
+            return;
+        }
+        if (stageRef.current === 'RESULT' && !saveSucceededRef.current) {
+            void triggerFieldImpact('LIGHT');
+            setShowDiscardConfirm(true);
+            return;
+        }
+        clearPendingScanTarget();
+        void confirmNativeScanConsumed(spatialScanRef.current?.scanId);
+        onBack();
+    }, [isSaving, onBack, showDiscardConfirm]);
+
+    const handleRequestBackRef = useRef(handleRequestBack);
+    useEffect(() => {
+        handleRequestBackRef.current = handleRequestBack;
+    }, [handleRequestBack]);
+
+    useEffect(() => {
+        if (!Capacitor.isNativePlatform()) return;
+        let disposed = false;
+        let listenerHandle: { remove: () => Promise<void> } | null = null;
+        try {
+            void Promise.resolve(
+                CapacitorApp.addListener('backButton', () => {
+                    handleRequestBackRef.current();
+                })
+            )
+                .then((handle) => {
+                    if (disposed) {
+                        void handle?.remove?.().catch(() => {});
+                    } else {
+                        listenerHandle = handle;
+                    }
+                })
+                .catch(() => {});
+        } catch {
+            // Entorno sin plugin App disponible
+        }
+
+        return () => {
+            disposed = true;
+            if (listenerHandle) {
+                void listenerHandle.remove().catch(() => {});
+            }
+        };
+    }, []);
+
     useXCoverHardwareKey(
         () => {
             if (isSpatialCapable) {
@@ -1235,8 +1461,9 @@ export const MobileScanner: React.FC<MobileScannerProps> = ({
     );
 
     const suppressScannerChrome =
-        (capabilityLoading && !effectiveCapability) ||
-        (stage === 'READY' && isSpatialCapable && (autoStartScan || isScanningSpatial));
+        !initialRecoveredScan &&
+        ((capabilityLoading && !effectiveCapability) ||
+            (stage === 'READY' && isSpatialCapable && (autoStartScan || isScanningSpatial)));
 
     if (suppressScannerChrome) {
         return (
@@ -1252,7 +1479,7 @@ export const MobileScanner: React.FC<MobileScannerProps> = ({
                 <header className="shrink-0 min-h-[56px] pt-[env(safe-area-inset-top)] px-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000] flex items-center justify-between gap-fib-8">
                     <button
                         type="button"
-                        onClick={onBack}
+                        onClick={handleRequestBack}
                         aria-label={t('common.back_button', 'VOLVER')}
                         className="min-w-[48px] min-h-[48px] bg-transparent border-0 text-[#0F172A] dark:text-[#F3F4F6] flex items-center justify-center cursor-pointer rounded-none"
                     >
@@ -1949,6 +2176,56 @@ export const MobileScanner: React.FC<MobileScannerProps> = ({
                     </div>
                 )}
             </div>
+
+            {showDiscardConfirm && (
+                <div
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label={t('scanner.discard_capture_confirm', '¿DESCARTAR MEDICIÓN?')}
+                    onClick={() => setShowDiscardConfirm(false)}
+                    className="fixed inset-0 z-50 bg-[#000000]/75 flex items-end justify-center p-fib-21 rounded-none shadow-none"
+                >
+                    <div
+                        onClick={(e) => e.stopPropagation()}
+                        className="w-full max-w-md bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] border-l-[4px] border-l-[#C68346] p-fib-21 space-y-fib-13 rounded-none shadow-none"
+                    >
+                        <div className="flex items-center gap-fib-8">
+                            <span className="material-symbols-outlined text-[24px] text-[#C68346]">
+                                warning
+                            </span>
+                            <span className="font-mono text-[16px] font-bold uppercase text-[#0F172A] dark:text-[#F3F4F6]">
+                                {t('scanner.discard_capture_confirm', '¿DESCARTAR MEDICIÓN?')}
+                            </span>
+                        </div>
+                        <div className="flex items-center justify-around pt-fib-13 border-t border-[#E2E8F0] dark:border-[#12151C]">
+                            <button
+                                type="button"
+                                onClick={() => void handleConfirmDiscard()}
+                                disabled={isSaving}
+                                aria-label={t('scanner.discard_confirm_btn', 'DESCARTAR')}
+                                title={t('scanner.discard_confirm_btn', 'DESCARTAR')}
+                                className="min-w-[64px] min-h-[48px] bg-transparent border-0 text-[#C68346] flex items-center justify-center cursor-pointer disabled:opacity-40 rounded-none shadow-none"
+                            >
+                                <span className="material-symbols-outlined text-[28px]">
+                                    close
+                                </span>
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setShowDiscardConfirm(false)}
+                                disabled={isSaving}
+                                aria-label={t('scanner.keep_capture_btn', 'CONSERVAR CAPTURA')}
+                                title={t('scanner.keep_capture_btn', 'CONSERVAR CAPTURA')}
+                                className="min-w-[64px] min-h-[48px] bg-transparent border-0 text-[#00AEEF] flex items-center justify-center cursor-pointer disabled:opacity-40 rounded-none shadow-none"
+                            >
+                                <span className="material-symbols-outlined text-[28px]">
+                                    check
+                                </span>
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
         </div>
     );
 };

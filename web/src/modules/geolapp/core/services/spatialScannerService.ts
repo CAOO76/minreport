@@ -248,14 +248,115 @@ export interface SpatialAnalyzeResult {
     reasoning: string;
 }
 
-interface MinreportSpatialScannerNative {
+export interface PendingScanResultResponse {
+    found: boolean;
+    payload?: SpatialScanNativeResult;
+}
+
+export interface ConfirmScanConsumedResponse {
+    cleared: boolean;
+}
+
+export interface MinreportSpatialScannerPlugin {
     startSpatialScan(): Promise<SpatialScanNativeResult>;
     startCalibration(): Promise<NativeCalibrationResult>;
     getCalibrationStatus(): Promise<NativeCalibrationResult>;
+    getPendingScanResult(): Promise<PendingScanResultResponse>;
+    confirmScanResultConsumed(options?: { scanId?: string }): Promise<ConfirmScanConsumedResponse>;
 }
 
 const MinreportSpatialScanner =
-    registerPlugin<MinreportSpatialScannerNative>('MinreportSpatialScanner');
+    registerPlugin<MinreportSpatialScannerPlugin>('MinreportSpatialScanner');
+
+export const PENDING_SPATIAL_TARGET_STORAGE_KEY = 'minreport_pending_spatial_target_v1';
+export const PENDING_SPATIAL_TARGET_TTL_MS = 24 * 60 * 60 * 1000;
+
+export interface PendingSpatialScanTarget {
+    assetId?: string;
+    assetName?: string;
+    isNewAssetMode: boolean;
+    projectId?: string;
+    projectName?: string;
+    startedAt: number;
+}
+
+export interface HydratedSpatialScanResult {
+    scan: SpatialScanNativeResult;
+    photoBlobs: Blob[];
+    pairedKeyframes: PairedSpatialKeyframe[];
+}
+
+export interface RecoveredSpatialScan extends HydratedSpatialScanResult {
+    target: PendingSpatialScanTarget | null;
+}
+
+export function savePendingScanTarget(target: PendingSpatialScanTarget): void {
+    if (typeof window === 'undefined') return;
+    try {
+        const sanitized: PendingSpatialScanTarget = {
+            ...(target.assetId ? { assetId: target.assetId } : {}),
+            ...(target.assetName ? { assetName: target.assetName } : {}),
+            isNewAssetMode: Boolean(target.isNewAssetMode),
+            ...(target.projectId ? { projectId: target.projectId } : {}),
+            ...(target.projectName ? { projectName: target.projectName } : {}),
+            startedAt:
+                typeof target.startedAt === 'number' && Number.isFinite(target.startedAt) && target.startedAt > 0
+                    ? target.startedAt
+                    : Date.now(),
+        };
+        window.localStorage.setItem(PENDING_SPATIAL_TARGET_STORAGE_KEY, JSON.stringify(sanitized));
+    } catch {
+        // Ignorar cuotas o restricciones de almacenamiento
+    }
+}
+
+export function clearPendingScanTarget(): void {
+    if (typeof window === 'undefined') return;
+    try {
+        window.localStorage.removeItem(PENDING_SPATIAL_TARGET_STORAGE_KEY);
+    } catch {
+        // Ignorar errores de almacenamiento
+    }
+}
+
+export function readPendingScanTarget(): PendingSpatialScanTarget | null {
+    if (typeof window === 'undefined') return null;
+    try {
+        const raw = window.localStorage.getItem(PENDING_SPATIAL_TARGET_STORAGE_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw) as Partial<PendingSpatialScanTarget> | null;
+        if (!parsed || typeof parsed !== 'object') {
+            clearPendingScanTarget();
+            return null;
+        }
+        const startedAt = typeof parsed.startedAt === 'number' && Number.isFinite(parsed.startedAt)
+            ? parsed.startedAt
+            : 0;
+        if (startedAt <= 0 || Date.now() - startedAt > PENDING_SPATIAL_TARGET_TTL_MS) {
+            clearPendingScanTarget();
+            return null;
+        }
+        return {
+            ...(typeof parsed.assetId === 'string' && parsed.assetId.trim()
+                ? { assetId: parsed.assetId.trim() }
+                : {}),
+            ...(typeof parsed.assetName === 'string' && parsed.assetName.trim()
+                ? { assetName: parsed.assetName.trim() }
+                : {}),
+            isNewAssetMode: Boolean(parsed.isNewAssetMode),
+            ...(typeof parsed.projectId === 'string' && parsed.projectId.trim()
+                ? { projectId: parsed.projectId.trim() }
+                : {}),
+            ...(typeof parsed.projectName === 'string' && parsed.projectName.trim()
+                ? { projectName: parsed.projectName.trim() }
+                : {}),
+            startedAt,
+        };
+    } catch {
+        clearPendingScanTarget();
+        return null;
+    }
+}
 
 function blobToBase64Raw(blob: Blob): Promise<string> {
     return new Promise((resolve, reject) => {
@@ -1399,6 +1500,88 @@ export async function startNativeSpatialScan(): Promise<{
 
     const normalizedScan = normalizeNativeSpatialScan(raw);
     return loadPairedScanKeyframes(normalizedScan);
+}
+
+/**
+ * Hidrata un payload crudo proveniente de `appRestoredResult` o `getPendingScanResult()`
+ * usando el mismo normalizador y cargador de keyframes 1:1 que `startNativeSpatialScan()`,
+ * adjuntando el `target` pendiente guardado en `localStorage`.
+ */
+export async function hydrateRestoredNativeScan(
+    rawPayload: unknown
+): Promise<RecoveredSpatialScan | null> {
+    if (!rawPayload || typeof rawPayload !== 'object') {
+        return null;
+    }
+    const raw = rawPayload as Record<string, unknown>;
+    const rawErrorCode = typeof raw.errorCode === 'string' ? raw.errorCode.trim() : '';
+    const rawErrorMessage = typeof raw.errorMessage === 'string' ? raw.errorMessage.trim() : '';
+    if (raw.cancelled === true && !rawErrorCode && !rawErrorMessage) {
+        return null;
+    }
+    if (rawErrorCode || rawErrorMessage) {
+        return {
+            scan: {
+                ...(raw as unknown as SpatialScanNativeResult),
+                cancelled: true,
+                ...(rawErrorCode ? { errorCode: rawErrorCode } : {}),
+                ...(rawErrorMessage ? { errorMessage: rawErrorMessage } : {}),
+            },
+            photoBlobs: [],
+            pairedKeyframes: [],
+            target: readPendingScanTarget(),
+        };
+    }
+
+    const normalizedScan = normalizeNativeSpatialScan(rawPayload);
+    if (normalizedScan.cancelled) {
+        return null;
+    }
+    const hydrated = await loadPairedScanKeyframes(normalizedScan);
+    return {
+        ...hydrated,
+        target: readPendingScanTarget(),
+    };
+}
+
+/**
+ * Consulta `MinreportSpatialScanner.getPendingScanResult()` tras un reinicio de proceso (LMK)
+ * e hidrata el resultado sin borrar el archivo de respaldo nativo hasta confirmar consumo.
+ */
+export async function consumePendingRecoveredScan(): Promise<RecoveredSpatialScan | null> {
+    if (!Capacitor.isNativePlatform()) {
+        return null;
+    }
+    try {
+        const res = await MinreportSpatialScanner.getPendingScanResult();
+        if (!res || !res.found || !res.payload) {
+            return null;
+        }
+        return await hydrateRestoredNativeScan(res.payload);
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Confirma al plugin Android que el escaneo ya fue persistido o descartado explícitamente
+ * para que elimine `pending_scan_recovery.json`, y limpia `minreport_pending_spatial_target_v1`.
+ */
+export async function confirmNativeScanConsumed(
+    scanId?: string
+): Promise<ConfirmScanConsumedResponse> {
+    clearPendingScanTarget();
+    if (!Capacitor.isNativePlatform()) {
+        return { cleared: true };
+    }
+    try {
+        const cleanScanId = typeof scanId === 'string' && scanId.trim() ? scanId.trim() : undefined;
+        return await MinreportSpatialScanner.confirmScanResultConsumed(
+            cleanScanId ? { scanId: cleanScanId } : undefined
+        );
+    } catch {
+        return { cleared: false };
+    }
 }
 
 /**
