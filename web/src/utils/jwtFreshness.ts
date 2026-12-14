@@ -1,4 +1,5 @@
 const DEV_TOKEN_STORAGE_KEYS = ['dev_auth_token', 'dev_vault_token'] as const;
+const ADMIN_TOKEN_STORAGE_KEYS = ['admin_auth_token'] as const;
 
 function decodeBase64UrlSegment(segment: string): string | null {
     const normalized = segment.replace(/-/g, '+').replace(/_/g, '/');
@@ -85,6 +86,37 @@ export function clearDevTokensFromStorage(): void {
     if (typeof window === 'undefined') return;
     try {
         for (const key of DEV_TOKEN_STORAGE_KEYS) {
+            window.localStorage.removeItem(key);
+        }
+    } catch {
+        // Ignorar restricciones de almacenamiento
+    }
+}
+
+/**
+ * Descarta de `localStorage` el token de 2º ADMIN si ya expiró o está malformado.
+ */
+export function evictExpiredAdminTokensFromStorage(): void {
+    if (typeof window === 'undefined') return;
+    try {
+        for (const key of ADMIN_TOKEN_STORAGE_KEYS) {
+            const raw = window.localStorage.getItem(key);
+            if (raw && !isClientCachedJwtFresh(raw)) {
+                window.localStorage.removeItem(key);
+            }
+        }
+    } catch {
+        // Ignorar restricciones de almacenamiento en contextos privados
+    }
+}
+
+/**
+ * Elimina completamente los tokens de 2º ADMIN en caché local cuando cierra o falla la sesión.
+ */
+export function clearAdminTokensFromStorage(): void {
+    if (typeof window === 'undefined') return;
+    try {
+        for (const key of ADMIN_TOKEN_STORAGE_KEYS) {
             window.localStorage.removeItem(key);
         }
     } catch {

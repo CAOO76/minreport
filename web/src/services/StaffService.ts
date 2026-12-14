@@ -1,10 +1,14 @@
 import { z } from 'zod';
+import i18n from '../i18n';
 import { auth } from '../config/firebase';
 import { getApiUrl } from '../utils/network';
+import { computeCanonicalPayloadHash } from './b2bProjectsService';
 import {
     RemoveB2BMemberPayloadSchema,
+    SelfSupplyChannelPayloadSchema,
     UpdateB2BMemberPayloadSchema,
     UpsertB2BMemberPayloadSchema,
+    type B2BScope,
     type B2BSeatRole,
 } from '../contracts';
 import type {
@@ -22,6 +26,8 @@ export interface B2BMemberRecord {
     taxId?: string;
     countryCode?: string;
     role: B2BSeatRole;
+    b2bScope?: B2BScope;
+    assignedProjectIds?: string[];
     jobTitle?: string;
     allowedModules: {
         opermaq: boolean;
@@ -43,15 +49,9 @@ export type UpsertMemberInput = z.input<typeof UpsertB2BMemberPayloadSchema>;
 export type UpdateMemberInput = Omit<z.input<typeof UpdateB2BMemberPayloadSchema>, 'accountId'> & {
     accountId?: string;
 };
-
-export interface SelfSupplyChannelInput {
+export type SelfSupplyChannelInput = z.input<typeof SelfSupplyChannelPayloadSchema> & {
     accountId: string;
-    confirmationKeyword: 'ACTUALIZAR';
-    phoneE164?: string | null;
-    whatsappOptInAccepted?: boolean;
-    supplyProfile?: SupplyMemberProfile | null;
-    notificationPreferences?: MemberNotificationPreferences | null;
-}
+};
 
 export interface SelfSupplyChannelResponse {
     success: boolean;
@@ -76,8 +76,38 @@ export interface MutateMemberResponse {
     uid: string;
 }
 
+function createStaffError(
+    i18nKey: string,
+    code: string,
+    params?: Record<string, unknown>,
+    status?: number
+): Error & { code?: string; i18nKey?: string; status?: number } {
+    const msg = i18n.isInitialized
+        ? i18n.t(i18nKey, { ...(params || {}), defaultValue: i18nKey })
+        : i18nKey;
+    const err = new Error(String(msg)) as Error & { code?: string; i18nKey?: string; status?: number };
+    err.code = code;
+    err.i18nKey = i18nKey;
+    if (status !== undefined) err.status = status;
+    return err;
+}
+
+async function computeBodyStepUpHeader(body: unknown): Promise<string | undefined> {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return undefined;
+    const rec = body as Record<string, unknown>;
+    if (typeof rec.stepUpProof !== 'string' || !rec.stepUpProof.trim()) return undefined;
+    const clone: Record<string, unknown> = { ...rec };
+    delete clone.stepUpProof;
+    delete clone.confirmationKeyword;
+    delete clone.confirmKeyword;
+    return computeCanonicalPayloadHash(clone);
+}
+
 export class StaffService {
-    private static async getAuthHeaders(accountId?: string): Promise<Record<string, string>> {
+    private static async getAuthHeaders(
+        accountId?: string,
+        bodyForStepUpHash?: unknown
+    ): Promise<Record<string, string>> {
         let idToken = '';
         if (auth.currentUser) {
             idToken = await auth.currentUser.getIdToken();
@@ -86,7 +116,7 @@ export class StaffService {
         }
 
         if (!idToken) {
-            throw new Error('Sesión autenticada requerida para gestionar equipo corporativo.');
+            throw createStaffError('b2b_errors.auth_required', 'AUTH_REQUIRED', undefined, 401);
         }
 
         const headers: Record<string, string> = {
@@ -98,21 +128,30 @@ export class StaffService {
             headers['X-Active-Account-Id'] = accountId;
         }
 
+        const stepUpHash = await computeBodyStepUpHeader(bodyForStepUpHash);
+        if (stepUpHash) {
+            headers['X-StepUp-Payload-Hash'] = stepUpHash;
+        }
+
         return headers;
     }
 
     static async listMembers(accountId: string): Promise<B2BMemberRecord[]> {
         if (!accountId) return [];
+        const path = `/api/staff/members?accountId=${encodeURIComponent(accountId)}`;
         const headers = await this.getAuthHeaders(accountId);
-        const url = getApiUrl(`/api/staff/members?accountId=${encodeURIComponent(accountId)}`);
-        const response = await fetch(url, {
+        const response = await fetch(getApiUrl(path), {
             method: 'GET',
             headers,
         });
 
         const body = await response.json().catch(() => ({}));
         if (!response.ok) {
-            throw new Error(body?.error || `Error HTTP ${response.status} al listar integrantes.`);
+            if (body?.error) throw new Error(String(body.error));
+            throw createStaffError('b2b_errors.http_error', `HTTP_${response.status}`, {
+                status: response.status,
+                path,
+            }, response.status);
         }
 
         return Array.isArray(body?.members) ? (body.members as B2BMemberRecord[]) : [];
@@ -120,9 +159,9 @@ export class StaffService {
 
     static async upsertMember(payload: UpsertMemberInput): Promise<UpsertMemberResponse> {
         const parsed = UpsertB2BMemberPayloadSchema.parse(payload);
-        const headers = await this.getAuthHeaders(parsed.accountId);
-        const url = getApiUrl('/api/staff/members');
-        const response = await fetch(url, {
+        const path = '/api/staff/members';
+        const headers = await this.getAuthHeaders(parsed.accountId, parsed);
+        const response = await fetch(getApiUrl(path), {
             method: 'POST',
             headers,
             body: JSON.stringify(parsed),
@@ -130,7 +169,11 @@ export class StaffService {
 
         const body = await response.json().catch(() => ({}));
         if (!response.ok) {
-            throw new Error(body?.error || `Error HTTP ${response.status} al registrar integrante.`);
+            if (body?.error) throw new Error(String(body.error));
+            throw createStaffError('b2b_errors.http_error', `HTTP_${response.status}`, {
+                status: response.status,
+                path,
+            }, response.status);
         }
 
         return body as UpsertMemberResponse;
@@ -145,9 +188,9 @@ export class StaffService {
             ...payload,
             accountId,
         });
-        const headers = await this.getAuthHeaders(accountId);
-        const url = getApiUrl(`/api/staff/members/${encodeURIComponent(memberUid)}`);
-        const response = await fetch(url, {
+        const path = `/api/staff/members/${encodeURIComponent(memberUid)}`;
+        const headers = await this.getAuthHeaders(accountId, parsed);
+        const response = await fetch(getApiUrl(path), {
             method: 'PATCH',
             headers,
             body: JSON.stringify(parsed),
@@ -155,7 +198,11 @@ export class StaffService {
 
         const body = await response.json().catch(() => ({}));
         if (!response.ok) {
-            throw new Error(body?.error || `Error HTTP ${response.status} al actualizar integrante.`);
+            if (body?.error) throw new Error(String(body.error));
+            throw createStaffError('b2b_errors.http_error', `HTTP_${response.status}`, {
+                status: response.status,
+                path,
+            }, response.status);
         }
 
         return body as MutateMemberResponse;
@@ -164,19 +211,22 @@ export class StaffService {
     static async updateSelfSupplyChannel(
         payload: SelfSupplyChannelInput
     ): Promise<SelfSupplyChannelResponse> {
-        const headers = await this.getAuthHeaders(payload.accountId);
-        const url = getApiUrl('/api/staff/me/supply-channel');
-        const response = await fetch(url, {
+        const parsed = SelfSupplyChannelPayloadSchema.parse(payload);
+        const path = '/api/staff/me/supply-channel';
+        const headers = await this.getAuthHeaders(parsed.accountId, parsed);
+        const response = await fetch(getApiUrl(path), {
             method: 'PATCH',
             headers,
-            body: JSON.stringify(payload),
+            body: JSON.stringify(parsed),
         });
 
         const body = await response.json().catch(() => ({}));
         if (!response.ok) {
-            throw new Error(
-                body?.error || `Error HTTP ${response.status} al actualizar canal propio de Abastecimiento.`
-            );
+            if (body?.error) throw new Error(String(body.error));
+            throw createStaffError('b2b_errors.http_error', `HTTP_${response.status}`, {
+                status: response.status,
+                path,
+            }, response.status);
         }
 
         return body as SelfSupplyChannelResponse;
@@ -185,15 +235,17 @@ export class StaffService {
     static async removeMember(
         accountId: string,
         memberUid: string,
-        confirmationKeyword: 'ACTUALIZAR' = 'ACTUALIZAR'
+        confirmationKeyword: 'ACTUALIZAR' = 'ACTUALIZAR',
+        stepUpProof?: string
     ): Promise<MutateMemberResponse> {
         const parsed = RemoveB2BMemberPayloadSchema.parse({
             accountId,
             confirmationKeyword,
+            ...(stepUpProof ? { stepUpProof } : {}),
         });
-        const headers = await this.getAuthHeaders(accountId);
-        const url = getApiUrl(`/api/staff/members/${encodeURIComponent(memberUid)}`);
-        const response = await fetch(url, {
+        const path = `/api/staff/members/${encodeURIComponent(memberUid)}`;
+        const headers = await this.getAuthHeaders(accountId, parsed);
+        const response = await fetch(getApiUrl(path), {
             method: 'DELETE',
             headers,
             body: JSON.stringify(parsed),
@@ -201,7 +253,11 @@ export class StaffService {
 
         const body = await response.json().catch(() => ({}));
         if (!response.ok) {
-            throw new Error(body?.error || `Error HTTP ${response.status} al desvincular integrante.`);
+            if (body?.error) throw new Error(String(body.error));
+            throw createStaffError('b2b_errors.http_error', `HTTP_${response.status}`, {
+                status: response.status,
+                path,
+            }, response.status);
         }
 
         return body as MutateMemberResponse;

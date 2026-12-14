@@ -406,6 +406,12 @@
       "indexes": []
     },
     {
+      "collectionGroup": "admin_challenges",
+      "fieldPath": "ttlExpiresAt",
+      "ttl": true,
+      "indexes": []
+    },
+    {
       "collectionGroup": "equipment_onboarding_requests",
       "fieldPath": "ttlExpiresAt",
       "ttl": true,

@@ -65,7 +65,189 @@ export interface AirlockEvaluationResult {
     detectedSensitiveCategories: string[];
 }
 
+export type EphemeralLegalTokenCategory = 'RUT' | 'TEL' | 'EMAIL' | 'UTM' | 'GPS' | 'CONTRACT';
+
+export interface EphemeralLegalTokenizeResult {
+    tokenizedText: string;
+    tokenCount: number;
+    categories: EphemeralLegalTokenCategory[];
+}
+
+export interface EphemeralLegalTokenizer {
+    tokenize: (rawText: string) => EphemeralLegalTokenizeResult;
+    rehydrateString: (text: string) => string;
+    rehydrateValue: <T>(value: T) => T;
+    getStats: () => {
+        tokenCount: number;
+        categories: EphemeralLegalTokenCategory[];
+        destroyed: boolean;
+    };
+    destroy: () => void;
+}
+
+const EPHEMERAL_PLACEHOLDER_REGEX = /<<(RUT|TEL|EMAIL|UTM|GPS|CONTRACT)_(\d+)>>/g;
+
+/**
+ * Tokenizador Reversible Efímero en RAM (Carril A `TENANT_PRIVATE` — Ley N° 21.719 / CDPA).
+ *
+ * Reemplaza determinísticamente los 6 patrones PII/sensibles chilenos por marcadores
+ * trazables (`<<RUT_1>>`, `<<TEL_1>>`, `<<EMAIL_1>>`, `<<UTM_1>>`, `<<GPS_1>>`, `<<CONTRACT_1>>`)
+ * antes de invocar inferencia privada en Gemini, permitiendo re-hidratar determinísticamente
+ * el objeto JSON validado por Zod y destruir inmediatamente la tabla de correspondencia en RAM.
+ */
+export function createEphemeralLegalTokenizer(): EphemeralLegalTokenizer {
+    const tokenToOriginal = new Map<string, string>();
+    const originalKeyToToken = new Map<string, string>();
+    const counters: Record<EphemeralLegalTokenCategory, number> = {
+        RUT: 0,
+        TEL: 0,
+        EMAIL: 0,
+        UTM: 0,
+        GPS: 0,
+        CONTRACT: 0,
+    };
+    const seenCategories = new Set<EphemeralLegalTokenCategory>();
+    let destroyed = false;
+
+    const assertActive = () => {
+        if (destroyed) {
+            throw new Error(
+                'EPHEMERAL_TOKENIZER_DESTROYED: El mapa de tokenización reversible ya fue destruido en RAM.'
+            );
+        }
+    };
+
+    const registerToken = (category: EphemeralLegalTokenCategory, rawMatch: string): string => {
+        const normalizedKey = `${category}:${rawMatch.trim().toLowerCase()}`;
+        const existing = originalKeyToToken.get(normalizedKey);
+        if (existing) {
+            seenCategories.add(category);
+            return existing;
+        }
+        counters[category] += 1;
+        const placeholder = `<<${category}_${counters[category]}>>`;
+        tokenToOriginal.set(placeholder, rawMatch);
+        originalKeyToToken.set(normalizedKey, placeholder);
+        seenCategories.add(category);
+        return placeholder;
+    };
+
+    const tokenize = (rawText: string): EphemeralLegalTokenizeResult => {
+        assertActive();
+        let text = String(rawText || '');
+        const localCats = new Set<EphemeralLegalTokenCategory>();
+
+        const replacePattern = (regex: RegExp, category: EphemeralLegalTokenCategory) => {
+            regex.lastIndex = 0;
+            text = text.replace(regex, (match) => {
+                // No re-tokenizar marcadores ya generados
+                if (match.startsWith('<<') && match.endsWith('>>')) {
+                    return match;
+                }
+                localCats.add(category);
+                return registerToken(category, match);
+            });
+        };
+
+        // 1. EMAIL (antes de TEL y RUT para no fragmentar dominios/locales con números)
+        replacePattern(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, 'EMAIL');
+
+        // 2. RUT chileno (ej. 76.123.456-K, 12345678-9)
+        replacePattern(/(?<![\d-])\b\d{1,2}\.?\d{3}\.?\d{3}-[\dkK]\b/g, 'RUT');
+
+        // 3. TEL (teléfonos móviles/fijos de Chile +56 9..., +56 2..., 9 XXXX XXXX e ITU-T E.164)
+        replacePattern(
+            /(?<![\dA-Za-z])(?:\+?56[\s.-]*)?(?:9[\s.-]*\d{4}[\s.-]*\d{4}|2[\s.-]*\d{4}[\s.-]*\d{4})\b/g,
+            'TEL'
+        );
+        replacePattern(/(?<![\w.])\+[1-9]\d{6,14}\b/g, 'TEL');
+        replacePattern(/(?<![\w.])\+[1-9]\d{0,2}(?:[\s().-]+\d{2,5}){2,4}\b/g, 'TEL');
+
+        // 4. GPS (coordenadas decimales WGS84 lat, lon)
+        replacePattern(/[-+]?\d{1,2}\.\d{4,}\s*,\s*[-+]?\d{1,3}\.\d{4,}/g, 'GPS');
+
+        // 5. UTM (coordenadas UTM mineras Chile/globales: zona+banda+E+N y formatos Norte/Este)
+        replacePattern(
+            /\b(?:(?:UTM|ZONA|ZONE)\s*[:#-]?\s*)?(?:0?[1-9]|[1-5]\d|60)\s*[C-HJ-NP-X](?:\s+|\s*[,;/-]\s*)\d{6}(?:[.,]\d+)?(?:\s*m?\s*E)?[\s,;/-]+(?:10000000|0?\d{6,7}|\d{1,8}(?=(?:[.,]\d+)?\s*m\s*N\b))(?:[.,]\d+)?(?:\s*m?\s*N)?\b/gi,
+            'UTM'
+        );
+        replacePattern(
+            /\b(?:NORTE|N)\s*[:=]?\s*\d{1,2}\.?\d{3}\.?\d{3}(?:[.,]\d+)?\s*[,;/\s]+\s*(?:ESTE|E)\s*[:=]?\s*\d{3}\.?\d{3}(?:[.,]\d+)?\b/gi,
+            'UTM'
+        );
+        replacePattern(
+            /\b(?:ESTE|E)\s*[:=]?\s*\d{3}\.?\d{3}(?:[.,]\d+)?\s*[,;/\s]+\s*(?:NORTE|N)\s*[:=]?\s*\d{1,2}\.?\d{3}\.?\d{3}(?:[.,]\d+)?\b/gi,
+            'UTM'
+        );
+
+        // 6. CONTRACT (contratos, órdenes de compra, licitaciones y referencias comerciales con dígitos)
+        replacePattern(
+            /\b(?:OC|PO|CONTRATO|LICITACI[OÓ]N)\s*[-#:]?\s*(?=[A-Z0-9/-]*\d)[A-Z0-9/-]{3,28}\b/gi,
+            'CONTRACT'
+        );
+
+        return {
+            tokenizedText: text,
+            tokenCount: tokenToOriginal.size,
+            categories: Array.from(localCats),
+        };
+    };
+
+    const rehydrateString = (text: string): string => {
+        assertActive();
+        if (typeof text !== 'string' || !text.includes('<<')) {
+            return text;
+        }
+        return text.replace(EPHEMERAL_PLACEHOLDER_REGEX, (fullToken) => {
+            return tokenToOriginal.get(fullToken) ?? fullToken;
+        });
+    };
+
+    const rehydrateValue = <T>(value: T): T => {
+        assertActive();
+        if (typeof value === 'string') {
+            return rehydrateString(value) as unknown as T;
+        }
+        if (Array.isArray(value)) {
+            return value.map((item) => rehydrateValue(item)) as unknown as T;
+        }
+        if (value !== null && typeof value === 'object') {
+            if (value instanceof Date) {
+                return value;
+            }
+            const out: Record<string, unknown> = {};
+            for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+                out[k] = rehydrateValue(v);
+            }
+            return out as T;
+        }
+        return value;
+    };
+
+    const getStats = () => ({
+        tokenCount: destroyed ? 0 : tokenToOriginal.size,
+        categories: destroyed ? [] : Array.from(seenCategories),
+        destroyed,
+    });
+
+    const destroy = () => {
+        tokenToOriginal.clear();
+        originalKeyToToken.clear();
+        seenCategories.clear();
+        destroyed = true;
+    };
+
+    return {
+        tokenize,
+        rehydrateString,
+        rehydrateValue,
+        getStats,
+        destroy,
+    };
+}
+
 export class ConfidentialityAirlockService {
+    public static createEphemeralLegalTokenizer = createEphemeralLegalTokenizer;
     /**
      * Redacción determinista de primera línea (0 ms, 100% determinista — Ley N° 19.628, Nueva Ley N° 21.719 y Multi-País).
      * Cubre RUT (CL), RUC (PE), CNPJ/CPF (BR), CUIT/CUIL (AR), correos, teléfonos +56 e internacionales E.164,

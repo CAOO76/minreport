@@ -1,7 +1,10 @@
-import { resolveDevRootPassword } from '../config/secrets';
+import { resolveDevRootPassword, resolveSuperAdminPassword } from '../config/secrets';
+import { env } from '../config/env';
 
 export const DEV_ROOT_EMAIL = 'dev@minreport.com';
 export const DEV_ROOT_UID = 'dev-master-root-uid';
+export const SUPER_ADMIN_UID = 'super-admin-uid';
+export const SUPER_ADMIN_DEFAULT_EMAIL = 'admin@minreport.com';
 
 /**
  * LISTA BLANCA SOBERANA DE IDENTIDADES PROTEGIDAS (ANTI-PURGA)
@@ -9,7 +12,7 @@ export const DEV_ROOT_UID = 'dev-master-root-uid';
  */
 export const PROTECTED_SYSTEM_UIDS = new Set<string>([
     DEV_ROOT_UID,
-    'super-admin-uid',
+    SUPER_ADMIN_UID,
     'super-admin-id',
     'dev-test-client-uid',
     'dev-master-sandbox'
@@ -20,6 +23,8 @@ export const isProtectedSystemAccount = (identifier?: string | null): boolean =>
     const cleanId = identifier.trim().toLowerCase();
     if (PROTECTED_SYSTEM_UIDS.has(identifier)) return true;
     if (cleanId === DEV_ROOT_EMAIL.toLowerCase()) return true;
+    if (cleanId === SUPER_ADMIN_DEFAULT_EMAIL.toLowerCase()) return true;
+    if (cleanId === env.SUPER_ADMIN_EMAIL.trim().toLowerCase()) return true;
     if (cleanId === 'superadmin@local.test' || cleanId === 'superadmin@company.com') return true;
     return false;
 };
@@ -173,4 +178,73 @@ export const ensureDevRootAccount = async (): Promise<void> => {
     }, { merge: true });
 
     console.log('[BOOTSTRAP] Cuenta DEV y Workspace Sandbox asegurados.');
+};
+
+/**
+ * Bootstrapping determinista e idempotente de la Cuenta Soberana 2º ADMIN (`SUPER_ADMIN`).
+ * Nunca imprime credenciales ni contraseñas en consola.
+ */
+export const ensureSuperAdminAccount = async (): Promise<void> => {
+    const { auth, db } = await import('../config/firebase');
+    const adminEmail = (env.SUPER_ADMIN_EMAIL || SUPER_ADMIN_DEFAULT_EMAIL).trim().toLowerCase();
+    console.log('[BOOTSTRAP] Verificando cuenta soberana 2º ADMIN...');
+
+    const password = (await resolveSuperAdminPassword())?.trim() || '';
+    if (!password) {
+        console.warn('[BOOTSTRAP] SUPER_ADMIN_PASSWORD no configurado en Secret Manager / entorno. Omitiendo aprovisionamiento de contraseña.');
+        return;
+    }
+
+    let userRecord: any;
+    try {
+        userRecord = await auth.getUser(SUPER_ADMIN_UID);
+    } catch (err: any) {
+        const errCode = String(err?.code || '');
+        if (errCode === 'auth/user-not-found') {
+            try {
+                userRecord = await auth.getUserByEmail(adminEmail);
+            } catch (emailErr: any) {
+                if (emailErr?.code === 'auth/user-not-found') {
+                    userRecord = await auth.createUser({
+                        uid: SUPER_ADMIN_UID,
+                        email: adminEmail,
+                        password,
+                        displayName: 'MINREPORT ADMIN',
+                        emailVerified: true,
+                        disabled: false,
+                    });
+                    console.log(`[BOOTSTRAP] Cuenta 2º ADMIN creada determinísticamente con UID: ${SUPER_ADMIN_UID}`);
+                } else {
+                    throw emailErr;
+                }
+            }
+        } else {
+            console.warn('[BOOTSTRAP] Error consultando Auth para cuenta 2º ADMIN:', errCode || err?.message);
+            return;
+        }
+    }
+
+    const activeUid = userRecord?.uid || SUPER_ADMIN_UID;
+    await auth.setCustomUserClaims(activeUid, {
+        role: 'SUPER_ADMIN',
+        accountTier: 2,
+        classification: 'admin',
+        admin: true,
+    });
+
+    await db.collection('users').doc(activeUid).set(
+        {
+            uid: activeUid,
+            email: adminEmail,
+            displayName: 'MINREPORT ADMIN',
+            role: 'SUPER_ADMIN',
+            accountTier: 2,
+            classification: 'admin',
+            status: 'ACTIVE',
+            updatedAt: Date.now(),
+        },
+        { merge: true }
+    );
+
+    console.log('[BOOTSTRAP] Cuenta soberana 2º ADMIN asegurada.');
 };

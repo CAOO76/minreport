@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import { auth, db } from '../config/firebase';
 import { env, isDevPrivateReleaseStage } from '../config/env';
 import { evaluatePilotExpiration, resolveEffectiveModuleAccess } from '../contracts/session.contracts';
+import type { B2BScope, OperationalTopology } from '../contracts/mining-projects.contracts';
 import { CoreModuleId, isCoreModuleId } from '../core/modules/module-registry';
 import { logThrottledAuthFailure } from './auth';
 
@@ -42,6 +43,10 @@ export interface OpermaqFunctionalContext {
     dataScope: 'PRODUCTION' | 'SANDBOX';
     countryCode?: string;
     coBrandingLogoUrl?: string | null;
+    role?: string;
+    operationalTopology?: OperationalTopology;
+    b2bScope?: B2BScope;
+    assignedProjectIds?: string[];
     capabilities: {
         canInspect: boolean;
         canManageFleet: boolean;
@@ -72,9 +77,13 @@ export interface ScopedRequest extends Request {
     moduleContext?: ModuleSessionContext;
 }
 
-export function resolveModuleSessionScope(moduleId: CoreModuleId = 'opermaq') {
+function buildModuleSessionScopeMiddleware(
+    moduleId: CoreModuleId = 'opermaq',
+    options: { requireModuleEntitlement?: boolean } = {}
+) {
+    const requireModuleEntitlement = options.requireModuleEntitlement !== false;
     return async (req: ScopedRequest, res: Response, next: NextFunction) => {
-        if (!isCoreModuleId(moduleId)) {
+        if (requireModuleEntitlement && !isCoreModuleId(moduleId)) {
             return res.status(403).json({
                 error: 'MODULO_NO_REGISTRADO: El módulo solicitado no está registrado en MINREPORT Core.',
                 moduleDisabled: true,
@@ -238,10 +247,7 @@ export function resolveModuleSessionScope(moduleId: CoreModuleId = 'opermaq') {
             if (
                 resolvedTenantId &&
                 resolvedTenantId !== 'dev-master-sandbox' &&
-                !hasFullSuiteOverride &&
-                accountData?.ownerId !== uid &&
-                (!membership ||
-                    (membership?.allowedModules === undefined && !Array.isArray(membership?.assignedModules)))
+                !hasFullSuiteOverride
             ) {
                 try {
                     const memberSnap = await db
@@ -252,20 +258,27 @@ export function resolveModuleSessionScope(moduleId: CoreModuleId = 'opermaq') {
                         .get();
                     if (memberSnap.exists) {
                         const rawMemberData = memberSnap.data() || {};
-                        const memberStatus = String(rawMemberData.status || 'ACTIVE').toUpperCase();
+                        const memberStatus = String(rawMemberData.status || 'ACTIVE').trim().toUpperCase();
                         if (
-                            memberStatus !== 'SUSPENDED' &&
-                            memberStatus !== 'REVOKED' &&
-                            memberStatus !== 'INACTIVE' &&
-                            memberStatus !== 'DELETED'
+                            memberStatus === 'SUSPENDED' ||
+                            memberStatus === 'REVOKED' ||
+                            memberStatus === 'INACTIVE' ||
+                            memberStatus === 'DELETED'
                         ) {
-                            hasActiveMemberDoc = true;
-                            memberDocRole = String(rawMemberData.role || '').toUpperCase();
-                            memberData = rawMemberData;
+                            return res.status(403).json({
+                                error: 'MEMBRESIA_INACTIVA: El integrante no se encuentra activo en esta cuenta.',
+                                code: 'MEMBER_INACTIVE',
+                            });
                         }
+                        hasActiveMemberDoc = true;
+                        memberDocRole = String(rawMemberData.role || '').trim().toUpperCase();
+                        memberData = rawMemberData;
                     }
                 } catch {
-                    hasActiveMemberDoc = false;
+                    return res.status(403).json({
+                        error: 'No fue posible verificar membresía activa de la cuenta.',
+                        code: 'TENANT_ACCESS_DENIED',
+                    });
                 }
             }
 
@@ -296,7 +309,10 @@ export function resolveModuleSessionScope(moduleId: CoreModuleId = 'opermaq') {
             const accountStatus = String(accountData?.status || 'ACTIVE').toUpperCase();
             if (
                 !hasFullSuiteOverride &&
-                (accountStatus === 'PENDING_APPROVAL' || accountStatus === 'REJECTED' || accountStatus === 'SUSPENDED')
+                (accountStatus === 'PENDING_APPROVAL' ||
+                    accountStatus === 'REJECTED' ||
+                    accountStatus === 'SUSPENDED' ||
+                    accountStatus === 'REVOKED')
             ) {
                 return res.status(403).json({
                     error: `CUENTA_${accountStatus}: La cuenta organizacional no se encuentra habilitada para operación modular.`,
@@ -305,7 +321,7 @@ export function resolveModuleSessionScope(moduleId: CoreModuleId = 'opermaq') {
 
             const lastModulesStatusTimeoutAt = lastModulesStatusTimeoutByModule.get(moduleId) || 0;
             let globalModuleActive = true;
-            if (!hasFullSuiteOverride && Date.now() - lastModulesStatusTimeoutAt > 5000) {
+            if (requireModuleEntitlement && !hasFullSuiteOverride && Date.now() - lastModulesStatusTimeoutAt > 5000) {
                 const modResult = await readWithFailOpenTimeout<boolean | 'TIMEOUT'>(
                     async () => {
                         const modSnap = await db.collection('modules_status').doc(moduleId).get();
@@ -326,7 +342,7 @@ export function resolveModuleSessionScope(moduleId: CoreModuleId = 'opermaq') {
             }
 
             const moduleLabel = moduleId.toUpperCase();
-            if (!hasFullSuiteOverride && !globalModuleActive) {
+            if (requireModuleEntitlement && !hasFullSuiteOverride && !globalModuleActive) {
                 return res.status(403).json({
                     error: `El módulo ${moduleLabel} se encuentra temporalmente deshabilitado por administración global.`,
                     moduleDisabled: true,
@@ -335,18 +351,18 @@ export function resolveModuleSessionScope(moduleId: CoreModuleId = 'opermaq') {
             }
 
             const normalizedRawRole =
-                (membershipRole ||
-                    memberDocRole ||
+                (memberDocRole ||
+                    membershipRole ||
                     (isAccountOwner ? 'OWNER' : '') ||
                     (hasFullSuiteOverride ? claimRole : '') ||
                     (isEduSandbox ? 'STUDENT' : 'OPERATOR'))
                     .toUpperCase();
 
-            const rawAllowedModules = membership?.allowedModules ?? memberData?.allowedModules ?? null;
-            const rawAssignedModules: unknown[] | null = Array.isArray(membership?.assignedModules)
-                ? membership.assignedModules
-                : Array.isArray(memberData?.assignedModules)
-                  ? memberData.assignedModules
+            const rawAllowedModules = memberData?.allowedModules ?? membership?.allowedModules ?? null;
+            const rawAssignedModules: unknown[] | null = Array.isArray(memberData?.assignedModules)
+                ? memberData.assignedModules
+                : Array.isArray(membership?.assignedModules)
+                  ? membership.assignedModules
                   : null;
 
             let effectiveMemberAllowedModules: Record<string, boolean> | null = rawAllowedModules;
@@ -423,7 +439,7 @@ export function resolveModuleSessionScope(moduleId: CoreModuleId = 'opermaq') {
                 memberAllowedModules: effectiveMemberAllowedModules,
             });
 
-            if (!hasFullSuiteOverride && !moduleEnabledForTenant) {
+            if (requireModuleEntitlement && !hasFullSuiteOverride && !moduleEnabledForTenant) {
                 const isSeatBlocked =
                     normalizedRawRole === 'SUBSCRIPTION_ADMIN' ||
                     normalizedRawRole === 'BILLING_ONLY' ||
@@ -482,6 +498,51 @@ export function resolveModuleSessionScope(moduleId: CoreModuleId = 'opermaq') {
                 effectiveB2BRole === 'OWNER' ||
                 effectiveB2BRole === 'ADMIN';
 
+            const rawOperationalTopology =
+                accountData?.operationalTopology ?? membership?.operationalTopology ?? null;
+            const resolvedOperationalTopology: OperationalTopology | undefined =
+                rawOperationalTopology === 'MULTI_SITE_SEGREGATED'
+                    ? 'MULTI_SITE_SEGREGATED'
+                    : rawOperationalTopology === 'SINGLE_SITE_INTEGRATED'
+                      ? 'SINGLE_SITE_INTEGRATED'
+                      : accountTier === 4
+                        ? 'SINGLE_SITE_INTEGRATED'
+                        : undefined;
+
+            const rawB2BScope = String(
+                memberData?.b2bScope ?? membership?.b2bScope ?? ''
+            )
+                .trim()
+                .toUpperCase();
+            const validB2BScopes = new Set<B2BScope>([
+                'CONTRACTUAL_ADMIN',
+                'OPERATIONS_MANAGER',
+                'FIELD_WORKER',
+                'SITE_AUDITOR',
+            ]);
+            const resolvedB2BScope: B2BScope | undefined = validB2BScopes.has(rawB2BScope as B2BScope)
+                ? (rawB2BScope as B2BScope)
+                : accountTier === 4
+                  ? isAccountOwner || effectiveB2BRole === 'OWNER' || effectiveB2BRole === 'ADMIN'
+                      ? 'CONTRACTUAL_ADMIN'
+                      : effectiveB2BRole === 'VIEWER'
+                        ? 'SITE_AUDITOR'
+                        : 'FIELD_WORKER'
+                  : undefined;
+
+            const rawAssignedProjects = Array.isArray(memberData?.assignedProjectIds)
+                ? memberData.assignedProjectIds
+                : Array.isArray(membership?.assignedProjectIds)
+                  ? membership.assignedProjectIds
+                  : [];
+            const resolvedAssignedProjectIds: string[] = Array.from(
+                new Set(
+                    rawAssignedProjects
+                        .map((id: unknown) => String(id || '').trim())
+                        .filter((id: string) => id.length > 0)
+                )
+            );
+
             const resolvedCtx: OpermaqSessionContext = {
                 tenantId: resolvedTenantId,
                 actorId: uid,
@@ -492,6 +553,10 @@ export function resolveModuleSessionScope(moduleId: CoreModuleId = 'opermaq') {
                 dataScope: isEduSandbox ? 'SANDBOX' : 'PRODUCTION',
                 countryCode: resolvedCountryCode,
                 coBrandingLogoUrl: resolvedCoBrandingLogoUrl,
+                role: effectiveB2BRole,
+                ...(resolvedOperationalTopology ? { operationalTopology: resolvedOperationalTopology } : {}),
+                ...(resolvedB2BScope ? { b2bScope: resolvedB2BScope } : {}),
+                assignedProjectIds: resolvedAssignedProjectIds,
                 capabilities: {
                     canInspect: effectiveB2BRole !== 'VIEWER',
                     canManageFleet,
@@ -502,10 +567,12 @@ export function resolveModuleSessionScope(moduleId: CoreModuleId = 'opermaq') {
             };
 
             req.opermaqContext = resolvedCtx;
-            req.moduleContext = {
-                ...resolvedCtx,
-                moduleId,
-            };
+            if (requireModuleEntitlement) {
+                req.moduleContext = {
+                    ...resolvedCtx,
+                    moduleId,
+                };
+            }
 
             return next();
         } catch (error) {
@@ -514,5 +581,17 @@ export function resolveModuleSessionScope(moduleId: CoreModuleId = 'opermaq') {
         }
     };
 }
+
+export function resolveModuleSessionScope(moduleId: CoreModuleId = 'opermaq') {
+    return buildModuleSessionScopeMiddleware(moduleId, { requireModuleEntitlement: true });
+}
+
+/**
+ * Middleware transversal Core para `/api/media/*` (sin exigir entitlement `opermaq`,
+ * permitiendo cuentas B2B `CORE_BASE` manteniendo aislamiento multi-tenant y `accounts/{id}/members/{uid}`).
+ */
+export const resolveCoreMediaSessionScope = buildModuleSessionScopeMiddleware('opermaq', {
+    requireModuleEntitlement: false,
+});
 
 export const resolveMinReportSessionScope = resolveModuleSessionScope('opermaq');

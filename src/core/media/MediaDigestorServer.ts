@@ -19,16 +19,19 @@ import { importEsm } from '../esm-loader';
  * 4. Recorte óptico automático al canal alfa (`sharp.trim`) para simbología ISO/OEM.
  */
 
+export type ExtendedMediaDigestionProfile = MediaDigestionProfile | 'PDF_LEGAL_MINING';
+
 export interface DigestedBinaryOutput {
     buffer: Buffer;
     sha256: string;
     phashHex?: string;
     mimeType: string;
     extension: string;
-    profile: MediaDigestionProfile;
+    profile: ExtendedMediaDigestionProfile;
     originalBytes: number;
     optimizedBytes: number;
     savingsRatio: number;
+    savingsPct?: number;
     width?: number;
     height?: number;
     pageCount?: number;
@@ -161,6 +164,7 @@ export class MediaDigestorServer {
         const sha256 = this.computeSha256Hex(outBuffer);
         const savingsRatio =
             originalBytes > 0 ? Math.max(0, Number(((originalBytes - optimizedBytes) / originalBytes).toFixed(4))) : 0;
+        const savingsPct = Number((savingsRatio * 100).toFixed(1));
 
         return {
             buffer: outBuffer,
@@ -171,6 +175,7 @@ export class MediaDigestorServer {
             originalBytes,
             optimizedBytes,
             savingsRatio,
+            savingsPct,
         };
     }
 
@@ -221,6 +226,7 @@ export class MediaDigestorServer {
             originalBytes > 0
                 ? Math.max(0, Number(((originalBytes - optimizedBytes) / originalBytes).toFixed(4)))
                 : 0;
+        const savingsPct = Number((savingsRatio * 100).toFixed(1));
 
         return {
             buffer: outBuffer,
@@ -231,6 +237,7 @@ export class MediaDigestorServer {
             originalBytes,
             optimizedBytes,
             savingsRatio,
+            savingsPct,
         };
     }
 
@@ -290,6 +297,7 @@ export class MediaDigestorServer {
         const optimizedBytes = webpBuffer.length;
         const savingsRatio =
             originalBytes > 0 ? Math.max(0, Number(((originalBytes - optimizedBytes) / originalBytes).toFixed(4))) : 0;
+        const savingsPct = Number((savingsRatio * 100).toFixed(1));
 
         return {
             buffer: webpBuffer,
@@ -301,25 +309,32 @@ export class MediaDigestorServer {
             originalBytes,
             optimizedBytes,
             savingsRatio,
+            savingsPct,
             width: info.width,
             height: info.height,
         };
     }
 
     /**
-     * Digestor Híbrido de PDFs Extensos (`PDF_HYBRID_OEM`):
-     * - Fase 1: Compresión sin pérdida estructural con `pdf-lib` (`useObjectStreams: true`) + purga de metadatos privados.
-     * - Fase 2: Si el PDF supera el umbral de peso por página (> 350 KB/pág promedio) y `enableSelectiveRaster !== false`,
-     *   analiza página por página con `mupdf`: conserva 100% intactas las páginas vectoriales/textuales y re-muestrea
-     *   exclusivamente páginas escaneadas pesadas (`< 160` caracteres de texto) a `160 DPI` JPEG `0.78` (`mozjpeg`).
+     * Digestor Híbrido de PDFs (`PDF_HYBRID_OEM` y `PDF_LEGAL_MINING`):
+     * - Fase 1: Compresión sin pérdida estructural con `pdf-lib` (`useObjectStreams: true`) + purga fail-closed de metadatos privados/XMP.
+     * - Fase 2: Analiza página por página con `mupdf` WASM: conserva 100% intactas las páginas vectoriales/textuales (`>= 160` chars)
+     *   y re-muestrea exclusivamente páginas escaneadas pesadas (`< 160` chars) a `160 DPI` (`PDF_HYBRID_OEM`) o `180 DPI` (`PDF_LEGAL_MINING`).
      */
     public static async digestPdf(
         pdfBuffer: Buffer,
-        options: { enableSelectiveRaster?: boolean; targetScannedDpi?: number } = {}
+        options: {
+            enableSelectiveRaster?: boolean;
+            targetScannedDpi?: number;
+            profile?: 'PDF_HYBRID_OEM' | 'PDF_LEGAL_MINING';
+        } = {}
     ): Promise<DigestedBinaryOutput> {
         const originalBytes = pdfBuffer.length;
+        const resolvedProfile: 'PDF_HYBRID_OEM' | 'PDF_LEGAL_MINING' =
+            options.profile === 'PDF_LEGAL_MINING' ? 'PDF_LEGAL_MINING' : 'PDF_HYBRID_OEM';
+        const isLegalMining = resolvedProfile === 'PDF_LEGAL_MINING';
         const enableSelectiveRaster = options.enableSelectiveRaster ?? true;
-        const targetDpi = options.targetScannedDpi || 160;
+        const targetDpi = options.targetScannedDpi || (isLegalMining ? 180 : 160);
 
         let srcDoc: PDFDocument;
         try {
@@ -344,6 +359,9 @@ export class MediaDigestorServer {
             srcDoc.setProducer('MINREPORT Industrial Core');
             srcDoc.setSubject('');
             srcDoc.setKeywords([]);
+            if (isLegalMining) {
+                srcDoc.setTitle('');
+            }
             try {
                 srcDoc.catalog.delete(PDFName.of('Metadata'));
             } catch {
@@ -370,8 +388,9 @@ export class MediaDigestorServer {
         let preservedVectorPages = pageCount;
 
         const avgBytesPerPage = bestBuffer.length / Math.max(1, pageCount);
-        const shouldInspectForHeavyScans =
-            enableSelectiveRaster && bestBuffer.length > 900_000 && avgBytesPerPage > 260_000 && pageCount <= 450;
+        const shouldInspectForHeavyScans = isLegalMining
+            ? enableSelectiveRaster && bestBuffer.length > 200_000 && avgBytesPerPage > 120_000 && pageCount <= 450
+            : enableSelectiveRaster && bestBuffer.length > 900_000 && avgBytesPerPage > 260_000 && pageCount <= 450;
 
         if (shouldInspectForHeavyScans) {
             try {
@@ -382,8 +401,14 @@ export class MediaDigestorServer {
                     try {
                         muDoc = mupdf.Document.openDocument(bestBuffer, 'application/pdf');
                         const hybridDoc = await PDFDocument.create();
+                        hybridDoc.setAuthor('');
                         hybridDoc.setCreator('MINREPORT MediaDigestor v4.0');
                         hybridDoc.setProducer('MINREPORT Industrial Core');
+                        hybridDoc.setSubject('');
+                        hybridDoc.setKeywords([]);
+                        if (isLegalMining) {
+                            hybridDoc.setTitle('');
+                        }
 
                         const scale = targetDpi / 72;
                         const scaleMatrix = mupdf.Matrix.scale(scale, scale);
@@ -403,7 +428,7 @@ export class MediaDigestorServer {
                             }
 
                             // Solo rasterizamos si la página carece prácticamente de texto vectorial (< 160 chars),
-                            // protegiendo 100% planos CAD con cotas, tablas y procedimientos buscables.
+                            // protegiendo 100% texto nativo seleccionable, planos CAD y escrituras digitales.
                             if (textLen < 160) {
                                 const bounds = muPage.getBounds(); // [x0, y0, x1, y1] en puntos PDF (72 DPI)
                                 const pageWidthPt = Math.max(72, bounds[2] - bounds[0]);
@@ -415,7 +440,7 @@ export class MediaDigestorServer {
                                 muPage.destroy?.();
 
                                 const jpegBytes = await sharp(pngBytes)
-                                    .jpeg({ quality: 78, mozjpeg: true, progressive: true })
+                                    .jpeg({ quality: isLegalMining ? 80 : 78, mozjpeg: true, progressive: true })
                                     .toBuffer();
 
                                 const embeddedJpg = await hybridDoc.embedJpg(jpegBytes);
@@ -466,16 +491,18 @@ export class MediaDigestorServer {
         const sha256 = this.computeSha256Hex(bestBuffer);
         const savingsRatio =
             originalBytes > 0 ? Math.max(0, Number(((originalBytes - optimizedBytes) / originalBytes).toFixed(4))) : 0;
+        const savingsPct = Number((savingsRatio * 100).toFixed(1));
 
         return {
             buffer: bestBuffer,
             sha256,
             mimeType: 'application/pdf',
             extension: 'pdf',
-            profile: 'PDF_HYBRID_OEM',
+            profile: resolvedProfile,
             originalBytes,
             optimizedBytes,
             savingsRatio,
+            savingsPct,
             pageCount,
             resampledPages,
             preservedVectorPages,
@@ -488,7 +515,7 @@ export class MediaDigestorServer {
     public static async digestAny(
         inputBuffer: Buffer,
         mimeType: string,
-        requestedProfile?: MediaDigestionProfile,
+        requestedProfile?: ExtendedMediaDigestionProfile,
         options?: { enableSelectiveRaster?: boolean }
     ): Promise<DigestedBinaryOutput> {
         const lowerMime = (mimeType || '').toLowerCase();
@@ -513,6 +540,7 @@ export class MediaDigestorServer {
                 originalBytes: inputBuffer.length,
                 optimizedBytes: inputBuffer.length,
                 savingsRatio: 0,
+                savingsPct: 0,
             };
         }
 
@@ -536,6 +564,7 @@ export class MediaDigestorServer {
                 originalBytes: inputBuffer.length,
                 optimizedBytes: inputBuffer.length,
                 savingsRatio: 0,
+                savingsPct: 0,
             };
         }
 
@@ -543,9 +572,18 @@ export class MediaDigestorServer {
             return this.digestSvg(inputBuffer);
         }
 
+        if (requestedProfile === 'PDF_LEGAL_MINING') {
+            return this.digestPdf(inputBuffer, {
+                enableSelectiveRaster: options?.enableSelectiveRaster ?? true,
+                targetScannedDpi: 180,
+                profile: 'PDF_LEGAL_MINING',
+            });
+        }
+
         if (lowerMime.includes('pdf') || requestedProfile === 'PDF_HYBRID_OEM') {
             return this.digestPdf(inputBuffer, {
                 enableSelectiveRaster: options?.enableSelectiveRaster ?? true,
+                profile: 'PDF_HYBRID_OEM',
             });
         }
 
@@ -586,6 +624,7 @@ export class MediaDigestorServer {
             originalBytes: inputBuffer.length,
             optimizedBytes: inputBuffer.length,
             savingsRatio: 0,
+            savingsPct: 0,
         };
     }
 }

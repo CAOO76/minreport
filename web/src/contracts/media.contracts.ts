@@ -6,6 +6,7 @@ import { z } from 'zod';
 
 export const MediaDigestionProfileSchema = z.enum([
     'PDF_HYBRID_OEM',
+    'PDF_LEGAL_MINING',
     'IMAGE_TECHNICAL_HD',
     'IMAGE_FIELD_EVIDENCE',
     'IMAGE_THUMBNAIL',
@@ -22,11 +23,20 @@ export type MediaDigestionProfile = z.infer<typeof MediaDigestionProfileSchema>;
 export const CasStorageScopeSchema = z.enum(['GLOBAL_OEM', 'TENANT_PRIVATE', 'SYMBOLOGY_MASTER']);
 export type CasStorageScope = z.infer<typeof CasStorageScopeSchema>;
 
+export const MediaAccessTierSchema = z.enum([
+    'TENANT_OPERATIONAL',
+    'PROJECT_SCOPED',
+    'CONTRACTUAL_PRIVATE',
+]);
+export type MediaAccessTier = z.infer<typeof MediaAccessTierSchema>;
+
 export const DigestedMediaDescriptorSchema = z.object({
     sha256: z.string().regex(/^[a-f0-9]{64}$/),
     phashHex: z.string().regex(/^[a-f0-9]{16}$/).optional(),
     scope: CasStorageScopeSchema,
     tenantId: z.string().optional(),
+    accessTier: MediaAccessTierSchema.optional(),
+    projectId: z.string().trim().min(1).max(128).optional(),
     profile: MediaDigestionProfileSchema,
     mimeType: z.string().min(3),
     extension: z.string().min(2).max(8),
@@ -49,11 +59,44 @@ export const DigestedMediaDescriptorSchema = z.object({
 });
 
 export type DigestedMediaDescriptor = z.infer<typeof DigestedMediaDescriptorSchema>;
+export type CasMediaDescriptor = DigestedMediaDescriptor;
+
+export const CasSha256HexSchema = z
+    .string()
+    .trim()
+    .regex(/^[a-f0-9]{64}$/i, 'SHA-256 debe tener exactamente 64 caracteres hexadecimales.')
+    .transform((v) => v.toLowerCase());
+
+export const CasPreflightBatchRequestSchema = z.object({
+    hashes: z.array(CasSha256HexSchema).min(1).max(64),
+    scope: CasStorageScopeSchema.optional().default('TENANT_PRIVATE'),
+    profile: MediaDigestionProfileSchema.optional(),
+});
+
+export type CasPreflightBatchRequest = z.infer<typeof CasPreflightBatchRequestSchema>;
+
+export const CasPreflightBatchItemResultSchema = z.object({
+    exists: z.boolean(),
+    descriptor: DigestedMediaDescriptorSchema.optional(),
+});
+
+export const CasPreflightBatchResponseSchema = z.object({
+    results: z.record(z.string(), CasPreflightBatchItemResultSchema),
+});
+
+export type CasPreflightBatchResponse = z.infer<typeof CasPreflightBatchResponseSchema>;
 
 export const DigestUploadQuerySchema = z.object({
     profile: MediaDigestionProfileSchema.optional().default('IMAGE_FIELD_EVIDENCE'),
     scope: CasStorageScopeSchema.optional().default('TENANT_PRIVATE'),
-    clientOriginalBytes: z.coerce.number().int().nonnegative().optional(),
+    accessTier: MediaAccessTierSchema.optional(),
+    projectId: z.string().trim().min(1).max(128).optional(),
+    clientOriginalBytes: z.coerce
+        .number()
+        .int()
+        .nonnegative()
+        .max(500 * 1024 * 1024)
+        .optional(),
     enableSelectivePdfRaster: z
         .union([z.boolean(), z.enum(['true', 'false'])])
         .optional()
@@ -68,9 +111,9 @@ export const TenantLogoDescriptorSchema = z.object({
         .max(512)
         .refine(
             (u) =>
-                !u.startsWith('data:') &&
-                !u.includes(';base64,') &&
-                (u.startsWith('/api/media/') || u.startsWith('https://')),
+                (u.startsWith('/api/media/') || u.startsWith('https://')) &&
+                !u.toLowerCase().includes('data:') &&
+                !u.toLowerCase().includes(';base64,'),
             'URL de logo debe iniciar con /api/media/ o https:// sin data: ni ;base64,'
         ),
     mimeType: z.string().min(3).max(64),

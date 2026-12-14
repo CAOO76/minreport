@@ -6,6 +6,8 @@ import {
     evaluateOtpChallengeAttempt,
     AccessOrgApplicationSchema,
     resolveCanonicalHomePath,
+    evaluateBlockedAccountStatus,
+    resolveAccessLookupDecision,
 } from '../../api/access.controller';
 import {
     AccountClassificationSchema,
@@ -13,6 +15,7 @@ import {
     UnifiedUserSessionSchema,
     resolveSessionHomePath,
 } from '../../contracts/session.contracts';
+import { evaluateSingleAccountBinding } from '../../utils/singleAccountPolicy';
 
 function runTests() {
     // 1. Generacion y verificacion constante OTP 6 digitos
@@ -172,9 +175,12 @@ function runTests() {
     assert.equal(SystemRoleSchema.safeParse('PROFESSOR').success, true, "'PROFESSOR' debe existir en SystemRoleSchema");
 
     assert.equal(resolveCanonicalHomePath({ accountTier: 1, role: 'DEV_ROOT' }), '/dev');
-    assert.equal(resolveCanonicalHomePath({ accountTier: 2, role: 'SUPER_ADMIN' }), '/admin');
+    assert.equal(resolveCanonicalHomePath({ accountTier: 2, role: 'SUPER_ADMIN' }), '/mr-admin-vault');
     assert.equal(resolveCanonicalHomePath({ accountTier: 3, role: 'TEST_PILOT' }), '/pilot');
-    assert.equal(resolveCanonicalHomePath({ accountTier: 4, role: 'OWNER' }), '/dashboard');
+    assert.equal(resolveCanonicalHomePath({ accountTier: 4, role: 'OWNER' }), '/b2b/faenas');
+    assert.equal(resolveCanonicalHomePath({ accountTier: 4, role: 'ADMIN', b2bScope: 'CONTRACTUAL_ADMIN' }), '/b2b/faenas');
+    assert.equal(resolveCanonicalHomePath({ accountTier: 4, role: 'OPERATOR', b2bScope: 'OPERATIONS_MANAGER' }), '/operacion/faenas');
+    assert.equal(resolveCanonicalHomePath({ accountTier: 4, role: 'OPERATOR' }), '/operacion/faenas');
     assert.equal(resolveCanonicalHomePath({ accountTier: 5, role: 'STUDENT' }), '/dashboard');
 
     const unifiedSession = UnifiedUserSessionSchema.parse({
@@ -196,11 +202,199 @@ function runTests() {
     });
     assert.equal(resolveSessionHomePath(unifiedSession), '/dashboard');
     assert.equal(resolveSessionHomePath({ accountTier: 1, isDevRoot: true, isSuperAdmin: false, isTestPilot: false }), '/dev');
-    assert.equal(resolveSessionHomePath({ accountTier: 2, isDevRoot: false, isSuperAdmin: true, isTestPilot: false }), '/admin');
+    assert.equal(resolveSessionHomePath({ accountTier: 2, isDevRoot: false, isSuperAdmin: true, isTestPilot: false }), '/mr-admin-vault');
     assert.equal(resolveSessionHomePath({ accountTier: 3, isDevRoot: false, isSuperAdmin: false, isTestPilot: true }), '/pilot');
+    assert.equal(
+        resolveSessionHomePath({ accountTier: 4, isDevRoot: false, isSuperAdmin: false, isTestPilot: false, isEduSandbox: false, role: 'OWNER', b2bScope: 'CONTRACTUAL_ADMIN' }),
+        '/b2b/faenas'
+    );
+    assert.equal(
+        resolveSessionHomePath({ accountTier: 4, isDevRoot: false, isSuperAdmin: false, isTestPilot: false, isEduSandbox: false, role: 'OPERATOR', b2bScope: 'OPERATIONS_MANAGER' }),
+        '/operacion/faenas'
+    );
     assert.equal(resolveSessionHomePath(null), '/access');
 
-    console.log('[OK] Bloque 2.1: todas las aserciones de OTP 3 pasos, postulacion multi-pais, contratos y despacho 5 niveles pasaron.');
+    // 4.1 Politica estricta 1 Email = 1 Cuenta
+    assert.equal(
+        evaluateSingleAccountBinding({
+            existingMemberships: [{ accountId: 'acc-001', status: 'ACTIVE' }],
+            targetAccountId: 'acc-001',
+        }).ok,
+        true,
+        'Misma cuenta debe permitirse'
+    );
+    assert.equal(
+        evaluateSingleAccountBinding({
+            existingMemberships: [{ accountId: 'acc-old', status: 'DELETED' }],
+            targetAccountId: 'acc-002',
+        }).ok,
+        true,
+        'Membresia previa DELETED/REJECTED/REVOKED no bloquea cuenta nueva'
+    );
+    const conflictBinding = evaluateSingleAccountBinding({
+        existingMemberships: [{ accountId: 'acc-001', status: 'ACTIVE' }],
+        targetAccountId: 'acc-002',
+    });
+    assert.equal(conflictBinding.ok, false);
+    if (!conflictBinding.ok) {
+        assert.equal(conflictBinding.status, 409);
+        assert.equal(conflictBinding.code, 'EMAIL_ALREADY_BOUND_TO_ACCOUNT');
+        assert.equal(conflictBinding.existingAccountId, 'acc-001');
+    }
+
+    // 5. Bifurcacion determinista de /api/auth/access/lookup (Login Minimalista Absoluto)
+    // 5.1 Cuenta existente activa -> PASSWORD
+    const lookupActiveCorporate = resolveAccessLookupDecision({
+        email: 'operaciones@minera-atacama.cl',
+        exists: true,
+        accountStatusInput: {
+            userStatus: 'ACTIVE',
+            primaryAccountId: 'acc-001',
+            memberships: [{ accountId: 'acc-001', status: 'ACTIVE' }],
+            accountStatusById: { 'acc-001': 'ACTIVE' },
+        },
+    });
+    assert.deepEqual(lookupActiveCorporate, {
+        exists: true,
+        nextStep: 'PASSWORD',
+        domainType: 'corporate',
+        isPersonalDomain: false,
+        requiresThreeFactorOtp: true,
+    });
+
+    // 5.2 Cuenta existente con TEST_PILOT bypass -> PASSWORD incluso sin cuenta activa (SUPER_ADMIN y *@minreport.com bloqueados en web pública)
+    const lookupPrivilegedBypass = resolveAccessLookupDecision({
+        email: 'piloto@partner-minero.cl',
+        exists: true,
+        isPrivilegedBypass: true,
+        accountStatusInput: {
+            userStatus: 'PENDING_APPROVAL',
+            memberships: [],
+        },
+    });
+    assert.equal(lookupPrivilegedBypass.exists, true);
+    assert.equal(lookupPrivilegedBypass.nextStep, 'PASSWORD');
+    assert.equal(lookupPrivilegedBypass.requiresThreeFactorOtp, true);
+
+    // 5.3 Cuenta existente con membresia mixta (una SUSPENDED y otra ACTIVE) -> PASSWORD
+    const lookupMixedMemberships = resolveAccessLookupDecision({
+        email: 'gerente@minera-norte.cl',
+        exists: true,
+        accountStatusInput: {
+            userStatus: 'ACTIVE',
+            primaryAccountId: 'acc-suspended',
+            memberships: [
+                { accountId: 'acc-suspended', status: 'SUSPENDED' },
+                { accountId: 'acc-active', status: 'ACTIVE' },
+            ],
+            accountStatusById: {
+                'acc-suspended': 'SUSPENDED',
+                'acc-active': 'ACTIVE',
+            },
+        },
+    });
+    assert.equal(lookupMixedMemberships.nextStep, 'PASSWORD');
+    assert.equal(lookupMixedMemberships.exists, true);
+
+    // 5.4 Cuenta existente en PENDING_APPROVAL / SUSPENDED / REVOKED / REJECTED -> ACCOUNT_STATUS_BLOCKED
+    for (const blockedStatus of ['PENDING_APPROVAL', 'SUSPENDED', 'REVOKED', 'REJECTED'] as const) {
+        const lookupBlocked = resolveAccessLookupDecision({
+            email: `estado.${blockedStatus.toLowerCase()}@minera-chile.cl`,
+            exists: true,
+            accountStatusInput: {
+                userStatus: blockedStatus === 'PENDING_APPROVAL' ? 'PENDING_APPROVAL' : 'ACTIVE',
+                primaryAccountId: 'acc-blocked',
+                memberships: [{ accountId: 'acc-blocked', status: 'ACTIVE' }],
+                accountStatusById: { 'acc-blocked': blockedStatus },
+            },
+        });
+        assert.equal(lookupBlocked.exists, true);
+        assert.equal(lookupBlocked.nextStep, 'ACCOUNT_STATUS_BLOCKED');
+        assert.equal(lookupBlocked.accountStatus, blockedStatus);
+        assert.equal(lookupBlocked.requiresThreeFactorOtp, true);
+    }
+
+    // Bloqueo por estado global del usuario aunque membresia parezca activa
+    assert.equal(
+        evaluateBlockedAccountStatus({
+            userStatus: 'REVOKED',
+            memberships: [{ accountId: 'acc-1', status: 'ACTIVE' }],
+            accountStatusById: { 'acc-1': 'ACTIVE' },
+        }),
+        'REVOKED'
+    );
+
+    // Bloqueo por Auth deshabilitado cuando no hay estado bloqueado en Firestore
+    assert.equal(
+        evaluateBlockedAccountStatus({
+            userStatus: 'ACTIVE',
+            memberships: [{ accountId: 'acc-1', status: 'ACTIVE' }],
+            accountStatusById: { 'acc-1': 'ACTIVE' },
+            authDisabled: true,
+        }),
+        'SUSPENDED'
+    );
+
+    // Multiples membresias todas bloqueadas -> prioriza lastActiveAccountId / primaryAccountId
+    assert.equal(
+        evaluateBlockedAccountStatus({
+            userStatus: 'ACTIVE',
+            primaryAccountId: 'acc-p',
+            lastActiveAccountId: 'acc-l',
+            memberships: [
+                { accountId: 'acc-p', status: 'PENDING_APPROVAL' },
+                { accountId: 'acc-l', status: 'SUSPENDED' },
+            ],
+            accountStatusById: {
+                'acc-p': 'PENDING_APPROVAL',
+                'acc-l': 'SUSPENDED',
+            },
+        }),
+        'SUSPENDED'
+    );
+
+    // 5.5 Cuenta inexistente con dominio particular/gratuito -> BLOCKED_PERSONAL_EMAIL
+    for (const personalEmail of ['persona@gmail.com', 'usuario@hotmail.cl', 'contacto@vtr.net', 'test@outlook.com']) {
+        const lookupPersonal = resolveAccessLookupDecision({
+            email: personalEmail,
+            exists: false,
+        });
+        assert.deepEqual(lookupPersonal, {
+            exists: false,
+            nextStep: 'BLOCKED_PERSONAL_EMAIL',
+            domainType: 'public',
+            isPersonalDomain: true,
+            requiresThreeFactorOtp: true,
+        });
+    }
+
+    // 5.6 Cuenta inexistente con dominio academico EDU -> APPLY_EDU
+    const lookupEdu = resolveAccessLookupDecision({
+        email: 'investigador@uchile.cl',
+        exists: false,
+    });
+    assert.deepEqual(lookupEdu, {
+        exists: false,
+        nextStep: 'APPLY_EDU',
+        domainType: 'edu',
+        isPersonalDomain: false,
+        requiresThreeFactorOtp: true,
+    });
+
+    // 5.7 Cuenta inexistente con dominio corporativo valido -> APPLY_B2B
+    const lookupCorporateNew = resolveAccessLookupDecision({
+        email: 'nuevo.gerente@contratista-minera.cl',
+        exists: false,
+    });
+    assert.deepEqual(lookupCorporateNew, {
+        exists: false,
+        nextStep: 'APPLY_B2B',
+        domainType: 'corporate',
+        isPersonalDomain: false,
+        requiresThreeFactorOtp: true,
+    });
+
+    console.log('[OK] Bloque 2.1: todas las aserciones de OTP 3 pasos, lookup determinista, postulacion multi-pais, contratos y despacho 5 niveles pasaron.');
 }
 
 runTests();

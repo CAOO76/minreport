@@ -1,12 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Navigate, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { Capacitor } from '@capacitor/core';
 import { collection, getDocs } from 'firebase/firestore';
+import { onAuthStateChanged, signInWithCustomToken } from 'firebase/auth';
 import { auth, db } from '../../config/firebase';
 import { useAuth } from '../../context/AuthContext';
-import { useMinReportSession } from '../../context/MinReportSessionContext';
+import { useMinReportSession, resolveSessionHomePath } from '../../context/MinReportSessionContext';
 import { getApiUrl } from '../../utils/network';
+import {
+    clearAdminTokensFromStorage,
+    evictExpiredAdminTokensFromStorage,
+    isClientCachedJwtFresh,
+} from '../../utils/jwtFreshness';
+import AdminGatewayAuthGate from '../../components/admin/AdminGatewayAuthGate';
 import { mediaDigestorClient } from '../../core/media/MediaDigestorClient';
 import {
     AccountEntitlements,
@@ -149,9 +155,15 @@ const calcSavingsPct = (orig?: number | null, opt?: number | null): number => {
 export const SuperAdminConsole: React.FC = () => {
     const navigate = useNavigate();
     const { t, i18n } = useTranslation();
-    const { user, isMfaVerified, signOut } = useAuth();
+    const { signOut } = useAuth();
     const { session, isLoaded } = useMinReportSession();
     const missingValue = t('core_superadmin.common.undeclared_tech_value');
+
+    const [isAdminAuthenticated, setIsAdminAuthenticated] = useState<boolean>(false);
+    const [adminToken, setAdminToken] = useState<string>('');
+    const [authHydrated, setAuthHydrated] = useState<boolean>(false);
+    const [gateInitialError, setGateInitialError] = useState<string | null>(null);
+    const adminApiBase = getApiUrl('/api/admin');
 
     const translateStatus = useCallback(
         (status?: string | null): string => {
@@ -261,17 +273,207 @@ export const SuperAdminConsole: React.FC = () => {
     const [hitlRejectionReason, setHitlRejectionReason] = useState('');
     const [hitlSubmitting, setHitlSubmitting] = useState(false);
 
-    const fetchAdminApi = useCallback(async (path: string, init: RequestInit = {}): Promise<Response> => {
-        const token = auth.currentUser ? await auth.currentUser.getIdToken() : '';
-        return fetch(getApiUrl(path), {
-            ...init,
-            headers: {
-                'Content-Type': 'application/json',
-                ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                ...((init.headers as Record<string, string>) || {}),
-            },
-        });
+    useEffect(() => {
+        window.name = 'minreport_admin_terminal';
+        document.title = 'MINREPORT';
+        let metaRobots = document.querySelector('meta[name="robots"]');
+        if (!metaRobots) {
+            metaRobots = document.createElement('meta');
+            metaRobots.setAttribute('name', 'robots');
+            document.head.appendChild(metaRobots);
+        }
+        metaRobots.setAttribute('content', 'noindex, nofollow');
+
+        const params = new URLSearchParams(window.location.search);
+        const errParam = params.get('error');
+        if (errParam) {
+            setGateInitialError(decodeURIComponent(errParam));
+            window.history.replaceState({}, document.title, window.location.pathname);
+        }
+
+        evictExpiredAdminTokensFromStorage();
+        const savedToken = localStorage.getItem('admin_auth_token');
+        const hasFreshSavedToken = isClientCachedJwtFresh(savedToken);
+
+        let cancelled = false;
+        (async () => {
+            try {
+                if (typeof auth.authStateReady === 'function') {
+                    await auth.authStateReady();
+                }
+            } catch {
+                // Continuar con evaluación local
+            }
+            if (cancelled) return;
+
+            const current = auth.currentUser;
+            const currentEmail = String(current?.email || '').toLowerCase();
+            const isAdminOrDevFirebase =
+                Boolean(current) &&
+                (current!.uid === 'super-admin-uid' ||
+                    current!.uid === 'dev-master-root-uid' ||
+                    currentEmail === 'admin@minreport.com' ||
+                    currentEmail === 'dev@minreport.com');
+
+            if (isAdminOrDevFirebase && current) {
+                try {
+                    const fresh = await current.getIdToken();
+                    if (!cancelled && fresh) {
+                        localStorage.setItem('admin_auth_token', fresh);
+                        setAdminToken(fresh);
+                        setIsAdminAuthenticated(true);
+                        setAuthHydrated(true);
+                        return;
+                    }
+                } catch {
+                    // Continuar con token guardado
+                }
+            }
+
+            if (hasFreshSavedToken && savedToken) {
+                if (!cancelled) {
+                    setAdminToken(savedToken);
+                    setIsAdminAuthenticated(true);
+                    setAuthHydrated(true);
+                }
+                return;
+            }
+
+            clearAdminTokensFromStorage();
+            if (!cancelled) {
+                setAdminToken('');
+                setIsAdminAuthenticated(false);
+                setAuthHydrated(true);
+            }
+        })();
+
+        return () => {
+            cancelled = true;
+        };
     }, []);
+
+    useEffect(() => {
+        const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
+            if (!fbUser) return;
+            const fbEmail = String(fbUser.email || '').toLowerCase();
+            if (
+                fbUser.uid === 'super-admin-uid' ||
+                fbUser.uid === 'dev-master-root-uid' ||
+                fbEmail === 'admin@minreport.com' ||
+                fbEmail === 'dev@minreport.com'
+            ) {
+                try {
+                    const freshToken = await fbUser.getIdToken();
+                    setAdminToken(freshToken);
+                    localStorage.setItem('admin_auth_token', freshToken);
+                    setIsAdminAuthenticated(true);
+                    setAuthHydrated(true);
+                } catch {
+                    // Ignorar
+                }
+            }
+        });
+        return () => unsubscribe();
+    }, []);
+
+    useEffect(() => {
+        if (!isAdminAuthenticated) return;
+        evictExpiredAdminTokensFromStorage();
+        const activeToken = adminToken || localStorage.getItem('admin_auth_token') || '';
+        if (!isClientCachedJwtFresh(activeToken)) {
+            const restored = auth.currentUser;
+            const restoredEmail = String(restored?.email || '').toLowerCase();
+            const alreadyAdminOrDev =
+                Boolean(restored) &&
+                (restored!.uid === 'super-admin-uid' ||
+                    restored!.uid === 'dev-master-root-uid' ||
+                    restoredEmail === 'admin@minreport.com' ||
+                    restoredEmail === 'dev@minreport.com');
+            if (!alreadyAdminOrDev) {
+                clearAdminTokensFromStorage();
+                setAdminToken('');
+                setIsAdminAuthenticated(false);
+            }
+            return;
+        }
+
+        let cancelled = false;
+        (async () => {
+            try {
+                if (typeof auth.authStateReady === 'function') {
+                    await auth.authStateReady();
+                }
+                if (cancelled) return;
+                const restored = auth.currentUser;
+                const restoredEmail = String(restored?.email || '').toLowerCase();
+                if (
+                    restored &&
+                    (restored.uid === 'super-admin-uid' ||
+                        restored.uid === 'dev-master-root-uid' ||
+                        restoredEmail === 'admin@minreport.com' ||
+                        restoredEmail === 'dev@minreport.com')
+                ) {
+                    return;
+                }
+
+                const resp = await fetch(`${adminApiBase}/auth/session-sync`, {
+                    method: 'POST',
+                    headers: {
+                        Authorization: `Bearer ${activeToken}`,
+                        'Content-Type': 'application/json',
+                    },
+                });
+                if (resp.status === 401 || resp.status === 403) {
+                    if (!cancelled) {
+                        clearAdminTokensFromStorage();
+                        setAdminToken('');
+                        setIsAdminAuthenticated(false);
+                    }
+                    return;
+                }
+                if (!resp.ok || cancelled) return;
+                const data = await resp.json().catch(() => ({}));
+                if (data?.firebaseToken && !cancelled) {
+                    const cred = await signInWithCustomToken(auth, String(data.firebaseToken));
+                    const freshIdToken = await cred.user.getIdToken(true);
+                    if (!cancelled) {
+                        localStorage.setItem('admin_auth_token', freshIdToken);
+                        setAdminToken(freshIdToken);
+                    }
+                }
+            } catch {
+                // Silencioso
+            }
+        })();
+
+        return () => {
+            cancelled = true;
+        };
+    }, [isAdminAuthenticated, adminToken, adminApiBase]);
+
+    const handleAdminLogout = useCallback(async () => {
+        clearAdminTokensFromStorage();
+        setAdminToken('');
+        setIsAdminAuthenticated(false);
+        setGateInitialError(null);
+        await signOut();
+    }, [signOut]);
+
+    const fetchAdminApi = useCallback(
+        async (path: string, init: RequestInit = {}): Promise<Response> => {
+            const fbToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => '') : '';
+            const token = fbToken || adminToken || localStorage.getItem('admin_auth_token') || '';
+            return fetch(getApiUrl(path), {
+                ...init,
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                    ...((init.headers as Record<string, string>) || {}),
+                },
+            });
+        },
+        [adminToken]
+    );
 
     const syncEntitlementFormFromTenant = useCallback((tenant: TenantRecord | null) => {
         if (!tenant) return;
@@ -466,7 +668,8 @@ export const SuperAdminConsole: React.FC = () => {
     }, [fetchAdminApi, t]);
 
     useEffect(() => {
-        if (!isLoaded || !session || (!session.isSuperAdmin && !session.isDevRoot)) return;
+        if (!isAdminAuthenticated) return;
+        if (isLoaded && session && !session.isSuperAdmin && !session.isDevRoot) return;
         if (activeTab === 'B2B') {
             loadTenants();
         } else if (activeTab === 'EDU') {
@@ -915,13 +1118,25 @@ export const SuperAdminConsole: React.FC = () => {
         }
     };
 
-    if (!isLoaded) return null;
-    if (!user) return <Navigate to="/access" replace />;
-    if (!Capacitor.isNativePlatform() && !isMfaVerified && !session?.isDevRoot) {
-        return <Navigate to="/access?step=otp" replace />;
+    if (isLoaded && session && !session.isSuperAdmin && !session.isDevRoot) {
+        if (session.isTestPilot) return <Navigate to="/pilot" replace />;
+        return <Navigate to={resolveSessionHomePath(session)} replace />;
     }
-    if (session?.isTestPilot) return <Navigate to="/pilot" replace />;
-    if (!session?.isSuperAdmin && !session?.isDevRoot) return <Navigate to="/dashboard" replace />;
+
+    if (!authHydrated) return null;
+
+    if (!isAdminAuthenticated) {
+        return (
+            <AdminGatewayAuthGate
+                apiBase={adminApiBase}
+                initialError={gateInitialError}
+                onAuthenticated={(freshToken) => {
+                    setAdminToken(freshToken);
+                    setIsAdminAuthenticated(true);
+                }}
+            />
+        );
+    }
 
     return (
         <div className="min-h-screen bg-[#FFFFFF] dark:bg-[#000000] text-[#0F172A] dark:text-[#F3F4F6] flex flex-col font-sans select-none antialiased">
@@ -932,7 +1147,7 @@ export const SuperAdminConsole: React.FC = () => {
                 </div>
 
                 <div className="flex items-center gap-fib-13">
-                    {session.isDevRoot && (
+                    {session?.isDevRoot && (
                         <button
                             type="button"
                             onClick={() => navigate('/dev')}
@@ -947,7 +1162,7 @@ export const SuperAdminConsole: React.FC = () => {
                     <ThemeSwitch />
                     <button
                         type="button"
-                        onClick={() => signOut()}
+                        onClick={() => void handleAdminLogout()}
                         title={t('core_superadmin.header.logout')}
                         aria-label={t('core_superadmin.header.logout')}
                         className="bg-transparent border-0 outline-none p-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400 transition-colors cursor-pointer"

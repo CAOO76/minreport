@@ -303,13 +303,10 @@ export const ConsolidatedShoppingListsView: React.FC<ConsolidatedShoppingListsVi
                                                 }
                                                 aria-label={t('supply.lists.scan_bucket')}
                                                 title={t('supply.lists.scan_bucket')}
-                                                className="bg-transparent border-0 outline-none px-fib-13 min-h-[48px] inline-flex items-center gap-fib-8 text-[15px] font-semibold text-[#7C3F0E] dark:text-[#C68346] hover:opacity-80 cursor-pointer rounded-none shadow-none"
+                                                className="bg-transparent border-0 outline-none p-fib-8 min-w-[48px] min-h-[48px] inline-flex items-center justify-center text-[#7C3F0E] dark:text-[#C68346] hover:opacity-80 transition-opacity cursor-pointer rounded-none shadow-none"
                                             >
                                                 <span className="material-symbols-outlined text-[20px]">
                                                     add_a_photo
-                                                </span>
-                                                <span className="hidden sm:inline">
-                                                    {t('supply.nav.scanner')}
                                                 </span>
                                             </button>
                                         )}
@@ -329,15 +326,15 @@ export const ConsolidatedShoppingListsView: React.FC<ConsolidatedShoppingListsVi
                                         const leftBarClass = isChecked
                                             ? 'border-[#00AEEF]'
                                             : hasAtypical || isCritical
-                                              ? 'border-[#C68346]'
-                                              : 'border-transparent';
+                                                ? 'border-[#C68346]'
+                                                : 'border-transparent';
 
                                         const priorityLabel =
                                             item.priority === 'CRITICAL'
                                                 ? t('supply.backlog.urgency_critical')
                                                 : item.priority === 'PARTIAL_PENDING'
-                                                  ? t('supply.status.PARTIAL')
-                                                  : t('supply.backlog.urgency_standard');
+                                                    ? t('supply.status.PARTIAL')
+                                                    : t('supply.backlog.urgency_standard');
 
                                         return (
                                             <div
@@ -363,7 +360,7 @@ export const ConsolidatedShoppingListsView: React.FC<ConsolidatedShoppingListsVi
                                                             </span>
                                                         </button>
 
-                                                        <div className="min-w-0 flex-1 space-y-1">
+                                                        <div className="min-w-0 flex-1 space-y-fib-8">
                                                             <div className="flex flex-wrap items-center gap-fib-8">
                                                                 <span
                                                                     className={cn(
@@ -380,11 +377,11 @@ export const ConsolidatedShoppingListsView: React.FC<ConsolidatedShoppingListsVi
                                                                         ·{' '}
                                                                         {item.atypicalFlags?.[0]
                                                                             ? t(
-                                                                                  `supply.atypicals.${item.atypicalFlags[0]}`
-                                                                              )
+                                                                                `supply.atypicals.${item.atypicalFlags[0]}`
+                                                                            )
                                                                             : t(
-                                                                                  'supply.telemetry.atypical_flags'
-                                                                              )}
+                                                                                'supply.telemetry.atypical_flags'
+                                                                            )}
                                                                     </span>
                                                                 )}
                                                             </div>

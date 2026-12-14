@@ -26,6 +26,8 @@ const envSchema = z.object({
     WORKER_SA_EMAIL: z.string().optional(),
     FIREBASE_API_KEY: z.string().optional().default(''),
     SUPER_ADMIN_EMAIL: z.string().email().default('admin@minreport.com'),
+    ADMIN_NOTIFICATION_EMAIL: z.string().optional().default(''),
+    ADMIN_GATEWAY_PATH: z.string().optional().default('/mr-admin-vault'),
     SUPER_ADMIN_PASSWORD: z.string().optional().default(''),
     DEV_ROOT_EMAIL: z.string().optional().default('dev@minreport.com'),
     DEV_NOTIFICATION_EMAIL: z.string().optional().default(''),
@@ -89,4 +91,34 @@ export function getCanonicalApiUrl(): string {
     return env.NODE_ENV === 'production'
         ? 'https://minreport.com'
         : `http://localhost:${env.PORT || '8080'}`;
+}
+
+export const DEFAULT_ADMIN_GATEWAY_PATH = '/mr-admin-vault';
+
+const RESERVED_PUBLIC_ADMIN_PATHS = new Set([
+    '/',
+    '/admin',
+    '/access',
+    '/login',
+    '/register',
+    '/dashboard',
+    '/dev',
+    '/pilot',
+]);
+
+/**
+ * Retorna la ruta secreta canónica para la pasarela soberana 2º ADMIN.
+ * Nunca permite rutas públicas o predecibles como `/admin`, `/access` o `/login`.
+ */
+export function getCanonicalAdminGatewayPath(): string {
+    const raw = String(
+        process.env.ADMIN_GATEWAY_PATH || env.ADMIN_GATEWAY_PATH || DEFAULT_ADMIN_GATEWAY_PATH
+    ).trim();
+    if (!raw) return DEFAULT_ADMIN_GATEWAY_PATH;
+    const withLeadingSlash = raw.startsWith('/') ? raw : `/${raw}`;
+    const normalized = withLeadingSlash.replace(/\/+$/, '') || DEFAULT_ADMIN_GATEWAY_PATH;
+    if (RESERVED_PUBLIC_ADMIN_PATHS.has(normalized.toLowerCase())) {
+        return DEFAULT_ADMIN_GATEWAY_PATH;
+    }
+    return normalized;
 }

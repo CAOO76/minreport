@@ -12,6 +12,13 @@ import { AuditLedger, type AuditLedgerModule } from './core/audit-ledger';
 import { evaluatePilotExpiration } from './contracts/session.contracts';
 import {
     adminLogin,
+    initAdminChallenge,
+    confirmAdminChallenge,
+    getAdminChallengeStatus,
+    verifyAdminChallengeOtp,
+    verifyAdminChallengeUser,
+    loginAdminChallengeFinal,
+    syncAdminFirebaseSession,
     listTenants,
     listAccounts,
     getAccountUsers,
@@ -38,6 +45,7 @@ import {
     sendAccessEmailOtp,
     verifyAccessEmailOtp,
     submitAccessOrgApplication,
+    requestAccessPasswordReset,
 } from './api/access.controller';
 import { setupAccountPassword } from './api/setup.controller';
 import {
@@ -49,6 +57,7 @@ import {
     updateAdminEduInstitution,
 } from './api/edu.controller';
 import staffRoutes from './api/staff.controller';
+import b2bProjectsRoutes from './api/b2b-projects.controller';
 import equipmentOnboardingRouter from './api/equipment-onboarding.controller';
 import pilotRoutes from './api/pilot.controller';
 import mediaRoutes from './api/media.routes';
@@ -81,7 +90,7 @@ import {
     syncDevFirebaseSession,
     getDevPilotMetrics,
 } from './api/dev.controller';
-import { ensureDevRootAccount } from './services/bootstrap.service';
+import { ensureDevRootAccount, ensureSuperAdminAccount } from './services/bootstrap.service';
 import { DevEmulatorCheckpointService } from './core/dev-emulator-checkpoint';
 
 const app = express();
@@ -204,6 +213,8 @@ app.use(
             'x-payment-proof',
             'X-HITL-Confirmation',
             'x-hitl-confirmation',
+            'X-StepUp-Payload-Hash',
+            'x-stepup-payload-hash',
             'Idempotency-Key',
             'idempotency-key',
         ],
@@ -292,6 +303,7 @@ const DEV_PRIVATE_BLOCKED_PREFIXES = [
     '/api/edu',
     '/api/m2m',
     '/api/staff',
+    '/api/b2b',
     '/api/equipment-onboarding',
 ];
 
@@ -331,6 +343,7 @@ app.get('/api/settings/ui-assets', getUIAssetsSettings);
 
 // Auth, Puerta Soberana /access (3 Pasos), Passkeys FIDO2 & Onboarding (Rate-Limited)
 app.post('/api/auth/access/lookup', authRateLimiter, lookupAccessIdentity);
+app.post('/api/auth/access/password-reset', authRateLimiter, requestAccessPasswordReset);
 app.post('/api/auth/access/send-otp', requireAuth, authRateLimiter, sendAccessEmailOtp);
 app.post('/api/auth/access/verify-otp', requireAuth, authRateLimiter, verifyAccessEmailOtp);
 app.post('/api/auth/access/apply', authRateLimiter, submitAccessOrgApplication);
@@ -922,6 +935,9 @@ app.post('/api/edu/analyze-doc', requireSuperAdmin, aiRateLimiter, analyzeEduDoc
 // Staff Routes (Protegidas con requireAuth + verificación de OWNER/ADMIN en controlador)
 app.use('/api/staff', requireAuth, mutationRateLimiter, staffRoutes);
 
+// Proyectos Mineros B2B Chile, KYC Nivel 1, Step-Up OTP y Poderes de Compra (`/api/b2b/*`)
+app.use('/api/b2b', b2bProjectsRoutes);
+
 // Solicitudes de Incorporación de Equipos Nuevos (4º B2B -> 1º DEV -> Catálogo Maestro + Flota)
 app.use('/api/equipment-onboarding', requireAuth, equipmentOnboardingRouter);
 
@@ -955,7 +971,14 @@ app.get('/api/dev/test-pilots', requireDevRoot, listTestPilots);
 app.delete('/api/dev/test-pilots/:id', requireDevRoot, mutationRateLimiter, revokeTestPilot);
 app.get('/api/dev/pilot-metrics', requireDevRoot, getDevPilotMetrics);
 
-// Admin Routes (Protected)
+// Admin Routes (Out-of-Band Challenge + Protected)
+app.post('/api/admin/auth/challenge/init', authRateLimiter, initAdminChallenge);
+app.get('/api/admin/auth/challenge/confirm', authRateLimiter, confirmAdminChallenge);
+app.get('/api/admin/auth/challenge/status/:id', authRateLimiter, getAdminChallengeStatus);
+app.post('/api/admin/auth/challenge/verify-otp', authRateLimiter, verifyAdminChallengeOtp);
+app.post('/api/admin/auth/challenge/verify-user', authRateLimiter, verifyAdminChallengeUser);
+app.post('/api/admin/auth/challenge/login-final', authRateLimiter, loginAdminChallengeFinal);
+app.post('/api/admin/auth/session-sync', requireSuperAdmin, authRateLimiter, syncAdminFirebaseSession);
 app.post('/api/admin/login', authRateLimiter, adminLogin);
 app.get('/api/admin/tenants', requireSuperAdmin, listTenants);
 app.get('/api/admin/accounts', requireSuperAdmin, listAccounts);
@@ -1003,6 +1026,7 @@ async function startServer(): Promise<void> {
             );
             try {
                 await ensureDevRootAccount();
+                await ensureSuperAdminAccount();
                 DevEmulatorCheckpointService.start();
                 DevEmulatorCheckpointService.scheduleCheckpoint('server-boot-sync');
                 startHuntTaskWatchdog();

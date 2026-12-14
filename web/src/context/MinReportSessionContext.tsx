@@ -10,7 +10,11 @@ import {
 import {
     evaluatePilotExpiration,
     resolveEffectiveModuleAccess,
+    OperationalTopologySchema,
+    B2BScopeSchema,
     type AccountClassification,
+    type B2BScope,
+    type OperationalTopology,
     type SystemRole,
 } from '../contracts';
 import type { CoreModuleId } from '../core/modules/module-registry';
@@ -42,6 +46,8 @@ export interface MinReportSession {
     pilotExpired?: boolean;
     isEduSandbox: boolean;
     isMfaVerified?: boolean;
+    operationalTopology?: OperationalTopology;
+    b2bScope?: B2BScope;
     coBrandingLogoUrl?: string | null;
     coBrandingName?: string | null;
     maxProjects?: number | null;
@@ -521,6 +527,20 @@ export const MinReportSessionProvider: React.FC<{ children: React.ReactNode }> =
                   ? 3
                   : null;
 
+        const parsedTopology = OperationalTopologySchema.safeParse(
+            (currentAccount as any)?.operationalTopology ?? tokenClaims.operationalTopology
+        );
+        const operationalTopology: OperationalTopology = parsedTopology.success
+            ? parsedTopology.data
+            : 'SINGLE_SITE_INTEGRATED';
+
+        const parsedB2BScope = B2BScopeSchema.safeParse(
+            (userMembership as any)?.b2bScope ?? tokenClaims.b2bScope
+        );
+        const b2bScope: B2BScope | undefined = parsedB2BScope.success
+            ? parsedB2BScope.data
+            : undefined;
+
         return {
             uid: user.uid,
             email: user.email || '',
@@ -547,6 +567,8 @@ export const MinReportSessionProvider: React.FC<{ children: React.ReactNode }> =
             pilotExpired,
             isEduSandbox: isEdu,
             isMfaVerified,
+            operationalTopology,
+            b2bScope,
             coBrandingLogoUrl,
             coBrandingName,
             maxProjects,

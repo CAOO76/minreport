@@ -44,7 +44,14 @@ export default defineConfig({
                 server.httpServer?.once('listening', () => {
                     setTimeout(() => {
                         const port = server.config.server.port || 5173;
-                        console.log(`\x1b[38;2;198;131;70m  [DEV] Gateway:\x1b[0m http://localhost:${port}/dev`);
+                        const rawAdminPath = (
+                            process.env.VITE_ADMIN_GATEWAY_PATH ||
+                            process.env.ADMIN_GATEWAY_PATH ||
+                            '/mr-admin-vault'
+                        ).trim();
+                        const adminPath = rawAdminPath.startsWith('/') ? rawAdminPath : `/${rawAdminPath}`;
+                        console.log(`\x1b[38;2;198;131;70m  [DEV]   Gateway:\x1b[0m http://localhost:${port}/dev`);
+                        console.log(`\x1b[38;2;0;174;239m  [ADMIN] Gateway:\x1b[0m http://localhost:${port}${adminPath}`);
                     }, 100);
                 });
             }

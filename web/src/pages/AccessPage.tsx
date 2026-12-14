@@ -1,70 +1,44 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
     signInWithEmailAndPassword,
-    sendPasswordResetEmail,
 } from 'firebase/auth';
 import { Capacitor } from '@capacitor/core';
 import { auth } from '../config/firebase';
 import { useAuth } from '../context/AuthContext';
 import { useMinReportSession, resolveSessionHomePath } from '../context/MinReportSessionContext';
 import type { EduInstitution } from '../contracts';
+import { evaluateCorporateEmailClient } from '../services/b2bProjectsService';
 import { getApiUrl } from '../utils/network';
 import BrandLogo from '../components/BrandLogo';
 import { ThemeSwitch } from '../components/ThemeSwitch';
 import { LanguageSwitch } from '../components/LanguageSwitch';
 import M3CircularProgress from '../components/common/M3CircularProgress';
+import M3LinearProgress from '../components/common/M3LinearProgress';
+import M3Switch from '../components/common/M3Switch';
+import SecureImage from '../components/common/SecureImage';
 import CopyButton from '../components/common/CopyButton';
-import { isPasskeySupported, authenticateWithPasskey } from '../services/passkeyService';
 
 type AccessMode = 'LOGIN' | 'APPLY' | 'APPLY_SUCCESS';
 type LoginStep = 1 | 2 | 3;
 type ApplySegment = 'B2B' | 'EDU';
+type OperationalTopology = '' | 'SINGLE_SITE_INTEGRATED' | 'MULTI_SITE_SEGREGATED';
 
-const COUNTRY_OPTIONS = [
-    { code: 'CL', taxPlaceholder: '76.123.456-7', phonePrefix: '+56' },
-    { code: 'PE', taxPlaceholder: '20123456789', phonePrefix: '+51' },
-    { code: 'BR', taxPlaceholder: '11.222.333/0001-81', phonePrefix: '+55' },
-    { code: 'AR', taxPlaceholder: '30-12345678-9', phonePrefix: '+54' },
-    { code: 'US', taxPlaceholder: '12-3456789', phonePrefix: '+1' },
-    { code: 'AU', taxPlaceholder: '51824753556', phonePrefix: '+61' },
-    { code: 'CA', taxPlaceholder: '123456789RC0001', phonePrefix: '+1' },
-    { code: 'MX', taxPlaceholder: 'MIN260101ABC', phonePrefix: '+52' },
-    { code: 'CO', taxPlaceholder: '900123456-1', phonePrefix: '+57' },
-    { code: 'ES', taxPlaceholder: 'ESB12345678', phonePrefix: '+34' },
-    { code: 'INTL', taxPlaceholder: 'TAX-ID-0001', phonePrefix: '+' },
-] as const;
+const COUNTRY_CODE_CL = 'CL' as const;
+const BASIC_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const RESERVED_MINREPORT_DOMAIN_REGEX = /@([a-z0-9-]+\.)*minreport\.com$/i;
 
-interface M3ProgressProps {
-    percent: number;
-    complete?: boolean;
-    ariaLabel?: string;
+function isReservedMinreportDomainEmail(raw?: string | null): boolean {
+    return RESERVED_MINREPORT_DOMAIN_REGEX.test(String(raw || '').trim().toLowerCase());
 }
 
-const M3LinearBar: React.FC<M3ProgressProps> = ({ percent, complete = false, ariaLabel }) => {
-    const clamped = Math.max(4, Math.min(100, percent));
-    return (
-        <div
-            className="w-full h-[4px] flex items-center gap-[4px]"
-            role="progressbar"
-            aria-label={ariaLabel}
-            aria-valuenow={Math.round(clamped)}
-            aria-valuemin={0}
-            aria-valuemax={100}
-        >
-            <div
-                className={`h-full transition-all duration-300 ${complete ? 'bg-[#00AEEF]' : 'bg-[#C68346]'}`}
-                style={{ width: `${clamped}%` }}
-            />
-            {clamped < 100 && (
-                <div className="flex-1 h-full bg-[#E2E8F0] dark:bg-[#12151C] relative flex justify-end items-center">
-                    <span className="w-[4px] h-[4px] bg-[#C68346] block shrink-0" />
-                </div>
-            )}
-        </div>
-    );
-};
+interface OtpRequestResult {
+    sent: boolean;
+    isCooldown429?: boolean;
+    expiresInSeconds?: number;
+    error?: string;
+}
 
 export const AccessPage: React.FC = () => {
     const { t } = useTranslation();
@@ -79,44 +53,106 @@ export const AccessPage: React.FC = () => {
     const [mode, setMode] = useState<AccessMode>(requestedMode === 'apply' ? 'APPLY' : 'LOGIN');
     const [loginStep, setLoginStep] = useState<LoginStep>(requestedStep === 'otp' ? 3 : 1);
 
-    // Estado flujo Login 3 Pasos
+    // Estado flujo Login 3 Pasos (EMAIL -> CLAVE -> CÓDIGO 6 DÍGITOS)
     const [email, setEmail] = useState('');
     const [password, setPassword] = useState('');
     const [showPassword, setShowPassword] = useState(false);
+    const [passwordInvalid, setPasswordInvalid] = useState(false);
+    const [resetSent, setResetSent] = useState(false);
+    const [isShakingPassword, setIsShakingPassword] = useState(false);
     const [otpCode, setOtpCode] = useState('');
+    const [otpRemainingSec, setOtpRemainingSec] = useState(0);
+    const [otpInvalid, setOtpInvalid] = useState(false);
+    const [isShakingOtp, setIsShakingOtp] = useState(false);
     const [maskedEmail, setMaskedEmail] = useState('');
-    const [resendCooldownSec, setResendCooldownSec] = useState(0);
-    const [unregisteredHint, setUnregisteredHint] = useState<'APPLY_B2B' | 'APPLY_EDU' | null>(null);
-    const [passkeyAvailable] = useState<boolean>(() => isPasskeySupported());
 
-    // Estado Postulación Multi-País (PENDING_APPROVAL)
+    // Estado Alta B2B Chile / EDU (PENDING_APPROVAL)
     const [applySegment, setApplySegment] = useState<ApplySegment>('B2B');
-    const [countryCode, setCountryCode] = useState('CL');
+    const [emailLockedFromLookup, setEmailLockedFromLookup] = useState(false);
     const [organizationName, setOrganizationName] = useState('');
     const [companyTaxId, setCompanyTaxId] = useState('');
+    const [operationalTopology, setOperationalTopology] = useState<OperationalTopology>('');
     const [eduRole, setEduRole] = useState<'STUDENT' | 'PROFESSOR'>('STUDENT');
     const [eduInstitutions, setEduInstitutions] = useState<EduInstitution[]>([]);
     const [eduInstitutionsLoaded, setEduInstitutionsLoaded] = useState(false);
-    const [selectedEduInstitutionId, setSelectedEduInstitutionId] = useState<string>('OTHER');
+    const [selectedEduInstitutionId, setSelectedEduInstitutionId] = useState<string>('');
     const [fullName, setFullName] = useState('');
     const [contactPhone, setContactPhone] = useState('');
     const [applyEmail, setApplyEmail] = useState('');
     const [applyPassword, setApplyPassword] = useState('');
+    const [showApplyPassword, setShowApplyPassword] = useState(false);
     const [acceptPrivacy, setAcceptPrivacy] = useState(false);
     const [applicationReceipt, setApplicationReceipt] = useState<{
         accountId: string;
         segment: ApplySegment;
-        email: string;
     } | null>(null);
 
-    // Mensajes y busy states
+    // Mensajes y control de concurrencia
     const [busy, setBusy] = useState(false);
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
     const [infoMsg, setInfoMsg] = useState<string | null>(null);
+    const otpDispatchingRef = useRef(false);
+    const otpVerifyingRef = useRef(false);
+    const emailInputRef = useRef<HTMLInputElement | null>(null);
+    const passwordInputRef = useRef<HTMLInputElement | null>(null);
+    const otpInputRef = useRef<HTMLInputElement | null>(null);
 
-    const activeCountry = COUNTRY_OPTIONS.find((c) => c.code === countryCode) || COUNTRY_OPTIONS[0];
+    const triggerPasswordDenyShake = () => {
+        setIsShakingPassword(false);
+        window.requestAnimationFrame(() => {
+            setIsShakingPassword(true);
+        });
+    };
+
+    const triggerOtpDenyShake = () => {
+        setIsShakingOtp(false);
+        window.requestAnimationFrame(() => {
+            setIsShakingOtp(true);
+        });
+    };
+
     const selectedEduInstitution =
         eduInstitutions.find((inst) => inst.id === selectedEduInstitutionId) || null;
+
+    const clearApplyFields = () => {
+        setOrganizationName('');
+        setCompanyTaxId('');
+        setOperationalTopology('');
+        setEduRole('STUDENT');
+        setSelectedEduInstitutionId('');
+        setFullName('');
+        setContactPhone('');
+        setApplyEmail('');
+        setApplyPassword('');
+        setShowApplyPassword(false);
+        setAcceptPrivacy(false);
+    };
+
+    const clearAllInputs = () => {
+        setEmail('');
+        setPassword('');
+        setShowPassword(false);
+        setPasswordInvalid(false);
+        setResetSent(false);
+        setIsShakingPassword(false);
+        setOtpCode('');
+        setOtpRemainingSec(0);
+        setOtpInvalid(false);
+        setIsShakingOtp(false);
+        setMaskedEmail('');
+        setEmailLockedFromLookup(false);
+        clearApplyFields();
+        setApplicationReceipt(null);
+        setErrorMsg(null);
+        setInfoMsg(null);
+    };
+
+    useEffect(() => {
+        if (requestedMode === 'apply') {
+            setMode('APPLY');
+            setEmailLockedFromLookup(false);
+        }
+    }, [requestedMode]);
 
     // Cargar padrón público de instituciones EDU acreditadas al postular en segmento EDU
     useEffect(() => {
@@ -150,62 +186,90 @@ export const AccessPage: React.FC = () => {
             navigate(resolveSessionHomePath(session), { replace: true });
             return;
         }
-        if (user && !isMfaVerified && mode === 'LOGIN') {
-            setEmail(user.email || '');
-            setMaskedEmail(user.email || '');
+        if (user && !isMfaVerified && mode === 'LOGIN' && !otpDispatchingRef.current) {
+            setEmail((prev) => prev || user.email || '');
+            setMaskedEmail((prev) => prev || user.email || '');
             setLoginStep(3);
         }
     }, [authLoading, isLoaded, user, session, isMfaVerified, mode, navigate]);
 
-    // Temporizador de reenvío OTP
+    // Contador regresivo de vigencia OTP en Paso 3
     useEffect(() => {
-        if (resendCooldownSec <= 0) return;
+        if (mode !== 'LOGIN' || loginStep !== 3 || otpRemainingSec <= 0) return;
         const timer = window.setInterval(() => {
-            setResendCooldownSec((prev) => (prev > 0 ? prev - 1 : 0));
+            setOtpRemainingSec((prev) => (prev > 0 ? prev - 1 : 0));
         }, 1000);
         return () => window.clearInterval(timer);
-    }, [resendCooldownSec]);
+    }, [mode, loginStep, otpRemainingSec]);
 
-    const requestDynamicEmailOtp = async (): Promise<boolean> => {
+    const requestDynamicEmailOtp = async (): Promise<OtpRequestResult> => {
         const currentUser = auth.currentUser;
         if (!currentUser) {
-            setErrorMsg(t('core_access.err_no_firebase_session'));
-            setLoginStep(2);
-            return false;
+            return {
+                sent: false,
+                isCooldown429: false,
+                error: t('core_access.err_no_firebase_session'),
+            };
         }
-        const idToken = await currentUser.getIdToken();
-        const res = await fetch(getApiUrl('/api/auth/access/send-otp'), {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${idToken}`,
-            },
-            body: JSON.stringify({}),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-            if (typeof data.retryAfterSeconds === 'number') {
-                setResendCooldownSec(data.retryAfterSeconds);
+
+        try {
+            const idToken = await currentUser.getIdToken();
+            const res = await fetch(getApiUrl('/api/auth/access/send-otp'), {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${idToken}`,
+                },
+                body: JSON.stringify({}),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                const isCooldown429 =
+                    res.status === 429 && typeof data.retryAfterSeconds === 'number';
+                if (isCooldown429) {
+                    setOtpRemainingSec((prev) => (prev > 0 ? prev : data.retryAfterSeconds));
+                    setMaskedEmail((prev) => prev || currentUser.email || email.trim().toLowerCase());
+                }
+                return {
+                    sent: false,
+                    isCooldown429,
+                    error: data.error || t('core_access.err_send_otp'),
+                };
             }
-            throw new Error(data.error || t('core_access.err_send_otp'));
+            const expiresIn = typeof data.expiresInSeconds === 'number' && data.expiresInSeconds > 0
+                ? data.expiresInSeconds
+                : 600;
+            setMaskedEmail(data.maskedEmail || currentUser.email || email.trim().toLowerCase());
+            setOtpRemainingSec(expiresIn);
+            setOtpInvalid(false);
+            setIsShakingOtp(false);
+            return { sent: true, expiresInSeconds: expiresIn };
+        } catch (err: any) {
+            return {
+                sent: false,
+                isCooldown429: false,
+                error: err?.message || t('core_access.err_send_otp'),
+            };
         }
-        setMaskedEmail(data.maskedEmail || currentUser.email || email);
-        setResendCooldownSec(25);
-        setInfoMsg(t('core_access.info_otp_sent'));
-        return true;
     };
 
     const handleStep1Lookup = async (e: React.FormEvent) => {
         e.preventDefault();
         setErrorMsg(null);
         setInfoMsg(null);
-        setUnregisteredHint(null);
 
         const normalizedEmail = email.trim().toLowerCase();
-        if (!normalizedEmail) return;
-
-        if (normalizedEmail === 'dev@minreport.com') {
-            setErrorMsg(t('core_access.err_dev_root_only'));
+        if (isReservedMinreportDomainEmail(normalizedEmail)) {
+            setEmail('');
+            setErrorMsg(null);
+            setInfoMsg(null);
+            window.requestAnimationFrame(() => {
+                emailInputRef.current?.focus();
+            });
+            return;
+        }
+        if (!normalizedEmail || !BASIC_EMAIL_REGEX.test(normalizedEmail)) {
+            setErrorMsg(t('core_access.err_invalid_email_format'));
             return;
         }
 
@@ -217,17 +281,67 @@ export const AccessPage: React.FC = () => {
                 body: JSON.stringify({ email: normalizedEmail }),
             });
             const data = await res.json().catch(() => ({}));
+            if (res.status === 403 && data?.code === 'RESERVED_DOMAIN_SILENT_BLOCK') {
+                setEmail('');
+                setErrorMsg(null);
+                setInfoMsg(null);
+                window.requestAnimationFrame(() => {
+                    emailInputRef.current?.focus();
+                });
+                return;
+            }
             if (!res.ok) {
                 throw new Error(data.error || t('core_access.err_lookup_email'));
             }
 
-            if (data.nextStep === 'PASSWORD') {
+            if (data.exists === true && data.nextStep === 'PASSWORD') {
+                setEmail(normalizedEmail);
+                setPassword('');
+                setPasswordInvalid(false);
+                setResetSent(false);
+                setIsShakingPassword(false);
                 setLoginStep(2);
-            } else {
-                const suggested = data.nextStep === 'APPLY_EDU' ? 'APPLY_EDU' : 'APPLY_B2B';
-                setUnregisteredHint(suggested);
-                setInfoMsg(t('core_access.info_unregistered_email'));
+                return;
             }
+
+            if (data.nextStep === 'ACCOUNT_STATUS_BLOCKED') {
+                const statusCode = String(data.accountStatus || '').toUpperCase();
+                if (statusCode === 'PENDING_APPROVAL') {
+                    setErrorMsg(t('core_access.err_account_pending_approval'));
+                } else if (statusCode === 'SUSPENDED') {
+                    setErrorMsg(t('core_access.err_account_suspended'));
+                } else {
+                    setErrorMsg(
+                        t('core_access.err_account_status_blocked', {
+                            status: statusCode || 'BLOCKED',
+                        })
+                    );
+                }
+                return;
+            }
+
+            if (
+                data.nextStep === 'BLOCKED_PERSONAL_EMAIL' ||
+                (data.exists === false && data.isPersonalDomain === true) ||
+                (data.nextStep === 'APPLY_B2B' &&
+                    (data.isPersonalDomain === true ||
+                        evaluateCorporateEmailClient(normalizedEmail).blocked))
+            ) {
+                setErrorMsg(t('core_access.err_personal_domain_blocked'));
+                return;
+            }
+
+            if (data.nextStep === 'APPLY_B2B' || data.nextStep === 'APPLY_EDU') {
+                const targetSegment: ApplySegment = data.nextStep === 'APPLY_EDU' ? 'EDU' : 'B2B';
+                clearApplyFields();
+                setApplySegment(targetSegment);
+                setApplyEmail(normalizedEmail);
+                setEmailLockedFromLookup(true);
+                setMode('APPLY');
+                return;
+            }
+
+            setErrorMsg(t('core_access.err_lookup_email'));
         } catch (err: any) {
             setErrorMsg(err?.message || t('core_access.err_network_access'));
         } finally {
@@ -241,49 +355,80 @@ export const AccessPage: React.FC = () => {
         setInfoMsg(null);
 
         const normalizedEmail = email.trim().toLowerCase();
-        if (normalizedEmail === 'dev@minreport.com') {
-            setErrorMsg(t('core_access.err_dev_root_only'));
+        if (isReservedMinreportDomainEmail(normalizedEmail)) {
+            setEmail('');
+            setPassword('');
+            setErrorMsg(null);
+            setInfoMsg(null);
+            setLoginStep(1);
             return;
         }
 
         setBusy(true);
+        otpDispatchingRef.current = true;
         try {
             await signInWithEmailAndPassword(auth, normalizedEmail, password);
             setPassword('');
-            const sent = await requestDynamicEmailOtp();
-            if (sent) {
+
+            const otpRes = await requestDynamicEmailOtp();
+            if (otpRes.sent) {
+                setOtpCode('');
+                setOtpInvalid(false);
+                setIsShakingOtp(false);
                 setLoginStep(3);
+            } else if (otpRes.isCooldown429) {
+                setOtpCode('');
+                setOtpInvalid(false);
+                setIsShakingOtp(false);
+                setLoginStep(3);
+            } else {
+                await signOut();
+                setLoginStep(2);
+                setErrorMsg(otpRes.error || t('core_access.err_send_otp'));
             }
         } catch (err: any) {
             if (
                 err?.code === 'auth/invalid-credential' ||
-                err?.code === 'auth/wrong-password' ||
-                err?.code === 'auth/user-not-found'
+                err?.code === 'auth/wrong-password'
             ) {
+                setErrorMsg(null);
+                setPassword('');
+                setPasswordInvalid(true);
+                triggerPasswordDenyShake();
+                window.requestAnimationFrame(() => {
+                    passwordInputRef.current?.focus();
+                });
+            } else if (err?.code === 'auth/user-not-found') {
                 setErrorMsg(t('core_access.err_invalid_credentials'));
             } else {
                 setErrorMsg(err?.message || t('core_access.err_auth_password'));
             }
         } finally {
+            otpDispatchingRef.current = false;
             setBusy(false);
         }
     };
 
-    const handleStep3VerifyOtp = async (e: React.FormEvent) => {
-        e.preventDefault();
+    const verifyOtpCode = async (cleanCode: string) => {
+        if (otpVerifyingRef.current) return;
         setErrorMsg(null);
         setInfoMsg(null);
 
-        const cleanCode = otpCode.replace(/\D/g, '').slice(0, 6);
         if (cleanCode.length !== 6) {
-            setErrorMsg(t('core_access.err_otp_6_digits'));
+            setOtpInvalid(true);
+            triggerOtpDenyShake();
+            window.requestAnimationFrame(() => {
+                otpInputRef.current?.focus();
+            });
             return;
         }
 
+        otpVerifyingRef.current = true;
         setBusy(true);
         try {
             const currentUser = auth.currentUser;
             if (!currentUser) {
+                clearAllInputs();
                 setLoginStep(1);
                 throw new Error(t('core_access.err_session_expired_step1'));
             }
@@ -300,7 +445,22 @@ export const AccessPage: React.FC = () => {
 
             const data = await res.json().catch(() => ({}));
             if (!res.ok) {
-                throw new Error(data.error || t('core_access.err_otp_invalid'));
+                if (
+                    data.code === 'OTP_EXPIRED' ||
+                    data.code === 'OTP_LOCKED' ||
+                    data.code === 'OTP_CONSUMED' ||
+                    data.code === 'OTP_MISSING'
+                ) {
+                    setOtpRemainingSec(0);
+                }
+                setErrorMsg(null);
+                setOtpCode('');
+                setOtpInvalid(true);
+                triggerOtpDenyShake();
+                window.requestAnimationFrame(() => {
+                    otpInputRef.current?.focus();
+                });
+                return;
             }
 
             markMfaVerified(data.mfaTicket);
@@ -315,19 +475,33 @@ export const AccessPage: React.FC = () => {
         } catch (err: any) {
             setErrorMsg(err?.message || t('core_access.err_otp_verify_failed'));
         } finally {
+            otpVerifyingRef.current = false;
             setBusy(false);
         }
     };
 
+    const handleStep3VerifyOtp = async (e: React.FormEvent) => {
+        e.preventDefault();
+        const cleanCode = otpCode.replace(/\D/g, '').slice(0, 6);
+        await verifyOtpCode(cleanCode);
+    };
+
     const handleResendOtp = async () => {
-        if (busy || resendCooldownSec > 0) return;
+        if (busy || otpRemainingSec > 0) return;
         setErrorMsg(null);
         setInfoMsg(null);
         setBusy(true);
         try {
-            await requestDynamicEmailOtp();
-        } catch (err: any) {
-            setErrorMsg(err?.message || t('core_access.err_resend_otp'));
+            const otpRes = await requestDynamicEmailOtp();
+            if (otpRes.sent) {
+                setOtpCode('');
+                setOtpInvalid(false);
+                window.requestAnimationFrame(() => {
+                    otpInputRef.current?.focus();
+                });
+            } else {
+                setErrorMsg(otpRes.error || t('core_access.err_resend_otp'));
+            }
         } finally {
             setBusy(false);
         }
@@ -339,12 +513,28 @@ export const AccessPage: React.FC = () => {
             setErrorMsg(t('core_access.err_enter_email_reset'));
             return;
         }
+        if (isReservedMinreportDomainEmail(normalizedEmail)) {
+            setEmail('');
+            setPassword('');
+            setErrorMsg(null);
+            setInfoMsg(null);
+            return;
+        }
+        if (resetSent) return;
         setErrorMsg(null);
         setInfoMsg(null);
         setBusy(true);
         try {
-            await sendPasswordResetEmail(auth, normalizedEmail);
-            setInfoMsg(t('core_access.info_reset_sent'));
+            const res = await fetch(getApiUrl('/api/auth/access/password-reset'), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ email: normalizedEmail }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                throw new Error(data.error || t('core_access.err_reset_failed'));
+            }
+            setResetSent(true);
         } catch (err: any) {
             setErrorMsg(err?.message || t('core_access.err_reset_failed'));
         } finally {
@@ -352,55 +542,13 @@ export const AccessPage: React.FC = () => {
         }
     };
 
-    const handlePasskeyAccess = async () => {
-        setErrorMsg(null);
-        setInfoMsg(null);
-        const normalizedEmail = email.trim().toLowerCase();
-        if (normalizedEmail === 'dev@minreport.com') {
-            setErrorMsg(t('core_access.err_dev_root_only'));
-            return;
-        }
-        setBusy(true);
-        try {
-            const cred = await authenticateWithPasskey(normalizedEmail || undefined);
-            const tokenRes = await cred.user.getIdTokenResult();
-            const claimRole = String(tokenRes.claims?.role || '').toUpperCase();
-            navigate(
-                claimRole === 'TEST_PILOT'
-                    ? '/pilot'
-                    : claimRole === 'SUPER_ADMIN'
-                        ? '/admin'
-                        : '/dashboard',
-                { replace: true }
-            );
-        } catch (err: any) {
-            if (err?.name !== 'NotAllowedError') {
-                setErrorMsg(err?.message || t('core_access.err_passkey_failed'));
-            }
-        } finally {
-            setBusy(false);
-        }
-    };
-
     const handleResetToStep1 = async () => {
-        setErrorMsg(null);
-        setInfoMsg(null);
-        setOtpCode('');
-        setPassword('');
-        setUnregisteredHint(null);
         if (auth.currentUser) {
             await signOut();
         }
+        clearAllInputs();
+        setMode('LOGIN');
         setLoginStep(1);
-    };
-
-    const openApplyWithHint = (hint: 'APPLY_B2B' | 'APPLY_EDU') => {
-        setMode('APPLY');
-        setApplySegment(hint === 'APPLY_EDU' ? 'EDU' : 'B2B');
-        setApplyEmail(email.trim().toLowerCase());
-        setErrorMsg(null);
-        setInfoMsg(null);
-        setUnregisteredHint(null);
     };
 
     const handleSubmitApplication = async (e: React.FormEvent) => {
@@ -408,8 +556,36 @@ export const AccessPage: React.FC = () => {
         setErrorMsg(null);
         setInfoMsg(null);
 
+        const normalizedApplyEmail = applyEmail.trim().toLowerCase();
+        if (isReservedMinreportDomainEmail(normalizedApplyEmail)) {
+            setApplyEmail('');
+            setErrorMsg(null);
+            setInfoMsg(null);
+            return;
+        }
+        if (!normalizedApplyEmail || !BASIC_EMAIL_REGEX.test(normalizedApplyEmail)) {
+            setErrorMsg(t('core_access.err_invalid_email_format'));
+            return;
+        }
+
+        if (applySegment === 'B2B') {
+            if (!operationalTopology) {
+                setErrorMsg(t('core_access.err_topology_required'));
+                return;
+            }
+            const emailPolicy = evaluateCorporateEmailClient(normalizedApplyEmail);
+            if (emailPolicy.blocked) {
+                setErrorMsg(t('core_access.err_personal_domain_blocked'));
+                return;
+            }
+        }
+
         if (!acceptPrivacy) {
-            setErrorMsg(t('core_access.err_privacy_required'));
+            setErrorMsg(
+                applySegment === 'B2B'
+                    ? t('b2b_topology.privacy_and_dpa_required')
+                    : t('core_access.err_privacy_required')
+            );
             return;
         }
 
@@ -419,18 +595,21 @@ export const AccessPage: React.FC = () => {
                 applySegment === 'B2B'
                     ? {
                           segment: 'B2B' as const,
-                          countryCode,
+                          countryCode: COUNTRY_CODE_CL,
                           businessName: organizationName.trim(),
                           companyTaxId: companyTaxId.trim(),
+                          operationalTopology,
                           contactPhone: contactPhone.trim(),
                           fullName: fullName.trim(),
-                          email: applyEmail.trim().toLowerCase(),
+                          email: normalizedApplyEmail,
                           password: applyPassword,
                           acceptPrivacyPolicy: true,
+                          acceptDpaArt15Bis: true,
+                          dpaVersion: 'DPA-ART15-BIS-LEY21719-2026.1',
                       }
                     : {
                           segment: 'EDU' as const,
-                          countryCode,
+                          countryCode: COUNTRY_CODE_CL,
                           institutionName: organizationName.trim(),
                           eduInstitutionId:
                               selectedEduInstitutionId && selectedEduInstitutionId !== 'OTHER'
@@ -439,7 +618,7 @@ export const AccessPage: React.FC = () => {
                           eduRole,
                           fullName: fullName.trim(),
                           contactPhone: contactPhone.trim() || undefined,
-                          email: applyEmail.trim().toLowerCase(),
+                          email: normalizedApplyEmail,
                           password: applyPassword,
                           acceptPrivacyPolicy: true,
                       };
@@ -455,10 +634,10 @@ export const AccessPage: React.FC = () => {
                 throw new Error(data.error || t('core_access.err_apply_failed'));
             }
 
+            clearApplyFields();
             setApplicationReceipt({
                 accountId: data.accountId || '',
                 segment: applySegment,
-                email: applyEmail.trim().toLowerCase(),
             });
             setMode('APPLY_SUCCESS');
         } catch (err: any) {
@@ -468,353 +647,410 @@ export const AccessPage: React.FC = () => {
         }
     };
 
-    const progressPercent = mode === 'LOGIN' ? (loginStep === 1 ? 33 : loginStep === 2 ? 67 : 100) : mode === 'APPLY' ? 50 : 100;
+    const progressPercent = mode === 'APPLY' ? 50 : 100;
+    const showProgress = mode === 'APPLY';
 
     return (
-        <div className="min-h-screen bg-[#FFFFFF] dark:bg-[#000000] text-[#0F172A] dark:text-[#F3F4F6] flex flex-col antialiased font-sans select-none">
-            {/* Barra Superior Única Minimalista */}
-            <header className="h-14 px-fib-21 border-b border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#07090D] flex items-center justify-between shrink-0">
-                <div className="flex items-center gap-fib-8">
-                    <BrandLogo variant="isotype" className="h-6 w-6 object-contain pointer-events-none" />
-                    <BrandLogo variant="logotype" className="h-4 w-auto object-contain pointer-events-none" />
-                </div>
-                <div className="flex items-center gap-fib-13">
-                    <LanguageSwitch />
-                    <ThemeSwitch />
-                </div>
-            </header>
+        <div className="min-h-screen bg-[#FFFFFF] dark:bg-[#000000] text-[#0F172A] dark:text-[#F3F4F6] flex flex-col items-center justify-center p-fib-21 antialiased select-none font-atkinson relative">
+            {/* Cabecera Mínima Superior Derecha */}
+            <div className="absolute top-6 right-6 flex items-center gap-fib-8 z-50">
+                <LanguageSwitch />
+                <ThemeSwitch />
+            </div>
 
-            {/* Terminal Central de Acceso */}
-            <main className="flex-1 flex flex-col justify-center p-fib-21 md:p-fib-34 bg-[#FFFFFF] dark:bg-[#000000]">
-                <div className="my-auto py-fib-21 space-y-fib-21 w-full max-w-md mx-auto">
-                    {/* Selector superior sobrio: Ingresar vs Postular */}
-                    <div className="flex border-b border-[#E2E8F0] dark:border-[#12151C]">
-                        <button
-                            type="button"
-                            onClick={() => {
-                                setMode('LOGIN');
-                                setErrorMsg(null);
-                                setInfoMsg(null);
-                            }}
-                            className={`flex-1 py-fib-13 text-microcopy font-mono uppercase text-center transition-colors border-b-2 bg-transparent cursor-pointer ${
-                                mode === 'LOGIN'
-                                    ? 'border-[#C68346] text-[#0F172A] dark:text-[#F3F4F6]'
-                                    : 'border-transparent text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
-                            }`}
-                        >
-                            {t('core_access.tab_login')}
-                        </button>
-                        <button
-                            type="button"
-                            onClick={() => {
-                                setMode('APPLY');
-                                setErrorMsg(null);
-                                setInfoMsg(null);
-                                setUnregisteredHint(null);
-                            }}
-                            className={`flex-1 py-fib-13 text-microcopy font-mono uppercase text-center transition-colors border-b-2 bg-transparent cursor-pointer ${
-                                mode === 'APPLY' || mode === 'APPLY_SUCCESS'
-                                    ? 'border-[#C68346] text-[#0F172A] dark:text-[#F3F4F6]'
-                                    : 'border-transparent text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
-                            }`}
-                        >
-                            {t('core_access.tab_apply')}
-                        </button>
-                    </div>
+            {/* Lienzo Plano Central Zero-Layer */}
+            <div
+                className={`w-full ${mode === 'APPLY' ? 'max-w-md' : 'max-w-sm'} mx-auto flex flex-col items-center space-y-fib-34`}
+            >
+                <BrandLogo
+                    variant="imagotypeVertical"
+                    className="h-28 md:h-32 w-auto object-contain pointer-events-none"
+                />
 
-                    {/* Indicador lineal M3 (4px con track gap y stop indicator) */}
-                    <M3LinearBar
-                        percent={progressPercent}
-                        complete={loginStep === 3 || mode === 'APPLY_SUCCESS'}
-                        ariaLabel={t('core_access.progress_aria')}
-                    />
+                <div className="w-full space-y-fib-21">
+                    {showProgress && (
+                        <M3LinearProgress
+                            value={progressPercent}
+                            ariaLabel={t('core_access.progress_aria')}
+                        />
+                    )}
 
-                    {/* Alertas */}
+                    {/* Alerta ISA-101 #C68346 */}
                     {errorMsg && (
-                        <div className="p-fib-13 bg-red-500/10 border border-red-500/30 text-red-600 dark:text-red-400 text-data-dense font-mono flex items-start gap-fib-8 rounded-none">
-                            <span className="material-symbols-outlined text-[18px] shrink-0">error</span>
+                        <div className="pl-fib-13 py-fib-8 border-l-[3px] border-[#C68346] bg-transparent text-[#0F172A] dark:text-[#F3F4F6] text-data-dense font-mono flex items-start gap-fib-8 rounded-none shadow-none">
+                            <span className="material-symbols-outlined text-[18px] text-[#C68346] shrink-0">
+                                error
+                            </span>
                             <span>{errorMsg}</span>
                         </div>
                     )}
 
+                    {/* Confirmación Técnica #00AEEF */}
                     {infoMsg && (
-                        <div className="p-fib-13 bg-[#F8FAFC] dark:bg-[#07090D] border border-[#00AEEF]/40 text-[#0F172A] dark:text-[#F3F4F6] text-data-dense font-mono flex items-start gap-fib-8 rounded-none">
-                            <span className="material-symbols-outlined text-[18px] text-[#00AEEF] shrink-0">info</span>
+                        <div className="pl-fib-13 py-fib-8 border-l-[3px] border-[#00AEEF] bg-transparent text-[#0F172A] dark:text-[#F3F4F6] text-data-dense font-mono flex items-start gap-fib-8 rounded-none shadow-none">
+                            <span className="material-symbols-outlined text-[18px] text-[#00AEEF] shrink-0">
+                                info
+                            </span>
                             <span>{infoMsg}</span>
                         </div>
                     )}
 
-                    {/* MODO LOGIN — 3 PASOS SECUENCIALES ESCRITORIO */}
+                    {/* MODO LOGIN — 3 PASOS: EMAIL -> CLAVE -> CÓDIGO 6 DÍGITOS */}
                     {mode === 'LOGIN' && (
-                        <div className="bg-[#F8FAFC] dark:bg-[#07090D] border border-[#E2E8F0] dark:border-[#12151C] p-fib-21 space-y-fib-21 rounded-none shadow-none">
-                            {/* PASO 1: CORREO */}
+                        <div className="w-full space-y-fib-21">
+                            {/* PASO 1: EMAIL */}
                             {loginStep === 1 && (
-                                <div className="space-y-fib-21">
-                                    {passkeyAvailable && (
-                                        <div className="space-y-fib-13">
-                                            <button
-                                                type="button"
-                                                onClick={handlePasskeyAccess}
-                                                disabled={busy}
-                                                title={t('core_access.btn_passkey')}
-                                                aria-label={t('core_access.btn_passkey')}
-                                                className="w-full min-h-[52px] py-fib-13 px-fib-21 bg-[#C68346] hover:bg-[#B0743E] text-white flex items-center justify-center border-0 cursor-pointer disabled:opacity-50 rounded-none shadow-none transition-colors"
+                                <form
+                                    onSubmit={handleStep1Lookup}
+                                    className="space-y-fib-21"
+                                    autoComplete="off"
+                                    spellCheck={false}
+                                >
+                                    <div className="space-y-fib-8">
+                                        <label
+                                            htmlFor="mr_access_step1_id"
+                                            className="sr-only"
+                                        >
+                                            {t('core_access.label_email')}
+                                        </label>
+                                        <div className="relative">
+                                            <span
+                                                aria-hidden="true"
+                                                className="material-symbols-outlined text-[20px] text-[#94A3B8] dark:text-[#5A6072] pointer-events-none select-none absolute left-fib-13 top-1/2 -translate-y-1/2"
                                             >
-                                                <span className="material-symbols-outlined text-[24px]">fingerprint</span>
-                                            </button>
-
-                                            <div className="h-px bg-[#E2E8F0] dark:bg-[#12151C]" />
-                                        </div>
-                                    )}
-
-                                    <form onSubmit={handleStep1Lookup} className="space-y-fib-21" autoComplete="off" spellCheck={false}>
-                                        <div className="space-y-fib-8">
-                                            <label
-                                                htmlFor="access_email_input"
-                                                className="sr-only"
-                                            >
-                                                {t('core_access.email_label')}
-                                            </label>
+                                                mail
+                                            </span>
                                             <input
-                                                id="access_email_input"
-                                                name="access_email_input"
-                                                type="email"
+                                                ref={emailInputRef}
+                                                id="mr_access_step1_id"
+                                                name="mr_field_id"
+                                                type="text"
+                                                inputMode="email"
                                                 required
-                                                aria-label={t('core_access.email_label')}
+                                                aria-label={t('core_access.label_email')}
                                                 value={email}
                                                 onChange={(e) => {
-                                                    setEmail(e.target.value);
-                                                    setUnregisteredHint(null);
+                                                    const nextVal = e.target.value;
+                                                    if (isReservedMinreportDomainEmail(nextVal)) {
+                                                        setEmail('');
+                                                        setErrorMsg(null);
+                                                        setInfoMsg(null);
+                                                        return;
+                                                    }
+                                                    setEmail(nextVal);
                                                 }}
-                                                placeholder={t('core_access.email_placeholder')}
                                                 autoComplete="off"
                                                 autoCorrect="off"
                                                 autoCapitalize="off"
                                                 spellCheck={false}
-                                                className="w-full min-h-[52px] px-fib-13 py-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#C68346] text-[#0F172A] dark:text-[#F3F4F6] placeholder-[#94A3B8] dark:placeholder-[#5A6072] text-body-main font-mono outline-none rounded-none select-text"
+                                                data-lpignore="true"
+                                                data-1p-ignore="true"
+                                                className="w-full min-h-[52px] pl-11 pr-fib-13 py-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#C68346] text-[#0F172A] dark:text-[#F3F4F6] text-body-main font-mono outline-none rounded-none shadow-none select-text transition-colors"
                                             />
                                         </div>
+                                    </div>
 
-                                        {unregisteredHint && (
-                                            <div className="p-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] space-y-fib-13">
-                                                <p className="text-data-dense text-[#475569] dark:text-[#8A93A6]">
-                                                    {t('core_access.unregistered_hint_desc')}
-                                                </p>
-                                                <div className="flex flex-wrap gap-fib-8">
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => openApplyWithHint(unregisteredHint)}
-                                                        className="min-h-[48px] px-fib-13 py-fib-8 bg-[#C68346] hover:bg-[#B0743E] text-white text-data-dense font-mono uppercase font-bold border-0 cursor-pointer rounded-none"
-                                                    >
-                                                        {unregisteredHint === 'APPLY_EDU'
-                                                            ? t('core_access.btn_apply_edu')
-                                                            : t('core_access.btn_apply_b2b')}
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => setLoginStep(2)}
-                                                        className="min-h-[48px] px-fib-13 py-fib-8 bg-transparent border border-[#E2E8F0] dark:border-[#12151C] text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] text-data-dense font-mono uppercase cursor-pointer rounded-none"
-                                                    >
-                                                        {t('core_access.btn_try_password')}
-                                                    </button>
-                                                </div>
-                                            </div>
-                                        )}
-
+                                    <div className="flex justify-center">
                                         <button
                                             type="submit"
                                             disabled={busy}
                                             title={busy ? t('core_access.btn_verifying') : t('core_access.btn_continue_step2')}
                                             aria-label={busy ? t('core_access.btn_verifying') : t('core_access.btn_continue_step2')}
-                                            className={`w-full min-h-[52px] py-fib-13 px-fib-21 font-mono font-bold flex items-center justify-center cursor-pointer disabled:opacity-50 rounded-none shadow-none transition-colors ${
-                                                passkeyAvailable
-                                                    ? 'bg-[#FFFFFF] dark:bg-[#000000] border border-[#C68346] text-[#C68346] hover:bg-[#C68346] hover:text-white'
-                                                    : 'bg-[#C68346] hover:bg-[#B0743E] text-white border-0'
-                                            }`}
+                                            className="min-w-[56px] min-h-[56px] flex items-center justify-center bg-transparent border-0 outline-none p-fib-8 text-[#C68346] hover:opacity-75 cursor-pointer disabled:opacity-40 rounded-none shadow-none transition-opacity"
                                         >
                                             {busy ? (
-                                                <M3CircularProgress size={18} strokeWidth={3} ariaLabel={t('core_access.btn_verifying')} />
+                                                <M3CircularProgress
+                                                    size={22}
+                                                    strokeWidth={3}
+                                                    ariaLabel={t('core_access.btn_verifying')}
+                                                />
                                             ) : (
-                                                <span className="material-symbols-outlined text-[20px]">arrow_forward</span>
+                                                <span className="material-symbols-outlined text-[28px]">
+                                                    login
+                                                </span>
                                             )}
                                         </button>
-                                    </form>
-                                </div>
+                                    </div>
+                                </form>
                             )}
 
-                            {/* PASO 2: CLAVE TRADICIONAL */}
+                            {/* PASO 2: CLAVE */}
                             {loginStep === 2 && (
-                                <form onSubmit={handleStep2Password} className="space-y-fib-21" autoComplete="off" spellCheck={false}>
-                                    <div className="flex items-center justify-between p-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C]">
-                                        <span className="text-data-dense font-mono text-[#0F172A] dark:text-[#F3F4F6] truncate select-text">
+                                <form
+                                    onSubmit={handleStep2Password}
+                                    className="space-y-fib-21"
+                                    autoComplete="off"
+                                    spellCheck={false}
+                                >
+                                    <div className="py-fib-8 text-center">
+                                        <span className="block text-body-main font-mono text-[#0F172A] dark:text-[#F3F4F6] truncate select-text">
                                             {email}
                                         </span>
-                                        <button
-                                            type="button"
-                                            onClick={() => {
-                                                setLoginStep(1);
-                                                setPassword('');
-                                                setErrorMsg(null);
-                                                setInfoMsg(null);
-                                            }}
-                                            title={t('core_access.edit_email_title')}
-                                            aria-label={t('core_access.edit_email_title')}
-                                            className="bg-transparent border-0 outline-none p-1 text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer"
-                                        >
-                                            <span className="material-symbols-outlined text-[20px]">edit</span>
-                                        </button>
                                     </div>
 
                                     <div className="space-y-fib-8">
                                         <label
-                                            htmlFor="access_password_input"
+                                            htmlFor="mr_access_step2_cred"
                                             className="sr-only"
                                         >
-                                            {t('core_access.password_label')}
+                                            {t('core_access.label_password')}
                                         </label>
-                                        <div className="relative">
-                                            <input
-                                                id="access_password_input"
-                                                name="access_password_input"
-                                                type={showPassword ? 'text' : 'password'}
-                                                required
-                                                aria-label={t('core_access.password_label')}
-                                                value={password}
-                                                onChange={(e) => setPassword(e.target.value)}
-                                                placeholder="••••••••••••"
-                                                autoComplete="off"
-                                                spellCheck={false}
-                                                className="w-full min-h-[52px] pl-fib-13 pr-12 py-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#C68346] text-[#0F172A] dark:text-[#F3F4F6] placeholder-[#94A3B8] dark:placeholder-[#5A6072] text-body-main font-mono outline-none rounded-none"
-                                            />
-                                            <button
-                                                type="button"
-                                                onClick={() => setShowPassword((prev) => !prev)}
-                                                title={showPassword ? t('core_access.hide_password') : t('core_access.show_password')}
-                                                aria-label={showPassword ? t('core_access.hide_password') : t('core_access.show_password')}
-                                                className="flex items-center justify-center absolute right-2 top-1/2 -translate-y-1/2 p-1 bg-transparent border-0 outline-none text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer"
+                                        <div className="flex items-center gap-fib-8">
+                                            <div
+                                                onAnimationEnd={() => setIsShakingPassword(false)}
+                                                className={`relative flex-1 ${isShakingPassword ? 'animate-mr-shake-deny' : ''}`}
                                             >
-                                                <span className="material-symbols-outlined text-[20px]">
-                                                    {showPassword ? 'visibility_off' : 'visibility'}
+                                                <span
+                                                    aria-hidden="true"
+                                                    className="material-symbols-outlined text-[20px] text-[#94A3B8] dark:text-[#5A6072] pointer-events-none select-none absolute left-fib-13 top-1/2 -translate-y-1/2"
+                                                >
+                                                    lock
                                                 </span>
-                                            </button>
+                                                <input
+                                                    ref={passwordInputRef}
+                                                    id="mr_access_step2_cred"
+                                                    name="mr_field_cred"
+                                                    type={showPassword ? 'text' : 'password'}
+                                                    enterKeyHint="go"
+                                                    autoFocus
+                                                    required
+                                                    aria-label={t('core_access.label_password')}
+                                                    value={password}
+                                                    onChange={(e) => setPassword(e.target.value)}
+                                                    autoComplete="new-password"
+                                                    autoCorrect="off"
+                                                    autoCapitalize="off"
+                                                    spellCheck={false}
+                                                    data-lpignore="true"
+                                                    data-1p-ignore="true"
+                                                    className={`w-full min-h-[52px] pl-11 pr-12 py-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border ${
+                                                        passwordInvalid
+                                                            ? 'border-[#C68346]'
+                                                            : 'border-[#E2E8F0] dark:border-[#12151C] focus:border-[#C68346]'
+                                                    } text-[#0F172A] dark:text-[#F3F4F6] text-body-main font-mono outline-none rounded-none shadow-none transition-colors`}
+                                                />
+                                                <div className="absolute right-0 top-1/2 -translate-y-1/2 flex items-center justify-center min-w-[48px] min-h-[48px]">
+                                                    {busy ? (
+                                                        <M3CircularProgress
+                                                            size={18}
+                                                            strokeWidth={3}
+                                                            ariaLabel={t('core_access.btn_validating_cred')}
+                                                        />
+                                                    ) : (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setShowPassword((prev) => !prev)}
+                                                            title={
+                                                                showPassword
+                                                                    ? t('core_access.hide_password')
+                                                                    : t('core_access.show_password')
+                                                            }
+                                                            aria-label={
+                                                                showPassword
+                                                                    ? t('core_access.hide_password')
+                                                                    : t('core_access.show_password')
+                                                            }
+                                                            className="min-w-[48px] min-h-[48px] flex items-center justify-center p-fib-8 bg-transparent border-0 outline-none text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors cursor-pointer rounded-none shadow-none"
+                                                        >
+                                                            <span className="material-symbols-outlined text-[20px]">
+                                                                {showPassword ? 'visibility_off' : 'visibility'}
+                                                            </span>
+                                                        </button>
+                                                    )}
+                                                </div>
+                                            </div>
+
+                                            {passwordInvalid && (
+                                                <button
+                                                    type="button"
+                                                    onClick={handlePasswordResetRequest}
+                                                    disabled={busy || resetSent}
+                                                    title={
+                                                        resetSent
+                                                            ? t('core_access.info_reset_sent')
+                                                            : t('core_access.btn_reset_password')
+                                                    }
+                                                    aria-label={
+                                                        resetSent
+                                                            ? t('core_access.info_reset_sent')
+                                                            : t('core_access.btn_reset_password')
+                                                    }
+                                                    className={`min-w-[48px] min-h-[48px] flex items-center justify-center bg-transparent border-0 outline-none p-fib-8 ${
+                                                        resetSent
+                                                            ? 'text-[#00AEEF] cursor-default'
+                                                            : 'text-[#C68346] hover:opacity-75 cursor-pointer'
+                                                    } disabled:opacity-75 rounded-none shadow-none transition-opacity shrink-0`}
+                                                >
+                                                    <span className="material-symbols-outlined text-[22px]">
+                                                        {resetSent ? 'mark_email_read' : 'lock_reset'}
+                                                    </span>
+                                                </button>
+                                            )}
                                         </div>
                                     </div>
 
                                     <button
                                         type="submit"
                                         disabled={busy}
-                                        title={busy ? t('core_access.btn_validating_cred') : t('core_access.btn_validate_send_otp')}
-                                        aria-label={busy ? t('core_access.btn_validating_cred') : t('core_access.btn_validate_send_otp')}
-                                        className="w-full min-h-[52px] py-fib-13 px-fib-21 bg-[#C68346] hover:bg-[#B0743E] text-white flex items-center justify-center border-0 cursor-pointer disabled:opacity-50 rounded-none shadow-none"
+                                        className="sr-only"
                                     >
-                                        {busy ? (
-                                            <M3CircularProgress size={18} strokeWidth={3} ariaLabel={t('core_access.btn_validating_cred')} />
-                                        ) : (
-                                            <span className="material-symbols-outlined text-[20px]">mark_email_read</span>
-                                        )}
+                                        {t('core_access.btn_validate_send_otp')}
                                     </button>
 
-                                    <div className="flex items-center justify-between pt-fib-8">
-                                        <button
-                                            type="button"
-                                            onClick={handlePasswordResetRequest}
-                                            disabled={busy}
-                                            title={t('core_access.btn_reset_password')}
-                                            aria-label={t('core_access.btn_reset_password')}
-                                            className="bg-transparent border-0 outline-none p-1 text-slate-400 hover:text-[#C68346] transition-colors cursor-pointer"
-                                        >
-                                            <span className="material-symbols-outlined text-[20px]">lock_reset</span>
-                                        </button>
-                                        <button
-                                            type="button"
-                                            onClick={handleResetToStep1}
-                                            disabled={busy}
-                                            title={t('core_access.btn_back')}
-                                            aria-label={t('core_access.btn_back')}
-                                            className="bg-transparent border-0 outline-none p-1 text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer"
-                                        >
-                                            <span className="material-symbols-outlined text-[20px]">arrow_back</span>
-                                        </button>
-                                    </div>
-                                </form>
-                            )}
-
-                            {/* PASO 3: CLAVE DINÁMICA POR EMAIL */}
-                            {loginStep === 3 && (
-                                <form onSubmit={handleStep3VerifyOtp} className="space-y-fib-21" autoComplete="off" spellCheck={false}>
-                                    <div className="p-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] flex items-center gap-fib-8">
-                                        <span className="material-symbols-outlined text-[18px] text-[#00AEEF] shrink-0">mark_email_read</span>
-                                        <span className="text-data-dense font-mono text-[#0F172A] dark:text-[#F3F4F6] truncate select-text">
-                                            {maskedEmail || user?.email || email}
-                                        </span>
-                                    </div>
-
-                                    <div className="space-y-fib-8">
-                                        <label
-                                            htmlFor="access_otp_input"
-                                            className="sr-only"
-                                        >
-                                            {t('core_access.otp_label')}
-                                        </label>
-                                        <input
-                                            id="access_otp_input"
-                                            name="access_otp_input"
-                                            type="text"
-                                            inputMode="numeric"
-                                            maxLength={6}
-                                            required
-                                            aria-label={t('core_access.otp_label')}
-                                            value={otpCode}
-                                            onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                                            onPaste={(e) => {
-                                                const pasted = e.clipboardData.getData('text').replace(/\D/g, '').slice(0, 6);
-                                                if (pasted) {
-                                                    e.preventDefault();
-                                                    setOtpCode(pasted);
-                                                }
-                                            }}
-                                            placeholder="000000"
-                                            autoComplete="off"
-                                            spellCheck={false}
-                                            className="w-full min-h-[56px] px-fib-13 py-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#00AEEF] text-[#0F172A] dark:text-[#F3F4F6] placeholder-[#94A3B8] dark:placeholder-[#5A6072] text-h1-header font-mono tabular-nums tracking-[0.35em] text-center outline-none rounded-none select-text"
-                                        />
-                                    </div>
-
-                                    <button
-                                        type="submit"
-                                        disabled={busy || otpCode.length !== 6}
-                                        title={busy ? t('core_access.btn_verifying_code') : t('core_access.btn_verify_enter')}
-                                        aria-label={busy ? t('core_access.btn_verifying_code') : t('core_access.btn_verify_enter')}
-                                        className="w-full min-h-[52px] py-fib-13 px-fib-21 bg-[#C68346] hover:bg-[#B0743E] text-white flex items-center justify-center border-0 cursor-pointer disabled:opacity-50 rounded-none shadow-none"
-                                    >
-                                        {busy ? (
-                                            <M3CircularProgress size={18} strokeWidth={3} ariaLabel={t('core_access.btn_verifying_code')} />
-                                        ) : (
-                                            <span className="material-symbols-outlined text-[20px]">verified_user</span>
-                                        )}
-                                    </button>
-
-                                    <div className="flex items-center justify-between pt-fib-8 border-t border-[#E2E8F0] dark:border-[#12151C]">
-                                        <button
-                                            type="button"
-                                            onClick={handleResendOtp}
-                                            disabled={busy || resendCooldownSec > 0}
-                                            title={t('core_access.btn_resend_code')}
-                                            aria-label={t('core_access.btn_resend_code')}
-                                            className="text-microcopy font-mono tabular-nums text-[#00AEEF] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] disabled:text-[#94A3B8] bg-transparent border-0 cursor-pointer p-1 flex items-center gap-1"
-                                        >
-                                            <span className="material-symbols-outlined text-[18px]">refresh</span>
-                                            {resendCooldownSec > 0 && <span>{resendCooldownSec}s</span>}
-                                        </button>
+                                    <div className="flex justify-center pt-fib-8">
                                         <button
                                             type="button"
                                             onClick={handleResetToStep1}
                                             disabled={busy}
                                             title={t('core_access.btn_cancel_session')}
                                             aria-label={t('core_access.btn_cancel_session')}
-                                            className="bg-transparent border-0 outline-none p-1 text-slate-400 hover:text-red-500 transition-colors cursor-pointer"
+                                            className="min-w-[48px] min-h-[48px] flex items-center justify-center bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#8A93A6] hover:text-[#C68346] transition-colors cursor-pointer disabled:opacity-40 rounded-none shadow-none"
                                         >
-                                            <span className="material-symbols-outlined text-[18px]">close</span>
+                                            <span className="material-symbols-outlined text-[22px]">
+                                                close
+                                            </span>
+                                        </button>
+                                    </div>
+                                </form>
+                            )}
+
+                            {/* PASO 3: CÓDIGO 6 DÍGITOS */}
+                            {loginStep === 3 && (
+                                <form
+                                    onSubmit={handleStep3VerifyOtp}
+                                    className="space-y-fib-21"
+                                    autoComplete="off"
+                                    spellCheck={false}
+                                >
+                                    <div className="py-fib-8 text-center">
+                                        <span className="block text-body-main font-mono text-[#0F172A] dark:text-[#F3F4F6] truncate select-text">
+                                            {email || user?.email || maskedEmail}
+                                        </span>
+                                    </div>
+
+                                    <div className="space-y-fib-8">
+                                        <label
+                                            htmlFor="mr_access_step3_otp"
+                                            className="sr-only"
+                                        >
+                                            {t('core_access.label_otp_6')}
+                                        </label>
+                                        <div className="flex items-center gap-fib-8">
+                                            <div
+                                                onAnimationEnd={() => setIsShakingOtp(false)}
+                                                className={`relative flex-1 ${isShakingOtp ? 'animate-mr-shake-deny' : ''}`}
+                                            >
+                                                <span
+                                                    aria-hidden="true"
+                                                    className="material-symbols-outlined text-[20px] text-[#94A3B8] dark:text-[#5A6072] pointer-events-none select-none absolute left-fib-13 top-1/2 -translate-y-1/2"
+                                                >
+                                                    pin
+                                                </span>
+                                                <input
+                                                    ref={otpInputRef}
+                                                    id="mr_access_step3_otp"
+                                                    name="mr_field_otp"
+                                                    type="text"
+                                                    inputMode="numeric"
+                                                    enterKeyHint="go"
+                                                    maxLength={6}
+                                                    autoFocus
+                                                    required
+                                                    disabled={busy || otpRemainingSec === 0}
+                                                    aria-label={t('core_access.label_otp_6')}
+                                                    value={otpCode}
+                                                    onChange={(e) => {
+                                                        const nextCode = e.target.value.replace(/\D/g, '').slice(0, 6);
+                                                        setOtpCode(nextCode);
+                                                        if (nextCode.length === 6 && otpRemainingSec > 0) {
+                                                            void verifyOtpCode(nextCode);
+                                                        }
+                                                    }}
+                                                    onPaste={(e) => {
+                                                        const pasted = e.clipboardData
+                                                            .getData('text')
+                                                            .replace(/\D/g, '')
+                                                            .slice(0, 6);
+                                                        if (pasted) {
+                                                            e.preventDefault();
+                                                            setOtpCode(pasted);
+                                                            if (pasted.length === 6 && otpRemainingSec > 0) {
+                                                                void verifyOtpCode(pasted);
+                                                            }
+                                                        }
+                                                    }}
+                                                    autoComplete="off"
+                                                    autoCorrect="off"
+                                                    autoCapitalize="off"
+                                                    spellCheck={false}
+                                                    data-lpignore="true"
+                                                    data-1p-ignore="true"
+                                                    className={`w-full min-h-[56px] pl-11 pr-11 py-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border ${
+                                                        otpInvalid
+                                                            ? 'border-[#C68346]'
+                                                            : 'border-[#E2E8F0] dark:border-[#12151C] focus:border-[#00AEEF]'
+                                                    } text-[#0F172A] dark:text-[#F3F4F6] text-h1-header font-mono tabular-nums tracking-[0.35em] text-center outline-none rounded-none shadow-none select-text transition-colors disabled:opacity-50`}
+                                                />
+                                                {busy && (
+                                                    <div className="absolute right-0 top-1/2 -translate-y-1/2 flex items-center justify-center min-w-[48px] min-h-[48px]">
+                                                        <M3CircularProgress
+                                                            size={18}
+                                                            strokeWidth={3}
+                                                            ariaLabel={t('core_access.btn_verifying_code')}
+                                                        />
+                                                    </div>
+                                                )}
+                                            </div>
+
+                                            <div className="min-w-[48px] min-h-[48px] shrink-0 flex items-center justify-center">
+                                                {otpRemainingSec > 0 ? (
+                                                    <span
+                                                        className={`font-mono tabular-nums text-data-dense ${
+                                                            otpRemainingSec <= 30
+                                                                ? 'text-[#C68346]'
+                                                                : 'text-[#475569] dark:text-[#8A93A6]'
+                                                        }`}
+                                                    >
+                                                        {otpRemainingSec}s
+                                                    </span>
+                                                ) : (
+                                                    <button
+                                                        type="button"
+                                                        onClick={handleResendOtp}
+                                                        disabled={busy}
+                                                        title={t('core_access.btn_resend_code')}
+                                                        aria-label={t('core_access.btn_resend_code')}
+                                                        className="min-w-[48px] min-h-[48px] flex items-center justify-center bg-transparent border-0 outline-none p-fib-8 text-[#C68346] hover:opacity-75 cursor-pointer disabled:opacity-40 rounded-none shadow-none transition-opacity"
+                                                    >
+                                                        <span className="material-symbols-outlined text-[22px]">
+                                                            refresh
+                                                        </span>
+                                                    </button>
+                                                )}
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    <button
+                                        type="submit"
+                                        disabled={busy || otpCode.length !== 6 || otpRemainingSec === 0}
+                                        className="sr-only"
+                                    >
+                                        {t('core_access.btn_verify_enter')}
+                                    </button>
+
+                                    <div className="flex justify-center pt-fib-8">
+                                        <button
+                                            type="button"
+                                            onClick={handleResetToStep1}
+                                            disabled={busy}
+                                            title={t('core_access.btn_cancel_session')}
+                                            aria-label={t('core_access.btn_cancel_session')}
+                                            className="min-w-[48px] min-h-[48px] flex items-center justify-center bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#8A93A6] hover:text-[#C68346] transition-colors cursor-pointer disabled:opacity-40 rounded-none shadow-none"
+                                        >
+                                            <span className="material-symbols-outlined text-[22px]">
+                                                close
+                                            </span>
                                         </button>
                                     </div>
                                 </form>
@@ -822,72 +1058,142 @@ export const AccessPage: React.FC = () => {
                         </div>
                     )}
 
-                    {/* MODO POSTULACIÓN MULTI-PAÍS (`PENDING_APPROVAL`) */}
+                    {/* MODO ALTA CUENTA B2B CHILE / EDU (`PENDING_APPROVAL`) */}
                     {mode === 'APPLY' && (
                         <form
                             onSubmit={handleSubmitApplication}
-                            className="bg-[#F8FAFC] dark:bg-[#07090D] border border-[#E2E8F0] dark:border-[#12151C] p-fib-21 space-y-fib-13 rounded-none shadow-none"
+                            className="space-y-fib-13 rounded-none shadow-none"
                             autoComplete="off"
                             spellCheck={false}
                         >
-                            {/* Selector Segmento B2B vs EDU */}
-                            <div className="grid grid-cols-2 gap-fib-8">
+                            {/* Cabecera solo lectura con email consultado, indicador CL y retorno limpio */}
+                            <div className="flex items-center justify-between gap-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] pb-fib-8">
                                 <button
                                     type="button"
-                                    onClick={() => setApplySegment('B2B')}
-                                    className={`py-fib-8 px-fib-13 text-microcopy font-mono uppercase border cursor-pointer rounded-none transition-colors ${
-                                        applySegment === 'B2B'
-                                            ? 'bg-[#C68346] text-white border-[#C68346]'
-                                            : 'bg-[#FFFFFF] dark:bg-[#000000] text-[#475569] dark:text-[#8A93A6] border-[#E2E8F0] dark:border-[#12151C]'
-                                    }`}
+                                    onClick={handleResetToStep1}
+                                    title={t('core_access.edit_email_title')}
+                                    aria-label={t('core_access.edit_email_title')}
+                                    className="min-w-[48px] min-h-[48px] flex items-center justify-center bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors cursor-pointer rounded-none shadow-none shrink-0"
                                 >
-                                    {t('core_access.segment_b2b')}
+                                    <span className="material-symbols-outlined text-[20px]">
+                                        arrow_back
+                                    </span>
                                 </button>
-                                <button
-                                    type="button"
-                                    onClick={() => setApplySegment('EDU')}
-                                    className={`py-fib-8 px-fib-13 text-microcopy font-mono uppercase border cursor-pointer rounded-none transition-colors ${
-                                        applySegment === 'EDU'
-                                            ? 'bg-[#00AEEF] text-white border-[#00AEEF]'
-                                            : 'bg-[#FFFFFF] dark:bg-[#000000] text-[#475569] dark:text-[#8A93A6] border-[#E2E8F0] dark:border-[#12151C]'
-                                    }`}
-                                >
-                                    {t('core_access.segment_edu')}
-                                </button>
+
+                                {emailLockedFromLookup && applyEmail && (
+                                    <span className="text-data-dense font-mono text-[#0F172A] dark:text-[#F3F4F6] truncate select-text flex-1">
+                                        {applyEmail}
+                                    </span>
+                                )}
+
+                                <span className="text-microcopy font-mono uppercase text-[#475569] dark:text-[#8A93A6] shrink-0">
+                                    {applySegment === 'EDU'
+                                        ? `${t('core_access.segment_edu')} · ${COUNTRY_CODE_CL}`
+                                        : t('core_access.label_country_cl')}
+                                </span>
                             </div>
 
-                            {/* Selector Institución Acreditada (solo 5º EDU) */}
+                            {/* Selector Segmento solo si se ingresó directamente por URL (?mode=apply) sin lookup */}
+                            {!emailLockedFromLookup && (
+                                <div className="space-y-fib-13">
+                                    <div className="grid grid-cols-2 gap-fib-8">
+                                        <button
+                                            type="button"
+                                            onClick={() => setApplySegment('B2B')}
+                                            className={`min-h-[48px] py-fib-8 px-fib-13 text-microcopy font-mono uppercase font-bold border cursor-pointer rounded-none shadow-none transition-colors ${
+                                                applySegment === 'B2B'
+                                                    ? 'bg-[#C68346] text-[#000000] border-[#C68346]'
+                                                    : 'bg-transparent text-[#475569] dark:text-[#8A93A6] border-[#E2E8F0] dark:border-[#12151C]'
+                                            }`}
+                                        >
+                                            {t('core_access.segment_b2b')}
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => setApplySegment('EDU')}
+                                            className={`min-h-[48px] py-fib-8 px-fib-13 text-microcopy font-mono uppercase font-bold border cursor-pointer rounded-none shadow-none transition-colors ${
+                                                applySegment === 'EDU'
+                                                    ? 'bg-[#00AEEF] text-[#000000] border-[#00AEEF]'
+                                                    : 'bg-transparent text-[#475569] dark:text-[#8A93A6] border-[#E2E8F0] dark:border-[#12151C]'
+                                            }`}
+                                        >
+                                            {t('core_access.segment_edu')}
+                                        </button>
+                                    </div>
+
+                                    <div className="space-y-fib-8">
+                                        <label
+                                            htmlFor="mr_apply_email_input"
+                                            className="block text-microcopy font-mono uppercase text-[#475569] dark:text-[#8A93A6]"
+                                        >
+                                            {t('core_access.label_email')}
+                                        </label>
+                                        <input
+                                            id="mr_apply_email_input"
+                                            name="mr_apply_mail"
+                                            type="text"
+                                            inputMode="email"
+                                            required
+                                            value={applyEmail}
+                                            onChange={(e) => {
+                                                const nextVal = e.target.value;
+                                                if (isReservedMinreportDomainEmail(nextVal)) {
+                                                    setApplyEmail('');
+                                                    setErrorMsg(null);
+                                                    setInfoMsg(null);
+                                                    return;
+                                                }
+                                                setApplyEmail(nextVal);
+                                            }}
+                                            autoComplete="off"
+                                            autoCorrect="off"
+                                            autoCapitalize="off"
+                                            spellCheck={false}
+                                            data-lpignore="true"
+                                            data-1p-ignore="true"
+                                            className="w-full min-h-[48px] px-fib-13 py-fib-8 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#C68346] text-data-dense font-mono text-[#0F172A] dark:text-[#F3F4F6] outline-none rounded-none shadow-none select-text"
+                                        />
+                                        {applySegment === 'B2B' &&
+                                            applyEmail.includes('@') &&
+                                            evaluateCorporateEmailClient(applyEmail).blocked && (
+                                                <p className="font-mono text-microcopy text-[#C68346]">
+                                                    {t('core_access.err_personal_domain_blocked')}
+                                                </p>
+                                            )}
+                                    </div>
+                                </div>
+                            )}
+
+                            {/* Selector Institución Acreditada (solo EDU) */}
                             {applySegment === 'EDU' && (
                                 <div className="space-y-fib-8">
                                     <label
-                                        htmlFor="access_edu_inst_select"
+                                        htmlFor="mr_apply_edu_inst"
                                         className="block text-microcopy font-mono uppercase text-[#475569] dark:text-[#8A93A6]"
                                     >
                                         {t('core_access.edu_institution_label')}
                                     </label>
                                     <select
-                                        id="access_edu_inst_select"
+                                        id="mr_apply_edu_inst"
+                                        name="mr_apply_edu_inst"
                                         value={selectedEduInstitutionId}
                                         onChange={(e) => {
                                             const nextId = e.target.value;
                                             setSelectedEduInstitutionId(nextId);
-                                            if (nextId === 'OTHER') {
+                                            if (!nextId || nextId === 'OTHER') {
                                                 setOrganizationName('');
                                                 return;
                                             }
-                                            const match = eduInstitutions.find((inst) => inst.id === nextId);
+                                            const match = eduInstitutions.find(
+                                                (inst) => inst.id === nextId
+                                            );
                                             if (match) {
                                                 setOrganizationName(match.name);
-                                                if (
-                                                    match.countryCode &&
-                                                    COUNTRY_OPTIONS.some((c) => c.code === match.countryCode)
-                                                ) {
-                                                    setCountryCode(match.countryCode);
-                                                }
                                             }
                                         }}
-                                        className="w-full px-fib-13 py-fib-8 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#00AEEF] text-data-dense font-mono text-[#0F172A] dark:text-[#F3F4F6] outline-none rounded-none"
+                                        className="w-full min-h-[48px] px-fib-13 py-fib-8 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#00AEEF] text-data-dense font-mono text-[#0F172A] dark:text-[#F3F4F6] outline-none rounded-none shadow-none"
                                     >
+                                        <option value="" />
                                         {eduInstitutions.map((inst) => (
                                             <option key={inst.id} value={inst.id}>
                                                 {inst.name} ({inst.countryCode})
@@ -899,24 +1205,21 @@ export const AccessPage: React.FC = () => {
                                     </select>
 
                                     {selectedEduInstitution?.eduInstitutionLogo?.downloadUrl && (
-                                        <div className="flex items-center gap-fib-13 p-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C]">
-                                            <img
+                                        <div className="flex items-center gap-fib-13 py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C]">
+                                            <SecureImage
                                                 src={
                                                     selectedEduInstitution.eduInstitutionLogo.downloadUrl.startsWith(
                                                         '/api/'
                                                     )
                                                         ? getApiUrl(
-                                                              selectedEduInstitution.eduInstitutionLogo
-                                                                  .downloadUrl
+                                                              selectedEduInstitution
+                                                                  .eduInstitutionLogo.downloadUrl
                                                           )
                                                         : selectedEduInstitution.eduInstitutionLogo
                                                               .downloadUrl
                                                 }
                                                 alt={selectedEduInstitution.name}
-                                                draggable={false}
-                                                onContextMenu={(e) => e.preventDefault()}
-                                                style={{ WebkitUserDrag: 'none' } as React.CSSProperties}
-                                                className="select-none pointer-events-none h-8 max-w-[140px] object-contain"
+                                                className="h-8 max-w-[140px] object-contain"
                                             />
                                             <span className="text-microcopy font-mono uppercase text-[#00AEEF]">
                                                 {selectedEduInstitution.name}
@@ -932,245 +1235,314 @@ export const AccessPage: React.FC = () => {
                                 </div>
                             )}
 
-                            {/* Selector País */}
-                            <div className="space-y-1">
+                            {/* Razón Social / Institución */}
+                            <div className="space-y-fib-8">
                                 <label
-                                    htmlFor="access_country_select"
-                                    className="block text-microcopy font-mono uppercase text-[#475569] dark:text-[#8A93A6]"
-                                >
-                                    {t('core_access.country_label')}
-                                </label>
-                                <select
-                                    id="access_country_select"
-                                    value={countryCode}
-                                    onChange={(e) => setCountryCode(e.target.value)}
-                                    className="w-full px-fib-13 py-fib-8 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#C68346] text-data-dense font-mono text-[#0F172A] dark:text-[#F3F4F6] outline-none rounded-none"
-                                >
-                                    {COUNTRY_OPTIONS.map((c) => (
-                                        <option key={c.code} value={c.code}>
-                                            {t(`core_access.countries.${c.code}`)}
-                                        </option>
-                                    ))}
-                                </select>
-                            </div>
-
-                            <div className="space-y-1">
-                                <label
-                                    htmlFor="access_org_name"
+                                    htmlFor="mr_apply_org_input"
                                     className="block text-microcopy font-mono uppercase text-[#475569] dark:text-[#8A93A6]"
                                 >
                                     {applySegment === 'B2B'
-                                        ? t('core_access.org_label_b2b')
-                                        : t('core_access.org_label_edu')}
+                                        ? t('core_access.label_org_b2b')
+                                        : t('core_access.label_org_edu')}
                                 </label>
                                 <input
-                                    id="access_org_name"
+                                    id="mr_apply_org_input"
+                                    name="mr_apply_org"
                                     type="text"
                                     required
                                     value={organizationName}
                                     onChange={(e) => setOrganizationName(e.target.value)}
-                                    placeholder={
-                                        applySegment === 'B2B'
-                                            ? t('core_access.org_placeholder_b2b')
-                                            : t('core_access.org_placeholder_edu')
-                                    }
                                     autoComplete="off"
+                                    autoCorrect="off"
+                                    autoCapitalize="off"
                                     spellCheck={false}
-                                    className="w-full px-fib-13 py-fib-8 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#C68346] text-data-dense font-mono outline-none rounded-none select-text"
+                                    data-lpignore="true"
+                                    data-1p-ignore="true"
+                                    className="w-full min-h-[48px] px-fib-13 py-fib-8 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#C68346] text-data-dense font-mono text-[#0F172A] dark:text-[#F3F4F6] outline-none rounded-none shadow-none select-text"
                                 />
                             </div>
 
                             {applySegment === 'B2B' ? (
-                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-fib-13">
-                                    <div className="space-y-1">
-                                        <label
-                                            htmlFor="access_tax_id"
-                                            className="block text-microcopy font-mono uppercase text-[#475569] dark:text-[#8A93A6]"
-                                        >
-                                            {t(`core_access.tax_labels.${activeCountry.code}`)}
-                                        </label>
-                                        <input
-                                            id="access_tax_id"
-                                            type="text"
-                                            required
-                                            value={companyTaxId}
-                                            onChange={(e) => setCompanyTaxId(e.target.value)}
-                                            placeholder={activeCountry.taxPlaceholder}
-                                            autoComplete="off"
-                                            spellCheck={false}
-                                            className="w-full px-fib-13 py-fib-8 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#C68346] text-data-dense font-mono outline-none rounded-none select-text"
-                                        />
+                                <>
+                                    {/* RUT Empresa + Teléfono +56 */}
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-fib-13">
+                                        <div className="space-y-fib-8">
+                                            <label
+                                                htmlFor="mr_apply_tax_input"
+                                                className="block text-microcopy font-mono uppercase text-[#475569] dark:text-[#8A93A6]"
+                                            >
+                                                {t('core_access.label_rut_cl')}
+                                            </label>
+                                            <input
+                                                id="mr_apply_tax_input"
+                                                name="mr_apply_tax"
+                                                type="text"
+                                                required
+                                                value={companyTaxId}
+                                                onChange={(e) => setCompanyTaxId(e.target.value)}
+                                                autoComplete="off"
+                                                autoCorrect="off"
+                                                autoCapitalize="off"
+                                                spellCheck={false}
+                                                data-lpignore="true"
+                                                data-1p-ignore="true"
+                                                className="w-full min-h-[48px] px-fib-13 py-fib-8 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#C68346] text-data-dense font-mono tabular-nums text-[#0F172A] dark:text-[#F3F4F6] outline-none rounded-none shadow-none select-text"
+                                            />
+                                        </div>
+                                        <div className="space-y-fib-8">
+                                            <label
+                                                htmlFor="mr_apply_tel_input"
+                                                className="block text-microcopy font-mono uppercase text-[#475569] dark:text-[#8A93A6]"
+                                            >
+                                                {t('core_access.label_phone_cl')}
+                                            </label>
+                                            <input
+                                                id="mr_apply_tel_input"
+                                                name="mr_apply_tel"
+                                                type="tel"
+                                                required
+                                                value={contactPhone}
+                                                onChange={(e) => setContactPhone(e.target.value)}
+                                                autoComplete="off"
+                                                autoCorrect="off"
+                                                autoCapitalize="off"
+                                                spellCheck={false}
+                                                data-lpignore="true"
+                                                data-1p-ignore="true"
+                                                className="w-full min-h-[48px] px-fib-13 py-fib-8 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#C68346] text-data-dense font-mono tabular-nums text-[#0F172A] dark:text-[#F3F4F6] outline-none rounded-none shadow-none select-text"
+                                            />
+                                        </div>
                                     </div>
-                                    <div className="space-y-1">
-                                        <label
-                                            htmlFor="access_contact_phone"
-                                            className="block text-microcopy font-mono uppercase text-[#475569] dark:text-[#8A93A6]"
-                                        >
-                                            {t('core_access.phone_label_b2b')}
-                                        </label>
-                                        <input
-                                            id="access_contact_phone"
-                                            type="tel"
-                                            required
-                                            value={contactPhone}
-                                            onChange={(e) => setContactPhone(e.target.value)}
-                                            placeholder={`${activeCountry.phonePrefix}912345678`}
-                                            autoComplete="off"
-                                            spellCheck={false}
-                                            className="w-full px-fib-13 py-fib-8 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#C68346] text-data-dense font-mono outline-none rounded-none select-text"
-                                        />
+
+                                    {/* Selector Binario Explícito Obligatorio: 1 FAENA | >1 FAENA (sin pre-selección) */}
+                                    <div className="space-y-fib-8">
+                                        <span className="block text-microcopy font-mono uppercase text-[#475569] dark:text-[#8A93A6]">
+                                            {t('core_access.topology_label')}
+                                        </span>
+                                        <div className="grid grid-cols-2 gap-fib-8">
+                                            <button
+                                                type="button"
+                                                aria-pressed={
+                                                    operationalTopology === 'SINGLE_SITE_INTEGRATED'
+                                                }
+                                                onClick={() => {
+                                                    setOperationalTopology('SINGLE_SITE_INTEGRATED');
+                                                    setErrorMsg(null);
+                                                }}
+                                                className={`min-h-[48px] py-fib-8 px-fib-13 text-microcopy font-mono uppercase font-bold border cursor-pointer rounded-none shadow-none transition-colors ${
+                                                    operationalTopology === 'SINGLE_SITE_INTEGRATED'
+                                                        ? 'bg-[#C68346] text-[#000000] border-[#C68346]'
+                                                        : 'bg-transparent text-[#475569] dark:text-[#8A93A6] border-[#E2E8F0] dark:border-[#12151C] hover:border-[#0F172A] dark:hover:border-[#F3F4F6]'
+                                                }`}
+                                            >
+                                                {t('core_access.topology_single')}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                aria-pressed={
+                                                    operationalTopology === 'MULTI_SITE_SEGREGATED'
+                                                }
+                                                onClick={() => {
+                                                    setOperationalTopology('MULTI_SITE_SEGREGATED');
+                                                    setErrorMsg(null);
+                                                }}
+                                                className={`min-h-[48px] py-fib-8 px-fib-13 text-microcopy font-mono uppercase font-bold border cursor-pointer rounded-none shadow-none transition-colors ${
+                                                    operationalTopology === 'MULTI_SITE_SEGREGATED'
+                                                        ? 'bg-[#C68346] text-[#000000] border-[#C68346]'
+                                                        : 'bg-transparent text-[#475569] dark:text-[#8A93A6] border-[#E2E8F0] dark:border-[#12151C] hover:border-[#0F172A] dark:hover:border-[#F3F4F6]'
+                                                }`}
+                                            >
+                                                {t('core_access.topology_multi')}
+                                            </button>
+                                        </div>
                                     </div>
-                                </div>
+                                </>
                             ) : (
                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-fib-13">
-                                    <div className="space-y-1">
+                                    <div className="space-y-fib-8">
                                         <label
-                                            htmlFor="access_edu_role"
+                                            htmlFor="mr_apply_edu_role"
                                             className="block text-microcopy font-mono uppercase text-[#475569] dark:text-[#8A93A6]"
                                         >
                                             {t('core_access.edu_role_label')}
                                         </label>
                                         <select
-                                            id="access_edu_role"
+                                            id="mr_apply_edu_role"
+                                            name="mr_apply_edu_role"
                                             value={eduRole}
-                                            onChange={(e) => setEduRole(e.target.value as 'STUDENT' | 'PROFESSOR')}
-                                            className="w-full px-fib-13 py-fib-8 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#C68346] text-data-dense font-mono outline-none rounded-none"
+                                            onChange={(e) =>
+                                                setEduRole(
+                                                    e.target.value as 'STUDENT' | 'PROFESSOR'
+                                                )
+                                            }
+                                            className="w-full min-h-[48px] px-fib-13 py-fib-8 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#00AEEF] text-data-dense font-mono text-[#0F172A] dark:text-[#F3F4F6] outline-none rounded-none shadow-none"
                                         >
-                                            <option value="STUDENT">{t('core_access.edu_role_student')}</option>
-                                            <option value="PROFESSOR">{t('core_access.edu_role_professor')}</option>
+                                            <option value="STUDENT">
+                                                {t('core_access.edu_role_student')}
+                                            </option>
+                                            <option value="PROFESSOR">
+                                                {t('core_access.edu_role_professor')}
+                                            </option>
                                         </select>
                                     </div>
-                                    <div className="space-y-1">
+                                    <div className="space-y-fib-8">
                                         <label
-                                            htmlFor="access_contact_phone_edu"
+                                            htmlFor="mr_apply_tel_edu"
                                             className="block text-microcopy font-mono uppercase text-[#475569] dark:text-[#8A93A6]"
                                         >
                                             {t('core_access.phone_label_edu')}
                                         </label>
                                         <input
-                                            id="access_contact_phone_edu"
+                                            id="mr_apply_tel_edu"
+                                            name="mr_apply_tel_edu"
                                             type="tel"
                                             value={contactPhone}
                                             onChange={(e) => setContactPhone(e.target.value)}
-                                            placeholder={`${activeCountry.phonePrefix}912345678`}
                                             autoComplete="off"
+                                            autoCorrect="off"
+                                            autoCapitalize="off"
                                             spellCheck={false}
-                                            className="w-full px-fib-13 py-fib-8 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#C68346] text-data-dense font-mono outline-none rounded-none select-text"
+                                            data-lpignore="true"
+                                            data-1p-ignore="true"
+                                            className="w-full min-h-[48px] px-fib-13 py-fib-8 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#C68346] text-data-dense font-mono tabular-nums text-[#0F172A] dark:text-[#F3F4F6] outline-none rounded-none shadow-none select-text"
                                         />
                                     </div>
                                 </div>
                             )}
 
-                            <div className="space-y-1">
-                                <label
-                                    htmlFor="access_full_name"
-                                    className="block text-microcopy font-mono uppercase text-[#475569] dark:text-[#8A93A6]"
-                                >
-                                    {t('core_access.full_name_label')}
-                                </label>
-                                <input
-                                    id="access_full_name"
-                                    type="text"
-                                    required
-                                    value={fullName}
-                                    onChange={(e) => setFullName(e.target.value)}
-                                    placeholder={t('core_access.full_name_placeholder')}
-                                    autoComplete="off"
-                                    spellCheck={false}
-                                    className="w-full px-fib-13 py-fib-8 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#C68346] text-data-dense font-mono outline-none rounded-none select-text"
-                                />
-                            </div>
-
+                            {/* Nombre Titular + Clave */}
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-fib-13">
-                                <div className="space-y-1">
+                                <div className="space-y-fib-8">
                                     <label
-                                        htmlFor="access_apply_email"
+                                        htmlFor="mr_apply_holder_input"
                                         className="block text-microcopy font-mono uppercase text-[#475569] dark:text-[#8A93A6]"
                                     >
-                                        {t('core_access.apply_email_label')}
+                                        {t('core_access.label_full_name')}
                                     </label>
                                     <input
-                                        id="access_apply_email"
-                                        type="email"
+                                        id="mr_apply_holder_input"
+                                        name="mr_apply_holder"
+                                        type="text"
                                         required
-                                        value={applyEmail}
-                                        onChange={(e) => setApplyEmail(e.target.value)}
-                                        placeholder={t('core_access.apply_email_placeholder')}
+                                        value={fullName}
+                                        onChange={(e) => setFullName(e.target.value)}
                                         autoComplete="off"
+                                        autoCorrect="off"
+                                        autoCapitalize="off"
                                         spellCheck={false}
-                                        className="w-full px-fib-13 py-fib-8 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#C68346] text-data-dense font-mono outline-none rounded-none select-text"
+                                        data-lpignore="true"
+                                        data-1p-ignore="true"
+                                        className="w-full min-h-[48px] px-fib-13 py-fib-8 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#C68346] text-data-dense font-mono text-[#0F172A] dark:text-[#F3F4F6] outline-none rounded-none shadow-none select-text"
                                     />
                                 </div>
-                                <div className="space-y-1">
+                                <div className="space-y-fib-8">
                                     <label
-                                        htmlFor="access_apply_password"
+                                        htmlFor="mr_apply_cred_input"
                                         className="block text-microcopy font-mono uppercase text-[#475569] dark:text-[#8A93A6]"
                                     >
-                                        {t('core_access.apply_password_label')}
+                                        {t('core_access.label_apply_password')}
                                     </label>
-                                    <input
-                                        id="access_apply_password"
-                                        type="password"
-                                        required
-                                        minLength={8}
-                                        value={applyPassword}
-                                        onChange={(e) => setApplyPassword(e.target.value)}
-                                        placeholder="••••••••"
-                                        autoComplete="off"
-                                        spellCheck={false}
-                                        className="w-full px-fib-13 py-fib-8 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#C68346] text-data-dense font-mono outline-none rounded-none"
-                                    />
+                                    <div className="relative">
+                                        <input
+                                            id="mr_apply_cred_input"
+                                            name="mr_apply_cred"
+                                            type={showApplyPassword ? 'text' : 'password'}
+                                            required
+                                            minLength={8}
+                                            value={applyPassword}
+                                            onChange={(e) => setApplyPassword(e.target.value)}
+                                            autoComplete="new-password"
+                                            autoCorrect="off"
+                                            autoCapitalize="off"
+                                            spellCheck={false}
+                                            data-lpignore="true"
+                                            data-1p-ignore="true"
+                                            className="w-full min-h-[48px] pl-fib-13 pr-12 py-fib-8 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#C68346] text-data-dense font-mono text-[#0F172A] dark:text-[#F3F4F6] outline-none rounded-none shadow-none"
+                                        />
+                                        <button
+                                            type="button"
+                                            onClick={() => setShowApplyPassword((prev) => !prev)}
+                                            title={
+                                                showApplyPassword
+                                                    ? t('core_access.hide_password')
+                                                    : t('core_access.show_password')
+                                            }
+                                            aria-label={
+                                                showApplyPassword
+                                                    ? t('core_access.hide_password')
+                                                    : t('core_access.show_password')
+                                            }
+                                            className="min-w-[48px] min-h-[48px] flex items-center justify-center absolute right-0 top-1/2 -translate-y-1/2 p-fib-8 bg-transparent border-0 outline-none text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors cursor-pointer rounded-none shadow-none"
+                                        >
+                                            <span className="material-symbols-outlined text-[20px]">
+                                                {showApplyPassword ? 'visibility_off' : 'visibility'}
+                                            </span>
+                                        </button>
+                                    </div>
                                 </div>
                             </div>
 
-                            <label htmlFor="access_accept_privacy" className="flex items-start gap-fib-8 pt-fib-8 cursor-pointer">
-                                <input
-                                    id="access_accept_privacy"
-                                    type="checkbox"
+                            {/* Consentimiento DPA Art. 15 bis Ley N° 21.719 */}
+                            <div className="flex items-start gap-fib-13 pt-fib-8 border-t border-[#E2E8F0] dark:border-[#12151C]">
+                                <M3Switch
+                                    id="mr_apply_dpa_switch"
                                     checked={acceptPrivacy}
-                                    onChange={(e) => setAcceptPrivacy(e.target.checked)}
-                                    autoComplete="off"
-                                    spellCheck={false}
-                                    className="mt-1 rounded-none accent-[#C68346]"
+                                    onChange={setAcceptPrivacy}
+                                    aria-label={
+                                        applySegment === 'B2B'
+                                            ? t('b2b_topology.privacy_and_dpa_consent')
+                                            : t('core_access.privacy_consent')
+                                    }
                                 />
-                                <span className="text-microcopy font-mono text-[#475569] dark:text-[#8A93A6] leading-relaxed">
-                                    {t('core_access.privacy_consent')}
-                                </span>
-                            </label>
+                                <label
+                                    htmlFor="mr_apply_dpa_switch"
+                                    className="text-microcopy font-mono text-[#475569] dark:text-[#8A93A6] leading-relaxed cursor-pointer"
+                                >
+                                    {applySegment === 'B2B'
+                                        ? t('b2b_topology.privacy_and_dpa_consent')
+                                        : t('core_access.privacy_consent')}
+                                </label>
+                            </div>
 
                             <button
                                 type="submit"
                                 disabled={busy}
-                                className="w-full py-fib-13 px-fib-21 bg-[#C68346] hover:bg-[#B0743E] text-white text-microcopy font-mono font-bold uppercase tracking-wider flex items-center justify-center gap-fib-8 border-0 cursor-pointer disabled:opacity-50 rounded-none shadow-none"
+                                className="w-full min-h-[52px] py-fib-13 px-fib-21 bg-[#C68346] hover:opacity-90 text-[#000000] text-microcopy font-mono font-bold uppercase tracking-wider flex items-center justify-center border-0 cursor-pointer disabled:opacity-50 rounded-none shadow-none transition-opacity"
                             >
-                                <span>{busy ? t('core_access.btn_submitting_apply') : t('core_access.btn_submit_apply')}</span>
-                                <span className="material-symbols-outlined text-[16px]">send</span>
+                                {busy ? (
+                                    <M3CircularProgress
+                                        size={18}
+                                        strokeWidth={3}
+                                        ariaLabel={t('core_access.btn_submitting_apply')}
+                                    />
+                                ) : (
+                                    <span>{t('core_access.btn_submit_apply')}</span>
+                                )}
                             </button>
                         </form>
                     )}
 
-                    {/* COMPROBANTE TÉCNICO POSTULACIÓN `PENDING_APPROVAL` */}
+                    {/* COMPROBANTE TÉCNICO PURO CLAVE-VALOR (`PENDING_APPROVAL`, CERO PROSA) */}
                     {mode === 'APPLY_SUCCESS' && applicationReceipt && (
-                        <div className="bg-[#F8FAFC] dark:bg-[#07090D] border border-[#E2E8F0] dark:border-[#12151C] p-fib-21 space-y-fib-21 rounded-none shadow-none">
-                            <div className="flex items-center gap-fib-8 text-[#00AEEF]">
-                                <span className="material-symbols-outlined text-[24px]">verified</span>
-                                <h2 className="text-h2-section uppercase text-[#0F172A] dark:text-[#F3F4F6]">
+                        <div className="space-y-fib-21 rounded-none shadow-none">
+                            <div className="flex items-center gap-fib-8 text-[#00AEEF] pb-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C]">
+                                <span className="material-symbols-outlined text-[22px]">
+                                    verified
+                                </span>
+                                <h2 className="text-h2-section font-mono uppercase text-[#0F172A] dark:text-[#F3F4F6]">
                                     {t('core_access.apply_success_title')}
                                 </h2>
                             </div>
 
-                            <p className="text-data-dense text-[#475569] dark:text-[#8A93A6]">
-                                {t('core_access.apply_success_desc_prefix')}{' '}
-                                <span className="font-mono text-[#C68346]">PENDING_APPROVAL</span>.{' '}
-                                {t('core_access.apply_success_desc_suffix')}
-                            </p>
-
-                            <div className="p-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] space-y-fib-8 font-mono text-data-dense">
-                                <div className="flex items-center justify-between gap-fib-8">
-                                    <span className="text-[#475569] dark:text-[#8A93A6]">{t('core_access.receipt_id')}</span>
-                                    <div className="flex items-center gap-1 select-text">
-                                        <span className="text-[#0F172A] dark:text-[#F3F4F6]">
-                                            {applicationReceipt.accountId || t('core_access.pending_assignment')}
+                            <dl className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] font-mono text-data-dense tabular-nums">
+                                <div className="py-fib-13 flex items-center justify-between gap-fib-8">
+                                    <dt className="text-microcopy uppercase text-[#475569] dark:text-[#8A93A6]">
+                                        {t('core_access.receipt_id')}
+                                    </dt>
+                                    <dd className="flex items-center gap-fib-8 select-text text-[#0F172A] dark:text-[#F3F4F6]">
+                                        <span>
+                                            {applicationReceipt.accountId ||
+                                                t('core_access.pending_assignment')}
                                         </span>
                                         {applicationReceipt.accountId && (
                                             <CopyButton
@@ -1178,37 +1550,39 @@ export const AccessPage: React.FC = () => {
                                                 title={t('core_access.copy_request_id')}
                                             />
                                         )}
-                                    </div>
+                                    </dd>
                                 </div>
-                                <div className="flex items-center justify-between">
-                                    <span className="text-[#475569] dark:text-[#8A93A6]">{t('core_access.receipt_segment')}</span>
-                                    <span className="text-[#0F172A] dark:text-[#F3F4F6]">
+                                <div className="py-fib-13 flex items-center justify-between gap-fib-8">
+                                    <dt className="text-microcopy uppercase text-[#475569] dark:text-[#8A93A6]">
+                                        {t('core_access.receipt_type')}
+                                    </dt>
+                                    <dd className="text-[#0F172A] dark:text-[#F3F4F6]">
                                         {applicationReceipt.segment === 'EDU'
                                             ? t('core_access.segment_label_edu')
                                             : t('core_access.segment_label_b2b')}
-                                    </span>
+                                    </dd>
                                 </div>
-                                <div className="flex items-center justify-between">
-                                    <span className="text-[#475569] dark:text-[#8A93A6]">{t('core_access.receipt_status')}</span>
-                                    <span className="text-[#C68346]">{t('core_access.status_pending_approval')}</span>
+                                <div className="py-fib-13 flex items-center justify-between gap-fib-8">
+                                    <dt className="text-microcopy uppercase text-[#475569] dark:text-[#8A93A6]">
+                                        {t('core_access.receipt_status')}
+                                    </dt>
+                                    <dd className="text-[#C68346]">
+                                        {t('core_access.status_pending_approval')}
+                                    </dd>
                                 </div>
-                            </div>
+                            </dl>
 
                             <button
                                 type="button"
-                                onClick={() => {
-                                    setMode('LOGIN');
-                                    setEmail(applicationReceipt.email);
-                                    setLoginStep(1);
-                                }}
-                                className="w-full py-fib-13 px-fib-21 bg-transparent border border-[#E2E8F0] dark:border-[#12151C] hover:border-[#C68346] text-microcopy font-mono uppercase text-[#0F172A] dark:text-[#F3F4F6] cursor-pointer rounded-none"
+                                onClick={handleResetToStep1}
+                                className="w-full min-h-[48px] py-fib-13 px-fib-21 bg-transparent border border-[#E2E8F0] dark:border-[#12151C] hover:border-[#C68346] text-microcopy font-mono uppercase text-[#0F172A] dark:text-[#F3F4F6] cursor-pointer rounded-none shadow-none transition-colors"
                             >
                                 {t('core_access.btn_back_to_login')}
                             </button>
                         </div>
                     )}
                 </div>
-            </main>
+            </div>
         </div>
     );
 };

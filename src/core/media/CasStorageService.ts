@@ -3,9 +3,14 @@ import { db, storage } from '../../config/firebase';
 import type {
     CasStorageScope,
     DigestedMediaDescriptor,
-    MediaDigestionProfile,
+    MediaAccessTier,
 } from '../../contracts/media.contracts';
-import { MediaDigestorServer, type DigestedBinaryOutput } from './MediaDigestorServer';
+export type { MediaAccessTier };
+import {
+    MediaDigestorServer,
+    type DigestedBinaryOutput,
+    type ExtendedMediaDigestionProfile,
+} from './MediaDigestorServer';
 import { TenantMetricsService } from '../../services/tenant-metrics.service';
 
 /**
@@ -45,6 +50,24 @@ export function buildMediaRegistryDocId(
     return `${safeScope}_${cleanHash}`;
 }
 
+export type ExtendedDigestedMediaDescriptor = DigestedMediaDescriptor & {
+    projectIds?: string[];
+};
+
+const ACCESS_TIER_RANK: Record<MediaAccessTier, number> = {
+    TENANT_OPERATIONAL: 1,
+    PROJECT_SCOPED: 2,
+    CONTRACTUAL_PRIVATE: 3,
+};
+
+function normalizeAccessTier(raw: unknown): MediaAccessTier | undefined {
+    const val = String(raw || '').trim().toUpperCase();
+    if (val === 'CONTRACTUAL_PRIVATE' || val === 'PROJECT_SCOPED' || val === 'TENANT_OPERATIONAL') {
+        return val;
+    }
+    return undefined;
+}
+
 export interface PersistDigestedOptions {
     scope: CasStorageScope;
     tenantId?: string;
@@ -53,6 +76,8 @@ export interface PersistDigestedOptions {
     clientOriginalBytes?: number;
     nearDuplicateHammingThreshold?: number;
     enablePerceptualDedup?: boolean;
+    accessTier?: MediaAccessTier;
+    projectId?: string;
 }
 
 export interface CasBlobStreamHandle {
@@ -74,8 +99,23 @@ export class CasStorageService {
         data: Record<string, any>,
         deduplicatedHit: boolean,
         nearDuplicateOf?: string
-    ): DigestedMediaDescriptor {
+    ): ExtendedDigestedMediaDescriptor {
         const resolvedSha = String(data.sha256 || fallbackSha256).trim().toLowerCase();
+        const accessTier = normalizeAccessTier(data.accessTier);
+        const projectIds = Array.from(
+            new Set([
+                ...(Array.isArray(data.projectIds)
+                    ? data.projectIds.map((p: unknown) => String(p || '').trim()).filter(Boolean)
+                    : []),
+                ...(typeof data.projectId === 'string' && data.projectId.trim()
+                    ? [data.projectId.trim()]
+                    : []),
+            ])
+        );
+        const projectId =
+            (typeof data.projectId === 'string' && data.projectId.trim()) ||
+            projectIds[0] ||
+            undefined;
         return {
             sha256: resolvedSha,
             phashHex: data.phashHex || undefined,
@@ -98,6 +138,9 @@ export class CasStorageService {
             resampledPages: data.resampledPages ?? undefined,
             preservedVectorPages: data.preservedVectorPages ?? undefined,
             durationSec: data.durationSec ?? undefined,
+            accessTier,
+            projectId,
+            ...(projectIds.length > 0 ? { projectIds } : {}),
             storagePath: data.storagePath,
             downloadUrl: data.downloadUrl,
             deduplicatedHit,
@@ -295,7 +338,7 @@ export class CasStorageService {
         sha256: string,
         scope: CasStorageScope,
         tenantId?: string
-    ): Promise<DigestedMediaDescriptor | null> {
+    ): Promise<ExtendedDigestedMediaDescriptor | null> {
         if (!/^[a-f0-9]{64}$/i.test(sha256)) return null;
         const cleanHash = sha256.toLowerCase();
         const found = await this.lookupRegistryDocWithFallback(cleanHash, scope, tenantId, false);
@@ -314,7 +357,7 @@ export class CasStorageService {
             tenantId?: string;
             allowCrossTenantAudit?: boolean;
         }
-    ): Promise<DigestedMediaDescriptor | null> {
+    ): Promise<ExtendedDigestedMediaDescriptor | null> {
         if (!/^[a-f0-9]{64}$/i.test(sha256)) return null;
         const cleanHash = sha256.toLowerCase();
         const allowAudit = Boolean(options?.allowCrossTenantAudit);
@@ -399,7 +442,7 @@ export class CasStorageService {
         scope: CasStorageScope,
         tenantId?: string,
         maxHamming: number = 4
-    ): Promise<DigestedMediaDescriptor | null> {
+    ): Promise<ExtendedDigestedMediaDescriptor | null> {
         const normalizedPhash = String(phashHex || '').trim().toLowerCase();
         if (!normalizedPhash || normalizedPhash.length !== 16) return null;
 
@@ -463,8 +506,30 @@ export class CasStorageService {
     public static async persistDigestedBinary(
         digested: DigestedBinaryOutput,
         options: PersistDigestedOptions
-    ): Promise<DigestedMediaDescriptor> {
+    ): Promise<ExtendedDigestedMediaDescriptor> {
+        const isLegalMiningProfile = digested.profile === 'PDF_LEGAL_MINING';
+        if (isLegalMiningProfile && options.scope !== 'TENANT_PRIVATE') {
+            const scopeErr = new Error(
+                'PDF_LEGAL_MINING_SCOPE_FORBIDDEN: El perfil PDF_LEGAL_MINING es exclusivo de TENANT_PRIVATE y prohíbe promoción a GLOBAL_OEM o SYMBOLOGY_MASTER.'
+            ) as Error & { code?: string };
+            scopeErr.code = 'PDF_LEGAL_MINING_SCOPE_FORBIDDEN';
+            throw scopeErr;
+        }
+
         const cleanHash = digested.sha256.toLowerCase();
+        const cleanProjectId = options.projectId?.trim() || undefined;
+        const resolvedAccessTier: MediaAccessTier | undefined =
+            options.scope === 'TENANT_PRIVATE'
+                ? normalizeAccessTier(options.accessTier) ||
+                  (isLegalMiningProfile
+                      ? cleanProjectId
+                          ? 'PROJECT_SCOPED'
+                          : 'CONTRACTUAL_PRIVATE'
+                      : cleanProjectId
+                      ? 'PROJECT_SCOPED'
+                      : 'TENANT_OPERATIONAL')
+                : undefined;
+
         // 1. Verificar hit exacto SHA-256 (ID compuesto primero + fallback de solo lectura a `.doc(sha256)`)
         const existingLookup = await this.lookupRegistryDocWithFallback(
             cleanHash,
@@ -473,20 +538,61 @@ export class CasStorageService {
             false
         );
         if (existingLookup) {
+            const existingTier = normalizeAccessTier(existingLookup.data.accessTier);
+            const effectiveTier =
+                resolvedAccessTier &&
+                (!existingTier || ACCESS_TIER_RANK[resolvedAccessTier] > ACCESS_TIER_RANK[existingTier])
+                    ? resolvedAccessTier
+                    : existingTier;
+            const existingProjectIds = Array.isArray(existingLookup.data.projectIds)
+                ? existingLookup.data.projectIds
+                      .map((p: unknown) => String(p || '').trim())
+                      .filter(Boolean)
+                : [];
+            const mergedProjectIds = Array.from(
+                new Set([
+                    ...existingProjectIds,
+                    ...(typeof existingLookup.data.projectId === 'string' &&
+                    existingLookup.data.projectId.trim()
+                        ? [existingLookup.data.projectId.trim()]
+                        : []),
+                    ...(options.scope === 'TENANT_PRIVATE' && cleanProjectId ? [cleanProjectId] : []),
+                ])
+            );
+            const effectiveProjectId =
+                (typeof existingLookup.data.projectId === 'string' && existingLookup.data.projectId.trim()) ||
+                cleanProjectId;
+
             if (!existingLookup.isLegacyFallback) {
+                const updatePatch: Record<string, any> = {
+                    refCount: FieldValue.increment(1),
+                    lastReferencedAt: new Date().toISOString(),
+                };
+                if (effectiveTier && effectiveTier !== existingTier) {
+                    updatePatch.accessTier = effectiveTier;
+                }
+                if (options.scope === 'TENANT_PRIVATE' && cleanProjectId) {
+                    if (!existingLookup.data.projectId) {
+                        updatePatch.projectId = cleanProjectId;
+                    }
+                    updatePatch.projectIds = FieldValue.arrayUnion(cleanProjectId);
+                }
                 await db
                     .collection(this.REGISTRY_COLLECTION)
                     .doc(existingLookup.docId)
-                    .set(
-                        {
-                            refCount: FieldValue.increment(1),
-                            lastReferencedAt: new Date().toISOString(),
-                        },
-                        { merge: true }
-                    )
+                    .set(updatePatch, { merge: true })
                     .catch(() => {});
             }
-            return this.mapRegistryDataToDescriptor(cleanHash, existingLookup.data, true);
+            return this.mapRegistryDataToDescriptor(
+                cleanHash,
+                {
+                    ...existingLookup.data,
+                    ...(effectiveTier ? { accessTier: effectiveTier } : {}),
+                    ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
+                    ...(mergedProjectIds.length > 0 ? { projectIds: mergedProjectIds } : {}),
+                },
+                true
+            );
         }
 
         // 2. Verificar cuasi-duplicado perceptual (`dHash` 64-bit) en OEM/Simbología (<=3) y TENANT_PRIVATE aislado (<=2)
@@ -528,8 +634,16 @@ export class CasStorageService {
         );
 
         const isPublicImmutable = options.scope === 'GLOBAL_OEM' || options.scope === 'SYMBOLOGY_MASTER';
+        const isStrictNoStorePrivate =
+            !isPublicImmutable &&
+            (isLegalMiningProfile ||
+                resolvedAccessTier === 'CONTRACTUAL_PRIVATE' ||
+                resolvedAccessTier === 'PROJECT_SCOPED' ||
+                digested.mimeType === 'application/pdf');
         const cacheControl = isPublicImmutable
             ? 'public, max-age=31536000, immutable'
+            : isStrictNoStorePrivate
+            ? 'private, no-store'
             : 'private, max-age=86400, immutable';
 
         const bucket = storage.bucket();
@@ -545,6 +659,8 @@ export class CasStorageService {
                     profile: digested.profile,
                     scope: options.scope,
                     tenantId: options.tenantId || '',
+                    accessTier: resolvedAccessTier || '',
+                    projectId: cleanProjectId || '',
                 },
             },
         });
@@ -565,6 +681,8 @@ export class CasStorageService {
                 : Number(digested.savingsRatio || 0);
         const trueSavingsPct = Number((trueSavingsRatio * 100).toFixed(1));
 
+        const initialProjectIds =
+            options.scope === 'TENANT_PRIVATE' && cleanProjectId ? [cleanProjectId] : [];
         const registryDocId = buildMediaRegistryDocId(cleanHash, options.scope, options.tenantId);
         const registryDoc: Record<string, any> = {
             sha256: cleanHash,
@@ -572,6 +690,9 @@ export class CasStorageService {
             scope: options.scope,
             tenantId: options.scope === 'TENANT_PRIVATE' ? (options.tenantId || '').trim() : null,
             tenant_id: options.scope === 'TENANT_PRIVATE' ? (options.tenantId || '').trim() : null,
+            accessTier: resolvedAccessTier || null,
+            projectId: options.scope === 'TENANT_PRIVATE' && cleanProjectId ? cleanProjectId : null,
+            projectIds: initialProjectIds,
             profile: digested.profile,
             mimeType: digested.mimeType,
             extension: digested.extension,
@@ -608,6 +729,9 @@ export class CasStorageService {
             phashHex: digested.phashHex,
             scope: options.scope,
             tenantId: options.tenantId,
+            accessTier: resolvedAccessTier,
+            projectId: options.scope === 'TENANT_PRIVATE' ? cleanProjectId : undefined,
+            ...(initialProjectIds.length > 0 ? { projectIds: initialProjectIds } : {}),
             profile: digested.profile,
             mimeType: digested.mimeType,
             extension: digested.extension,
@@ -634,9 +758,16 @@ export class CasStorageService {
     public static async digestAndStore(
         rawBuffer: Buffer,
         mimeType: string,
-        profile: MediaDigestionProfile,
+        profile: ExtendedMediaDigestionProfile,
         options: PersistDigestedOptions & { enableSelectiveRaster?: boolean }
-    ): Promise<{ descriptor: DigestedMediaDescriptor; digested: DigestedBinaryOutput }> {
+    ): Promise<{ descriptor: ExtendedDigestedMediaDescriptor; digested: DigestedBinaryOutput }> {
+        if (profile === 'PDF_LEGAL_MINING' && options.scope !== 'TENANT_PRIVATE') {
+            const scopeErr = new Error(
+                'PDF_LEGAL_MINING_SCOPE_FORBIDDEN: El perfil PDF_LEGAL_MINING es exclusivo de TENANT_PRIVATE y prohíbe promoción a GLOBAL_OEM o SYMBOLOGY_MASTER.'
+            ) as Error & { code?: string };
+            scopeErr.code = 'PDF_LEGAL_MINING_SCOPE_FORBIDDEN';
+            throw scopeErr;
+        }
         const digested = await MediaDigestorServer.digestAny(rawBuffer, mimeType, profile, {
             enableSelectiveRaster: options.enableSelectiveRaster,
         });

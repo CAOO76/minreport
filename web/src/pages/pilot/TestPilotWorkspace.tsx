@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { collection, getCountFromServer, query, where } from 'firebase/firestore';
 import { auth, db } from '../../config/firebase';
 import { useMinReportSession } from '../../context/MinReportSessionContext';
+import { getAdminGatewayPath } from '../../config/adminGateway';
 import { useNetworkStatus } from '../../hooks/useNetworkStatus';
 import { syncQueueEngine, SyncState } from '../../core/offline/SyncQueueEngine';
 import { ModuleHost, M3ModuleHudFallback } from '../../core/modules/ModuleHost';
@@ -127,7 +128,7 @@ export const TestPilotWorkspace: React.FC = () => {
     }
 
     if (session.isSuperAdmin) {
-        return <Navigate to="/admin" replace />;
+        return <Navigate to={getAdminGatewayPath()} replace />;
     }
 
     if (!session.isTestPilot) {

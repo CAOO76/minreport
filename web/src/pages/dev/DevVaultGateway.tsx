@@ -11,6 +11,7 @@ import M3LinearProgress from '../../components/common/M3LinearProgress';
 import M3CircularProgress from '../../components/common/M3CircularProgress';
 import { useMinReportSession } from '../../context/MinReportSessionContext';
 import { isDevModuleEnabled, isGeolappOnlyDevStage } from '../../config/releaseStage';
+import { getAdminGatewayPath } from '../../config/adminGateway';
 import { FUTURE_MODULE_IDS } from '../../core/modules/module-registry';
 import { ModuleHost, M3ModuleHudFallback } from '../../core/modules/ModuleHost';
 import { getApiUrl } from '../../utils/network';
@@ -651,7 +652,7 @@ export const DevVaultGateway: React.FC = () => {
     // Restriccion Soberana: /dev es exclusivo para 1º DEV (isDevRoot)
     if (isLoaded && session && !session.isDevRoot) {
         if (session.isSuperAdmin) {
-            return <Navigate to="/admin" replace />;
+            return <Navigate to={getAdminGatewayPath()} replace />;
         }
         if (session.isTestPilot) {
             return <Navigate to="/pilot" replace />;

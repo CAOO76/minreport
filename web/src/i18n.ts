@@ -5,6 +5,7 @@ import { coreShellLocales } from './locales/coreShellLocales';
 import { coreAccessB2bLocales } from './locales/coreAccessB2bLocales';
 import { coreAdminLocales } from './locales/coreAdminLocales';
 import { coreDevPilotLocales } from './locales/coreDevPilotLocales';
+import { coreMiningProjectsLocales } from './locales/coreMiningProjectsLocales';
 import supplyEs from './modules/supply/locales/es.json';
 import supplyEn from './modules/supply/locales/en.json';
 import supplyPt from './modules/supply/locales/pt.json';
@@ -110,6 +111,7 @@ i18n
                     ...coreAccessB2bLocales.es,
                     ...coreAdminLocales.es,
                     ...coreDevPilotLocales.es,
+                    ...coreMiningProjectsLocales.es,
                     ...supplyEs,
                     auth: {
                         title: 'Crear Cuenta',
@@ -177,7 +179,6 @@ i18n
                     tabs: {
                         enterprise: 'Empresa',
                         educational: 'Educacional',
-                        personal: 'Personal',
                     },
                     form: {
                         company_name: 'Razón Social',
@@ -218,6 +219,7 @@ i18n
                     ...coreAccessB2bLocales.en,
                     ...coreAdminLocales.en,
                     ...coreDevPilotLocales.en,
+                    ...coreMiningProjectsLocales.en,
                     ...supplyEn,
                     auth: {
                         title: 'Create Account',
@@ -285,7 +287,6 @@ i18n
                     tabs: {
                         enterprise: 'Enterprise',
                         educational: 'Educational',
-                        personal: 'Personal',
                     },
                     form: {
                         company_name: 'Company Name',
@@ -326,6 +327,7 @@ i18n
                     ...coreAccessB2bLocales.pt,
                     ...coreAdminLocales.pt,
                     ...coreDevPilotLocales.pt,
+                    ...coreMiningProjectsLocales.pt,
                     ...supplyPt,
                     auth: {
                         title: 'Criar Conta',
@@ -393,7 +395,6 @@ i18n
                     tabs: {
                         enterprise: 'Empresa',
                         educational: 'Educacional',
-                        personal: 'Pessoal',
                     },
                     form: {
                         company_name: 'Razão Social',

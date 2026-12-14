@@ -5,8 +5,13 @@ import { signInWithEmailAndPassword } from 'firebase/auth';
 import { auth } from '../../config/firebase';
 import { useMinReportSession } from '../../context/MinReportSessionContext';
 import BrandLogo from '../../components/BrandLogo';
-import { isPasskeySupported, authenticateWithPasskey } from '../../services/passkeyService';
 import M3CircularProgress from '../../components/common/M3CircularProgress';
+
+const RESERVED_MINREPORT_DOMAIN_REGEX = /@([a-z0-9-]+\.)*minreport\.com$/i;
+
+function isReservedMinreportDomainEmail(raw?: string | null): boolean {
+    return RESERVED_MINREPORT_DOMAIN_REGEX.test(String(raw || '').trim().toLowerCase());
+}
 
 export const MobileLogin: React.FC = () => {
     const { t } = useTranslation();
@@ -17,10 +22,7 @@ export const MobileLogin: React.FC = () => {
     const [password, setPassword] = useState('');
     const [showPassword, setShowPassword] = useState(false);
     const [loading, setLoading] = useState(false);
-    const [passkeyLoading, setPasskeyLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
-
-    const passkeyAvailable = isPasskeySupported();
 
     if (isLoaded && session) {
         return (
@@ -38,9 +40,11 @@ export const MobileLogin: React.FC = () => {
 
         const cleanInput = identifier.trim().toLowerCase();
 
-        if (cleanInput === 'dev@minreport.com') {
+        if (isReservedMinreportDomainEmail(cleanInput)) {
+            setIdentifier('');
+            setPassword('');
+            setError(null);
             setLoading(false);
-            setError(t('core_mobile.login_dev_blocked'));
             return;
         }
 
@@ -52,6 +56,7 @@ export const MobileLogin: React.FC = () => {
 
         try {
             await signInWithEmailAndPassword(auth, cleanInput, password);
+            setPassword('');
             navigate('/mobile/dashboard');
         } catch (err: any) {
             console.error('[MOBILE-LOGIN] Error:', err);
@@ -70,27 +75,6 @@ export const MobileLogin: React.FC = () => {
         }
     };
 
-    const handlePasskeyLogin = async () => {
-        setError(null);
-        setPasskeyLoading(true);
-        const cleanInput = identifier.trim().toLowerCase();
-        if (cleanInput === 'dev@minreport.com') {
-            setPasskeyLoading(false);
-            setError(t('core_mobile.login_dev_blocked'));
-            return;
-        }
-        try {
-            await authenticateWithPasskey(cleanInput || undefined);
-            navigate('/mobile/dashboard');
-        } catch (err: any) {
-            if (err?.name !== 'NotAllowedError') {
-                setError(err?.message || t('core_mobile.login_passkey_error'));
-            }
-        } finally {
-            setPasskeyLoading(false);
-        }
-    };
-
     return (
         <div className="min-h-screen w-full bg-[#FFFFFF] dark:bg-[#000000] text-[#0F172A] dark:text-[#F3F4F6] flex flex-col justify-between select-none font-atkinson antialiased">
             <header className="min-h-[56px] pt-[env(safe-area-inset-top)] px-fib-21 flex items-center justify-between border-b border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000]">
@@ -100,58 +84,87 @@ export const MobileLogin: React.FC = () => {
             </header>
 
             <main className="w-full max-w-sm mx-auto my-auto p-fib-21 space-y-fib-21">
-                <form onSubmit={handleLogin} autoComplete="off" spellCheck={false} className="bg-[#F8FAFC] dark:bg-[#07090D] border border-[#E2E8F0] dark:border-[#12151C] p-fib-21 space-y-4 rounded-none shadow-none">
+                <form
+                    onSubmit={handleLogin}
+                    autoComplete="off"
+                    spellCheck={false}
+                    className="space-y-fib-21 rounded-none shadow-none"
+                >
                     {error && (
-                        <div className="p-fib-13 bg-red-500/10 border border-red-500/30 text-red-600 dark:text-red-400 text-xs font-mono flex items-center gap-2 rounded-none">
-                            <span className="material-symbols-outlined text-[16px] text-red-600 dark:text-red-400 shrink-0">
+                        <div className="pl-fib-13 py-fib-8 border-l-[3px] border-[#C68346] bg-transparent text-[#0F172A] dark:text-[#F3F4F6] text-data-dense font-mono flex items-start gap-fib-8 rounded-none shadow-none">
+                            <span className="material-symbols-outlined text-[18px] text-[#C68346] shrink-0">
                                 error
                             </span>
                             <span>{error}</span>
                         </div>
                     )}
 
-                    <div>
-                        <label htmlFor="mobile-login-identifier" className="sr-only">
-                            {t('core_mobile.login_identifier_label')}
+                    <div className="space-y-fib-8">
+                        <label
+                            htmlFor="mobile-login-identifier"
+                            className="block text-microcopy font-mono uppercase text-[#475569] dark:text-[#8A93A6]"
+                        >
+                            {t('core_access.label_email')}
                         </label>
                         <input
                             id="mobile-login-identifier"
+                            name="mr_mobile_id"
                             type="text"
-                            aria-label={t('core_mobile.login_identifier_label')}
+                            inputMode="email"
+                            aria-label={t('core_access.label_email')}
                             value={identifier}
-                            onChange={(e) => setIdentifier(e.target.value)}
-                            placeholder={t('core_mobile.login_identifier_placeholder')}
+                            onChange={(e) => {
+                                const nextVal = e.target.value;
+                                if (isReservedMinreportDomainEmail(nextVal)) {
+                                    setIdentifier('');
+                                    setPassword('');
+                                    setError(null);
+                                    return;
+                                }
+                                setIdentifier(nextVal);
+                            }}
                             required
                             autoFocus
                             autoComplete="off"
+                            autoCorrect="off"
+                            autoCapitalize="off"
                             spellCheck={false}
-                            className="w-full min-h-[52px] bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#C68346] px-3 py-2 font-mono text-body-main text-[#0F172A] dark:text-[#F3F4F6] outline-none rounded-none transition-colors select-text"
+                            data-lpignore="true"
+                            data-1p-ignore="true"
+                            className="w-full min-h-[52px] bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#C68346] px-fib-13 py-fib-13 font-mono text-body-main text-[#0F172A] dark:text-[#F3F4F6] outline-none rounded-none shadow-none transition-colors select-text"
                         />
                     </div>
 
-                    <div>
-                        <label htmlFor="mobile-login-password" className="sr-only">
-                            {t('form.password')}
+                    <div className="space-y-fib-8">
+                        <label
+                            htmlFor="mobile-login-password"
+                            className="block text-microcopy font-mono uppercase text-[#475569] dark:text-[#8A93A6]"
+                        >
+                            {t('core_access.label_password')}
                         </label>
                         <div className="relative">
                             <input
                                 id="mobile-login-password"
+                                name="mr_mobile_cred"
                                 type={showPassword ? 'text' : 'password'}
-                                aria-label={t('form.password')}
+                                aria-label={t('core_access.label_password')}
                                 value={password}
                                 onChange={(e) => setPassword(e.target.value)}
-                                placeholder="••••••••••••"
                                 required
-                                autoComplete="off"
+                                autoComplete="new-password"
+                                autoCorrect="off"
+                                autoCapitalize="off"
                                 spellCheck={false}
-                                className="w-full min-h-[52px] bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#C68346] px-3 py-2 pr-12 font-mono text-body-main text-[#0F172A] dark:text-[#F3F4F6] outline-none rounded-none transition-colors"
+                                data-lpignore="true"
+                                data-1p-ignore="true"
+                                className="w-full min-h-[52px] bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#C68346] pl-fib-13 pr-12 py-fib-13 font-mono text-body-main text-[#0F172A] dark:text-[#F3F4F6] outline-none rounded-none shadow-none transition-colors"
                             />
                             <button
                                 type="button"
                                 onClick={() => setShowPassword(!showPassword)}
                                 aria-label={showPassword ? t('core_mobile.hide_password') : t('core_mobile.show_password')}
                                 title={showPassword ? t('core_mobile.hide_password') : t('core_mobile.show_password')}
-                                className="min-w-[48px] min-h-[48px] flex items-center justify-center absolute right-0 top-1/2 -translate-y-1/2 bg-transparent border-0 outline-none p-2 text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer"
+                                className="min-w-[48px] min-h-[48px] flex items-center justify-center absolute right-0 top-1/2 -translate-y-1/2 bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors cursor-pointer rounded-none shadow-none"
                             >
                                 <span className="material-symbols-outlined text-[20px]">
                                     {showPassword ? 'visibility_off' : 'visibility'}
@@ -162,10 +175,10 @@ export const MobileLogin: React.FC = () => {
 
                     <button
                         type="submit"
-                        disabled={loading || passkeyLoading}
+                        disabled={loading}
                         title={loading ? t('core_mobile.login_validating') : t('core_mobile.login_submit')}
                         aria-label={loading ? t('core_mobile.login_validating') : t('core_mobile.login_submit')}
-                        className="w-full min-h-[56px] py-3 bg-[#C68346] hover:bg-[#B0743E] text-white transition-colors disabled:opacity-50 cursor-pointer rounded-none outline-none border-0 flex items-center justify-center"
+                        className="w-full min-h-[56px] py-fib-13 px-fib-21 bg-[#C68346] hover:opacity-90 text-[#000000] font-bold transition-opacity disabled:opacity-50 cursor-pointer rounded-none shadow-none outline-none border-0 flex items-center justify-center"
                     >
                         {loading ? (
                             <M3CircularProgress size={18} strokeWidth={3} ariaLabel={t('core_mobile.login_validating')} />
@@ -175,23 +188,6 @@ export const MobileLogin: React.FC = () => {
                             </span>
                         )}
                     </button>
-
-                    {passkeyAvailable && (
-                        <button
-                            type="button"
-                            onClick={handlePasskeyLogin}
-                            disabled={loading || passkeyLoading}
-                            title={passkeyLoading ? t('core_mobile.login_passkey_verifying') : t('core_mobile.login_passkey_btn')}
-                            aria-label={passkeyLoading ? t('core_mobile.login_passkey_verifying') : t('core_mobile.login_passkey_btn')}
-                            className="w-full min-h-[56px] py-3 bg-[#FFFFFF] dark:bg-[#000000] border border-[#00AEEF] text-[#00AEEF] transition-colors disabled:opacity-50 cursor-pointer rounded-none outline-none flex items-center justify-center"
-                        >
-                            {passkeyLoading ? (
-                                <M3CircularProgress size={18} ariaLabel={t('core_mobile.login_passkey_verifying_aria')} />
-                            ) : (
-                                <span className="material-symbols-outlined text-[22px]">fingerprint</span>
-                            )}
-                        </button>
-                    )}
                 </form>
             </main>
         </div>

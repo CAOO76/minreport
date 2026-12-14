@@ -9,9 +9,19 @@ import {
     type CasStorageScope,
     type MediaDigestionProfile,
 } from '../contracts/media.contracts';
+import { db } from '../config/firebase';
 import { AuditLedger } from '../core/audit-ledger';
-import { CasStorageService, type CasBlobStreamHandle } from '../core/media/CasStorageService';
-import { resolveMinReportSessionScope, type ScopedRequest } from '../middleware/sessionScope';
+import {
+    CasStorageService,
+    type CasBlobStreamHandle,
+    type ExtendedDigestedMediaDescriptor,
+    type MediaAccessTier,
+} from '../core/media/CasStorageService';
+import type { ExtendedMediaDigestionProfile } from '../core/media/MediaDigestorServer';
+import { resolveCoreMediaSessionScope, type ScopedRequest } from '../middleware/sessionScope';
+
+// Alias transversal de compatibilidad sobre `resolveCoreMediaSessionScope` (sin gating `opermaq` para `CORE_BASE`)
+const resolveMinReportSessionScope = resolveCoreMediaSessionScope;
 
 /**
  * RUTAS TRANSVERSALES DEL DIGESTOR MULTIMEDIA Y CAS (`/api/media/*`)
@@ -60,6 +70,246 @@ function canAuditAllPrivateBlobs(req: ScopedRequest): boolean {
     return isDevRoot || isSuperAdmin;
 }
 
+export interface PrivateMediaAccessActor {
+    uid: string;
+    tenantId: string;
+    accountTier: 1 | 2 | 3 | 4 | 5;
+    role?: string;
+    b2bScope?: string;
+    assignedProjectIds?: string[];
+    isSovereignAuditor?: boolean;
+}
+
+export interface PrivateMediaRegistryMeta {
+    scope?: string;
+    tenantId?: string;
+    profile?: string;
+    mimeType?: string;
+    accessTier?: string;
+    projectId?: string;
+    projectIds?: string[];
+}
+
+export interface PrivateMediaAccessDecision {
+    allowed: boolean;
+    statusCode: 200 | 401 | 403 | 404;
+    reason?: string;
+    cacheControl: string;
+}
+
+function normalizeOptionalAccessTier(raw: unknown): MediaAccessTier | undefined {
+    const val = String(raw || '').trim().toUpperCase();
+    if (val === 'CONTRACTUAL_PRIVATE' || val === 'PROJECT_SCOPED' || val === 'TENANT_OPERATIONAL') {
+        return val;
+    }
+    return undefined;
+}
+
+/**
+ * Evaluación determinista Fail-Closed de acceso a blobs privados/legales contra `media_registry`:
+ * - `CONTRACTUAL_PRIVATE` (o `PDF_LEGAL_MINING` sin tier explícito): solo `CONTRACTUAL_ADMIN` / `OWNER` / `SUPER_ADMIN` (`DEV_ROOT`).
+ * - `PROJECT_SCOPED`: requiere `CONTRACTUAL_ADMIN`/`OWNER`/`SUPER_ADMIN` o pertenencia del `projectId` en `assignedProjectIds`.
+ * - `TENANT_OPERATIONAL`: cualquier miembro autenticado del mismo `tenantId`.
+ * - Documentos privados/legales responden siempre `Cache-Control: private, no-store`.
+ */
+export function evaluatePrivateMediaAccess(
+    actor: PrivateMediaAccessActor | null | undefined,
+    entry: PrivateMediaRegistryMeta | null | undefined
+): PrivateMediaAccessDecision {
+    if (!entry) {
+        return {
+            allowed: false,
+            statusCode: 404,
+            reason: 'MEDIA_REGISTRY_ENTRY_NOT_FOUND',
+            cacheControl: 'private, no-store',
+        };
+    }
+
+    const scopeUpper = String(entry.scope || '').trim().toUpperCase();
+    const profileUpper = String(entry.profile || '').trim().toUpperCase();
+    const isPrivate = scopeUpper === 'TENANT_PRIVATE' || profileUpper === 'PDF_LEGAL_MINING';
+
+    if (!isPrivate) {
+        return {
+            allowed: true,
+            statusCode: 200,
+            cacheControl: 'public, max-age=31536000, immutable',
+        };
+    }
+
+    if (!actor || !actor.uid) {
+        return {
+            allowed: false,
+            statusCode: 401,
+            reason: 'AUTH_REQUIRED',
+            cacheControl: 'private, no-store',
+        };
+    }
+
+    const actorRole = String(actor.role || '').trim().toUpperCase();
+    const actorB2bScope = String(actor.b2bScope || '').trim().toUpperCase();
+    const isSovereign =
+        Boolean(actor.isSovereignAuditor) ||
+        actor.accountTier === 1 ||
+        actor.accountTier === 2 ||
+        actorRole === 'SUPER_ADMIN' ||
+        actorRole === 'DEV_ROOT';
+
+    if (!isSovereign && entry.tenantId && entry.tenantId.trim() !== actor.tenantId.trim()) {
+        return {
+            allowed: false,
+            statusCode: 403,
+            reason: 'CROSS_TENANT_ACCESS_DENIED',
+            cacheControl: 'private, no-store',
+        };
+    }
+
+    const explicitTier = normalizeOptionalAccessTier(entry.accessTier);
+    const effectiveTier: MediaAccessTier =
+        explicitTier || (profileUpper === 'PDF_LEGAL_MINING' ? 'CONTRACTUAL_PRIVATE' : 'TENANT_OPERATIONAL');
+
+    if (isSovereign) {
+        return {
+            allowed: true,
+            statusCode: 200,
+            cacheControl: 'private, no-store',
+        };
+    }
+
+    const isContractualAdminOrOwner =
+        actorB2bScope === 'CONTRACTUAL_ADMIN' || actorRole === 'OWNER';
+
+    if (effectiveTier === 'CONTRACTUAL_PRIVATE') {
+        if (!isContractualAdminOrOwner) {
+            return {
+                allowed: false,
+                statusCode: 403,
+                reason: 'CONTRACTUAL_PRIVATE_ACCESS_DENIED',
+                cacheControl: 'private, no-store',
+            };
+        }
+        return {
+            allowed: true,
+            statusCode: 200,
+            cacheControl: 'private, no-store',
+        };
+    }
+
+    if (effectiveTier === 'PROJECT_SCOPED') {
+        if (isContractualAdminOrOwner) {
+            return {
+                allowed: true,
+                statusCode: 200,
+                cacheControl: 'private, no-store',
+            };
+        }
+        const allowedEntryProjects = Array.from(
+            new Set([
+                ...(Array.isArray(entry.projectIds)
+                    ? entry.projectIds.map((p) => String(p || '').trim()).filter(Boolean)
+                    : []),
+                ...(typeof entry.projectId === 'string' && entry.projectId.trim()
+                    ? [entry.projectId.trim()]
+                    : []),
+            ])
+        );
+        const assigned = Array.isArray(actor.assignedProjectIds)
+            ? actor.assignedProjectIds.map((p) => String(p || '').trim()).filter(Boolean)
+            : [];
+        const hasProjectAccess =
+            allowedEntryProjects.length > 0 &&
+            allowedEntryProjects.some((pid) => assigned.includes(pid));
+        if (!hasProjectAccess) {
+            return {
+                allowed: false,
+                statusCode: 403,
+                reason: 'PROJECT_SCOPED_ACCESS_DENIED',
+                cacheControl: 'private, no-store',
+            };
+        }
+        return {
+            allowed: true,
+            statusCode: 200,
+            cacheControl: 'private, no-store',
+        };
+    }
+
+    return {
+        allowed: true,
+        statusCode: 200,
+        cacheControl: 'private, no-store',
+    };
+}
+
+async function resolvePrivateMediaActor(
+    req: ScopedRequest,
+    targetTenantId?: string
+): Promise<PrivateMediaAccessActor | null> {
+    const ctx = req.opermaqContext as (NonNullable<ScopedRequest['opermaqContext']> & {
+        b2bScope?: string;
+        assignedProjectIds?: string[];
+        role?: string;
+    }) | undefined;
+    if (!ctx) return null;
+
+    const isSovereignAuditor = canAuditAllPrivateBlobs(req);
+    const effectiveTenantId = String(targetTenantId || ctx.tenantId || '').trim();
+
+    let role = String(ctx.role || req.user?.role || '').trim().toUpperCase();
+    let b2bScope = String(ctx.b2bScope || req.user?.b2bScope || '').trim().toUpperCase();
+    let assignedProjectIds: string[] = Array.isArray(ctx.assignedProjectIds)
+        ? ctx.assignedProjectIds.map((p) => String(p))
+        : Array.isArray(req.user?.assignedProjectIds)
+        ? req.user.assignedProjectIds.map((p: unknown) => String(p))
+        : [];
+
+    if (!isSovereignAuditor && effectiveTenantId && effectiveTenantId !== 'dev-master-sandbox') {
+        try {
+            const [accSnap, memberSnap] = await Promise.all([
+                db.collection('accounts').doc(effectiveTenantId).get(),
+                db.collection('accounts').doc(effectiveTenantId).collection('members').doc(ctx.actorId).get(),
+            ]);
+            const accData = accSnap.exists ? accSnap.data() || {} : {};
+            if (String(accData.ownerId || '').trim() === ctx.actorId) {
+                role = 'OWNER';
+            }
+            if (memberSnap.exists) {
+                const mData = memberSnap.data() || {};
+                const mStatus = String(mData.status || 'ACTIVE').trim().toUpperCase();
+                if (
+                    mStatus === 'SUSPENDED' ||
+                    mStatus === 'REVOKED' ||
+                    mStatus === 'INACTIVE' ||
+                    mStatus === 'DELETED'
+                ) {
+                    return null;
+                }
+                if (mData.role) {
+                    role = String(mData.role).trim().toUpperCase();
+                }
+                if (mData.b2bScope) {
+                    b2bScope = String(mData.b2bScope).trim().toUpperCase();
+                }
+                if (Array.isArray(mData.assignedProjectIds)) {
+                    assignedProjectIds = mData.assignedProjectIds.map((p: unknown) => String(p));
+                }
+            }
+        } catch {
+            // Fail-closed: mantener los permisos ya verificados en contexto
+        }
+    }
+
+    return {
+        uid: ctx.actorId,
+        tenantId: ctx.tenantId,
+        accountTier: ctx.accountTier,
+        role: role || undefined,
+        b2bScope: b2bScope || undefined,
+        assignedProjectIds,
+        isSovereignAuditor,
+    };
+}
+
 function pipeCasStreamToResponse(
     req: Request,
     res: Response,
@@ -73,12 +323,17 @@ function pipeCasStreamToResponse(
     const etagValue = `"${options.sha256}"`;
     res.setHeader('Content-Type', blobStream.contentType);
     res.setHeader('Cache-Control', options.cacheControl);
-    res.setHeader('ETag', etagValue);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (options.cacheControl.includes('no-store')) {
+        res.setHeader('Pragma', 'no-cache');
+    } else {
+        res.setHeader('ETag', etagValue);
+    }
     if (options.crossOriginResourcePolicy) {
         res.setHeader('Cross-Origin-Resource-Policy', options.crossOriginResourcePolicy);
     }
 
-    if (req.headers['if-none-match'] === etagValue) {
+    if (!options.cacheControl.includes('no-store') && req.headers['if-none-match'] === etagValue) {
         const destroyable = blobStream.stream as NodeJS.ReadableStream & { destroy?: () => void };
         if (typeof destroyable.destroy === 'function') {
             destroyable.destroy();
@@ -117,7 +372,7 @@ mediaRouter.get(
     '/cas/:sha256',
     async (req: ScopedRequest, res: Response, next: NextFunction) => {
         if (req.headers.authorization?.startsWith('Bearer ')) {
-            return resolveMinReportSessionScope(req, res, next);
+            return resolveCoreMediaSessionScope(req, res, next);
         }
         return next();
     },
@@ -156,14 +411,23 @@ mediaRouter.get(
             return res.status(404).json({ error: 'Activo CAS no encontrado.' });
         }
 
-        const isPrivateScope = String(entry.scope || '').toUpperCase() === 'TENANT_PRIVATE';
-        if (isPrivateScope) {
-            if (!ctx) {
-                return res.status(401).json({ error: 'No autorizado: Token de sesión MINREPORT requerido.' });
-            }
-            if (!isSovereignAuditor && entry.tenantId && entry.tenantId !== ctx.tenantId) {
-                return res.status(403).json({ error: 'Acceso denegado a evidencia privada de otra cuenta.' });
-            }
+        const isPrivateScope =
+            String(entry.scope || '').toUpperCase() === 'TENANT_PRIVATE' ||
+            String(entry.profile || '').toUpperCase() === 'PDF_LEGAL_MINING';
+        const actor = isPrivateScope
+            ? await resolvePrivateMediaActor(req, entry.tenantId || effectiveTenantId)
+            : null;
+        const accessDecision = evaluatePrivateMediaAccess(actor, entry);
+        if (!accessDecision.allowed) {
+            return res.status(accessDecision.statusCode).json({
+                error:
+                    accessDecision.statusCode === 401
+                        ? 'No autorizado: Token de sesión MINREPORT requerido.'
+                        : accessDecision.statusCode === 404
+                        ? 'Activo CAS no encontrado.'
+                        : 'Acceso denegado a documento privado/legal en CAS.',
+                code: accessDecision.reason,
+            });
         }
 
         const blobStream = await CasStorageService.openCasBlobStream(
@@ -180,13 +444,9 @@ mediaRouter.get(
             return res.status(404).json({ error: 'Binario CAS no encontrado en almacenamiento.' });
         }
 
-        const cacheControl = isPrivateScope
-            ? 'private, max-age=3600'
-            : 'public, max-age=31536000, immutable';
-
         return pipeCasStreamToResponse(req, res, blobStream, {
             sha256,
-            cacheControl,
+            cacheControl: accessDecision.cacheControl,
             crossOriginResourcePolicy: isPrivateScope ? undefined : 'cross-origin',
         });
     }
@@ -241,7 +501,7 @@ mediaRouter.get('/blob/symbology/:filename', async (req: Request, res: Response)
  */
 mediaRouter.get(
     '/blob/tenant/:tenantId/:filename',
-    resolveMinReportSessionScope,
+    resolveCoreMediaSessionScope,
     async (req: ScopedRequest, res: Response) => {
         const ctx = req.opermaqContext!;
         const requestedTenant = String(req.params.tenantId || '').trim();
@@ -255,12 +515,32 @@ mediaRouter.get(
             return res.status(403).json({ error: 'Acceso denegado a evidencia privada de otra cuenta.' });
         }
 
-        const storagePath = CasStorageService.buildStoragePath(
-            'TENANT_PRIVATE',
-            parsed.sha256,
-            parsed.ext,
-            requestedTenant
-        );
+        // Lookup fail-closed obligatorio contra `media_registry` para validar `accessTier` y `projectId`
+        const registryEntry = await CasStorageService.resolveRegistryEntryBySha256(parsed.sha256, {
+            scope: 'TENANT_PRIVATE',
+            tenantId: requestedTenant,
+            allowCrossTenantAudit: isSovereignAuditor,
+        });
+        const actor = await resolvePrivateMediaActor(req, requestedTenant);
+        const accessDecision = evaluatePrivateMediaAccess(actor, registryEntry);
+        if (!accessDecision.allowed) {
+            return res.status(accessDecision.statusCode).json({
+                error:
+                    accessDecision.statusCode === 404
+                        ? 'Evidencia CAS no registrada o no encontrada.'
+                        : 'Acceso denegado a documento privado/legal en CAS.',
+                code: accessDecision.reason,
+            });
+        }
+
+        const storagePath =
+            registryEntry?.storagePath ||
+            CasStorageService.buildStoragePath(
+                'TENANT_PRIVATE',
+                parsed.sha256,
+                parsed.ext,
+                requestedTenant
+            );
         const blobStream = await CasStorageService.openCasBlobStream(storagePath, {
             scope: 'TENANT_PRIVATE',
             tenantId: requestedTenant,
@@ -272,7 +552,7 @@ mediaRouter.get(
 
         return pipeCasStreamToResponse(req, res, blobStream, {
             sha256: parsed.sha256,
-            cacheControl: 'private, max-age=3600',
+            cacheControl: accessDecision.cacheControl,
         });
     }
 );
@@ -287,8 +567,13 @@ mediaRouter.get(
 function resolveEffectiveMediaScope(
     ctx: NonNullable<ScopedRequest['opermaqContext']>,
     requestedScope: CasStorageScope,
-    profile?: MediaDigestionProfile
+    profile?: ExtendedMediaDigestionProfile
 ): CasStorageScope {
+    // PDF_LEGAL_MINING es exclusivo TENANT_PRIVATE: prohibida promoción a GLOBAL_OEM o SYMBOLOGY_MASTER
+    if (profile === 'PDF_LEGAL_MINING') {
+        return 'TENANT_PRIVATE';
+    }
+
     const isDevCurator = ctx.capabilities.canCurateAI && ctx.accountTier !== 3;
     if (requestedScope === 'GLOBAL_OEM') {
         return isDevCurator ? 'GLOBAL_OEM' : 'TENANT_PRIVATE';
@@ -336,7 +621,7 @@ async function runBoundedConcurrency<T>(
  * GET /api/media/cas-preflight/:sha256
  * Verifica en < 10ms si el hash SHA-256 ya reside en CAS para ahorrar 100% de ancho de banda de subida.
  */
-mediaRouter.get('/cas-preflight/:sha256', resolveMinReportSessionScope, async (req: ScopedRequest, res: Response) => {
+mediaRouter.get('/cas-preflight/:sha256', resolveCoreMediaSessionScope, async (req: ScopedRequest, res: Response) => {
     try {
         const ctx = req.opermaqContext!;
         const sha256 = String(req.params.sha256 || '').trim().toLowerCase();
@@ -377,7 +662,7 @@ export async function handleCasPreflightBatch(req: ScopedRequest, res: Response)
         const { hashes, scope, profile } = parsed.data;
         const effectiveScope = resolveEffectiveMediaScope(ctx, scope, profile);
         const uniqueHashes = Array.from(new Set(hashes));
-        const results: Record<string, { exists: boolean; descriptor?: CasMediaDescriptor }> = {};
+        const results: Record<string, { exists: boolean; descriptor?: ExtendedDigestedMediaDescriptor | CasMediaDescriptor }> = {};
 
         await runBoundedConcurrency(uniqueHashes, CAS_PREFLIGHT_BATCH_CONCURRENCY, async (sha256) => {
             const hit = await CasStorageService.preflightCheck(sha256, effectiveScope, ctx.tenantId);
@@ -390,7 +675,7 @@ export async function handleCasPreflightBatch(req: ScopedRequest, res: Response)
     }
 }
 
-mediaRouter.post('/cas-preflight-batch', resolveMinReportSessionScope, handleCasPreflightBatch);
+mediaRouter.post('/cas-preflight-batch', resolveCoreMediaSessionScope, handleCasPreflightBatch);
 
 /**
  * POST /api/media/digest-upload
@@ -398,7 +683,7 @@ mediaRouter.post('/cas-preflight-batch', resolveMinReportSessionScope, handleCas
  */
 mediaRouter.post(
     '/digest-upload',
-    resolveMinReportSessionScope,
+    resolveCoreMediaSessionScope,
     upload.single('file'),
     async (req: ScopedRequest, res: Response) => {
         try {
@@ -408,9 +693,24 @@ mediaRouter.post(
                 return res.status(400).json({ error: 'No se recibió archivo (`file`) para digestión.' });
             }
 
+            const rawProfile = String(req.body?.profile || req.query?.profile || '').trim();
+            const isLegalMiningProfile = rawProfile === 'PDF_LEGAL_MINING';
+            const rawRequestedScope = String(req.body?.scope || req.query?.scope || 'TENANT_PRIVATE')
+                .trim()
+                .toUpperCase();
+
+            if (isLegalMiningProfile && rawRequestedScope !== 'TENANT_PRIVATE') {
+                return res.status(403).json({
+                    error: 'PDF_LEGAL_MINING es exclusivo de TENANT_PRIVATE y no puede almacenarse en GLOBAL_OEM ni SYMBOLOGY_MASTER.',
+                    code: 'PDF_LEGAL_MINING_SCOPE_FORBIDDEN',
+                });
+            }
+
             const queryParsed = DigestUploadQuerySchema.safeParse({
-                profile: req.body?.profile || req.query?.profile,
+                profile: rawProfile || undefined,
                 scope: req.body?.scope || req.query?.scope,
+                accessTier: req.body?.accessTier ?? req.query?.accessTier,
+                projectId: req.body?.projectId ?? req.query?.projectId,
                 clientOriginalBytes: req.body?.clientOriginalBytes ?? req.query?.clientOriginalBytes,
                 enableSelectivePdfRaster:
                     req.body?.enableSelectivePdfRaster ?? req.query?.enableSelectivePdfRaster ?? 'true',
@@ -423,13 +723,20 @@ mediaRouter.post(
                 });
             }
 
-            const { profile, scope, clientOriginalBytes, enableSelectivePdfRaster } = queryParsed.data;
-            const effectiveScope = resolveEffectiveMediaScope(ctx, scope, profile);
+            const {
+                profile: effectiveProfile,
+                scope,
+                accessTier,
+                projectId,
+                clientOriginalBytes,
+                enableSelectivePdfRaster,
+            } = queryParsed.data;
+            const effectiveScope = resolveEffectiveMediaScope(ctx, scope, effectiveProfile);
 
             const { descriptor } = await CasStorageService.digestAndStore(
                 file.buffer,
                 file.mimetype || 'application/octet-stream',
-                profile,
+                effectiveProfile,
                 {
                     scope: effectiveScope,
                     tenantId: ctx.tenantId,
@@ -437,6 +744,8 @@ mediaRouter.post(
                     originalFilename: file.originalname,
                     clientOriginalBytes,
                     enableSelectiveRaster: enableSelectivePdfRaster,
+                    accessTier,
+                    projectId,
                 }
             );
 
@@ -450,9 +759,12 @@ mediaRouter.post(
                 details: {
                     scope: effectiveScope,
                     profile: descriptor.profile,
+                    accessTier: descriptor.accessTier || null,
+                    projectId: descriptor.projectId || null,
                     originalBytes: descriptor.originalBytes,
                     optimizedBytes: descriptor.optimizedBytes,
                     savingsRatio: descriptor.savingsRatio,
+                    savingsPct: descriptor.savingsPct ?? 0,
                     deduplicatedHit: descriptor.deduplicatedHit,
                 },
             }).catch(() => {});

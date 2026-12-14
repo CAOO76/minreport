@@ -1,6 +1,5 @@
 import crypto from 'crypto';
 import { Response, Router } from 'express';
-import { z } from 'zod';
 import { db, auth } from '../config/firebase';
 import { EmailService, maskEmailForLog } from '../services/EmailService';
 import { env, getCanonicalWebUrl } from '../config/env';
@@ -15,16 +14,28 @@ import { requireAuth, AuthRequest } from '../middleware/auth';
 import { extractClientIp } from '../middleware/rateLimiter';
 import { AuditLedger } from '../core/audit-ledger';
 import { computeShortTtlTimestamp } from '../core/retention-policy';
+import { computeStepUpPayloadHash, StepUpOtpService } from '../core/security/StepUpOtpService';
 import {
     type B2BSeatRole,
     RemoveB2BMemberPayloadSchema,
+    SelfSupplyChannelPayloadSchema,
     UpdateB2BMemberPayloadSchema,
     UpsertB2BMemberPayloadSchema,
 } from '../contracts/session.contracts';
 import {
-    MemberNotificationPreferencesSchema,
-    SupplyMemberProfileSchema,
-} from '../contracts/supply.contracts';
+    type B2BScope,
+    type FieldSpecialization,
+    type OperationalTopology,
+    PassiveModuleSnapshotSchema,
+} from '../contracts/mining-projects.contracts';
+import {
+    buildInternalFieldWorkerEmail,
+    computeRutAuditHash,
+    evaluateCorporateEmailPolicy,
+    isInternalFieldWorkerEmail,
+    type CorporateEmailAuditedException,
+} from '../utils/corporateEmailPolicy';
+import { assertEmailNotBoundToOtherAccount } from '../utils/singleAccountPolicy';
 
 const router = Router();
 
@@ -45,6 +56,131 @@ const ROLE_ORDER: Record<B2BSeatRole, number> = {
 
 const MUTABLE_TARGET_ROLES = new Set(['ADMIN', 'OPERATOR', 'VIEWER']);
 const PRIVILEGED_MUTATOR_ROLES = new Set(['DEV_ROOT', 'SUPER_ADMIN', 'OWNER', 'ADMIN']);
+const VALID_B2B_SCOPES = new Set<B2BScope>([
+    'CONTRACTUAL_ADMIN',
+    'OPERATIONS_MANAGER',
+    'FIELD_WORKER',
+    'SITE_AUDITOR',
+]);
+
+export function resolveEffectiveB2BScope(rawScope: unknown, normalizedRole: B2BSeatRole): B2BScope {
+    const upper = String(rawScope || '').trim().toUpperCase() as B2BScope;
+    if (VALID_B2B_SCOPES.has(upper)) {
+        return upper;
+    }
+    if (normalizedRole === 'OWNER' || normalizedRole === 'ADMIN') {
+        return 'CONTRACTUAL_ADMIN';
+    }
+    if (normalizedRole === 'VIEWER') {
+        return 'SITE_AUDITOR';
+    }
+    return 'FIELD_WORKER';
+}
+
+export function normalizeAssignedProjectIds(rawIds: unknown): string[] {
+    if (!Array.isArray(rawIds)) return [];
+    return Array.from(
+        new Set(
+            rawIds
+                .map((id) => String(id || '').trim())
+                .filter((id) => id.length > 0 && id.length <= 128)
+        )
+    );
+}
+
+/**
+ * Valida coherencia entre `operationalTopology` y el `b2bScope`/`role` del asiento.
+ * En `MULTI_SITE_SEGREGATED` se prohíbe mezclar `CONTRACTUAL_ADMIN` con `OPERATIONS_MANAGER`.
+ */
+export function validateTopologyScopeCoherence(params: {
+    operationalTopology?: OperationalTopology | null;
+    role: B2BSeatRole;
+    b2bScope: B2BScope;
+    existingB2BScope?: B2BScope | null;
+    isTargetOwner?: boolean;
+}): { ok: true } | { ok: false; code: string; error: string } {
+    const topology: OperationalTopology =
+        params.operationalTopology === 'MULTI_SITE_SEGREGATED'
+            ? 'MULTI_SITE_SEGREGATED'
+            : 'SINGLE_SITE_INTEGRATED';
+
+    if (params.b2bScope === 'CONTRACTUAL_ADMIN' && params.role !== 'ADMIN' && params.role !== 'OWNER') {
+        return {
+            ok: false,
+            code: 'SCOPE_ROLE_MISMATCH',
+            error: 'El alcance CONTRACTUAL_ADMIN requiere rol ADMIN u OWNER.',
+        };
+    }
+
+    if (topology === 'MULTI_SITE_SEGREGATED') {
+        if (params.isTargetOwner && params.b2bScope === 'OPERATIONS_MANAGER') {
+            return {
+                ok: false,
+                code: 'TOPOLOGY_SEGREGATION_VIOLATION',
+                error: 'En modalidad MULTI_SITE_SEGREGATED el titular CONTRACTUAL_ADMIN no puede asumir rol OPERATIONS_MANAGER.',
+            };
+        }
+        if (params.role === 'ADMIN' && params.b2bScope === 'OPERATIONS_MANAGER') {
+            return {
+                ok: false,
+                code: 'TOPOLOGY_SEGREGATION_VIOLATION',
+                error: 'En modalidad MULTI_SITE_SEGREGATED las cuentas ADMIN (CONTRACTUAL_ADMIN) y Gerente Operativo (OPERATIONS_MANAGER) deben estar 100% separadas.',
+            };
+        }
+        if (
+            (params.existingB2BScope === 'CONTRACTUAL_ADMIN' &&
+                params.b2bScope === 'OPERATIONS_MANAGER') ||
+            (params.existingB2BScope === 'OPERATIONS_MANAGER' &&
+                params.b2bScope === 'CONTRACTUAL_ADMIN')
+        ) {
+            return {
+                ok: false,
+                code: 'TOPOLOGY_SEGREGATION_VIOLATION',
+                error: 'En modalidad MULTI_SITE_SEGREGATED no está permitido reconvertir o mezclar una cuenta CONTRACTUAL_ADMIN con OPERATIONS_MANAGER.',
+            };
+        }
+    }
+
+    return { ok: true };
+}
+
+/**
+ * Filtra server-side la nómina de integrantes para un `OPERATIONS_MANAGER`:
+ * - Oculta por completo la PII de cuentas `CONTRACTUAL_ADMIN` / `OWNER` / `ADMIN`.
+ * - Retorna únicamente al propio gerente y a personal operativo/terreno asignado a sus `assignedProjectIds`.
+ */
+export function filterMembersForOperationsManager<
+    T extends {
+        uid: string;
+        role: string;
+        b2bScope?: string;
+        assignedProjectIds?: string[];
+    },
+>(members: T[], actorUid: string, actorAssignedProjectIds: string[]): T[] {
+    const allowedProjects = new Set(normalizeAssignedProjectIds(actorAssignedProjectIds));
+    return members.filter((member) => {
+        const memberRoleUpper = String(member.role || '').trim().toUpperCase();
+        const memberScope = resolveEffectiveB2BScope(
+            member.b2bScope,
+            normalizeLegacyB2BRole(memberRoleUpper, memberRoleUpper === 'OWNER')
+        );
+        if (
+            memberScope === 'CONTRACTUAL_ADMIN' ||
+            memberRoleUpper === 'OWNER' ||
+            memberRoleUpper === 'ADMIN'
+        ) {
+            return false;
+        }
+        if (member.uid === actorUid) {
+            return true;
+        }
+        if (allowedProjects.size === 0) {
+            return false;
+        }
+        const memberProjects = normalizeAssignedProjectIds(member.assignedProjectIds);
+        return memberProjects.some((projectId) => allowedProjects.has(projectId));
+    });
+}
 
 export interface NormalizedSeatPermissions {
     allowedModules: {
@@ -116,16 +252,120 @@ export function resolveWhatsappOptInStatus(data: Record<string, any>): WhatsAppO
     return 'UNSET';
 }
 
-const SelfSupplyChannelPayloadSchema = z
-    .object({
-        accountId: z.string().trim().min(1).max(128).optional(),
-        confirmationKeyword: z.literal('ACTUALIZAR'),
-        phoneE164: z.string().trim().max(24).nullable().optional().or(z.literal('')),
-        whatsappOptInAccepted: z.boolean().optional(),
-        supplyProfile: SupplyMemberProfileSchema.nullable().optional(),
-        notificationPreferences: MemberNotificationPreferencesSchema.nullable().optional(),
-    })
-    .strict();
+function computeStaffCanonicalRequestStepUpHash(
+    req: AuthRequest
+): { ok: true; payloadHash: string } | { ok: false; status: number; errorCode: string; error: string } {
+    const rawBody =
+        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+            ? { ...(req.body as Record<string, unknown>) }
+            : {};
+    delete rawBody.stepUpProof;
+    delete rawBody.confirmationKeyword;
+    delete rawBody.confirmKeyword;
+    const payloadHash = computeStepUpPayloadHash(rawBody);
+    const rawHeader = String(req.headers['x-stepup-payload-hash'] || '').trim().toLowerCase();
+    if (rawHeader) {
+        if (!/^[a-f0-9]{64}$/.test(rawHeader) || rawHeader !== payloadHash) {
+            return {
+                ok: false,
+                status: 403,
+                errorCode: 'STEPUP_CONTEXT_MISMATCH',
+                error: 'El header X-StepUp-Payload-Hash no coincide con el payload canónico recibido.',
+            };
+        }
+    }
+    return { ok: true, payloadHash };
+}
+
+async function stageProjectProfilesSyncForMemberInBatch(
+    batch: FirebaseFirestore.WriteBatch,
+    params: {
+        accountId: string;
+        memberUid: string;
+        nextAssignedProjectIds: string[];
+        isInactiveOrRemoved: boolean;
+        nowIso: string;
+    }
+): Promise<void> {
+    const projectsSnap = await db
+        .collection('project_profiles')
+        .where('tenantId', '==', params.accountId)
+        .get()
+        .catch(() => null);
+    if (!projectsSnap || projectsSnap.empty) return;
+
+    const nextAssignedSet = new Set(normalizeAssignedProjectIds(params.nextAssignedProjectIds));
+
+    for (const projDoc of projectsSnap.docs) {
+        const pData = projDoc.data() || {};
+        const prevAssignedMembers = Array.isArray(pData.assignedMemberIds)
+            ? pData.assignedMemberIds.map((u: unknown) => String(u || '').trim()).filter(Boolean)
+            : [];
+        const wasPresent = prevAssignedMembers.includes(params.memberUid);
+        const isPrimary = String(pData.primaryManagerUid || '').trim() === params.memberUid;
+        const isActing = String(pData.actingManagerUid || '').trim() === params.memberUid;
+
+        let nextAssignedMembers = prevAssignedMembers;
+        let nextPrimary = pData.primaryManagerUid ?? null;
+        let nextActing = pData.actingManagerUid ?? null;
+        let nextActingValidUntil = pData.actingValidUntil ?? null;
+        let changed = false;
+
+        if (params.isInactiveOrRemoved) {
+            if (wasPresent) {
+                nextAssignedMembers = prevAssignedMembers.filter((u) => u !== params.memberUid);
+                changed = true;
+            }
+            if (isActing) {
+                nextActing = null;
+                nextActingValidUntil = null;
+                changed = true;
+            }
+            if (isPrimary) {
+                nextPrimary = null;
+                changed = true;
+            }
+        } else {
+            const shouldBeInProject = nextAssignedSet.has(projDoc.id) || isPrimary || isActing;
+            if (shouldBeInProject && !wasPresent) {
+                nextAssignedMembers = Array.from(new Set([...prevAssignedMembers, params.memberUid]));
+                changed = true;
+            } else if (!shouldBeInProject && wasPresent) {
+                nextAssignedMembers = prevAssignedMembers.filter((u) => u !== params.memberUid);
+                changed = true;
+            }
+        }
+
+        if (!changed) continue;
+
+        const nextEffectiveManager = nextActing || nextPrimary || null;
+        const passiveModuleSnapshot = PassiveModuleSnapshotSchema.parse({
+            projectId: projDoc.id,
+            tenantId: String(pData.tenantId || params.accountId),
+            projectName: String(pData.projectName || projDoc.id),
+            operationalStatus: pData.operationalStatus || 'ACTIVE',
+            regulatoryStage: pData.regulatoryStage || 'DESIGN_NO_EXPLOITATION',
+            authorizedMonthlyTpm: pData.sernageomin?.authorizedMonthlyTpm ?? null,
+            effectiveManagerUid: nextEffectiveManager,
+            assignedMemberIds: nextAssignedMembers,
+            updatedAt: params.nowIso,
+        });
+
+        batch.set(
+            projDoc.ref,
+            {
+                primaryManagerUid: nextPrimary,
+                actingManagerUid: nextActing,
+                actingValidUntil: nextActingValidUntil,
+                effectiveManagerUid: nextEffectiveManager,
+                assignedMemberIds: nextAssignedMembers,
+                passiveModuleSnapshot,
+                updatedAt: params.nowIso,
+            },
+            { merge: true }
+        );
+    }
+}
 
 function parseOptionalMemberPhoneE164(
     rawPhone: unknown
@@ -197,7 +437,9 @@ interface StaffAuthzSuccess {
     ok: true;
     actorUid: string;
     actorEmail: string;
-    actorRole: 'DEV_ROOT' | 'SUPER_ADMIN' | 'OWNER' | 'ADMIN';
+    actorRole: 'DEV_ROOT' | 'SUPER_ADMIN' | 'OWNER' | 'ADMIN' | 'OPERATIONS_MANAGER';
+    actorB2BScope: B2BScope;
+    actorAssignedProjectIds: string[];
     accountData: Record<string, any>;
 }
 
@@ -208,12 +450,13 @@ interface StaffAuthzFailure {
 }
 
 /**
- * Verifica que el solicitante sea OWNER/ADMIN de `accountId` (o DEV_ROOT / SUPER_ADMIN).
- * No impone bloqueo por `maxUsers` para permitir inspección (GET) y ediciones/bajas (PATCH/DELETE).
+ * Verifica que el solicitante sea OWNER/ADMIN de `accountId` (o DEV_ROOT / SUPER_ADMIN),
+ * y opcionalmente autoriza `OPERATIONS_MANAGER` para consulta/enrolamiento acotado a sus faenas.
  */
 async function authorizeStaffAccountAccess(
     req: AuthRequest,
-    accountId: string
+    accountId: string,
+    options: { allowOperationsManager?: boolean } = {}
 ): Promise<StaffAuthzSuccess | StaffAuthzFailure> {
     const caller = req.user;
     if (!caller?.uid) {
@@ -253,6 +496,8 @@ async function authorizeStaffAccountAccess(
             actorUid: callerUid,
             actorEmail: callerEmail,
             actorRole: 'DEV_ROOT',
+            actorB2BScope: 'CONTRACTUAL_ADMIN',
+            actorAssignedProjectIds: [],
             accountData,
         };
     }
@@ -263,6 +508,8 @@ async function authorizeStaffAccountAccess(
             actorUid: callerUid,
             actorEmail: callerEmail,
             actorRole: 'SUPER_ADMIN',
+            actorB2BScope: 'CONTRACTUAL_ADMIN',
+            actorAssignedProjectIds: [],
             accountData,
         };
     }
@@ -273,6 +520,8 @@ async function authorizeStaffAccountAccess(
             actorUid: callerUid,
             actorEmail: callerEmail,
             actorRole: 'OWNER',
+            actorB2BScope: 'CONTRACTUAL_ADMIN',
+            actorAssignedProjectIds: [],
             accountData,
         };
     }
@@ -285,24 +534,6 @@ async function authorizeStaffAccountAccess(
         'GENERAL_ADMIN',
     ]);
 
-    const userSnap = await db.collection('users').doc(callerUid).get();
-    if (userSnap.exists) {
-        const memberships = userSnap.data()?.memberships;
-        if (Array.isArray(memberships)) {
-            const mem = memberships.find((m: any) => m?.accountId === accountId);
-            const memRole = String(mem?.role || '').toUpperCase();
-            if (mem && adminAliases.has(memRole) && !isInactiveStatus(mem?.status)) {
-                return {
-                    ok: true,
-                    actorUid: callerUid,
-                    actorEmail: callerEmail,
-                    actorRole: memRole === 'OWNER' ? 'OWNER' : 'ADMIN',
-                    accountData,
-                };
-            }
-        }
-    }
-
     const memberSnap = await db
         .collection('accounts')
         .doc(accountId)
@@ -312,15 +543,75 @@ async function authorizeStaffAccountAccess(
 
     if (memberSnap.exists) {
         const memberData = memberSnap.data() || {};
+        if (isInactiveStatus(memberData.status)) {
+            return {
+                ok: false,
+                status: 403,
+                error: 'MEMBRESIA_INACTIVA: El integrante no se encuentra activo en esta cuenta.',
+            };
+        }
         const memberRole = String(memberData.role || '').toUpperCase();
-        if (adminAliases.has(memberRole) && !isInactiveStatus(memberData.status)) {
+        const memberScope = String(memberData.b2bScope || '').toUpperCase();
+        if (adminAliases.has(memberRole) && memberScope !== 'OPERATIONS_MANAGER') {
             return {
                 ok: true,
                 actorUid: callerUid,
                 actorEmail: callerEmail,
                 actorRole: memberRole === 'OWNER' ? 'OWNER' : 'ADMIN',
+                actorB2BScope: 'CONTRACTUAL_ADMIN',
+                actorAssignedProjectIds: normalizeAssignedProjectIds(memberData.assignedProjectIds),
                 accountData,
             };
+        }
+        if (options.allowOperationsManager && memberScope === 'OPERATIONS_MANAGER') {
+            return {
+                ok: true,
+                actorUid: callerUid,
+                actorEmail: callerEmail,
+                actorRole: 'OPERATIONS_MANAGER',
+                actorB2BScope: 'OPERATIONS_MANAGER',
+                actorAssignedProjectIds: normalizeAssignedProjectIds(memberData.assignedProjectIds),
+                accountData,
+            };
+        }
+        return {
+            ok: false,
+            status: 403,
+            error: 'Prohibido: Se requiere rol OWNER o ADMIN sobre la cuenta objetivo.',
+        };
+    }
+
+    const userSnap = await db.collection('users').doc(callerUid).get();
+    if (userSnap.exists) {
+        const memberships = userSnap.data()?.memberships;
+        if (Array.isArray(memberships)) {
+            const mem = memberships.find((m: any) => m?.accountId === accountId);
+            const memRole = String(mem?.role || '').toUpperCase();
+            const memScope = String(mem?.b2bScope || '').toUpperCase();
+            if (mem && !isInactiveStatus(mem?.status)) {
+                if (adminAliases.has(memRole) && memScope !== 'OPERATIONS_MANAGER') {
+                    return {
+                        ok: true,
+                        actorUid: callerUid,
+                        actorEmail: callerEmail,
+                        actorRole: memRole === 'OWNER' ? 'OWNER' : 'ADMIN',
+                        actorB2BScope: 'CONTRACTUAL_ADMIN',
+                        actorAssignedProjectIds: normalizeAssignedProjectIds(mem?.assignedProjectIds),
+                        accountData,
+                    };
+                }
+                if (options.allowOperationsManager && memScope === 'OPERATIONS_MANAGER') {
+                    return {
+                        ok: true,
+                        actorUid: callerUid,
+                        actorEmail: callerEmail,
+                        actorRole: 'OPERATIONS_MANAGER',
+                        actorB2BScope: 'OPERATIONS_MANAGER',
+                        actorAssignedProjectIds: normalizeAssignedProjectIds(mem?.assignedProjectIds),
+                        accountData,
+                    };
+                }
+            }
         }
     }
 
@@ -436,12 +727,15 @@ router.get('/members', async (req: AuthRequest, res: Response): Promise<any> => 
             return res.status(400).json({ error: 'El parámetro accountId es obligatorio.' });
         }
 
-        const authz = await authorizeStaffAccountAccess(req, accountId);
+        const authz = await authorizeStaffAccountAccess(req, accountId, {
+            allowOperationsManager: true,
+        });
         if (!authz.ok) {
             return res.status(authz.status).json({ error: authz.error });
         }
 
         const { accountData } = authz;
+        const isOpsManagerCaller = authz.actorRole === 'OPERATIONS_MANAGER';
         const ownerId = typeof accountData.ownerId === 'string' ? accountData.ownerId.trim() : '';
         const defaultCountryCode = String(accountData.countryCode || accountData.country || 'CL').toUpperCase();
 
@@ -453,16 +747,25 @@ router.get('/members', async (req: AuthRequest, res: Response): Promise<any> => 
             const uid = docSnap.id;
             const isOwner = Boolean(ownerId && uid === ownerId) || d.isOwner === true;
             const role = normalizeLegacyB2BRole(d.role, isOwner);
+            const b2bScope = resolveEffectiveB2BScope(d.b2bScope, role);
+            const assignedProjectIds = normalizeAssignedProjectIds(d.assignedProjectIds);
             const perms = normalizeSeatPermissionsForRole(role, d.allowedModules, d.canViewBilling);
+            const memberEmail = String(d.email || '');
 
             membersByUid.set(uid, {
                 uid,
                 userId: String(d.userId || uid),
-                email: String(d.email || ''),
+                email: memberEmail,
+                isNoEmailFieldWorker: Boolean(
+                    d.isNoEmailFieldWorker || isInternalFieldWorkerEmail(memberEmail)
+                ),
                 fullName: String(d.fullName || d.displayName || ''),
                 taxId: String(d.taxId || d.run || d.rut || ''),
                 countryCode: String(d.countryCode || defaultCountryCode).toUpperCase(),
                 role,
+                b2bScope,
+                fieldSpecialization: (d.fieldSpecialization as FieldSpecialization) ?? null,
+                assignedProjectIds,
                 jobTitle: String(d.jobTitle || ''),
                 allowedModules: perms.allowedModules,
                 canViewBilling: perms.canViewBilling,
@@ -480,7 +783,7 @@ router.get('/members', async (req: AuthRequest, res: Response): Promise<any> => 
             });
         }
 
-        if (ownerId && !membersByUid.has(ownerId)) {
+        if (!isOpsManagerCaller && ownerId && !membersByUid.has(ownerId)) {
             let ownerUserData: Record<string, any> = {};
             try {
                 const ownerSnap = await db.collection('users').doc(ownerId).get();
@@ -503,6 +806,7 @@ router.get('/members', async (req: AuthRequest, res: Response): Promise<any> => 
                 uid: ownerId,
                 userId: ownerId,
                 email: String(ownerUserData.email || accountData.mandatario?.email || ''),
+                isNoEmailFieldWorker: false,
                 fullName: String(
                     ownerUserData.fullName ||
                         ownerUserData.displayName ||
@@ -512,6 +816,9 @@ router.get('/members', async (req: AuthRequest, res: Response): Promise<any> => 
                 taxId: String(ownerUserData.taxId || accountData.mandatario?.taxId || ''),
                 countryCode: String(ownerUserData.countryCode || defaultCountryCode).toUpperCase(),
                 role: 'OWNER' as B2BSeatRole,
+                b2bScope: 'CONTRACTUAL_ADMIN' as B2BScope,
+                fieldSpecialization: null,
+                assignedProjectIds: [],
                 jobTitle: String(accountData.mandatario?.jobTitle || 'Titular de Cuenta'),
                 allowedModules: perms.allowedModules,
                 canViewBilling: perms.canViewBilling,
@@ -529,11 +836,19 @@ router.get('/members', async (req: AuthRequest, res: Response): Promise<any> => 
             });
         }
 
-        const members = Array.from(membersByUid.values()).sort((a, b) => {
+        const allMembers = Array.from(membersByUid.values()).sort((a, b) => {
             const rankDiff = (ROLE_ORDER[a.role as B2BSeatRole] ?? 9) - (ROLE_ORDER[b.role as B2BSeatRole] ?? 9);
             if (rankDiff !== 0) return rankDiff;
             return String(a.fullName || a.email).localeCompare(String(b.fullName || b.email), 'es');
         });
+
+        const members = isOpsManagerCaller
+            ? filterMembersForOperationsManager(
+                  allMembers,
+                  authz.actorUid,
+                  authz.actorAssignedProjectIds
+              )
+            : allMembers;
 
         return res.status(200).json({ members });
     } catch (error: any) {
@@ -563,6 +878,9 @@ async function handleUpsertMember(req: AuthRequest, res: Response): Promise<any>
             taxId,
             countryCode,
             role,
+            b2bScope,
+            fieldSpecialization,
+            assignedProjectIds,
             jobTitle,
             allowedModules,
             canViewBilling,
@@ -570,6 +888,7 @@ async function handleUpsertMember(req: AuthRequest, res: Response): Promise<any>
             whatsappOptInAt,
             supplyProfile,
             notificationPreferences,
+            stepUpProof,
         } = validation.data;
 
         const phoneCheck = parseOptionalMemberPhoneE164(phoneE164);
@@ -577,7 +896,9 @@ async function handleUpsertMember(req: AuthRequest, res: Response): Promise<any>
             return res.status(400).json({ error: phoneCheck.error });
         }
 
-        const authz = await authorizeStaffAccountAccess(req, accountId);
+        const authz = await authorizeStaffAccountAccess(req, accountId, {
+            allowOperationsManager: true,
+        });
         if (!authz.ok) {
             return res.status(authz.status).json({ error: authz.error });
         }
@@ -598,6 +919,45 @@ async function handleUpsertMember(req: AuthRequest, res: Response): Promise<any>
             });
         }
 
+        const operationalTopology: OperationalTopology =
+            accountData.operationalTopology === 'MULTI_SITE_SEGREGATED'
+                ? 'MULTI_SITE_SEGREGATED'
+                : 'SINGLE_SITE_INTEGRATED';
+        const effectiveB2BScope = resolveEffectiveB2BScope(b2bScope, role);
+        const normalizedAssignedProjects = normalizeAssignedProjectIds(assignedProjectIds);
+
+        // Un OPERATIONS_MANAGER solo puede enrolar FIELD_WORKER en sus propias faenas asignadas
+        if (authz.actorRole === 'OPERATIONS_MANAGER') {
+            if (effectiveB2BScope !== 'FIELD_WORKER' || role !== 'OPERATOR') {
+                return res.status(403).json({
+                    error: 'OPERATIONS_MANAGER solo puede enrolar personal de terreno (FIELD_WORKER / OPERATOR).',
+                    code: 'OPS_MANAGER_SCOPE_RESTRICTED',
+                });
+            }
+            const allowedSet = new Set(authz.actorAssignedProjectIds);
+            if (
+                normalizedAssignedProjects.length === 0 ||
+                normalizedAssignedProjects.some((pid) => !allowedSet.has(pid))
+            ) {
+                return res.status(403).json({
+                    error: 'OPERATIONS_MANAGER debe asignar el trabajador exclusivamente a sus faenas asignadas.',
+                    code: 'OPS_MANAGER_PROJECT_OUT_OF_SCOPE',
+                });
+            }
+        }
+
+        const coherenceCheck = validateTopologyScopeCoherence({
+            operationalTopology,
+            role,
+            b2bScope: effectiveB2BScope,
+        });
+        if (!coherenceCheck.ok) {
+            return res.status(403).json({
+                error: coherenceCheck.error,
+                code: coherenceCheck.code,
+            });
+        }
+
         const trimmedTaxId = String(taxId || '').trim();
         let taxCheck: TaxIdValidationResult | null = null;
         if (trimmedTaxId.length > 0) {
@@ -609,14 +969,56 @@ async function handleUpsertMember(req: AuthRequest, res: Response): Promise<any>
             }
         }
 
-        const normalizedEmail = email.toLowerCase().trim();
+        const rawEmailTrimmed = String(email || '').trim().toLowerCase();
+        let normalizedEmail = rawEmailTrimmed;
+        let isNoEmailFieldWorker = false;
+
+        if (effectiveB2BScope === 'FIELD_WORKER' && rawEmailTrimmed.length === 0) {
+            // Enrolamiento de terreno sin correo corporativo: requiere RUT válido + teléfono E.164 (+56 en CL)
+            if (!taxCheck?.valid) {
+                return res.status(400).json({
+                    error: 'Personal de terreno sin correo requiere RUT/identificador tributario válido.',
+                    code: 'FIELD_WORKER_RUT_REQUIRED',
+                });
+            }
+            if (!phoneCheck.value) {
+                return res.status(400).json({
+                    error: 'Personal de terreno sin correo requiere teléfono móvil E.164 válido (ej. +569XXXXXXXX).',
+                    code: 'FIELD_WORKER_PHONE_REQUIRED',
+                });
+            }
+            if (countryCode === 'CL' && !phoneCheck.value.startsWith('+56')) {
+                return res.status(400).json({
+                    error: 'Personal de terreno en Chile requiere teléfono +56 válido.',
+                    code: 'FIELD_WORKER_CL_PHONE_REQUIRED',
+                });
+            }
+            normalizedEmail = buildInternalFieldWorkerEmail(taxCheck.normalized);
+            isNoEmailFieldWorker = true;
+        } else {
+            const auditedException = (accountData.corporateEmailException || null) as
+                | CorporateEmailAuditedException
+                | null;
+            const emailPolicy = evaluateCorporateEmailPolicy(rawEmailTrimmed, {
+                auditedException,
+            });
+            if (!emailPolicy.allowed) {
+                return res.status(403).json({
+                    error:
+                        emailPolicy.reason ||
+                        'Los roles corporativos web no permiten dominios de correo particulares.',
+                    code: emailPolicy.code,
+                });
+            }
+            normalizedEmail = emailPolicy.normalizedEmail;
+        }
+
         if (isReservedSystemEmail(normalizedEmail)) {
             return res.status(403).json({
                 error: 'OPERACION_PROHIBIDA: No es posible vincular cuentas maestras reservadas del sistema.',
             });
         }
 
-        // Búsqueda y alta exclusivamente por email real (prohibido dominio interno sintético o UID por RUN)
         let userRecord;
         let isNewUser = false;
         try {
@@ -634,6 +1036,23 @@ async function handleUpsertMember(req: AuthRequest, res: Response): Promise<any>
             isNewUser = true;
         }
 
+        if (!isNewUser) {
+            const singleAccountCheck = await assertEmailNotBoundToOtherAccount({
+                uid: userRecord.uid,
+                emailLower: normalizedEmail,
+                targetAccountId: accountId,
+                actorUid: authz.actorUid,
+                source: 'staff.upsertMember',
+            });
+            if (!singleAccountCheck.ok) {
+                return res.status(singleAccountCheck.status).json({
+                    error: singleAccountCheck.error,
+                    code: singleAccountCheck.code,
+                    existingAccountId: singleAccountCheck.existingAccountId,
+                });
+            }
+        }
+
         const memberRef = db.collection('accounts').doc(accountId).collection('members').doc(userRecord.uid);
         const existingMemberSnap = await memberRef.get();
         const existingMemberData = existingMemberSnap.exists ? existingMemberSnap.data() || {} : {};
@@ -647,6 +1066,43 @@ async function handleUpsertMember(req: AuthRequest, res: Response): Promise<any>
             return res.status(403).json({
                 error: 'OPERACION_PROHIBIDA: No es posible sobrescribir el asiento titular OWNER.',
             });
+        }
+
+        if (existingMemberSnap.exists) {
+            const existingNormalizedRole = normalizeLegacyB2BRole(existingMemberData.role, false);
+            const existingScope = resolveEffectiveB2BScope(
+                existingMemberData.b2bScope,
+                existingNormalizedRole
+            );
+            if (authz.actorRole === 'OPERATIONS_MANAGER') {
+                if (existingScope !== 'FIELD_WORKER') {
+                    return res.status(403).json({
+                        error: 'OPERATIONS_MANAGER solo puede actualizar personal de terreno (FIELD_WORKER) de sus faenas.',
+                        code: 'OPS_MANAGER_SCOPE_RESTRICTED',
+                    });
+                }
+                const allowedSet = new Set(authz.actorAssignedProjectIds);
+                const existingAssigned = normalizeAssignedProjectIds(existingMemberData.assignedProjectIds);
+                if (existingAssigned.length > 0 && !existingAssigned.some((pid) => allowedSet.has(pid))) {
+                    return res.status(403).json({
+                        error: 'OPERATIONS_MANAGER no puede modificar integrantes fuera de sus faenas asignadas.',
+                        code: 'OPS_MANAGER_MEMBER_OUT_OF_SCOPE',
+                    });
+                }
+            }
+            const transitionCheck = validateTopologyScopeCoherence({
+                operationalTopology,
+                role,
+                b2bScope: effectiveB2BScope,
+                existingB2BScope: existingScope,
+                isTargetOwner: false,
+            });
+            if (!transitionCheck.ok) {
+                return res.status(403).json({
+                    error: transitionCheck.error,
+                    code: transitionCheck.code,
+                });
+            }
         }
 
         // Validar cupo maxUsers únicamente cuando es un miembro nuevo en la cuenta
@@ -664,6 +1120,36 @@ async function handleUpsertMember(req: AuthRequest, res: Response): Promise<any>
             }
         }
 
+        if (!stepUpProof) {
+            return res.status(401).json({
+                error: 'Autorización Step-Up OTP requerida para registrar o modificar integrantes.',
+                code: 'STEPUP_PROOF_MISSING',
+            });
+        }
+        const hashCheck = computeStaffCanonicalRequestStepUpHash(req);
+        if (!hashCheck.ok) {
+            return res.status(hashCheck.status).json({
+                error: hashCheck.error,
+                code: hashCheck.errorCode,
+            });
+        }
+        const stepUpRes = await StepUpOtpService.consumeStepUpProof({
+            stepUpProof,
+            uid: authz.actorUid,
+            email: authz.actorEmail || 'admin-b2b@minreport.local',
+            tenantId: accountId,
+            actionType: 'STAFF_MUTATION',
+            payloadHash: hashCheck.payloadHash,
+            ipAddress: extractClientIp(req),
+            channel: 'WEB',
+        });
+        if (!stepUpRes.ok) {
+            return res.status(stepUpRes.status).json({
+                error: stepUpRes.error,
+                code: stepUpRes.errorCode,
+            });
+        }
+
         const userProfileRef = db.collection('users').doc(userRecord.uid);
         const userProfileSnap = await userProfileRef.get();
         const existingUserData = userProfileSnap.exists ? userProfileSnap.data() || {} : {};
@@ -671,13 +1157,24 @@ async function handleUpsertMember(req: AuthRequest, res: Response): Promise<any>
         const userStatusUpper = String(existingUserData.status || '').toUpperCase();
         const existingMemberStatusUpper = String(existingMemberData.status || '').toUpperCase();
         const needsSetupToken =
-            isNewUser ||
-            !userProfileSnap.exists ||
-            userStatusUpper !== 'ACTIVE' ||
-            existingMemberStatusUpper === 'PENDING';
+            !isNoEmailFieldWorker &&
+            (isNewUser ||
+                !userProfileSnap.exists ||
+                userStatusUpper !== 'ACTIVE' ||
+                existingMemberStatusUpper === 'PENDING');
 
-        const memberStatus = needsSetupToken ? 'PENDING' : 'ACTIVE';
-        const normalizedPerms = normalizeSeatPermissionsForRole(role, allowedModules, canViewBilling);
+        const memberStatus = isNoEmailFieldWorker
+            ? existingMemberStatusUpper === 'SUSPENDED' || existingMemberStatusUpper === 'REVOKED'
+                ? existingMemberStatusUpper
+                : 'ACTIVE'
+            : needsSetupToken
+              ? 'PENDING'
+              : 'ACTIVE';
+        const effectiveModulesInput =
+            authz.actorRole === 'OPERATIONS_MANAGER' && existingMemberSnap.exists
+                ? existingMemberData.allowedModules || allowedModules
+                : allowedModules;
+        const normalizedPerms = normalizeSeatPermissionsForRole(role, effectiveModulesInput, canViewBilling);
         const nowMs = Date.now();
         const storedTaxId = taxCheck ? taxCheck.formatted : String(existingMemberData.taxId || existingMemberData.run || '');
         const previousPhoneE164 =
@@ -717,11 +1214,31 @@ async function handleUpsertMember(req: AuthRequest, res: Response): Promise<any>
             .filter((m: any) => m?.accountId !== accountId)
             .map(({ passwordHash: _ph, ...rest }: any) => rest);
 
+        const existingAssignedForMerge = normalizeAssignedProjectIds(existingMemberData.assignedProjectIds);
+        const allowedManagerSet = new Set(authz.actorAssignedProjectIds);
+        const preservedOtherManagerProjects =
+            authz.actorRole === 'OPERATIONS_MANAGER' && existingMemberSnap.exists
+                ? existingAssignedForMerge.filter((pid) => !allowedManagerSet.has(pid))
+                : [];
+        const resolvedAssignedProjects =
+            assignedProjectIds !== undefined
+                ? normalizeAssignedProjectIds([...preservedOtherManagerProjects, ...normalizedAssignedProjects])
+                : existingAssignedForMerge;
+        const resolvedFieldSpec: FieldSpecialization | null =
+            effectiveB2BScope === 'FIELD_WORKER'
+                ? (fieldSpecialization ?? (existingMemberData.fieldSpecialization as FieldSpecialization) ?? 'MULTI_ROLE')
+                : null;
+
         existingMemberships.push({
             accountId,
             accountName,
             companyName: accountName,
             role,
+            b2bScope: effectiveB2BScope,
+            operationalTopology,
+            ...(resolvedFieldSpec ? { fieldSpecialization: resolvedFieldSpec } : {}),
+            assignedProjectIds: resolvedAssignedProjects,
+            isNoEmailFieldWorker,
             jobTitle: jobTitle || '',
             countryCode,
             allowedModules: normalizedPerms.allowedModules,
@@ -746,6 +1263,7 @@ async function handleUpsertMember(req: AuthRequest, res: Response): Promise<any>
             {
                 uid: userRecord.uid,
                 email: normalizedEmail,
+                isNoEmailFieldWorker,
                 fullName: displayName,
                 displayName,
                 role: existingUserData.role || 'USER',
@@ -760,7 +1278,10 @@ async function handleUpsertMember(req: AuthRequest, res: Response): Promise<any>
                       }
                     : {}),
                 memberships: existingMemberships,
-                status: existingUserData.status === 'ACTIVE' ? 'ACTIVE' : 'PENDING',
+                status:
+                    existingUserData.status === 'ACTIVE' || isNoEmailFieldWorker
+                        ? 'ACTIVE'
+                        : 'PENDING',
                 updatedAt: nowMs,
             },
             { merge: true }
@@ -772,10 +1293,18 @@ async function handleUpsertMember(req: AuthRequest, res: Response): Promise<any>
                 uid: userRecord.uid,
                 userId: userRecord.uid,
                 email: normalizedEmail,
+                isNoEmailFieldWorker,
+                fieldActivationMode: isNoEmailFieldWorker
+                    ? 'AUTO_ACTIVE_NO_WEB_LOGIN'
+                    : 'WEB_SETUP_TOKEN',
+                accessChannels: isNoEmailFieldWorker ? ['MOBILE_APP', 'WHATSAPP'] : ['WEB', 'MOBILE_APP'],
                 fullName: displayName,
                 taxId: storedTaxId,
                 countryCode,
                 role,
+                b2bScope: effectiveB2BScope,
+                fieldSpecialization: resolvedFieldSpec,
+                assignedProjectIds: resolvedAssignedProjects,
                 jobTitle: jobTitle || '',
                 allowedModules: normalizedPerms.allowedModules,
                 canViewBilling: normalizedPerms.canViewBilling,
@@ -792,7 +1321,7 @@ async function handleUpsertMember(req: AuthRequest, res: Response): Promise<any>
         );
 
         let setupLink: string | null = null;
-        if (needsSetupToken) {
+        if (needsSetupToken && !isNoEmailFieldWorker) {
             const { rawToken, hashedToken, expiresAt } = generateSetupToken();
             const tokenTaxId = taxCheck ? taxCheck.normalized : '';
             const tokenRef = db.collection('setup_tokens').doc(rawToken);
@@ -822,6 +1351,14 @@ async function handleUpsertMember(req: AuthRequest, res: Response): Promise<any>
                 status: memberStatus,
             });
         }
+
+        await stageProjectProfilesSyncForMemberInBatch(batch, {
+            accountId,
+            memberUid: userRecord.uid,
+            nextAssignedProjectIds: resolvedAssignedProjects,
+            isInactiveOrRemoved: isInactiveStatus(memberStatus),
+            nowIso: new Date(nowMs).toISOString(),
+        });
 
         await batch.commit();
 
@@ -862,8 +1399,14 @@ async function handleUpsertMember(req: AuthRequest, res: Response): Promise<any>
             module: 'b2b-core',
             targetEntity: userRecord.uid,
             details: {
-                memberEmail: normalizedEmail,
+                memberEmail: isNoEmailFieldWorker ? '[INTERNAL_FIELD_ALIAS]' : maskEmailForLog(normalizedEmail),
                 role,
+                b2bScope: effectiveB2BScope,
+                operationalTopology,
+                assignedProjectIds: resolvedAssignedProjects,
+                isNoEmailFieldWorker,
+                rutHash: computeRutAuditHash(storedTaxId),
+                channel: 'WEB',
                 countryCode,
                 allowedModules: normalizedPerms.allowedModules,
                 canViewBilling: normalizedPerms.canViewBilling,
@@ -880,9 +1423,14 @@ async function handleUpsertMember(req: AuthRequest, res: Response): Promise<any>
             uid: userRecord.uid,
             isNewUser,
             status: memberStatus,
-            message: isNewUser
-                ? 'Integrante creado y enlace de configuración enviado.'
-                : 'Membresía de integrante actualizada correctamente.',
+            b2bScope: effectiveB2BScope,
+            assignedProjectIds: resolvedAssignedProjects,
+            isNoEmailFieldWorker,
+            message: isNoEmailFieldWorker
+                ? 'Personal de terreno enrolado sin email corporativo (identidad RUT + teléfono +56).'
+                : isNewUser
+                  ? 'Integrante creado y enlace de configuración enviado.'
+                  : 'Membresía de integrante actualizada correctamente.',
         });
     } catch (error: any) {
         console.error('[Staff API] Error en alta/actualización de integrante:', error);
@@ -916,6 +1464,9 @@ router.patch('/members/:memberUid', async (req: AuthRequest, res: Response): Pro
         const {
             accountId,
             role,
+            b2bScope,
+            fieldSpecialization,
+            assignedProjectIds,
             jobTitle,
             allowedModules,
             canViewBilling,
@@ -924,6 +1475,7 @@ router.patch('/members/:memberUid', async (req: AuthRequest, res: Response): Pro
             whatsappOptInAt,
             supplyProfile,
             notificationPreferences,
+            stepUpProof,
         } = validation.data;
 
         const phoneCheck = parseOptionalMemberPhoneE164(phoneE164);
@@ -958,6 +1510,66 @@ router.patch('/members/:memberUid', async (req: AuthRequest, res: Response): Pro
         }
 
         const nextRole: B2BSeatRole = role ?? currentNormalizedRole;
+        const currentScope = resolveEffectiveB2BScope(memberData.b2bScope, currentNormalizedRole);
+        const nextB2BScope: B2BScope =
+            b2bScope ?? (role ? resolveEffectiveB2BScope(undefined, nextRole) : currentScope);
+        const accountTopology: OperationalTopology =
+            authz.accountData.operationalTopology === 'MULTI_SITE_SEGREGATED'
+                ? 'MULTI_SITE_SEGREGATED'
+                : 'SINGLE_SITE_INTEGRATED';
+
+        const patchCoherence = validateTopologyScopeCoherence({
+            operationalTopology: accountTopology,
+            role: nextRole,
+            b2bScope: nextB2BScope,
+            existingB2BScope: currentScope,
+            isTargetOwner,
+        });
+        if (!patchCoherence.ok) {
+            return res.status(403).json({
+                error: patchCoherence.error,
+                code: patchCoherence.code,
+            });
+        }
+
+        if (!stepUpProof) {
+            return res.status(401).json({
+                error: 'Autorización Step-Up OTP requerida para actualizar integrantes.',
+                code: 'STEPUP_PROOF_MISSING',
+            });
+        }
+        const hashCheck = computeStaffCanonicalRequestStepUpHash(req);
+        if (!hashCheck.ok) {
+            return res.status(hashCheck.status).json({
+                error: hashCheck.error,
+                code: hashCheck.errorCode,
+            });
+        }
+        const stepUpRes = await StepUpOtpService.consumeStepUpProof({
+            stepUpProof,
+            uid: authz.actorUid,
+            email: authz.actorEmail || 'admin-b2b@minreport.local',
+            tenantId: accountId,
+            actionType: 'STAFF_MUTATION',
+            payloadHash: hashCheck.payloadHash,
+            ipAddress: extractClientIp(req),
+            channel: 'WEB',
+        });
+        if (!stepUpRes.ok) {
+            return res.status(stepUpRes.status).json({
+                error: stepUpRes.error,
+                code: stepUpRes.errorCode,
+            });
+        }
+
+        const nextAssignedProjectIds =
+            assignedProjectIds !== undefined
+                ? normalizeAssignedProjectIds(assignedProjectIds)
+                : normalizeAssignedProjectIds(memberData.assignedProjectIds);
+        const nextFieldSpecialization: FieldSpecialization | null =
+            nextB2BScope === 'FIELD_WORKER'
+                ? (fieldSpecialization ?? (memberData.fieldSpecialization as FieldSpecialization) ?? 'MULTI_ROLE')
+                : null;
         const rawAllowedFromBody =
             req.body?.allowedModules && typeof req.body.allowedModules === 'object'
                 ? (req.body.allowedModules as Record<string, unknown>)
@@ -1017,6 +1629,9 @@ router.patch('/members/:memberUid', async (req: AuthRequest, res: Response): Pro
             memberRef,
             {
                 role: nextRole,
+                b2bScope: nextB2BScope,
+                fieldSpecialization: nextFieldSpecialization,
+                assignedProjectIds: nextAssignedProjectIds,
                 jobTitle: nextJobTitle,
                 allowedModules: normalizedPerms.allowedModules,
                 canViewBilling: normalizedPerms.canViewBilling,
@@ -1043,6 +1658,10 @@ router.patch('/members/:memberUid', async (req: AuthRequest, res: Response): Pro
                 return {
                     ...m,
                     role: nextRole,
+                    b2bScope: nextB2BScope,
+                    operationalTopology: accountTopology,
+                    fieldSpecialization: nextFieldSpecialization,
+                    assignedProjectIds: nextAssignedProjectIds,
                     jobTitle: nextJobTitle,
                     allowedModules: normalizedPerms.allowedModules,
                     canViewBilling: normalizedPerms.canViewBilling,
@@ -1061,6 +1680,10 @@ router.patch('/members/:memberUid', async (req: AuthRequest, res: Response): Pro
                     accountName: String(authz.accountData.name || accountId),
                     companyName: String(authz.accountData.name || accountId),
                     role: nextRole,
+                    b2bScope: nextB2BScope,
+                    operationalTopology: accountTopology,
+                    fieldSpecialization: nextFieldSpecialization,
+                    assignedProjectIds: nextAssignedProjectIds,
                     jobTitle: nextJobTitle,
                     allowedModules: normalizedPerms.allowedModules,
                     canViewBilling: normalizedPerms.canViewBilling,
@@ -1087,6 +1710,14 @@ router.patch('/members/:memberUid', async (req: AuthRequest, res: Response): Pro
             batch.update(userRef, userPatch);
         }
 
+        await stageProjectProfilesSyncForMemberInBatch(batch, {
+            accountId,
+            memberUid,
+            nextAssignedProjectIds,
+            isInactiveOrRemoved: isInactiveStatus(nextStatus),
+            nowIso: new Date(nowMs).toISOString(),
+        });
+
         await batch.commit();
 
         await AuditLedger.record({
@@ -1098,6 +1729,8 @@ router.patch('/members/:memberUid', async (req: AuthRequest, res: Response): Pro
             targetEntity: memberUid,
             details: {
                 role: nextRole,
+                b2bScope: nextB2BScope,
+                assignedProjectIds: nextAssignedProjectIds,
                 jobTitle: nextJobTitle,
                 allowedModules: normalizedPerms.allowedModules,
                 canViewBilling: normalizedPerms.canViewBilling,
@@ -1105,6 +1738,8 @@ router.patch('/members/:memberUid', async (req: AuthRequest, res: Response): Pro
                 hasWhatsappOptIn: Boolean(nextWhatsappOptInAt),
                 supplyRole: nextSupplyProfile?.role ?? null,
                 status: nextStatus,
+                stepUpChallengeId: stepUpRes.stepUpChallengeId,
+                channel: 'WEB',
             },
             ipAddress: extractClientIp(req),
         });
@@ -1158,6 +1793,7 @@ router.patch('/me/supply-channel', async (req: AuthRequest, res: Response): Prom
             whatsappOptInAccepted,
             supplyProfile,
             notificationPreferences,
+            stepUpProof,
         } = validation.data;
 
         const phoneCheck = parseOptionalMemberPhoneE164(phoneE164);
@@ -1213,6 +1849,12 @@ router.patch('/me/supply-channel', async (req: AuthRequest, res: Response): Prom
             });
         }
 
+        if (memberSnap.exists && isInactiveStatus(memberData.status)) {
+            return res.status(403).json({
+                error: 'Prohibido: Tu membresía en esta cuenta se encuentra inactiva o suspendida.',
+            });
+        }
+
         const effectiveStatus = String(
             memberData.status || userMembership?.status || userData.status || 'ACTIVE'
         ).toUpperCase();
@@ -1237,6 +1879,42 @@ router.patch('/me/supply-channel', async (req: AuthRequest, res: Response): Prom
                 error: 'Prohibido: Solo roles OWNER o ADMIN pueden modificar su propio supplyProfile.',
                 code: 'FORBIDDEN_SUPPLY_PROFILE_SELF_MUTATION',
             });
+        }
+
+        const mutatesCriticalChannelOrPerms =
+            phoneE164 !== undefined ||
+            whatsappOptInAccepted !== undefined ||
+            supplyProfile !== undefined;
+        if (mutatesCriticalChannelOrPerms || stepUpProof) {
+            if (!stepUpProof) {
+                return res.status(401).json({
+                    error: 'Autorización Step-Up OTP requerida para modificar canal WhatsApp o permisos de abastecimiento.',
+                    code: 'STEPUP_PROOF_MISSING',
+                });
+            }
+            const hashCheck = computeStaffCanonicalRequestStepUpHash(req);
+            if (!hashCheck.ok) {
+                return res.status(hashCheck.status).json({
+                    error: hashCheck.error,
+                    code: hashCheck.errorCode,
+                });
+            }
+            const stepUpRes = await StepUpOtpService.consumeStepUpProof({
+                stepUpProof,
+                uid: callerUid,
+                email: callerEmail || 'admin-b2b@minreport.local',
+                tenantId: accountId,
+                actionType: 'STAFF_MUTATION',
+                payloadHash: hashCheck.payloadHash,
+                ipAddress: extractClientIp(req),
+                channel: 'WEB',
+            });
+            if (!stepUpRes.ok) {
+                return res.status(stepUpRes.status).json({
+                    error: stepUpRes.error,
+                    code: stepUpRes.errorCode,
+                });
+            }
         }
 
         const existingPhone =
@@ -1435,6 +2113,7 @@ router.delete('/members/:memberUid', async (req: AuthRequest, res: Response): Pr
         const validation = RemoveB2BMemberPayloadSchema.safeParse({
             accountId: req.body?.accountId ?? req.query?.accountId,
             confirmationKeyword: req.body?.confirmationKeyword ?? req.query?.confirmationKeyword,
+            stepUpProof: req.body?.stepUpProof ?? req.query?.stepUpProof,
         });
 
         if (!validation.success) {
@@ -1444,7 +2123,7 @@ router.delete('/members/:memberUid', async (req: AuthRequest, res: Response): Pr
             });
         }
 
-        const { accountId } = validation.data;
+        const { accountId, stepUpProof } = validation.data;
 
         const authz = await authorizeStaffAccountAccess(req, accountId);
         if (!authz.ok) {
@@ -1469,6 +2148,36 @@ router.delete('/members/:memberUid', async (req: AuthRequest, res: Response): Pr
         if (!canActorMutateTargetSeat(authz.actorRole, isTargetOwner, currentNormalizedRole)) {
             return res.status(403).json({
                 error: 'PROHIBIDO_ELIMINAR_OWNER: El titular OWNER no puede ser removido de la cuenta.',
+            });
+        }
+
+        if (!stepUpProof) {
+            return res.status(401).json({
+                error: 'Autorización Step-Up OTP requerida para desvincular integrantes.',
+                code: 'STEPUP_PROOF_MISSING',
+            });
+        }
+        const hashCheck = computeStaffCanonicalRequestStepUpHash(req);
+        if (!hashCheck.ok) {
+            return res.status(hashCheck.status).json({
+                error: hashCheck.error,
+                code: hashCheck.errorCode,
+            });
+        }
+        const stepUpRes = await StepUpOtpService.consumeStepUpProof({
+            stepUpProof,
+            uid: authz.actorUid,
+            email: authz.actorEmail || 'admin-b2b@minreport.local',
+            tenantId: accountId,
+            actionType: 'STAFF_MUTATION',
+            payloadHash: hashCheck.payloadHash,
+            ipAddress: extractClientIp(req),
+            channel: 'WEB',
+        });
+        if (!stepUpRes.ok) {
+            return res.status(stepUpRes.status).json({
+                error: stepUpRes.error,
+                code: stepUpRes.errorCode,
             });
         }
 
@@ -1510,6 +2219,14 @@ router.delete('/members/:memberUid', async (req: AuthRequest, res: Response): Pr
         if (candidateCountry === 'CL' && candidateTaxId) {
             await stageChileanUserDirectoryRemovalInBatch(batch, candidateTaxId, accountId);
         }
+
+        await stageProjectProfilesSyncForMemberInBatch(batch, {
+            accountId,
+            memberUid,
+            nextAssignedProjectIds: [],
+            isInactiveOrRemoved: true,
+            nowIso: new Date(nowMs).toISOString(),
+        });
 
         await batch.commit();
 

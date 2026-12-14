@@ -10,7 +10,6 @@ import { AuthProvider, useAuth } from './context/AuthContext';
 import ClientLayout from './layouts/ClientLayout';
 import MobileLayout from './layouts/MobileLayout';
 import { useIsMobile } from './hooks/useIsMobile';
-import AccountSelector from './components/auth/AccountSelector';
 import ErrorBoundary from './components/common/ErrorBoundary';
 import { PWAInstallPrompt } from './components/common/PWAInstallPrompt';
 import { LanguageSwitch } from './components/LanguageSwitch';
@@ -19,7 +18,7 @@ import { ModuleHost, M3ModuleHudFallback } from './core/modules/ModuleHost';
 import { FUTURE_MODULE_IDS, type FutureModuleId } from './core/modules/module-registry';
 import { isFieldTestApp } from './core/runtime/appFlavor';
 import { isDevPrivateReleaseStage } from './config/releaseStage';
-import type { AccountReference } from './types/user_directory';
+import { getAdminGatewayPath } from './config/adminGateway';
 
 // Flujo crítico APK DEV importado de forma estática (0 ms de transición, sin flash de fallback)
 import DevFieldTestLaunchpad from './pages/mobile/DevFieldTestLaunchpad';
@@ -39,13 +38,15 @@ const SetPassword = lazy(() => import('./pages/SetPassword').then(m => ({ defaul
 const EquipoPage = lazy(() => import('./pages/b2b/EquipoPage').then(m => ({ default: m.EquipoPage })));
 const EquipmentOnboardingPage = lazy(() => import('./pages/b2b/EquipmentOnboardingPage').then(m => ({ default: m.EquipmentOnboardingPage })));
 const EmpresaPage = lazy(() => import('./pages/b2b/EmpresaPage').then(m => ({ default: m.EmpresaPage })));
+const FaenasPage = lazy(() => import('./pages/b2b/FaenasPage').then(m => ({ default: m.FaenasPage })));
+const OperacionFaenasPage = lazy(() => import('./pages/b2b/OperacionFaenasPage').then(m => ({ default: m.OperacionFaenasPage })));
 const MetricasPage = lazy(() => import('./pages/b2b/MetricasPage').then(m => ({ default: m.MetricasPage })));
 const SuscripcionPage = lazy(() => import('./pages/b2b/SuscripcionPage').then(m => ({ default: m.SuscripcionPage })));
 const MobileProfile = lazy(() => import('./pages/mobile/MobileProfile'));
 
 const RequireAuthLayout = () => {
     const { t } = useTranslation();
-    const { user, profile, currentAccount, loading, isMfaVerified, switchAccount, signOut } = useAuth();
+    const { user, currentAccount, loading, isMfaVerified, signOut } = useAuth();
     const { session, isLoaded } = useMinReportSession();
     const isMobile = useIsMobile();
     const Layout = isMobile ? MobileLayout : ClientLayout;
@@ -71,36 +72,30 @@ const RequireAuthLayout = () => {
     }
 
     if (!currentAccount && !(Capacitor.isNativePlatform() && session?.tenantId)) {
-        const mappedAccounts: AccountReference[] = (profile?.memberships || [])
-            .map((m: any): AccountReference => ({
-                accountId: m.accountId || m.id || '',
-                authEmail: m.authEmail || user?.email || session?.email || '',
-                role: m.role || 'OPERATOR',
-                type: m.type || 'BUSINESS',
-                avatar: m.avatar,
-                accountName:
-                    m.accountName ||
-                    m.companyName ||
-                    m.name ||
-                    m.accountId ||
-                    t('core_shell.undeclared_org', '[Organización no declarada]'),
-                status: m.status || 'ACTIVE',
-                jobProfileId: m.jobProfileId,
-            }))
-            .filter((acc) => Boolean(acc.accountId));
-
         return (
-            <div className="min-h-screen bg-[#FFFFFF] dark:bg-[#000000] flex items-center justify-center p-fib-21">
-                <div className="w-full max-w-md">
-                    <div className="flex items-center justify-end gap-fib-8 mb-fib-13">
+            <div className="min-h-screen bg-[#FFFFFF] dark:bg-[#000000] text-[#0F172A] dark:text-[#F3F4F6] flex items-center justify-center p-fib-21 select-none">
+                <div className="w-full max-w-sm border border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#07090D] p-fib-34 rounded-none shadow-none flex flex-col items-center gap-fib-21">
+                    <div className="w-full flex items-center justify-end gap-fib-8">
                         <LanguageSwitch />
                         <ThemeSwitch />
                     </div>
-                    <AccountSelector
-                        accounts={mappedAccounts}
-                        onSelectAccount={(acc) => switchAccount(acc.accountId)}
-                        onCancel={signOut}
-                    />
+                    <span className="font-mono text-microcopy uppercase tracking-widest text-[#C68346]">
+                        {t('core_shell.no_assigned_account', 'SIN CUENTA ASIGNADA')}
+                    </span>
+                    {user?.email && (
+                        <span className="font-mono text-data-dense text-[#475569] dark:text-[#8A93A6] truncate max-w-full">
+                            {user.email}
+                        </span>
+                    )}
+                    <button
+                        type="button"
+                        onClick={signOut}
+                        aria-label={t('auth.logout', 'Cerrar Sesión')}
+                        title={t('auth.logout', 'Cerrar Sesión')}
+                        className="min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#8A93A6] hover:text-[#C68346] transition-colors cursor-pointer rounded-none shadow-none flex items-center justify-center"
+                    >
+                        <span className="material-symbols-outlined text-[24px]">close</span>
+                    </button>
                 </div>
             </div>
         );
@@ -108,7 +103,6 @@ const RequireAuthLayout = () => {
 
     const accountStatus = String((currentAccount as any)?.status || 'ACTIVE').toUpperCase();
     if (currentAccount && !session?.isDevRoot && !session?.isTestPilot && ['PENDING_APPROVAL', 'REJECTED', 'SUSPENDED'].includes(accountStatus)) {
-        const otherMemberships = (profile?.memberships || []).filter((m: any) => m.accountId && m.accountId !== currentAccount.id);
         return (
             <div className="min-h-screen bg-[#FFFFFF] dark:bg-[#000000] flex items-center justify-center p-fib-21 select-none">
                 <div className="w-full max-w-lg border border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#07090D] p-fib-34 rounded-none shadow-none space-y-fib-21">
@@ -149,31 +143,6 @@ const RequireAuthLayout = () => {
                                     'La solicitud de incorporación organizacional no fue autorizada.'
                                 )}
                     </p>
-                    {otherMemberships.length > 0 && (
-                        <div className="space-y-fib-8 pt-fib-8 border-t border-[#E2E8F0] dark:border-[#12151C]">
-                            <p className="text-microcopy font-mono uppercase text-[#475569] dark:text-[#8A93A6]">
-                                {t('core_shell.switch_other_org', 'Cambiar a otra organización vinculada')}
-                            </p>
-                            <div className="space-y-fib-8">
-                                {otherMemberships.map((m: any) => {
-                                    const rawStatus = String(m.status || 'ACTIVE').toUpperCase();
-                                    return (
-                                        <button
-                                            key={m.accountId}
-                                            type="button"
-                                            onClick={() => switchAccount(m.accountId)}
-                                            className="w-full text-left px-fib-13 py-fib-8 border border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000] hover:border-[#C68346] text-data-dense font-mono text-[#0F172A] dark:text-[#F3F4F6] flex items-center justify-between rounded-none shadow-none cursor-pointer"
-                                        >
-                                            <span>{m.accountName || m.companyName || m.accountId}</span>
-                                            <span className="text-[#00AEEF] uppercase">
-                                                {t(`status.${rawStatus.toLowerCase()}`, rawStatus)}
-                                            </span>
-                                        </button>
-                                    );
-                                })}
-                            </div>
-                        </div>
-                    )}
                     <div className="pt-fib-8 flex justify-end">
                         <button
                             type="button"
@@ -216,18 +185,88 @@ const RequireAdminRole: React.FC<{
         (effectiveRole === 'VIEWER' || membershipRole === 'VIEWER') &&
         Boolean((membership as any)?.canViewBilling);
 
+    const b2bScope = session?.b2bScope;
+    const isNonAdminB2BScope =
+        b2bScope === 'OPERATIONS_MANAGER' ||
+        b2bScope === 'FIELD_WORKER' ||
+        b2bScope === 'SITE_AUDITOR';
+
     const isAllowed = Boolean(
         session?.isDevRoot ||
         session?.isSuperAdmin ||
-        isOwner ||
-        (!isLegacyBillingOnly && (effectiveRole === 'OWNER' || effectiveRole === 'ADMIN')) ||
-        membershipRole === 'OWNER' ||
-        membershipRole === 'ADMIN' ||
-        (allowBillingOnly && (isLegacyBillingOnly || canViewerBilling))
+        (!isNonAdminB2BScope && (
+            isOwner ||
+            (!isLegacyBillingOnly && (effectiveRole === 'OWNER' || effectiveRole === 'ADMIN')) ||
+            membershipRole === 'OWNER' ||
+            membershipRole === 'ADMIN' ||
+            (allowBillingOnly && (isLegacyBillingOnly || canViewerBilling))
+        ))
     );
 
     if (!isAllowed) {
+        return <Navigate to={resolveSessionHomePath(session)} replace />;
+    }
+
+    return children;
+};
+
+const RequireOperationsSitesRole: React.FC<{ children: React.ReactElement }> = ({ children }) => {
+    const { t } = useTranslation();
+    const { profile, currentAccount, user } = useAuth();
+    const { session, isLoaded } = useMinReportSession();
+
+    if (!isLoaded) {
+        return <M3ModuleHudFallback label={t('core_shell.verifying_sovereign_session', 'VERIFICANDO SESIÓN SOBERANA')} />;
+    }
+    if (session?.isDevRoot || session?.isSuperAdmin) {
+        return children;
+    }
+    if (session?.isEduSandbox) {
         return <Navigate to="/dashboard" replace />;
+    }
+
+    const membership = profile?.memberships?.find((m) => m.accountId === currentAccount?.id);
+    const membershipRole = String(membership?.role || '').toUpperCase();
+    const effectiveRole = String(session?.role || membershipRole || '').toUpperCase();
+    const isBillingOnly =
+        membershipRole === 'BILLING_ONLY' || membershipRole === 'SUBSCRIPTION_ADMIN';
+    const operationalTopology = session?.operationalTopology || 'SINGLE_SITE_INTEGRATED';
+    const b2bScope = session?.b2bScope;
+    const isOwner = Boolean(currentAccount && user && currentAccount.ownerId === user.uid);
+
+    if (isBillingOnly || b2bScope === 'FIELD_WORKER') {
+        return <Navigate to={resolveSessionHomePath(session)} replace />;
+    }
+
+    if (operationalTopology === 'MULTI_SITE_SEGREGATED') {
+        const isPureContractualAdmin =
+            b2bScope === 'CONTRACTUAL_ADMIN' ||
+            (!b2bScope &&
+                (isOwner ||
+                    effectiveRole === 'OWNER' ||
+                    effectiveRole === 'ADMIN' ||
+                    membershipRole === 'OWNER' ||
+                    membershipRole === 'ADMIN'));
+        if (isPureContractualAdmin) {
+            return <Navigate to="/b2b/faenas" replace />;
+        }
+    }
+
+    const isAllowed = Boolean(
+        b2bScope === 'OPERATIONS_MANAGER' ||
+        b2bScope === 'SITE_AUDITOR' ||
+        effectiveRole === 'OPERATOR' ||
+        (operationalTopology === 'SINGLE_SITE_INTEGRATED' &&
+            (b2bScope === 'CONTRACTUAL_ADMIN' ||
+                isOwner ||
+                effectiveRole === 'OWNER' ||
+                effectiveRole === 'ADMIN' ||
+                membershipRole === 'OWNER' ||
+                membershipRole === 'ADMIN'))
+    );
+
+    if (!isAllowed) {
+        return <Navigate to={resolveSessionHomePath(session)} replace />;
     }
 
     return children;
@@ -270,14 +309,14 @@ const DashboardRouter = () => {
     }
 
     if (session?.isSuperAdmin) {
-        return <Navigate to="/admin" replace />;
+        return <Navigate to={getAdminGatewayPath()} replace />;
     }
 
     if (session?.isTestPilot) {
         return <Navigate to="/pilot" replace />;
     }
 
-    const membership = profile?.memberships.find((m: any) => m.accountId === currentAccount?.id);
+    const membership = profile?.memberships.find((m) => m.accountId === currentAccount?.id);
     const userRole = membership?.role;
 
     const classification = currentAccount?.classification;
@@ -292,8 +331,14 @@ const DashboardRouter = () => {
         userRole === 'BILLING_ONLY' ||
         userRole === 'SUBSCRIPTION_ADMIN'
     );
+    if (isCorporateView) {
+        return <Navigate to="/b2b/empresa" replace />;
+    }
+    if (isEnterpriseAccount) {
+        return <Navigate to={resolveSessionHomePath(session)} replace />;
+    }
 
-    return isCorporateView ? <Navigate to="/b2b/empresa" replace /> : <Dashboard />;
+    return <Dashboard />;
 };
 
 const AppRoutes = () => {
@@ -377,8 +422,8 @@ const AppRoutes = () => {
             <Route path="/dev" element={<DevVaultGateway />} />
             <Route path="/dev-vault-gateway" element={<Navigate to="/dev" replace />} />
 
-            {/* 2º ADMIN - Consola Comercial Integrada */}
-            <Route path="/admin" element={<SuperAdminConsole />} />
+            {/* 2º ADMIN - Pasarela Soberana Secreta (Out-of-Band) */}
+            <Route path={getAdminGatewayPath()} element={<SuperAdminConsole />} />
 
             {/* 3º TEST-PILOT - Espacio Dedicado de Simulacion y Curacion IA */}
             <Route path="/pilot" element={<TestPilotWorkspace />} />
@@ -448,6 +493,30 @@ const AppRoutes = () => {
                 <Route
                     path="/supply"
                     element={<Navigate to="/abastecimiento" replace />}
+                />
+                <Route
+                    path="/b2b/faenas"
+                    element={
+                        <RequireAdminRole disallowEdu>
+                            <FaenasPage />
+                        </RequireAdminRole>
+                    }
+                />
+                <Route
+                    path="/operacion/faenas"
+                    element={
+                        <RequireOperationsSitesRole>
+                            <OperacionFaenasPage />
+                        </RequireOperationsSitesRole>
+                    }
+                />
+                <Route
+                    path="/operacion/equipo"
+                    element={
+                        <RequireOperationsSitesRole>
+                            <EquipoPage scopeMode="OPERATIONS" />
+                        </RequireOperationsSitesRole>
+                    }
                 />
                 <Route
                     path="/b2b/equipo"

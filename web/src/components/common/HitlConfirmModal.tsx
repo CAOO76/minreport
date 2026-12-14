@@ -2,12 +2,12 @@ import React, { useEffect, useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '../../utils/cn';
 import M3CircularProgress from './M3CircularProgress';
+import HitlDiffList, {
+    getHitlDiffItemKey,
+    type HitlComparisonDiffItem,
+} from './HitlDiffList';
 
-export interface HitlComparisonDiffItem {
-    field: string;
-    current: string;
-    suggested: string;
-}
+export type { HitlComparisonDiffItem };
 
 export interface HitlConfirmModalProps {
     open: boolean;
@@ -15,10 +15,12 @@ export interface HitlConfirmModalProps {
     description: string;
     keyword?: string;
     comparisonDiff?: HitlComparisonDiffItem[];
+    granularSelection?: boolean;
+    onApproveMap?: (approvedMap: Record<string, boolean>) => void;
     confirmLabel?: string;
     cancelLabel?: string;
     loading?: boolean;
-    onConfirm: () => void;
+    onConfirm: (approvedMap?: Record<string, boolean>) => void;
     onCancel: () => void;
 }
 
@@ -28,6 +30,8 @@ export const HitlConfirmModal: React.FC<HitlConfirmModalProps> = ({
     description,
     keyword = 'ACTUALIZAR',
     comparisonDiff,
+    granularSelection = false,
+    onApproveMap,
     confirmLabel,
     cancelLabel,
     loading = false,
@@ -36,8 +40,10 @@ export const HitlConfirmModal: React.FC<HitlConfirmModalProps> = ({
 }) => {
     const { t } = useTranslation();
     const [typedKeyword, setTypedKeyword] = useState('');
+    const [approvedMap, setApprovedMap] = useState<Record<string, boolean>>({});
     const inputId = useId();
     const expectedKeyword = keyword.trim();
+    const isGranular = Boolean(granularSelection || onApproveMap);
     const resolvedConfirmLabel = confirmLabel || t('core_common.confirm', 'CONFIRMAR');
     const resolvedCancelLabel = cancelLabel || t('core_common.cancel', 'CANCELAR');
     const closeAriaLabel = t('core_common.hitl_close_aria', 'Cerrar confirmación HITL');
@@ -45,12 +51,38 @@ export const HitlConfirmModal: React.FC<HitlConfirmModalProps> = ({
     useEffect(() => {
         if (open) {
             setTypedKeyword('');
+            if (comparisonDiff && comparisonDiff.length > 0) {
+                const initial: Record<string, boolean> = {};
+                comparisonDiff.forEach((item, idx) => {
+                    initial[getHitlDiffItemKey(item, idx)] = true;
+                });
+                setApprovedMap(initial);
+            } else {
+                setApprovedMap({});
+            }
         }
-    }, [open]);
+    }, [open, comparisonDiff]);
 
     if (!open) {
         return null;
     }
+
+    const diffKeys = (comparisonDiff || []).map((item, idx) => getHitlDiffItemKey(item, idx));
+    const approvedCount = diffKeys.filter((k) => approvedMap[k] !== false).length;
+    const hasDiffItems = Boolean(comparisonDiff && comparisonDiff.length > 0);
+    const hasGranularSelectionValid = !isGranular || !hasDiffItems || approvedCount > 0;
+
+    const toggleDiffKey = (key: string) => {
+        setApprovedMap((prev) => ({ ...prev, [key]: !(prev[key] !== false) }));
+    };
+
+    const setAllDiffKeys = (val: boolean) => {
+        const next: Record<string, boolean> = {};
+        for (const k of diffKeys) {
+            next[k] = val;
+        }
+        setApprovedMap(next);
+    };
 
     const normalizedTyped = typedKeyword.trim().toUpperCase();
     const normalizedExpected = expectedKeyword.toUpperCase();
@@ -62,8 +94,18 @@ export const HitlConfirmModal: React.FC<HitlConfirmModalProps> = ({
 
     const handleSubmit = (e: React.FormEvent) => {
         e.preventDefault();
-        if (isKeywordValid && !loading) {
-            onConfirm();
+        if (isKeywordValid && hasGranularSelectionValid && !loading) {
+            if (isGranular) {
+                const resultMap: Record<string, boolean> = {};
+                (comparisonDiff || []).forEach((item, idx) => {
+                    const key = getHitlDiffItemKey(item, idx);
+                    resultMap[key] = approvedMap[key] !== false;
+                });
+                onApproveMap?.(resultMap);
+                onConfirm(resultMap);
+            } else {
+                onConfirm();
+            }
         }
     };
 
@@ -92,7 +134,7 @@ export const HitlConfirmModal: React.FC<HitlConfirmModalProps> = ({
                             disabled={loading}
                             aria-label={closeAriaLabel}
                             title={closeAriaLabel}
-                            className="bg-transparent border-0 outline-none p-1 text-[#475569] dark:text-[#9CA3AF] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors cursor-pointer rounded-none disabled:opacity-40 flex items-center justify-center"
+                            className="min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors cursor-pointer rounded-none shadow-none disabled:opacity-40 flex items-center justify-center"
                         >
                             <span className="material-symbols-outlined text-[20px]">close</span>
                         </button>
@@ -105,37 +147,18 @@ export const HitlConfirmModal: React.FC<HitlConfirmModalProps> = ({
                     spellCheck={false}
                     className="p-fib-21 space-y-fib-21"
                 >
-                    <p className="text-body-main text-[#334155] dark:text-[#CBD5E1]">
+                    <p className="text-body-main text-[#475569] dark:text-[#8A93A6]">
                         {description}
                     </p>
 
                     {comparisonDiff && comparisonDiff.length > 0 && (
-                        <div className="border border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#000000] rounded-none">
-                            <div className="px-fib-13 py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] font-mono text-microcopy uppercase text-[#475569] dark:text-[#9CA3AF]">
-                                {t('core_common.hitl_diff_header', 'DIFERENCIAL HITL ([ACTUAL] ➔ [SUGERIDO])')}
-                            </div>
-                            <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] max-h-[55vh] overflow-y-auto">
-                                {comparisonDiff.map((item) => (
-                                    <div
-                                        key={`${item.field}-${item.current}-${item.suggested}`}
-                                        className="px-fib-13 py-fib-13 text-body-main font-mono tabular-nums space-y-1"
-                                    >
-                                        <div className="text-microcopy uppercase text-[#475569] dark:text-[#9CA3AF]">
-                                            {item.field}
-                                        </div>
-                                        <div className="flex flex-wrap items-center gap-fib-8">
-                                            <span className="text-[#475569] dark:text-[#9CA3AF] line-through">
-                                                [{item.current}]
-                                            </span>
-                                            <span className="text-[#C68346]">➔</span>
-                                            <span className="text-[#0F172A] dark:text-[#F3F4F6] font-bold">
-                                                [{item.suggested}]
-                                            </span>
-                                        </div>
-                                    </div>
-                                ))}
-                            </div>
-                        </div>
+                        <HitlDiffList
+                            items={comparisonDiff}
+                            granularSelection={isGranular}
+                            approvedMap={approvedMap}
+                            onToggleKey={toggleDiffKey}
+                            onSetAll={setAllDiffKeys}
+                        />
                     )}
 
                     <div className="space-y-fib-13">
@@ -176,18 +199,18 @@ export const HitlConfirmModal: React.FC<HitlConfirmModalProps> = ({
                             type="button"
                             onClick={onCancel}
                             disabled={loading}
-                            className="min-h-[52px] px-fib-21 py-fib-13 bg-transparent border border-[#E2E8F0] dark:border-[#12151C] text-[#475569] dark:text-[#9CA3AF] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] font-mono text-data-dense font-semibold uppercase tracking-wider rounded-none shadow-none cursor-pointer disabled:opacity-40"
+                            className="min-h-[52px] px-fib-21 py-fib-13 bg-transparent border border-[#E2E8F0] dark:border-[#12151C] text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] font-mono text-data-dense font-semibold uppercase tracking-wider rounded-none shadow-none cursor-pointer disabled:opacity-40"
                         >
                             {resolvedCancelLabel}
                         </button>
                         <button
                             type="submit"
-                            disabled={!isKeywordValid || loading}
+                            disabled={!isKeywordValid || !hasGranularSelectionValid || loading}
                             className={cn(
                                 'min-h-[52px] px-fib-21 py-fib-13 font-mono text-data-dense font-bold uppercase tracking-wider rounded-none shadow-none flex items-center gap-fib-8 border transition-colors',
-                                isKeywordValid && !loading
+                                isKeywordValid && hasGranularSelectionValid && !loading
                                     ? 'bg-[#C68346] border-[#C68346] text-[#000000] cursor-pointer hover:opacity-90'
-                                    : 'bg-[#E2E8F0] dark:bg-[#12151C] border-[#E2E8F0] dark:border-[#12151C] text-[#64748B] dark:text-[#8A93A6] cursor-not-allowed'
+                                    : 'bg-[#E2E8F0] dark:bg-[#12151C] border-[#E2E8F0] dark:border-[#12151C] text-[#475569] dark:text-[#8A93A6] cursor-not-allowed'
                             )}
                         >
                             {loading && (

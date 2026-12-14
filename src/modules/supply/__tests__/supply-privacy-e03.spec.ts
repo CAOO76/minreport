@@ -319,6 +319,44 @@ import { EmailService, maskEmailForLog } from '../../../services/EmailService';
 import staffRouter from '../../../api/staff.controller';
 import { purgeTenant } from '../../../api/admin.controller';
 
+async function issueMockStaffStepUpProof(params: {
+    uid: string;
+    email: string;
+    tenantId: string;
+    body: Record<string, any>;
+}): Promise<string> {
+    const {
+        STEPUP_OTP_COLLECTION,
+        computeStepUpPayloadHash,
+        hashStepUpProof,
+    } = require('../../../core/security/StepUpOtpService');
+    const cleanBody: Record<string, unknown> = { ...params.body };
+    delete cleanBody.stepUpProof;
+    delete cleanBody.confirmationKeyword;
+    delete cleanBody.confirmKeyword;
+    const payloadHash = computeStepUpPayloadHash(cleanBody);
+    const challengeId = `stepup_${crypto.randomBytes(12).toString('hex')}`;
+    const stepUpProof = `${challengeId}.${crypto.randomBytes(24).toString('hex')}`;
+    const nowMs = Date.now();
+    await mockDb.collection(STEPUP_OTP_COLLECTION).doc(challengeId).set({
+        challengeId,
+        uid: params.uid,
+        tenantId: params.tenantId,
+        email: params.email.toLowerCase(),
+        actionType: 'STAFF_MUTATION',
+        payloadHash,
+        otpHash: '0'.repeat(64),
+        attempts: 0,
+        consumedAt: nowMs,
+        createdAtMs: nowMs,
+        expiresAtMs: nowMs + 300_000,
+        proofHash: hashStepUpProof(stepUpProof),
+        proofExpiresAtMs: nowMs + 300_000,
+        proofConsumedAt: null,
+    });
+    return stepUpProof;
+}
+
 function resetStores(): void {
     collectionsStore.clear();
     subcollectionsStore.clear();
@@ -955,9 +993,16 @@ async function runTests(): Promise<void> {
         staffApp.use('/api/staff', staffRouter);
         const dispatchStaff = createInProcessDispatcher(staffApp);
 
+        const delBodyBase = { accountId: tenantId, confirmationKeyword: 'ACTUALIZAR' };
+        const delStepUpProof = await issueMockStaffStepUpProof({
+            uid: ownerUid,
+            email: 'owner@mineraarco.cl',
+            tenantId,
+            body: delBodyBase,
+        });
         const delRes = await dispatchStaff('DELETE', `/api/staff/members/${exWorkerUid}`, {
             headers: { Authorization: 'Bearer tok-owner-arco' },
-            body: { accountId: tenantId, confirmationKeyword: 'ACTUALIZAR' },
+            body: { ...delBodyBase, stepUpProof: delStepUpProof },
         });
         assert.equal(delRes.status, 200);
         const delJson = await delRes.json();

@@ -1015,16 +1015,22 @@ export class ResilientAIClient {
 
         await this.assertPaidTierCdpa(req);
         const ai = await this.getSDKClient();
-        const enrichedSys = await this.enrichSystemInstructionWithPilotFeedback(
-            req.module,
-            req.systemInstruction
-        );
+        const enrichedSys =
+            req.dataClassification === 'TENANT_PRIVATE'
+                ? req.systemInstruction
+                : await this.enrichSystemInstructionWithPilotFeedback(
+                      req.module,
+                      req.systemInstruction
+                  );
         const effectiveSystemInstruction = enrichedSys
             ? this.sanitizePromptForLey21719(enrichedSys)
             : undefined;
 
+        const isPrivateNoPersist =
+            req.bypassCache === true || req.dataClassification === 'TENANT_PRIVATE';
+
         const isCacheable =
-            !req.bypassCache &&
+            !isPrivateNoPersist &&
             (req.temperature ?? 0.2) <= 0.3 &&
             (!req.fileParts || req.fileParts.length === 0);
 
@@ -1309,9 +1315,13 @@ export class ResilientAIClient {
                         }).catch(() => {});
                     }
 
-                    // Prohibido contaminar `ai_inference_cache` con respuestas sin fuentes cuando `useGoogleSearch` estaba activo
+                    // Prohibido contaminar `ai_inference_cache` cuando `bypassCache: true`, `dataClassification === 'TENANT_PRIVATE'`
+                    // o cuando `useGoogleSearch` estaba activo sin fuentes verificadas.
                     const canPersistCache =
-                        isCacheable && cacheKey && !(req.useGoogleSearch && sources.length === 0);
+                        isCacheable &&
+                        !isPrivateNoPersist &&
+                        Boolean(cacheKey) &&
+                        !(req.useGoogleSearch && sources.length === 0);
 
                     if (canPersistCache) {
                         this.setMemoryInferenceCache(cacheKey, {
@@ -1356,6 +1366,12 @@ export class ResilientAIClient {
                 } catch (err: any) {
                     lastError = err instanceof Error ? err : new Error(String(err));
                     const msg = lastError.message || '';
+                    const safeLogMsg = isPrivateNoPersist
+                        ? '[TENANT_PRIVATE_ERROR_REDACTED]'
+                        : ConfidentialityAirlockService.scrubDeterministicPii(msg, req.countryCode).scrubbed.slice(
+                              0,
+                              240
+                          );
                     this.recordTelemetryEvent({
                         tier,
                         model: modelName,
@@ -1363,11 +1379,13 @@ export class ResilientAIClient {
                         latencyMs: Date.now() - startTime,
                         cached: false,
                         success: false,
-                        errorMsg: msg,
+                        errorMsg: safeLogMsg,
                     });
-                    console.warn(
-                        `[SWARM-IA] Fallo en ${tier} (${modelName}) [Intento ${attempt + 1}/${this.MAX_RETRIES_PER_TIER + 1}]: ${msg}`
-                    );
+                    if (!isPrivateNoPersist) {
+                        console.warn(
+                            `[SWARM-IA] Fallo en ${tier} (${modelName}) [Intento ${attempt + 1}/${this.MAX_RETRIES_PER_TIER + 1}]: ${safeLogMsg}`
+                        );
+                    }
 
                     // Si la API key en sí es inválida, no reintentar inútilmente
                     if (msg.includes('API_KEY_INVALID') || msg.includes('API key not valid')) {
@@ -1463,14 +1481,18 @@ export class ResilientAIClient {
     }
 
     /**
-     * Ejecución estructurada con validación tipada Zod
+     * Ejecución estructurada con validación tipada Zod.
+     * Garantiza `bypassCache: true` explícito cuando se solicita o cuando `dataClassification === 'TENANT_PRIVATE'`.
      */
     public static async generateStructured<T>(
         req: AIInferenceRequest,
         zodSchema?: z.ZodType<T, z.ZodTypeDef, any>
     ): Promise<{ data: T; meta: AIInferenceResponse }> {
+        const mustBypassCache =
+            req.bypassCache === true || req.dataClassification === 'TENANT_PRIVATE';
         const effectiveReq: AIInferenceRequest = {
             ...req,
+            bypassCache: mustBypassCache,
             responseMimeType: req.useGoogleSearch || req.useUrlContext ? undefined : req.responseMimeType || 'application/json',
         };
 
@@ -2226,6 +2248,7 @@ export class ResilientAIClient {
             tenantId: req.tenantId,
             isEduSandbox: req.isEduSandbox,
             countryCode: req.countryCode,
+            dataClassification: req.dataClassification,
             preferredTier: 'ANCHOR_HA',
             thinkingLevel: 'none',
             temperature: 0,
@@ -2328,13 +2351,24 @@ export class ResilientAIClient {
         const startTime = Date.now();
         const req = AIDecisionRequestSchema.parse(rawReq);
 
+        await this.assertPaidTierCdpa({
+            tenantId: req.tenantId,
+            dataClassification: req.dataClassification,
+            media: req.media?.map((m) => ({
+                mimeType: m.mimeType,
+                dataBase64: m.dataBase64 || '',
+            })),
+        });
+
         const sanitizedInputText =
             typeof req.inputText === 'string' && req.inputText.trim().length > 0
                 ? this.sanitizePromptForLey21719(req.inputText, req.countryCode)
                 : '';
         const sanitizedQuestions = this.sanitizeDecisionQuestions(req.questions, req.countryCode);
 
-        const canUseCache = !req.bypassCache;
+        const isPrivateDecisionNoCache =
+            req.bypassCache === true || req.dataClassification === 'TENANT_PRIVATE';
+        const canUseCache = !isPrivateDecisionNoCache;
         const cacheKey = canUseCache
             ? this.computeDecisionCacheKey({ req, sanitizedInputText, sanitizedQuestions })
             : '';
@@ -2428,11 +2462,11 @@ export class ResilientAIClient {
         }
 
         const isStrictTenantPrivateUnderVertex =
-            process.env.USE_VERTEX_AI === 'true' &&
-            (req.dataClassification === 'TENANT_PRIVATE' ||
-                (Boolean(req.tenantId) &&
-                    req.dataClassification !== 'GLOBAL_OEM' &&
-                    Boolean(req.media && req.media.length > 0)));
+            req.dataClassification === 'TENANT_PRIVATE' ||
+            (process.env.USE_VERTEX_AI === 'true' &&
+                Boolean(req.tenantId) &&
+                req.dataClassification !== 'GLOBAL_OEM' &&
+                Boolean(req.media && req.media.length > 0));
 
         const apiKey = await resolveGeminiApiKey();
         const keyProfile = await resolveActiveGeminiKeyProfile();

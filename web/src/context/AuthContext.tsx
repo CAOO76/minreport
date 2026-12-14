@@ -1,7 +1,7 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { User, onAuthStateChanged, signOut as firebaseSignOut } from 'firebase/auth';
-import { doc, onSnapshot, updateDoc } from 'firebase/firestore';
+import { doc, onSnapshot } from 'firebase/firestore';
 import { auth, db } from '../config/firebase';
 import { clearOfflineSessionSnapshot } from '../core/offline/OfflineSessionVault';
 import type { UserProfile, Account } from '../../../src/types/auth';
@@ -13,14 +13,13 @@ interface AuthContextType {
     loading: boolean;
     isMfaVerified: boolean;
     markMfaVerified: (ticket?: string) => void;
-    switchAccount: (accountId: string) => Promise<void>;
     signOut: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 const MFA_STORAGE_PREFIX = 'minreport_mfa_verified_v1_';
-const ACTIVE_ACCOUNT_STORAGE_KEY = 'minreport_active_account_id';
+const INACTIVE_MEMBERSHIP_STATUSES = new Set(['DELETED', 'REJECTED', 'REVOKED', 'INACTIVE']);
 
 function readStoredMfaToken(uid: string): string | null {
     if (typeof window === 'undefined') return null;
@@ -49,23 +48,74 @@ function clearStoredMfaToken(uid: string): void {
     }
 }
 
+function resolveSingleAccountId(
+    profile: UserProfile | null,
+    claims: Record<string, unknown>
+): string | null {
+    const memberships = Array.isArray(profile?.memberships) ? profile!.memberships : [];
+    const activeMemberships = memberships.filter((m) => {
+        const accId = String(m?.accountId || '').trim();
+        if (!accId) return false;
+        const st = String(m?.status || 'ACTIVE').trim().toUpperCase();
+        return !INACTIVE_MEMBERSHIP_STATUSES.has(st) && st !== 'SUSPENDED';
+    });
+    const nonDeletedMemberships = memberships.filter((m) => {
+        const accId = String(m?.accountId || '').trim();
+        if (!accId) return false;
+        const st = String(m?.status || 'ACTIVE').trim().toUpperCase();
+        return st !== 'DELETED' && st !== 'REJECTED' && st !== 'REVOKED';
+    });
+
+    const candidates =
+        activeMemberships.length > 0 ? activeMemberships : nonDeletedMemberships;
+    const primaryId =
+        typeof profile?.primaryAccountId === 'string' && profile.primaryAccountId.trim()
+            ? profile.primaryAccountId.trim()
+            : null;
+    const claimId =
+        typeof claims.activeAccountId === 'string' && claims.activeAccountId.trim()
+            ? claims.activeAccountId.trim()
+            : null;
+
+    if (primaryId && candidates.some((m) => m.accountId === primaryId)) {
+        return primaryId;
+    }
+    if (candidates.length > 0 && candidates[0]?.accountId) {
+        return candidates[0].accountId;
+    }
+    if (primaryId) {
+        return primaryId;
+    }
+    if (claimId) {
+        return claimId;
+    }
+    return null;
+}
+
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
     const [user, setUser] = useState<User | null>(null);
     const [profile, setProfile] = useState<UserProfile | null>(null);
     const [currentAccount, setCurrentAccount] = useState<Account | null>(null);
-    const [loading, setLoading] = useState(true);
     const [activeAccountId, setActiveAccountId] = useState<string | null>(null);
+    const [tokenClaims, setTokenClaims] = useState<Record<string, unknown>>({});
+    const [authResolved, setAuthResolved] = useState<boolean>(false);
+    const [profileResolved, setProfileResolved] = useState<boolean>(false);
+    const [claimsResolved, setClaimsResolved] = useState<boolean>(false);
+    const [accountResolved, setAccountResolved] = useState<boolean>(false);
+    const [hydrationTimedOut, setHydrationTimedOut] = useState<boolean>(false);
     const [isMfaVerified, setIsMfaVerified] = useState<boolean>(false);
     const [sessionNonce, setSessionNonce] = useState<string>('');
+    const activeAccountIdRef = useRef<string | null>(null);
 
-    // 1. Escucha de estado Firebase Auth (con margen amplio para hidratación IndexedDB en Capacitor)
+    // 1. Escucha de estado Firebase Auth
     useEffect(() => {
         let userLoadTimeout: ReturnType<typeof setTimeout> | null = null;
         const safetyTimeout = setTimeout(
             () => {
-                setLoading(false);
+                setAuthResolved(true);
+                setHydrationTimedOut(true);
             },
-            Capacitor.isNativePlatform() ? 5500 : 2500
+            Capacitor.isNativePlatform() ? 5500 : 3500
         );
 
         const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
@@ -75,18 +125,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 userLoadTimeout = null;
             }
             setUser(currentUser);
+            setAuthResolved(true);
             if (!currentUser) {
                 setProfile(null);
                 setCurrentAccount(null);
                 setActiveAccountId(null);
+                activeAccountIdRef.current = null;
+                setTokenClaims({});
                 setIsMfaVerified(false);
                 setSessionNonce('');
-                setLoading(false);
+                setProfileResolved(true);
+                setClaimsResolved(true);
+                setAccountResolved(true);
+                setHydrationTimedOut(false);
             } else {
-                setLoading(true);
+                setProfileResolved(false);
+                setClaimsResolved(false);
+                setAccountResolved(false);
+                setHydrationTimedOut(false);
                 userLoadTimeout = setTimeout(() => {
-                    setLoading(false);
-                }, 3000);
+                    setHydrationTimedOut(true);
+                }, Capacitor.isNativePlatform() ? 6000 : 4000);
             }
         });
 
@@ -111,32 +170,28 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                     setProfile(snapshot.data() as UserProfile);
                 } else {
                     setProfile(null);
-                    setLoading(false);
                 }
+                setProfileResolved(true);
             },
             () => {
-                setLoading(false);
+                setProfileResolved(true);
             }
         );
 
         return unsubscribe;
     }, [user]);
 
-    // 3. Resolución de `activeAccountId` (prioridad: selección usuario > única membresía > claims) y compuerta MFA 3 pasos
+    // 3. Resolución de customClaims y compuerta MFA 3 pasos
     useEffect(() => {
         let active = true;
-        if (!user) {
-            setActiveAccountId(null);
-            setIsMfaVerified(false);
-            setLoading(false);
-            return;
-        }
+        if (!user) return;
 
         user.getIdTokenResult()
             .then((res) => {
                 if (!active) return;
 
-                const claims = res.claims || {};
+                const claims = (res.claims || {}) as Record<string, unknown>;
+                setTokenClaims(claims);
                 const emailLower = (user.email || '').toLowerCase();
                 const currentNonce = String(claims.auth_time || user.metadata.lastSignInTime || 'active');
                 setSessionNonce(currentNonce);
@@ -147,71 +202,62 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                     user.uid === 'dev-master-root-uid' ||
                     emailLower === 'dev@minreport.com';
 
+                const isSuperAdminIdentity =
+                    claims.admin === true ||
+                    claims.role === 'SUPER_ADMIN' ||
+                    user.uid === 'super-admin-uid' ||
+                    emailLower === 'admin@minreport.com';
+
                 const mfaOtpAt = typeof claims.mfaOtpAt === 'number' ? claims.mfaOtpAt : 0;
                 const authTime = typeof claims.auth_time === 'number' ? claims.auth_time : 0;
                 const mfaSatisfiedByClaim = mfaOtpAt > 0 && (authTime === 0 || mfaOtpAt >= authTime - 60);
                 const mfaSatisfiedByStorage = readStoredMfaToken(user.uid) === currentNonce;
-                const isCustomOrNativeProvider =
-                    res.signInProvider === 'custom' || Capacitor.isNativePlatform();
+                const isNativePlatform = Capacitor.isNativePlatform();
 
                 setIsMfaVerified(
                     Boolean(
                         isDevIdentity ||
-                        isCustomOrNativeProvider ||
+                        (isSuperAdminIdentity && (claims.admin === true || mfaSatisfiedByClaim)) ||
+                        isNativePlatform ||
                         mfaSatisfiedByClaim ||
                         mfaSatisfiedByStorage
                     )
                 );
-
-                // Prioridad de resolución de cuenta activa:
-                // 1) Selección explícita persistida (`lastActiveAccountId` en `/users/{uid}` o `localStorage`)
-                // 2) Única membresía disponible
-                // 3) Claim `activeAccountId`
-                // 4) `primaryAccountId` o primera membresía
-                const memberships = Array.isArray(profile?.memberships) ? profile!.memberships : [];
-                const validMemberships = memberships.filter((m) => {
-                    const st = String(m?.status || 'ACTIVE').toUpperCase();
-                    return st !== 'SUSPENDED' && st !== 'REVOKED' && st !== 'INACTIVE' && st !== 'DELETED';
-                });
-                const candidateMemberships = validMemberships.length > 0 ? validMemberships : memberships;
-                const hasMember = (id?: string | null) =>
-                    Boolean(id && candidateMemberships.some((m) => m.accountId === id));
-
-                const storedAccountId =
-                    typeof window !== 'undefined' ? localStorage.getItem(ACTIVE_ACCOUNT_STORAGE_KEY) : null;
-                const claimAccountId =
-                    typeof claims.activeAccountId === 'string' ? claims.activeAccountId : null;
-
-                let targetId: string | null = null;
-                if (hasMember(profile?.lastActiveAccountId)) {
-                    targetId = profile!.lastActiveAccountId!;
-                } else if (hasMember(storedAccountId)) {
-                    targetId = storedAccountId;
-                } else if (candidateMemberships.length === 1) {
-                    targetId = candidateMemberships[0].accountId;
-                } else if (claimAccountId && (candidateMemberships.length === 0 || hasMember(claimAccountId))) {
-                    targetId = claimAccountId;
-                } else if (hasMember(profile?.primaryAccountId)) {
-                    targetId = profile!.primaryAccountId!;
-                } else if (candidateMemberships.length > 0) {
-                    targetId = candidateMemberships[0].accountId;
-                }
-
-                setActiveAccountId(targetId);
-                if (!targetId) {
-                    setLoading(false);
-                }
+                setClaimsResolved(true);
             })
             .catch(() => {
-                if (active) setLoading(false);
+                if (active) {
+                    setTokenClaims({});
+                    setClaimsResolved(true);
+                }
             });
 
         return () => {
             active = false;
         };
-    }, [user, profile]);
+    }, [user]);
 
-    // 4. Suscripción al documento `/accounts/{activeAccountId}`
+    // 4. Resolución determinista de la cuenta única (1 Email = 1 Cuenta) sin flash intermedio
+    useEffect(() => {
+        if (!user || !profileResolved || !claimsResolved) return;
+
+        const targetId = resolveSingleAccountId(profile, tokenClaims);
+        if (!targetId) {
+            activeAccountIdRef.current = null;
+            setActiveAccountId(null);
+            setCurrentAccount(null);
+            setAccountResolved(true);
+            return;
+        }
+
+        if (targetId !== activeAccountIdRef.current) {
+            activeAccountIdRef.current = targetId;
+            setAccountResolved(false);
+            setActiveAccountId(targetId);
+        }
+    }, [user, profile, profileResolved, claimsResolved, tokenClaims]);
+
+    // 5. Suscripción al documento `/accounts/{activeAccountId}`
     useEffect(() => {
         if (!activeAccountId) {
             setCurrentAccount(null);
@@ -219,8 +265,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
 
         const accountTimeout = setTimeout(() => {
-            setLoading(false);
-        }, 3000);
+            setAccountResolved(true);
+        }, 3500);
 
         const accountRef = doc(db, 'accounts', activeAccountId);
         const unsubscribe = onSnapshot(
@@ -232,11 +278,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 } else {
                     setCurrentAccount(null);
                 }
-                setLoading(false);
+                setAccountResolved(true);
             },
             () => {
                 clearTimeout(accountTimeout);
-                setLoading(false);
+                setAccountResolved(true);
             }
         );
 
@@ -245,6 +291,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             unsubscribe();
         };
     }, [activeAccountId]);
+
+    const loading = Boolean(
+        !hydrationTimedOut &&
+            (!authResolved ||
+                (user && (!profileResolved || !claimsResolved || (activeAccountId !== null && !accountResolved))))
+    );
 
     const markMfaVerified = useCallback(
         (_ticket?: string) => {
@@ -256,28 +308,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         [user, sessionNonce]
     );
 
-    const switchAccount = async (accountId: string) => {
-        if (!user || !profile) return;
-
-        const hasMembership = profile.memberships?.some((m) => m.accountId === accountId);
-        if (!hasMembership) {
-            throw new Error('El usuario no pertenece a la cuenta seleccionada.');
-        }
-
-        setActiveAccountId(accountId);
-        if (typeof window !== 'undefined') {
-            localStorage.setItem(ACTIVE_ACCOUNT_STORAGE_KEY, accountId);
-        }
-
-        try {
-            const userRef = doc(db, 'users', user.uid);
-            await updateDoc(userRef, { lastActiveAccountId: accountId });
-        } catch (error) {
-            console.error('[AUTH-CONTEXT] Error actualizando lastActiveAccountId:', error);
-            throw error;
-        }
-    };
-
     const signOut = async () => {
         try {
             if (user?.uid) {
@@ -286,6 +316,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             if (typeof window !== 'undefined') {
                 localStorage.removeItem('dev_auth_token');
                 localStorage.removeItem('dev_vault_token');
+                localStorage.removeItem('admin_auth_token');
+                localStorage.removeItem('minreport_active_account_id');
             }
             await clearOfflineSessionSnapshot();
             setIsMfaVerified(false);
@@ -304,7 +336,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 loading,
                 isMfaVerified,
                 markMfaVerified,
-                switchAccount,
                 signOut,
             }}
         >
@@ -315,8 +346,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
 export const useAuth = () => {
     const context = useContext(AuthContext);
-    if (context === undefined) {
-        throw new Error('useAuth must be used within an AuthProvider');
-    }
+    if (!context) throw new Error('useAuth must be used within AuthProvider');
     return context;
 };

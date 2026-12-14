@@ -11,11 +11,8 @@ unset GOOGLE_APPLICATION_CREDENTIALS
 export NO_UPDATE_NOTIFIER=1
 export NPM_CONFIG_UPDATE_NOTIFIER=false
 
-# Configurar JDK para Firebase Tools Emulators si existe ruta personalizada
-if [ -d "/usr/local/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home" ]; then
-    export JAVA_HOME="/usr/local/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home"
-    export PATH="$JAVA_HOME/bin:$PATH"
-fi
+# Configurar JDK para Firebase Tools Emulators (prioriza JDK 25+ con fallback a JDK 21)
+. ./scripts/resolve-emulator-java.sh
 
 DATA_DIR="$(pwd)/data"
 BACKUP_DIR="$(pwd)/_backups/data-last-good"
@@ -81,7 +78,7 @@ echo "[MINREPORT] Iniciando servicios unificados (Persistencia Continua Activa e
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo "APP WEB (4º/5º):     http://localhost:5173"
 echo "PORTAL DEV (1º):     http://localhost:5173/dev"
-echo "CONSOLA ADMIN (2º):  http://localhost:5173/admin"
+echo "PASARELA ADMIN (2º): http://localhost:5173/mr-admin-vault"
 echo "TEST-PILOT (3º):     http://localhost:5173/pilot"
 echo "CORE API:            http://localhost:8080"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"

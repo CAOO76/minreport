@@ -8,11 +8,11 @@ import admin, { db, auth, storage } from '../config/firebase';
 import { FieldValue } from 'firebase-admin/firestore';
 import { EmailService } from '../services/EmailService';
 import { env, getCanonicalWebUrl } from '../config/env';
-import { resolveSuperAdminPassword } from '../config/secrets';
-import { generateSetupToken, constantTimeEqualStrings } from '../utils/security';
+import { ensureSuperAdminAccount, isProtectedSystemAccount, SUPER_ADMIN_UID } from '../services/bootstrap.service';
+import { AdminChallengeService, resolveSuperAdminEmail } from '../services/admin-challenge.service';
+import { generateSetupToken } from '../utils/security';
 import { safeFetchExternal } from '../utils/ssrfGuard';
 import { formatRut, cleanRut, getRutVariants } from '../utils/rut';
-import { isProtectedSystemAccount } from '../services/bootstrap.service';
 import { AuthRequest } from '../middleware/admin';
 import { extractClientIp } from '../middleware/rateLimiter';
 import { AuditLedger } from '../core/audit-ledger';
@@ -24,29 +24,7 @@ import {
     resolveEffectiveModuleAccess,
 } from '../contracts/session.contracts';
 import { CasStorageService, type CasBlobStreamHandle } from '../core/media/CasStorageService';
-
-const exchangeCustomTokenForIdToken = async (customToken: string): Promise<string> => {
-    try {
-        const emulatorHost = process.env.FIREBASE_AUTH_EMULATOR_HOST;
-        const apiKey = process.env.VITE_FIREBASE_API_KEY || process.env.FIREBASE_API_KEY || 'fake-api-key';
-        const url = emulatorHost
-            ? `http://${emulatorHost}/identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=${apiKey}`
-            : `https://identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=${apiKey}`;
-
-        const response = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ token: customToken, returnSecureToken: true })
-        });
-        if (response.ok) {
-            const data: any = await response.json();
-            return data.idToken || customToken;
-        }
-    } catch (e) {
-        console.warn('[ADMIN-AUTH] Could not exchange custom token for idToken:', e);
-    }
-    return customToken;
-};
+import { assertEmailNotBoundToOtherAccount } from '../utils/singleAccountPolicy';
 
 /**
  * Descarga segura de activos remotos exclusivamente mediante `safeFetchExternal` (anti-SSRF, cero `child_process.exec`).
@@ -226,80 +204,223 @@ export const listAccounts = async (req: express.Request, res: express.Response) 
     }
 };
 
-const adminLoginSchema = z.object({
-    email: z.string().email(),
-    password: z.string().min(1).max(256)
-});
+/**
+ * POST /api/admin/login
+ * Bypass legacy de contraseña única deshabilitado; exige desafío progresivo OOB vía URL secreta.
+ */
+export const adminLogin = async (_req: express.Request, res: express.Response) => {
+    return res.status(403).json({
+        error: 'Autenticación directa deshabilitada. Utilice el desafío progresivo /api/admin/auth/challenge/init.',
+    });
+};
 
-export const adminLogin = async (req: express.Request, res: express.Response) => {
-    const parseResult = adminLoginSchema.safeParse(req.body);
-    if (!parseResult.success) {
-        return res.status(400).json({ error: 'Payload inválido', details: parseResult.error.format() });
+export const initAdminChallenge = async (req: express.Request, res: express.Response) => {
+    try {
+        const ip = extractClientIp(req);
+        const userAgent = String(req.headers['user-agent'] || 'Desconocido').slice(0, 256);
+
+        const result = await AdminChallengeService.initChallenge(ip, userAgent);
+        return res.status(200).json({
+            success: true,
+            challengeId: result.challengeId,
+            clientToken: result.clientToken,
+            expiresAt: result.expiresAt,
+        });
+    } catch (err: any) {
+        console.error('[ADMIN-CHALLENGE] Error inicializando reto:', err);
+        return res.status(500).json({ error: 'Fallo al iniciar sesión de desafío ADMIN' });
     }
+};
 
-    const { email, password } = parseResult.data;
-    const normalizedEmail = email.trim().toLowerCase();
-    const expectedEmail = env.SUPER_ADMIN_EMAIL.trim().toLowerCase();
-    const expectedPassword = (await resolveSuperAdminPassword())?.trim() || '';
+export const confirmAdminChallenge = async (req: express.Request, res: express.Response) => {
+    try {
+        const cid = typeof req.query.cid === 'string' ? req.query.cid.trim() : '';
+        const token = typeof req.query.token === 'string' ? req.query.token.trim() : '';
 
-    if (!expectedPassword || !password.trim()) {
-        return res.status(401).json({ error: 'Invalid admin credentials' });
+        const result = await AdminChallengeService.confirmChallenge(cid, token);
+        if (result.redirectUrl) {
+            return res.redirect(302, result.redirectUrl);
+        }
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        return res.status(result.status).send(result.html || '');
+    } catch (err: any) {
+        console.error('[ADMIN-CHALLENGE] Error confirmando reto:', err);
+        return res.status(500).send('Error interno procesando confirmación.');
     }
+};
 
-    if (
-        normalizedEmail === expectedEmail &&
-        constantTimeEqualStrings(password, expectedPassword)
-    ) {
-        let uid = 'super-admin-uid';
-        try {
-            const user = await auth.getUserByEmail(env.SUPER_ADMIN_EMAIL);
-            uid = user.uid;
-            await auth.setCustomUserClaims(uid, { role: 'SUPER_ADMIN', admin: true });
-        } catch {
-            const newUser = await auth.createUser({
-                uid: 'super-admin-uid',
-                email: env.SUPER_ADMIN_EMAIL,
-                password: expectedPassword,
-                displayName: 'Super Admin',
-                emailVerified: true,
-            });
-            uid = newUser.uid;
-            await auth.setCustomUserClaims(uid, { role: 'SUPER_ADMIN', admin: true });
+export const getAdminChallengeStatus = async (req: express.Request, res: express.Response) => {
+    try {
+        const challengeId = String(req.params.id || '').trim();
+        const clientToken = typeof req.query.clientToken === 'string' ? req.query.clientToken.trim() : '';
+
+        if (!challengeId || !clientToken) {
+            return res.status(400).json({ error: 'Parámetros requeridos ausentes' });
         }
 
-        const firebaseToken = await auth.createCustomToken(uid, { role: 'SUPER_ADMIN', admin: true });
+        const result = await AdminChallengeService.getChallengeStatus(challengeId, clientToken);
+        return res.status(200).json(result);
+    } catch (err: any) {
+        console.error('[ADMIN-CHALLENGE] Error consultando estado:', err);
+        return res.status(500).json({ error: 'Error al consultar estado' });
+    }
+};
 
-        await db.collection('users').doc(uid).set({
-            uid,
-            email: env.SUPER_ADMIN_EMAIL,
-            displayName: 'Super Admin',
-            role: 'SUPER_ADMIN',
-            status: 'ACTIVE',
-            updatedAt: new Date().toISOString()
-        }, { merge: true });
+const adminVerifyOtpSchema = z.object({
+    challengeId: z.string().uuid(),
+    clientToken: z.string().min(10).max(256),
+    otp: z.string().length(6).regex(/^\d{6}$/),
+});
 
-        const idToken = await exchangeCustomTokenForIdToken(firebaseToken);
+export const verifyAdminChallengeOtp = async (req: express.Request, res: express.Response) => {
+    try {
+        const parsed = adminVerifyOtpSchema.safeParse(req.body);
+        if (!parsed.success) {
+            return res.status(400).json({ error: 'Código dinámico inválido', details: parsed.error.format() });
+        }
+
+        const { challengeId, clientToken, otp } = parsed.data;
+        const result = await AdminChallengeService.verifyOtp(challengeId, clientToken, otp);
+
+        if (!result.success) {
+            return res.status(401).json({
+                error: result.error || 'Código incorrecto',
+                attemptsRemaining: result.attemptsRemaining,
+            });
+        }
+
+        return res.status(200).json({
+            success: true,
+            stepToken: result.stepToken,
+        });
+    } catch (err: any) {
+        console.error('[ADMIN-CHALLENGE] Error validando OTP:', err);
+        return res.status(500).json({ error: 'Fallo al verificar clave dinámica' });
+    }
+};
+
+const adminVerifyUserSchema = z.object({
+    challengeId: z.string().uuid(),
+    clientToken: z.string().min(10).max(256),
+    stepToken: z.string().min(10).max(256),
+    username: z.string().email(),
+});
+
+export const verifyAdminChallengeUser = async (req: express.Request, res: express.Response) => {
+    try {
+        const parsed = adminVerifyUserSchema.safeParse(req.body);
+        if (!parsed.success) {
+            return res.status(400).json({ error: 'Identidad con formato inválido', details: parsed.error.format() });
+        }
+
+        const { challengeId, clientToken, stepToken, username } = parsed.data;
+        const result = await AdminChallengeService.verifyUser(challengeId, clientToken, stepToken, username);
+
+        if (!result.valid) {
+            return res.status(401).json({ error: result.error || 'Identidad no autorizada' });
+        }
+
+        return res.status(200).json({
+            valid: true,
+            requiresPasswordRotation: result.requiresPasswordRotation,
+            daysRemaining: result.daysRemaining,
+        });
+    } catch (err: any) {
+        console.error('[ADMIN-CHALLENGE] Error verificando usuario:', err);
+        return res.status(500).json({ error: 'Fallo al verificar identidad' });
+    }
+};
+
+const adminLoginFinalSchema = z.object({
+    challengeId: z.string().uuid(),
+    clientToken: z.string().min(10).max(256),
+    stepToken: z.string().min(10).max(256),
+    username: z.string().email(),
+    password: z.string().min(1).max(256),
+    newPassword: z.string().max(256).optional(),
+});
+
+export const loginAdminChallengeFinal = async (req: express.Request, res: express.Response) => {
+    try {
+        const parsed = adminLoginFinalSchema.safeParse(req.body);
+        if (!parsed.success) {
+            return res.status(400).json({ error: 'Datos de acceso incompletos', details: parsed.error.format() });
+        }
+
+        const { challengeId, clientToken, stepToken, username, password, newPassword } = parsed.data;
+        const result = await AdminChallengeService.loginFinal(
+            challengeId,
+            clientToken,
+            stepToken,
+            username,
+            password,
+            newPassword
+        );
+
+        if (!result.success) {
+            return res.status(401).json({ error: result.error || 'Credenciales inválidas' });
+        }
 
         await AuditLedger.record({
             tenantId: 'admin-governance',
-            actorUid: uid,
-            actorEmail: env.SUPER_ADMIN_EMAIL,
-            action: 'SUPER_ADMIN_LOGIN',
+            actorUid: result.user?.uid || SUPER_ADMIN_UID,
+            actorEmail: resolveSuperAdminEmail(),
+            action: 'SUPER_ADMIN_CHALLENGE_LOGIN',
             module: 'b2b-core',
-            targetEntity: uid,
-            details: { method: 'admin_login' },
+            targetEntity: challengeId,
+            details: { passwordRotated: Boolean(newPassword) },
             ipAddress: extractClientIp(req),
         }).catch(() => {});
 
         return res.status(200).json({
             success: true,
-            token: idToken,
-            firebaseToken,
-            user: { uid, email: env.SUPER_ADMIN_EMAIL, role: 'SUPER_ADMIN' }
+            token: result.token,
+            firebaseToken: result.firebaseToken,
+            user: result.user,
         });
+    } catch (err: any) {
+        console.error('[ADMIN-CHALLENGE] Error en login final:', err);
+        return res.status(500).json({ error: 'Fallo al autenticar sesión ADMIN' });
     }
+};
 
-    return res.status(401).json({ error: 'Invalid admin credentials' });
+export const syncAdminFirebaseSession = async (_req: AuthRequest, res: express.Response) => {
+    try {
+        const expectedEmail = resolveSuperAdminEmail();
+        let userRecord;
+        try {
+            userRecord = await auth.getUser(SUPER_ADMIN_UID);
+        } catch {
+            try {
+                userRecord = await auth.getUserByEmail(expectedEmail);
+            } catch {
+                await ensureSuperAdminAccount();
+                userRecord = await auth.getUser(SUPER_ADMIN_UID);
+            }
+        }
+
+        const uid = userRecord.uid;
+        const mfaOtpAt = Math.floor(Date.now() / 1000);
+        const adminClaims = {
+            role: 'SUPER_ADMIN',
+            accountTier: 2,
+            classification: 'admin',
+            admin: true,
+            mfaOtpAt,
+        };
+        await auth.setCustomUserClaims(uid, adminClaims);
+        const customToken = await auth.createCustomToken(uid, adminClaims);
+
+        return res.status(200).json({
+            success: true,
+            firebaseToken: customToken,
+            uid,
+            email: expectedEmail,
+        });
+    } catch (err: any) {
+        console.error('[ADMIN-GATEWAY] Error sincronizando sesión Firebase ADMIN:', err);
+        return res.status(500).json({ error: 'No fue posible sincronizar la sesión Firebase ADMIN.' });
+    }
 };
 
 const tenantUidParamSchema = z.object({
@@ -567,6 +688,20 @@ export const updateTenantStatus = async (req: AuthRequest, res: express.Response
             }
 
             const resolvedEmail = String(realEmail || userRecord.email || '').toLowerCase().trim();
+            const singleAccountCheck = await assertEmailNotBoundToOtherAccount({
+                uid: userRecord.uid,
+                emailLower: resolvedEmail,
+                targetAccountId: uid,
+                actorUid: req.user?.uid,
+                source: 'admin.approveTenant',
+            });
+            if (!singleAccountCheck.ok) {
+                return res.status(singleAccountCheck.status).json({
+                    error: singleAccountCheck.error,
+                    code: singleAccountCheck.code,
+                    existingAccountId: singleAccountCheck.existingAccountId,
+                });
+            }
             const existingMemberSnap = await accountRef.collection('members').doc(userRecord.uid).get();
             const existingMemberData = existingMemberSnap.exists ? (existingMemberSnap.data() || {}) : {};
             const existingMemberRole = String(existingMemberData.role || '').trim().toUpperCase();

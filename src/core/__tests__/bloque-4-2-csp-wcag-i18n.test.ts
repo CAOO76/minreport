@@ -565,7 +565,6 @@ function testBalancedJsxFormsI18nPortalsAndGuardrails() {
         'web/src/components/mobile/MobileAppTopBar.tsx',
         'web/src/components/admin/BrandingManager.tsx',
         'web/src/components/ai/MiningAICopilot.tsx',
-        'web/src/components/auth/AccountSelector.tsx',
         'web/src/components/common/CoBrandedReportHeader.tsx',
         'web/src/components/common/CopyButton.tsx',
         'web/src/components/common/ErrorBoundary.tsx',

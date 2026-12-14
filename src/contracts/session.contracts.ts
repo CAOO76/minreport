@@ -1,8 +1,14 @@
 import { z } from 'zod';
+import { getCanonicalAdminGatewayPath } from '../config/env';
 import {
     MemberNotificationPreferencesSchema,
     SupplyMemberProfileSchema,
 } from './supply.contracts';
+import {
+    B2BScopeSchema,
+    FieldSpecializationSchema,
+    OperationalTopologySchema,
+} from './mining-projects.contracts';
 
 // ── Sovereign 5-Tier Account & Role Taxonomy (CJS Backend Mirror) ────────────
 // 1º DEV | 2º ADMIN | 3º TEST-PILOT | 4º CLIENTES B2B | 5º EDU
@@ -63,21 +69,34 @@ export const UnifiedUserSessionSchema = z.object({
         stockpile: z.boolean(),
         supply: z.boolean().default(false),
     }),
+    operationalTopology: OperationalTopologySchema.optional(),
+    b2bScope: B2BScopeSchema.optional(),
+    assignedProjectIds: z.array(z.string().trim().min(1).max(128)).optional(),
 });
 
 export type UnifiedUserSession = z.infer<typeof UnifiedUserSessionSchema>;
 
 /**
  * Despachador determinista por nivel soberano (accountTier 1..5).
+ * Tier 4 B2B despacha directo a `/b2b/faenas` (ADMIN) u `/operacion/faenas` (OPERACIONES).
  */
 export function resolveSessionHomePath(
-    session?: Pick<UnifiedUserSession, 'accountTier' | 'isDevRoot' | 'isSuperAdmin' | 'isTestPilot'> | null
-): '/access' | '/dev' | '/admin' | '/pilot' | '/dashboard' {
+    session?: (Pick<UnifiedUserSession, 'accountTier' | 'isDevRoot' | 'isSuperAdmin' | 'isTestPilot'> &
+        Partial<Pick<UnifiedUserSession, 'isEduSandbox' | 'role' | 'b2bScope' | 'operationalTopology'>>) | null
+): string {
     if (!session) return '/access';
     if (session.isDevRoot || session.accountTier === 1) return '/dev';
-    if (session.isSuperAdmin || session.accountTier === 2) return '/admin';
+    if (session.isSuperAdmin || session.accountTier === 2) return getCanonicalAdminGatewayPath();
     if (session.isTestPilot || session.accountTier === 3) return '/pilot';
-    return '/dashboard';
+    if (session.isEduSandbox || session.accountTier === 5) return '/dashboard';
+    if (
+        session.b2bScope === 'OPERATIONS_MANAGER' ||
+        session.b2bScope === 'SITE_AUDITOR' ||
+        (!session.b2bScope && session.role === 'OPERATOR')
+    ) {
+        return '/operacion/faenas';
+    }
+    return '/b2b/faenas';
 }
 
 // ── Gobernanza de Asientos B2B y Onboarding de Equipos (Bloque 2.2) ──────────
@@ -91,32 +110,54 @@ export const B2BMemberAllowedModulesSchema = z.object({
 });
 export type B2BMemberAllowedModules = z.infer<typeof B2BMemberAllowedModulesSchema>;
 
-export const UpsertB2BMemberPayloadSchema = z.object({
-    accountId: z.string().min(1).max(128),
-    accountName: z.string().min(1).max(180),
-    email: z.string().trim().email().max(254),
-    displayName: z.string().trim().min(2).max(140),
-    taxId: z.string().trim().max(32).optional().or(z.literal('')),
-    countryCode: z.string().trim().toUpperCase().min(2).max(4).default('CL'),
-    role: z.enum(['ADMIN', 'OPERATOR', 'VIEWER']).default('OPERATOR'),
-    jobTitle: z.string().trim().max(100).optional().or(z.literal('')),
-    allowedModules: B2BMemberAllowedModulesSchema.default({
-        opermaq: true,
-        stockpile: false,
-        supply: false,
-    }),
-    canViewBilling: z.boolean().default(false),
-    phoneE164: z.string().trim().max(24).nullable().optional().or(z.literal('')),
-    whatsappOptInAt: z.union([z.number(), z.string().trim().max(64)]).nullable().optional(),
-    supplyProfile: SupplyMemberProfileSchema.nullable().optional(),
-    notificationPreferences: MemberNotificationPreferencesSchema.nullable().optional(),
-});
+export const UpsertB2BMemberPayloadSchema = z
+    .object({
+        accountId: z.string().min(1).max(128),
+        accountName: z.string().min(1).max(180),
+        email: z.string().trim().max(254).optional().default(''),
+        displayName: z.string().trim().min(2).max(140),
+        taxId: z.string().trim().max(32).optional().or(z.literal('')),
+        countryCode: z.string().trim().toUpperCase().min(2).max(4).default('CL'),
+        role: z.enum(['ADMIN', 'OPERATOR', 'VIEWER']).default('OPERATOR'),
+        b2bScope: B2BScopeSchema.optional(),
+        fieldSpecialization: FieldSpecializationSchema.optional(),
+        assignedProjectIds: z.array(z.string().trim().min(1).max(128)).max(100).optional(),
+        jobTitle: z.string().trim().max(100).optional().or(z.literal('')),
+        allowedModules: B2BMemberAllowedModulesSchema.default({
+            opermaq: true,
+            stockpile: false,
+            supply: false,
+        }),
+        canViewBilling: z.boolean().default(false),
+        phoneE164: z.string().trim().max(24).nullable().optional().or(z.literal('')),
+        whatsappOptInAt: z.union([z.number(), z.string().trim().max(64)]).nullable().optional(),
+        supplyProfile: SupplyMemberProfileSchema.nullable().optional(),
+        notificationPreferences: MemberNotificationPreferencesSchema.nullable().optional(),
+        stepUpProof: z.string().trim().min(16).max(256).optional(),
+    })
+    .superRefine((data, ctx) => {
+        const trimmedEmail = String(data.email || '').trim();
+        const isFieldWorkerNoEmail = data.b2bScope === 'FIELD_WORKER' && trimmedEmail.length === 0;
+        if (!isFieldWorkerNoEmail) {
+            const emailCheck = z.string().email().safeParse(trimmedEmail);
+            if (!emailCheck.success) {
+                ctx.addIssue({
+                    code: 'custom',
+                    path: ['email'],
+                    message: 'Formato de correo electrónico inválido.',
+                });
+            }
+        }
+    });
 export type UpsertB2BMemberPayload = z.infer<typeof UpsertB2BMemberPayloadSchema>;
 
 export const UpdateB2BMemberPayloadSchema = z.object({
     accountId: z.string().min(1).max(128),
     confirmationKeyword: z.literal('ACTUALIZAR'),
     role: z.enum(['ADMIN', 'OPERATOR', 'VIEWER']).optional(),
+    b2bScope: B2BScopeSchema.optional(),
+    fieldSpecialization: FieldSpecializationSchema.optional(),
+    assignedProjectIds: z.array(z.string().trim().min(1).max(128)).max(100).optional(),
     jobTitle: z.string().trim().max(100).optional(),
     allowedModules: B2BMemberAllowedModulesSchema.optional(),
     canViewBilling: z.boolean().optional(),
@@ -125,14 +166,29 @@ export const UpdateB2BMemberPayloadSchema = z.object({
     whatsappOptInAt: z.union([z.number(), z.string().trim().max(64)]).nullable().optional(),
     supplyProfile: SupplyMemberProfileSchema.nullable().optional(),
     notificationPreferences: MemberNotificationPreferencesSchema.nullable().optional(),
+    stepUpProof: z.string().trim().min(16).max(256).optional(),
 });
 export type UpdateB2BMemberPayload = z.infer<typeof UpdateB2BMemberPayloadSchema>;
 
 export const RemoveB2BMemberPayloadSchema = z.object({
     accountId: z.string().min(1).max(128),
     confirmationKeyword: z.literal('ACTUALIZAR'),
+    stepUpProof: z.string().trim().min(16).max(256).optional(),
 });
 export type RemoveB2BMemberPayload = z.infer<typeof RemoveB2BMemberPayloadSchema>;
+
+export const SelfSupplyChannelPayloadSchema = z
+    .object({
+        accountId: z.string().trim().min(1).max(128).optional(),
+        confirmationKeyword: z.literal('ACTUALIZAR'),
+        phoneE164: z.string().trim().max(24).nullable().optional().or(z.literal('')),
+        whatsappOptInAccepted: z.boolean().optional(),
+        supplyProfile: SupplyMemberProfileSchema.nullable().optional(),
+        notificationPreferences: MemberNotificationPreferencesSchema.nullable().optional(),
+        stepUpProof: z.string().trim().min(16).max(256).optional(),
+    })
+    .strict();
+export type SelfSupplyChannelPayload = z.infer<typeof SelfSupplyChannelPayloadSchema>;
 
 export const EquipmentOnboardingResourceKindSchema = z.enum([
     'UNIT_PHOTO',
@@ -364,4 +420,6 @@ export function evaluatePilotExpiration(expiresAt: unknown, nowMs: number = Date
     }
     return Number.isFinite(resolvedMs) && resolvedMs > 0 && nowMs > resolvedMs;
 }
+
+export * from './mining-projects.contracts';
 

@@ -15,6 +15,7 @@
  */
 
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -242,6 +243,44 @@ require.cache[firebaseModulePath] = {
 import staffRouter from '../../../api/staff.controller';
 import { createTestPilotAccount } from '../../../api/dev.controller';
 
+async function issueMockStaffStepUpProof(params: {
+    uid: string;
+    email: string;
+    tenantId: string;
+    body: Record<string, any>;
+}): Promise<string> {
+    const {
+        STEPUP_OTP_COLLECTION,
+        computeStepUpPayloadHash,
+        hashStepUpProof,
+    } = require('../../../core/security/StepUpOtpService');
+    const cleanBody: Record<string, unknown> = { ...params.body };
+    delete cleanBody.stepUpProof;
+    delete cleanBody.confirmationKeyword;
+    delete cleanBody.confirmKeyword;
+    const payloadHash = computeStepUpPayloadHash(cleanBody);
+    const challengeId = `stepup_${crypto.randomBytes(12).toString('hex')}`;
+    const stepUpProof = `${challengeId}.${crypto.randomBytes(24).toString('hex')}`;
+    const nowMs = Date.now();
+    await mockDb.collection(STEPUP_OTP_COLLECTION).doc(challengeId).set({
+        challengeId,
+        uid: params.uid,
+        tenantId: params.tenantId,
+        email: params.email.toLowerCase(),
+        actionType: 'STAFF_MUTATION',
+        payloadHash,
+        otpHash: '0'.repeat(64),
+        attempts: 0,
+        consumedAt: nowMs,
+        createdAtMs: nowMs,
+        expiresAtMs: nowMs + 300_000,
+        proofHash: hashStepUpProof(stepUpProof),
+        proofExpiresAtMs: nowMs + 300_000,
+        proofConsumedAt: null,
+    });
+    return stepUpProof;
+}
+
 // ---------------------------------------------------------------------------
 // 3. Dispatcher HTTP in-process (sin puertos TCP)
 // ---------------------------------------------------------------------------
@@ -407,25 +446,32 @@ async function runTests(): Promise<void> {
         await seedB2BAccount();
 
         // 1a. Crear OPERATOR con allowedModules.supply: true y teléfono (aun enviando whatsappOptInAt -> debe forzarse PENDING_DOUBLE_OPT_IN + null!)
+        const createOpBody = {
+            accountId: 'acc-minera-e08',
+            accountName: 'Minera Norte E08 SpA',
+            email: 'camp@minera-e08.cl',
+            displayName: 'Jefe Campamento E08',
+            countryCode: 'CL',
+            role: 'OPERATOR',
+            allowedModules: { opermaq: true, stockpile: false, supply: true },
+            phoneE164: '+56900001234',
+            whatsappOptInAt: '2026-11-21T00:00:00Z', // Intento unilateral por tercero -> debe ignorarse!
+            supplyProfile: {
+                role: 'CAMP_MANAGER',
+                canRecordDirectPurchase: false,
+                allowCapex: false,
+            },
+        };
+        const createOpProof = await issueMockStaffStepUpProof({
+            uid: 'uid-owner-e08',
+            email: 'owner@minera-e08.cl',
+            tenantId: 'acc-minera-e08',
+            body: createOpBody,
+        });
         const createOp = await dispatch('/api/staff/members', {
             method: 'POST',
             headers: { Authorization: 'Bearer tok-owner-e08' },
-            body: {
-                accountId: 'acc-minera-e08',
-                accountName: 'Minera Norte E08 SpA',
-                email: 'camp@minera-e08.cl',
-                displayName: 'Jefe Campamento E08',
-                countryCode: 'CL',
-                role: 'OPERATOR',
-                allowedModules: { opermaq: true, stockpile: false, supply: true },
-                phoneE164: '+56900001234',
-                whatsappOptInAt: '2026-11-21T00:00:00Z', // Intento unilateral por tercero -> debe ignorarse!
-                supplyProfile: {
-                    role: 'CAMP_MANAGER',
-                    canRecordDirectPurchase: false,
-                    allowCapex: false,
-                },
-            },
+            body: { ...createOpBody, stepUpProof: createOpProof },
         });
         assert.equal(createOp.status, 201);
         const opUid = createOp.json.uid;
@@ -446,19 +492,26 @@ async function runTests(): Promise<void> {
         );
 
         // 1b. Crear VIEWER con allowedModules.supply: true
+        const createViewerBody = {
+            accountId: 'acc-minera-e08',
+            accountName: 'Minera Norte E08 SpA',
+            email: 'auditor@minera-e08.cl',
+            displayName: 'Auditor E08',
+            countryCode: 'CL',
+            role: 'VIEWER',
+            allowedModules: { opermaq: true, stockpile: true, supply: true },
+            canViewBilling: true,
+        };
+        const createViewerProof = await issueMockStaffStepUpProof({
+            uid: 'uid-owner-e08',
+            email: 'owner@minera-e08.cl',
+            tenantId: 'acc-minera-e08',
+            body: createViewerBody,
+        });
         const createViewer = await dispatch('/api/staff/members', {
             method: 'POST',
             headers: { Authorization: 'Bearer tok-owner-e08' },
-            body: {
-                accountId: 'acc-minera-e08',
-                accountName: 'Minera Norte E08 SpA',
-                email: 'auditor@minera-e08.cl',
-                displayName: 'Auditor E08',
-                countryCode: 'CL',
-                role: 'VIEWER',
-                allowedModules: { opermaq: true, stockpile: true, supply: true },
-                canViewBilling: true,
-            },
+            body: { ...createViewerBody, stepUpProof: createViewerProof },
         });
         assert.equal(createViewer.status, 201);
         const viewerUid = createViewer.json.uid;
@@ -466,15 +519,22 @@ async function runTests(): Promise<void> {
         assert.equal(viewerDoc?.allowedModules?.supply, true, 'VIEWER debe conservar allowedModules.supply=true');
 
         // 1c. PATCH /members/:uid omitiendo `supply` en `allowedModules` NO debe revocar silenciosamente `supply: true`
+        const patchOpBody = {
+            accountId: 'acc-minera-e08',
+            confirmationKeyword: 'ACTUALIZAR',
+            jobTitle: 'Jefe Campamento Senior',
+            allowedModules: { opermaq: true, stockpile: true }, // omite supply -> debe preservar true!
+        };
+        const patchOpProof = await issueMockStaffStepUpProof({
+            uid: 'uid-owner-e08',
+            email: 'owner@minera-e08.cl',
+            tenantId: 'acc-minera-e08',
+            body: patchOpBody,
+        });
         const patchOp = await dispatch(`/api/staff/members/${opUid}`, {
             method: 'PATCH',
             headers: { Authorization: 'Bearer tok-owner-e08' },
-            body: {
-                accountId: 'acc-minera-e08',
-                confirmationKeyword: 'ACTUALIZAR',
-                jobTitle: 'Jefe Campamento Senior',
-                allowedModules: { opermaq: true, stockpile: true }, // omite supply -> debe preservar true!
-            },
+            body: { ...patchOpBody, stepUpProof: patchOpProof },
         });
         assert.equal(patchOp.status, 200);
         const opAfterPatch = getCollectionMap('accounts/acc-minera-e08/members').get(opUid);
@@ -537,25 +597,32 @@ async function runTests(): Promise<void> {
         assert.equal(privEsc.json.code, 'FORBIDDEN_SELF_PRIVILEGE_MUTATION');
 
         // 2d. Auto-enrolamiento legítimo del propio OWNER con ACTUALIZAR -> 200 + opt-in + AuditLedger
+        const okOwnerBody = {
+            accountId: 'acc-minera-e08',
+            confirmationKeyword: 'ACTUALIZAR',
+            phoneE164: '+56900005678',
+            whatsappOptInAccepted: true,
+            supplyProfile: {
+                role: 'OWNER_EXEC',
+                canRecordDirectPurchase: true,
+                autoApproveDirectPurchase: true,
+                allowCapex: true,
+            },
+            notificationPreferences: {
+                emailEnabled: true,
+                whatsappEnabled: true,
+            },
+        };
+        const okOwnerProof = await issueMockStaffStepUpProof({
+            uid: 'uid-owner-e08',
+            email: 'owner@minera-e08.cl',
+            tenantId: 'acc-minera-e08',
+            body: okOwnerBody,
+        });
         const okOwner = await dispatch('/api/staff/me/supply-channel', {
             method: 'PATCH',
             headers: { Authorization: 'Bearer tok-owner-e08' },
-            body: {
-                accountId: 'acc-minera-e08',
-                confirmationKeyword: 'ACTUALIZAR',
-                phoneE164: '+56900005678',
-                whatsappOptInAccepted: true,
-                supplyProfile: {
-                    role: 'OWNER_EXEC',
-                    canRecordDirectPurchase: true,
-                    autoApproveDirectPurchase: true,
-                    allowCapex: true,
-                },
-                notificationPreferences: {
-                    emailEnabled: true,
-                    whatsappEnabled: true,
-                },
-            },
+            body: { ...okOwnerBody, stepUpProof: okOwnerProof },
         });
         assert.equal(okOwner.status, 200);
         assert.equal(okOwner.json.success, true);
@@ -580,14 +647,21 @@ async function runTests(): Promise<void> {
         );
 
         // 2e. Revocación propia (`whatsappOptInAccepted: false`) -> REVOKED + whatsappOptInAt null
+        const revokeOwnerBody = {
+            accountId: 'acc-minera-e08',
+            confirmationKeyword: 'ACTUALIZAR',
+            whatsappOptInAccepted: false,
+        };
+        const revokeOwnerProof = await issueMockStaffStepUpProof({
+            uid: 'uid-owner-e08',
+            email: 'owner@minera-e08.cl',
+            tenantId: 'acc-minera-e08',
+            body: revokeOwnerBody,
+        });
         const revokeOwner = await dispatch('/api/staff/me/supply-channel', {
             method: 'PATCH',
             headers: { Authorization: 'Bearer tok-owner-e08' },
-            body: {
-                accountId: 'acc-minera-e08',
-                confirmationKeyword: 'ACTUALIZAR',
-                whatsappOptInAccepted: false,
-            },
+            body: { ...revokeOwnerBody, stepUpProof: revokeOwnerProof },
         });
         assert.equal(revokeOwner.status, 200);
         assert.equal(revokeOwner.json.whatsappOptInAt, null);
@@ -655,10 +729,18 @@ async function runTests(): Promise<void> {
             path.join(repoRoot, 'web/src/pages/admin/SuperAdminConsole.tsx'),
             'utf8'
         );
-        const equipoSrc = fs.readFileSync(
-            path.join(repoRoot, 'web/src/pages/b2b/EquipoPage.tsx'),
-            'utf8'
-        );
+        const equipoDir = path.join(repoRoot, 'web/src/components/b2b/equipo');
+        const equipoComponentFiles = fs.existsSync(equipoDir)
+            ? fs
+                  .readdirSync(equipoDir)
+                  .filter((f) => f.endsWith('.ts') || f.endsWith('.tsx'))
+                  .sort()
+                  .map((f) => fs.readFileSync(path.join(equipoDir, f), 'utf8'))
+            : [];
+        const equipoSrc = [
+            fs.readFileSync(path.join(repoRoot, 'web/src/pages/b2b/EquipoPage.tsx'), 'utf8'),
+            ...equipoComponentFiles,
+        ].join('\n');
         const sessionCtxSrc = fs.readFileSync(
             path.join(repoRoot, 'web/src/context/MinReportSessionContext.tsx'),
             'utf8'
