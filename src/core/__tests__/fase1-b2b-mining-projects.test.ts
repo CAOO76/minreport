@@ -58,6 +58,7 @@ import {
 } from '../../contracts/media.contracts';
 import { UpsertB2BMemberPayloadSchema } from '../../contracts/session.contracts';
 import { ConfidentialityAirlockService, createEphemeralLegalTokenizer } from '../privacy/ConfidentialityAirlockService';
+import { evaluateProjectComplianceAlerts } from '../mining/MiningComplianceAlertsEngine';
 import { ResilientAIClient } from '../resilient-ai-client';
 import { evaluateOfftakeCrossCheckFlags } from '../mining/MiningLegalDocumentExtractorService';
 import { TenantMetricsService } from '../../services/tenant-metrics.service';
@@ -736,7 +737,7 @@ function testMiningProjectsContractsAndDomainRules(): void {
     assert.equal(digestParsed.criticalFacts.length, 2);
     assert.equal(digestParsed.accessTier, 'CONTRACTUAL_PRIVATE');
 
-    // MiningTenureSchema: terceros y Art. 169
+    // MiningTenureSchema: terceros y Art. 169 (v2.1 registro parcial no-bloqueante)
     const missingThirdParty = MiningTenureSchema.safeParse({
         projectId: 'proj-1',
         conservadorMinas: 'CBR Copiapó',
@@ -751,7 +752,49 @@ function testMiningProjectsContractsAndDomainRules(): void {
         cdvIssueDate: '2026-05-01',
         exploitationTitleType: 'LEASE',
     });
-    assert.equal(missingThirdParty.success, false, 'LEASE sin thirdPartyContract debe rechazarse');
+    assert.equal(
+        missingThirdParty.success,
+        true,
+        'v2.1: MiningTenureSchema debe aceptar LEASE sin thirdPartyContract (registro parcial no-bloqueante)'
+    );
+
+    const partialNoInventedData = MiningTenureSchema.safeParse({
+        projectId: 'proj-1',
+        concessionType: 'EXPLOITATION',
+        exploitationTitleType: 'LEASE',
+    });
+    assert.equal(
+        partialNoInventedData.success,
+        true,
+        'v2.1: MiningTenureSchema debe aceptar registro parcial sin datos sintéticos inventados'
+    );
+
+    const missingThirdPartyEval = evaluateProjectComplianceAlerts({
+        projectId: 'proj-1',
+        tenantId: 'acc-1',
+        nowMs: Date.UTC(2026, 6, 15),
+        projectData: {
+            operationalStatus: 'ACTIVE',
+            regulatoryStage: 'PROYECTO_MINERO_PEQUENA',
+            patenteTgrPaidYear: 2026,
+            sernageomin: { expiryDate: '2028-01-01' },
+        },
+        tenures: [
+            {
+                id: 'ten-missing-3p',
+                data: missingThirdParty.data,
+            },
+        ],
+    });
+    const thirdPartyMissingAlert = missingThirdPartyEval.alerts.find(
+        (a) => a.ruleCode === 'THIRD_PARTY_TITLE_MISSING'
+    );
+    assert.ok(
+        thirdPartyMissingAlert,
+        'Debe levantar alerta THIRD_PARTY_TITLE_MISSING para LEASE sin thirdPartyContract'
+    );
+    assert.equal(thirdPartyMissingAlert.blocking, true);
+    assert.equal(missingThirdPartyEval.alertsSummary.operationalEligibility, 'BLOCKED_LEGAL');
 
     const art169NotInscribed = MiningTenureSchema.safeParse({
         projectId: 'proj-1',

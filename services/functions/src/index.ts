@@ -606,7 +606,11 @@ export type MiningComplianceAlertCategory =
     | "TGR_PATENT"
     | "SIMIN_MONTHLY"
     | "TEMP_SUSPENSION_CLOSURE"
-    | "ACTING_MANAGER_EXPIRY";
+    | "ACTING_MANAGER_EXPIRY"
+    | "CONCESSION_STATUS"
+    | "EFFECTIVE_VALIDITY"
+    | "DS594_HYPOBARIA"
+    | "LEGAL_DOCUMENT_DEADLINE";
 
 export type MiningComplianceAlertSeverity = "NOMINAL" | "ATTENTION" | "CRITICAL";
 
@@ -617,6 +621,7 @@ export interface GeneratedMiningComplianceAlert {
     category: MiningComplianceAlertCategory;
     ruleCode: string;
     severity: MiningComplianceAlertSeverity;
+    blocking?: boolean;
     title: string;
     dueDate: string | null;
     daysRemaining: number | null;
@@ -721,7 +726,8 @@ export async function evaluateMiningComplianceAlerts(
 
     const persistAlert = async (
         projectDoc: MinimalFirestoreDocSnapshot,
-        alert: GeneratedMiningComplianceAlert
+        alert: GeneratedMiningComplianceAlert,
+        projectAlertsSink?: GeneratedMiningComplianceAlert[]
     ) => {
         const alertPayload: Record<string, unknown> = {
             ...alert,
@@ -745,6 +751,9 @@ export async function evaluateMiningComplianceAlerts(
 
         summary.alertsGenerated += 1;
         summary.alerts.push(alert);
+        if (projectAlertsSink) {
+            projectAlertsSink.push(alert);
+        }
     };
 
     for (const projectDoc of projectsSnap.docs) {
@@ -764,17 +773,25 @@ export async function evaluateMiningComplianceAlerts(
         const sernageomin = (data.sernageomin && typeof data.sernageomin === "object"
             ? data.sernageomin
             : {}) as Record<string, unknown>;
+        const instrumentDigest = (data.instrumentDigest && typeof data.instrumentDigest === "object"
+            ? data.instrumentDigest
+            : {}) as Record<string, unknown>;
         const enamiPadron = (data.enamiPadron && typeof data.enamiPadron === "object"
             ? data.enamiPadron
             : {}) as Record<string, unknown>;
+
+        const projectAlerts: GeneratedMiningComplianceAlert[] = [];
+        const emitProjectAlert = (alert: GeneratedMiningComplianceAlert) =>
+            persistAlert(projectDoc, alert, projectAlerts);
 
         const projectPatch: Record<string, unknown> = {};
         let shouldTransitionTitleExpired = false;
         let titleExpiredReason = "";
 
-        // 1. Resoluciones SERNAGEOMIN (DM / PM / Vida Útil): 180 / 90 / 30 / <=15d / vencida
+        // 1. Resoluciones SERNAGEOMIN (PEC / DM / PM / Vida Útil): 180 / 90 / 30 / <=15d / vencida
         const sernageominExpiryRaw =
             sernageomin.expiryDate ??
+            instrumentDigest.expiryDate ??
             sernageomin.permitExpiryDate ??
             sernageomin.usefulLifeExpiryDate ??
             sernageomin.resolutionExpiryDate ??
@@ -784,9 +801,11 @@ export async function evaluateMiningComplianceAlerts(
             const daysRemaining = Math.floor((sernageominExpiryMs - todayUtcMs) / DAY_MS);
             let ruleCode: string | null = null;
             let severity: MiningComplianceAlertSeverity = "ATTENTION";
+            let blocking = false;
             if (daysRemaining <= 0) {
                 ruleCode = "SERNAGEOMIN_EXPIRED";
                 severity = "CRITICAL";
+                blocking = true;
                 if (
                     regulatoryStage === "DECLARACION_MINERA" ||
                     regulatoryStage === "PROYECTO_MINERO_PEQUENA"
@@ -813,13 +832,14 @@ export async function evaluateMiningComplianceAlerts(
                     daysRemaining <= 0
                         ? `Resolución SERNAGEOMIN vencida (${formatUtcDateIso(sernageominExpiryMs)}).`
                         : `Resolución SERNAGEOMIN vence en ${daysRemaining} días (${formatUtcDateIso(sernageominExpiryMs)}).`;
-                await persistAlert(projectDoc, {
+                await emitProjectAlert({
                     alertId: `${sanitizeAlertIdPart(projectId)}_${ruleCode.toLowerCase()}`,
                     projectId,
                     tenantId,
                     category: "SERNAGEOMIN_RESOLUTION",
                     ruleCode,
                     severity,
+                    blocking,
                     title: msg,
                     dueDate: formatUtcDateIso(sernageominExpiryMs),
                     daysRemaining,
@@ -860,20 +880,82 @@ export async function evaluateMiningComplianceAlerts(
                 tgrRebajadaRequestedYear = Math.max(tgrRebajadaRequestedYear, currentYear);
             }
 
-            // 2. Contratos de Terceros
+            // 2. Contratos de Terceros + Concesión de Exploración + Vigencia Efectiva Truncada
             const titleType = String(t.exploitationTitleType || "OWNED").trim().toUpperCase();
-            const thirdPartyContract = (t.thirdPartyContract && typeof t.thirdPartyContract === "object"
+            const hasThirdPartyObj = Boolean(
+                t.thirdPartyContract && typeof t.thirdPartyContract === "object"
+            );
+            const thirdPartyContract = (hasThirdPartyObj
                 ? t.thirdPartyContract
                 : {}) as Record<string, unknown>;
-            const contractEndRaw = thirdPartyContract.endDate ?? t.contractEndDate;
+            const isIndefiniteContract =
+                thirdPartyContract.isIndefinite === true ||
+                String(thirdPartyContract.contractType || "").toUpperCase() === "PURCHASE_SALE";
+            const contractEndRaw = !isIndefiniteContract
+                ? thirdPartyContract.endDate ?? t.contractEndDate
+                : null;
             const contractEndMs = parseIssueDateUtcMs(contractEndRaw);
+
+            // 2a. Titular tercero sin contrato habilitante cargado
+            if (
+                (t.ownershipMatchStatus === "THIRD_PARTY_REQUIRED" || titleType !== "OWNED") &&
+                !hasThirdPartyObj &&
+                contractEndMs === null
+            ) {
+                const msg =
+                    "Titular del CDV corresponde a un tercero sin contrato notariado habilitante cargado.";
+                await emitProjectAlert({
+                    alertId: `${sanitizeAlertIdPart(projectId)}_${sanitizeAlertIdPart(tenure.id)}_third_party_title_missing`,
+                    projectId,
+                    tenantId,
+                    category: "THIRD_PARTY_CONTRACT",
+                    ruleCode: "THIRD_PARTY_TITLE_MISSING",
+                    severity: "CRITICAL",
+                    blocking: true,
+                    title: msg,
+                    dueDate: null,
+                    daysRemaining: null,
+                    status: "OPEN",
+                    sourceRef: `mining_tenures/${tenure.id}`,
+                    sourceEntityId: tenure.id,
+                    summary: msg,
+                });
+            }
+
+            // 2b. Concesión de exploración operando o en diseño
+            const concessionType = String(t.concessionType || "EXPLOITATION").trim().toUpperCase();
+            if (concessionType === "EXPLORATION") {
+                const isOperating = regulatoryStage !== "DESIGN_NO_EXPLOITATION";
+                const msg = isOperating
+                    ? "Concesión de exploración (pedimento/manifestación) no habilita explotación minera productiva."
+                    : "Concesión en etapa de exploración: requiere constitución de explotación antes de extraer.";
+                await emitProjectAlert({
+                    alertId: `${sanitizeAlertIdPart(projectId)}_${sanitizeAlertIdPart(tenure.id)}_concession_exploration_only`,
+                    projectId,
+                    tenantId,
+                    category: "CONCESSION_STATUS",
+                    ruleCode: "CONCESSION_EXPLORATION_ONLY",
+                    severity: isOperating ? "CRITICAL" : "ATTENTION",
+                    blocking: isOperating,
+                    title: msg,
+                    dueDate: null,
+                    daysRemaining: null,
+                    status: "OPEN",
+                    sourceRef: `mining_tenures/${tenure.id}`,
+                    sourceEntityId: tenure.id,
+                    summary: msg,
+                });
+            }
+
             if (titleType !== "OWNED" && contractEndMs !== null) {
                 const daysRemaining = Math.floor((contractEndMs - todayUtcMs) / DAY_MS);
                 let ruleCode: string | null = null;
                 let severity: MiningComplianceAlertSeverity = "ATTENTION";
+                let blocking = false;
                 if (daysRemaining <= 0) {
                     ruleCode = "THIRD_PARTY_CONTRACT_EXPIRED";
                     severity = "CRITICAL";
+                    blocking = true;
                     shouldTransitionTitleExpired = true;
                     titleExpiredReason = `THIRD_PARTY_CONTRACT_EXPIRED:${tenure.id}`;
                 } else if (daysRemaining <= 30) {
@@ -892,13 +974,35 @@ export async function evaluateMiningComplianceAlerts(
                         daysRemaining <= 0
                             ? `Título de explotación de tercero vencido (${formatUtcDateIso(contractEndMs)}) — faena pasa a TITLE_EXPIRED.`
                             : `Contrato de tercero vence en ${daysRemaining} días (${formatUtcDateIso(contractEndMs)}).`;
-                    await persistAlert(projectDoc, {
+                    await emitProjectAlert({
                         alertId: `${sanitizeAlertIdPart(projectId)}_${sanitizeAlertIdPart(tenure.id)}_${ruleCode.toLowerCase()}`,
                         projectId,
                         tenantId,
                         category: "THIRD_PARTY_CONTRACT",
                         ruleCode,
                         severity,
+                        blocking,
+                        title: msg,
+                        dueDate: formatUtcDateIso(contractEndMs),
+                        daysRemaining,
+                        status: "OPEN",
+                        sourceRef: `mining_tenures/${tenure.id}`,
+                        sourceEntityId: tenure.id,
+                        summary: msg,
+                    });
+                }
+
+                // 2c. Vigencia efectiva truncada (contrato vence antes que vida útil PEC/DM)
+                if (sernageominExpiryMs !== null && contractEndMs < sernageominExpiryMs) {
+                    const msg = `Vigencia efectiva truncada: título tercero (${formatUtcDateIso(contractEndMs)}) vence antes que permiso SERNAGEOMIN (${formatUtcDateIso(sernageominExpiryMs)}).`;
+                    await emitProjectAlert({
+                        alertId: `${sanitizeAlertIdPart(projectId)}_${sanitizeAlertIdPart(tenure.id)}_effective_validity_truncated`,
+                        projectId,
+                        tenantId,
+                        category: "EFFECTIVE_VALIDITY",
+                        ruleCode: "EFFECTIVE_VALIDITY_TRUNCATED",
+                        severity: "CRITICAL",
+                        blocking: false,
                         title: msg,
                         dueDate: formatUtcDateIso(contractEndMs),
                         daysRemaining,
@@ -910,7 +1014,7 @@ export async function evaluateMiningComplianceAlerts(
                 }
             }
 
-            // 3. Antigüedad CDV para ENAMI (alerta preventiva día 75, tope 90 días)
+            // 3. Antigüedad CDV para SERNAGEOMIN / ENAMI (61-74d aging, 75-90d alerta 75d, >90d obsoleto)
             const cdvIssueMs = parseIssueDateUtcMs(t.cdvIssueDate);
             if (cdvIssueMs !== null) {
                 const cdvAgeDays = Math.floor((todayUtcMs - cdvIssueMs) / DAY_MS);
@@ -918,13 +1022,14 @@ export async function evaluateMiningComplianceAlerts(
                 const daysRemaining = 90 - cdvAgeDays;
                 if (cdvAgeDays > 90) {
                     const msg = `CDV supera tope ENAMI de 90 días (${cdvAgeDays} días desde emisión).`;
-                    await persistAlert(projectDoc, {
+                    await emitProjectAlert({
                         alertId: `${sanitizeAlertIdPart(projectId)}_${sanitizeAlertIdPart(tenure.id)}_cdv_enami_expired_90d`,
                         projectId,
                         tenantId,
                         category: "CDV_ENAMI_AGING",
                         ruleCode: "CDV_ENAMI_EXPIRED_90D",
                         severity: "CRITICAL",
+                        blocking: regulatoryStage !== "DESIGN_NO_EXPLOITATION",
                         title: msg,
                         dueDate: formatUtcDateIso(cdvDeadlineMs),
                         daysRemaining,
@@ -935,13 +1040,32 @@ export async function evaluateMiningComplianceAlerts(
                     });
                 } else if (cdvAgeDays >= 75) {
                     const msg = `CDV alcanza ${cdvAgeDays} días desde emisión (tope ENAMI: 90 días; restan ${daysRemaining} días).`;
-                    await persistAlert(projectDoc, {
+                    await emitProjectAlert({
                         alertId: `${sanitizeAlertIdPart(projectId)}_${sanitizeAlertIdPart(tenure.id)}_cdv_enami_75d`,
                         projectId,
                         tenantId,
                         category: "CDV_ENAMI_AGING",
                         ruleCode: "CDV_ENAMI_75D",
+                        severity: cdvAgeDays >= 76 ? "CRITICAL" : "ATTENTION",
+                        blocking: false,
+                        title: msg,
+                        dueDate: formatUtcDateIso(cdvDeadlineMs),
+                        daysRemaining,
+                        status: "OPEN",
+                        sourceRef: `mining_tenures/${tenure.id}`,
+                        sourceEntityId: tenure.id,
+                        summary: msg,
+                    });
+                } else if (cdvAgeDays >= 61) {
+                    const msg = `CDV envejeciendo (${cdvAgeDays} días desde emisión; restan ${daysRemaining} días del tope 90d).`;
+                    await emitProjectAlert({
+                        alertId: `${sanitizeAlertIdPart(projectId)}_${sanitizeAlertIdPart(tenure.id)}_cdv_aging_61_75d`,
+                        projectId,
+                        tenantId,
+                        category: "CDV_ENAMI_AGING",
+                        ruleCode: "CDV_AGING_61_75D",
                         severity: "ATTENTION",
+                        blocking: false,
                         title: msg,
                         dueDate: formatUtcDateIso(cdvDeadlineMs),
                         daysRemaining,
@@ -980,7 +1104,7 @@ export async function evaluateMiningComplianceAlerts(
                     daysRemaining <= 0
                         ? `Padrón Minero ENAMI vencido (${formatUtcDateIso(enamiExpiryMs)}).`
                         : `Padrón Minero ENAMI vence en ${daysRemaining} días (${formatUtcDateIso(enamiExpiryMs)}).`;
-                await persistAlert(projectDoc, {
+                await emitProjectAlert({
                     alertId: `${sanitizeAlertIdPart(projectId)}_${ruleCode.toLowerCase()}`,
                     projectId,
                     tenantId,
@@ -996,7 +1120,7 @@ export async function evaluateMiningComplianceAlerts(
             }
         }
 
-        // 5. Vencimientos Dinámicos (`extractedDeadlines[]`) de Poderes de Compra
+        // 5. Vencimientos Dinámicos (`extractedDeadlines[]`) de Poderes de Compra y Documentos Legales (`legal_documents`)
         const offtakeDigests = await readOptionalSubcollectionDocs(
             projectDoc,
             "commercial_offtake_digests",
@@ -1034,13 +1158,14 @@ export async function evaluateMiningComplianceAlerts(
                         ? `${label} vencido (${formatUtcDateIso(dueMs)}).`
                         : `${label} vence en ${daysRemaining} días (${formatUtcDateIso(dueMs)}).`;
 
-                await persistAlert(projectDoc, {
+                await emitProjectAlert({
                     alertId: `${sanitizeAlertIdPart(projectId)}_${sanitizeAlertIdPart(digest.id)}_dl_${idx}_${ruleCode.toLowerCase()}`,
                     projectId,
                     tenantId,
                     category: "BUYER_CONTRACT_DEADLINE",
                     ruleCode,
                     severity,
+                    blocking: daysRemaining <= 0,
                     title: msg,
                     dueDate: formatUtcDateIso(dueMs),
                     daysRemaining,
@@ -1053,6 +1178,93 @@ export async function evaluateMiningComplianceAlerts(
             }
         }
 
+        const legalDocs = await readOptionalSubcollectionDocs(
+            projectDoc,
+            "legal_documents",
+            data.legalDocuments
+        );
+        for (const legalDoc of legalDocs) {
+            const deadlines = Array.isArray(legalDoc.data.extractedDeadlines)
+                ? legalDoc.data.extractedDeadlines
+                : [];
+            for (let idx = 0; idx < deadlines.length; idx++) {
+                const dl = deadlines[idx] as Record<string, unknown> | undefined;
+                if (!dl || typeof dl !== "object") continue;
+                const dueMs = parseIssueDateUtcMs(dl.dueDate);
+                if (dueMs === null) continue;
+                const leadDays =
+                    typeof dl.leadAlertDays === "number" && Number.isFinite(dl.leadAlertDays) && dl.leadAlertDays > 0
+                        ? Math.floor(dl.leadAlertDays)
+                        : 30;
+                const daysRemaining = Math.floor((dueMs - todayUtcMs) / DAY_MS);
+                if (daysRemaining > leadDays) continue;
+
+                const ruleCode =
+                    daysRemaining <= 0
+                        ? "LEGAL_DEADLINE_EXPIRED"
+                        : daysRemaining <= 15
+                        ? "LEGAL_DEADLINE_CRITICAL"
+                        : "LEGAL_DEADLINE_UPCOMING";
+                const severity: MiningComplianceAlertSeverity =
+                    daysRemaining <= 15 ? "CRITICAL" : "ATTENTION";
+                const label = String(dl.label || "Hito regulatorio / contractual").trim();
+                const sourcePage = typeof dl.sourcePage === "number" ? dl.sourcePage : undefined;
+                const msg =
+                    daysRemaining <= 0
+                        ? `${label} vencido (${formatUtcDateIso(dueMs)}).`
+                        : `${label} vence en ${daysRemaining} días (${formatUtcDateIso(dueMs)}).`;
+
+                await emitProjectAlert({
+                    alertId: `${sanitizeAlertIdPart(projectId)}_${sanitizeAlertIdPart(legalDoc.id)}_dl_${idx}`,
+                    projectId,
+                    tenantId,
+                    category: "LEGAL_DOCUMENT_DEADLINE",
+                    ruleCode,
+                    severity,
+                    blocking: daysRemaining <= 0,
+                    title: msg,
+                    dueDate: formatUtcDateIso(dueMs),
+                    daysRemaining,
+                    status: "OPEN",
+                    sourceRef: `legal_documents/${legalDoc.id}`,
+                    sourceEntityId: legalDoc.id,
+                    ...(sourcePage !== undefined ? { sourcePage } : {}),
+                    summary: msg,
+                });
+            }
+        }
+
+        // 5b. Hipobaria Intermitente Crónica DS 594 (`>= 3.000 m.s.n.m.`, ATTENTION)
+        const geoFixObj = (data.geoFix && typeof data.geoFix === "object"
+            ? data.geoFix
+            : {}) as Record<string, unknown>;
+        const elevationVal =
+            typeof data.elevationM === "number" && Number.isFinite(data.elevationM)
+                ? data.elevationM
+                : typeof geoFixObj.altitudeM === "number" && Number.isFinite(geoFixObj.altitudeM)
+                ? geoFixObj.altitudeM
+                : null;
+        if (data.hipobariaDs594Active === true || (elevationVal !== null && elevationVal >= 3000)) {
+            const elevText =
+                elevationVal !== null ? `${Math.round(elevationVal)} m.s.n.m.` : "≥ 3.000 m.s.n.m.";
+            const msg = `Faena en Gran Altitud (${elevText}): aplica vigilancia DS 594 Hipobaria Intermitente Crónica.`;
+            await emitProjectAlert({
+                alertId: `${sanitizeAlertIdPart(projectId)}_ds594_hipobaria_3000m`,
+                projectId,
+                tenantId,
+                category: "DS594_HYPOBARIA",
+                ruleCode: "DS594_HYPOBARIA_3000M",
+                severity: "ATTENTION",
+                blocking: false,
+                title: msg,
+                dueDate: null,
+                daysRemaining: null,
+                status: "OPEN",
+                sourceRef: `project_profiles/${projectId}`,
+                summary: msg,
+            });
+        }
+
         const maxSurfaceHa = tenuresSurfaceHa > 0 ? tenuresSurfaceHa : Number(data.totalSurfaceHa || 0);
         // 6. Patente Minera TGR (15 ene / 15 feb rebaja antes 1 mar; 1 / 15 / 25 mar vencimiento 31 mar)
         const hasTenuresOrActiveMining = tenures.length > 0 || regulatoryStage !== "DESIGN_NO_EXPLOITATION";
@@ -1063,7 +1275,7 @@ export async function evaluateMiningComplianceAlerts(
 
             if (currentMonth === 1 && currentDay >= 15 && eligibleSmallMining && tgrRebajadaRequestedYear < currentYear) {
                 const msg = `Postulación Patente Minera Rebajada TGR (0,1 UTM/ha) vence el 1 de marzo de ${currentYear}.`;
-                await persistAlert(projectDoc, {
+                await emitProjectAlert({
                     alertId: `${sanitizeAlertIdPart(projectId)}_tgr_${currentYear}_jan15`,
                     projectId,
                     tenantId,
@@ -1078,7 +1290,7 @@ export async function evaluateMiningComplianceAlerts(
                 });
             } else if (currentMonth === 2 && currentDay >= 15 && eligibleSmallMining && tgrRebajadaRequestedYear < currentYear) {
                 const msg = `Cierre inminente de nómina Patente Minera Rebajada TGR (1 de marzo de ${currentYear}).`;
-                await persistAlert(projectDoc, {
+                await emitProjectAlert({
                     alertId: `${sanitizeAlertIdPart(projectId)}_tgr_${currentYear}_feb15`,
                     projectId,
                     tenantId,
@@ -1100,7 +1312,7 @@ export async function evaluateMiningComplianceAlerts(
                         : "TGR_PATENTE_MAR01";
                 const severity: MiningComplianceAlertSeverity = currentDay >= 25 ? "CRITICAL" : "ATTENTION";
                 const msg = `Pago Patente Minera TGR vence el 31 de marzo de ${currentYear} (restan ${Math.max(0, tgrDaysRemaining)} días).`;
-                await persistAlert(projectDoc, {
+                await emitProjectAlert({
                     alertId: `${sanitizeAlertIdPart(projectId)}_tgr_${currentYear}_${ruleCode.toLowerCase()}`,
                     projectId,
                     tenantId,
@@ -1137,7 +1349,7 @@ export async function evaluateMiningComplianceAlerts(
 
             if (siminRuleCode) {
                 const msg = `Declaración mensual SIMIN (E-100/E-200/E-300) vence el 15 de ${monthKey} (plazo legal SERNAGEOMIN).`;
-                await persistAlert(projectDoc, {
+                await emitProjectAlert({
                     alertId: `${sanitizeAlertIdPart(projectId)}_simin_${monthKey}_${siminRuleCode.toLowerCase()}`,
                     projectId,
                     tenantId,
@@ -1164,7 +1376,7 @@ export async function evaluateMiningComplianceAlerts(
                 const monthsElapsed = (todayUtcMs - suspensionStartMs) / (30.4375 * DAY_MS);
                 if (monthsElapsed >= 54) {
                     const msg = `Paralización temporal alcanza ${Math.floor(monthsElapsed)} meses (límite máximo legal 60 meses, Art. 24 Ley 20.551).`;
-                    await persistAlert(projectDoc, {
+                    await emitProjectAlert({
                         alertId: `${sanitizeAlertIdPart(projectId)}_temp_suspension_54m`,
                         projectId,
                         tenantId,
@@ -1179,7 +1391,7 @@ export async function evaluateMiningComplianceAlerts(
                     });
                 } else if (monthsElapsed >= 18) {
                     const msg = `Paralización temporal alcanza ${Math.floor(monthsElapsed)} meses (límite inicial 24 meses, Art. 24 Ley 20.551).`;
-                    await persistAlert(projectDoc, {
+                    await emitProjectAlert({
                         alertId: `${sanitizeAlertIdPart(projectId)}_temp_suspension_18m`,
                         projectId,
                         tenantId,
@@ -1214,7 +1426,7 @@ export async function evaluateMiningComplianceAlerts(
                             ? "CLOSURE_AUDIT_90D"
                             : "CLOSURE_AUDIT_180D";
                     const msg = `Auditoría quinquenal / garantía Plan de Cierre (>10.000 tpm) vence en ${daysRemaining} días.`;
-                    await persistAlert(projectDoc, {
+                    await emitProjectAlert({
                         alertId: `${sanitizeAlertIdPart(projectId)}_${ruleCode.toLowerCase()}`,
                         projectId,
                         tenantId,
@@ -1372,6 +1584,67 @@ export async function evaluateMiningComplianceAlerts(
             });
         }
 
+        // Auto-resolución de alertas previas que ya no aplican + actualización de `alertsSummary`
+        const activeAlertIdSet = new Set(projectAlerts.map((a) => a.alertId));
+        if (typeof projectDoc.ref.collection === "function") {
+            try {
+                const existingAlertsSnap = await projectDoc.ref
+                    .collection("compliance_alerts")
+                    .limit(200)
+                    .get();
+                for (const exDoc of existingAlertsSnap.docs || []) {
+                    const exData = exDoc.data() || {};
+                    const st = String(exData.status || "OPEN").toUpperCase();
+                    if ((st === "OPEN" || st === "ACKNOWLEDGED") && !activeAlertIdSet.has(exDoc.id)) {
+                        await projectDoc.ref
+                            .collection("compliance_alerts")
+                            .doc(exDoc.id)
+                            .set(
+                                {
+                                    status: "RESOLVED",
+                                    resolvedAt: nowIso,
+                                    updatedAt: nowIso,
+                                },
+                                { merge: true }
+                            );
+                    }
+                }
+            } catch {
+                // No bloquear en mocks mínimos
+            }
+        }
+
+        const criticalCount = projectAlerts.filter((a) => a.severity === "CRITICAL").length;
+        const attentionCount = projectAlerts.filter((a) => a.severity === "ATTENTION").length;
+        const blockingCount = projectAlerts.filter((a) => a.blocking === true).length;
+        projectPatch.alertsSummary = {
+            openCount: projectAlerts.length,
+            criticalCount,
+            attentionCount,
+            blockingCount,
+            topAlerts: [...projectAlerts]
+                .sort((a, b) => {
+                    const aBlock = a.blocking ? 0 : 1;
+                    const bBlock = b.blocking ? 0 : 1;
+                    if (aBlock !== bBlock) return aBlock - bBlock;
+                    const aSev = a.severity === "CRITICAL" ? 0 : a.severity === "ATTENTION" ? 1 : 2;
+                    const bSev = b.severity === "CRITICAL" ? 0 : b.severity === "ATTENTION" ? 1 : 2;
+                    if (aSev !== bSev) return aSev - bSev;
+                    return (a.daysRemaining ?? 999999) - (b.daysRemaining ?? 999999);
+                })
+                .slice(0, 6)
+                .map((a) => ({
+                    alertId: a.alertId,
+                    category: a.category,
+                    ruleCode: a.ruleCode,
+                    severity: a.severity,
+                    title: a.title,
+                    dueDate: a.dueDate,
+                    daysRemaining: a.daysRemaining,
+                })),
+            evaluatedAtMs: nowMs,
+        };
+
         if (Object.keys(projectPatch).length > 0) {
             const nextStatus = String(projectPatch.operationalStatus || operationalStatus);
             const nextEffectiveManager =
@@ -1427,5 +1700,286 @@ export const miningComplianceAlertsMonitor = onSchedule(
             titleExpiredTransitions: result.titleExpiredTransitions,
             actingManagersExpired: result.actingManagersExpired,
         });
+    }
+);
+
+// ---------------------------------------------------------------------------
+// MINREPORT · CAJA NEGRA AMBIENTAL Y SÍSMICA POR FAENA (`southamerica-west1`)
+// 100% auto-contenido: captura 06:30 CLT (inicio turno) y 23:30 CLT (cierre real)
+// ---------------------------------------------------------------------------
+
+function haversineKmFn(lat1: number, lng1: number, lat2: number, lng2: number): number {
+    const toRad = (deg: number) => (deg * Math.PI) / 180;
+    const dLat = toRad(lat2 - lat1);
+    const dLng = toRad(lng2 - lng1);
+    const a =
+        Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+        Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+    return 2 * 6371.0 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function getSantiagoDateIsoFn(now: Date = new Date()): string {
+    try {
+        const parts = new Intl.DateTimeFormat("en-CA", {
+            timeZone: "America/Santiago",
+            year: "numeric",
+            month: "2-digit",
+            day: "2-digit",
+        }).formatToParts(now);
+        const y = parts.find((p) => p.type === "year")?.value;
+        const m = parts.find((p) => p.type === "month")?.value;
+        const d = parts.find((p) => p.type === "day")?.value;
+        if (y && m && d) return `${y}-${m}-${d}`;
+    } catch {
+        // Fallback UTC
+    }
+    return now.toISOString().slice(0, 10);
+}
+
+export async function captureDailySiteEnvironmentalHistory(
+    firestoreDb: MinimalFirestoreLike,
+    options: { now?: Date } = {}
+): Promise<{ scannedSites: number; persistedCount: number; seismicPersisted: number }> {
+    const now = options.now ?? new Date();
+    const dateIso = getSantiagoDateIsoFn(now);
+    const capturedAtIso = now.toISOString();
+
+    const allDocsSnap = await firestoreDb.collection("project_profiles").limit(300).get();
+
+    let scannedSites = 0;
+    let persistedCount = 0;
+    let seismicPersisted = 0;
+
+    for (const doc of allDocsSnap.docs || []) {
+        const data = (doc.data() || {}) as Record<string, any>;
+        const opStatus = String(data.operationalStatus || "ACTIVE").toUpperCase();
+        if (opStatus !== "ACTIVE" && opStatus !== "DESIGN") continue;
+
+        const geoFix = (data.geoFix || null) as Record<string, any> | null;
+        const kmzAsset = (data.kmzAsset || null) as Record<string, any> | null;
+        const kmzCentroid = (kmzAsset?.centroid || null) as Record<string, any> | null;
+        const lat = Number(geoFix?.lat ?? kmzCentroid?.lat);
+        const lng = Number(geoFix?.lng ?? kmzCentroid?.lng);
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+
+        scannedSites += 1;
+        const projectId = doc.id;
+        const tenantId = String(data.tenantId || data.accountId || "").trim() || "UNKNOWN_TENANT";
+        const elevationM =
+            typeof geoFix?.altitudeM === "number"
+                ? Math.round(geoFix.altitudeM)
+                : typeof data.elevationM === "number"
+                  ? Math.round(data.elevationM)
+                  : null;
+
+        try {
+            const meteoUrl = new URL("https://api.open-meteo.com/v1/forecast");
+            meteoUrl.searchParams.set("latitude", lat.toFixed(6));
+            meteoUrl.searchParams.set("longitude", lng.toFixed(6));
+            meteoUrl.searchParams.set(
+                "daily",
+                "temperature_2m_min,temperature_2m_max,wind_speed_10m_max,wind_gusts_10m_max,wind_direction_10m_dominant,rain_sum,snowfall_sum,uv_index_max,shortwave_radiation_sum"
+            );
+            meteoUrl.searchParams.set("timezone", "America/Santiago");
+            meteoUrl.searchParams.set("start_date", dateIso);
+            meteoUrl.searchParams.set("end_date", dateIso);
+
+            const usgsUrl = new URL("https://earthquake.usgs.gov/fdsnws/event/1/query");
+            usgsUrl.searchParams.set("format", "geojson");
+            usgsUrl.searchParams.set("latitude", lat.toFixed(6));
+            usgsUrl.searchParams.set("longitude", lng.toFixed(6));
+            usgsUrl.searchParams.set("maxradiuskm", "250");
+            usgsUrl.searchParams.set("starttime", `${dateIso}T00:00:00Z`);
+            usgsUrl.searchParams.set("endtime", `${dateIso}T23:59:59Z`);
+            usgsUrl.searchParams.set("minmagnitude", "2.5");
+            usgsUrl.searchParams.set("limit", "25");
+
+            const [meteoRes, usgsRes] = await Promise.all([
+                fetch(meteoUrl.toString(), { signal: AbortSignal.timeout(4000) }).catch(() => null),
+                fetch(usgsUrl.toString(), { signal: AbortSignal.timeout(4000) }).catch(() => null),
+            ]);
+
+            const meteoJson = meteoRes?.ok ? ((await meteoRes.json()) as any) : null;
+            const d = meteoJson?.daily || {};
+            const pick = (k: string): number | null => {
+                const n = Number(d?.[k]?.[0]);
+                return Number.isFinite(n) ? Math.round(n * 10) / 10 : null;
+            };
+
+            const tempMinC = pick("temperature_2m_min");
+            const tempMaxC = pick("temperature_2m_max");
+            const windMaxKph = pick("wind_speed_10m_max");
+            const gustMaxKph = pick("wind_gusts_10m_max");
+            const windDirectionDeg = pick("wind_direction_10m_dominant");
+            const rainMm = pick("rain_sum");
+            const snowCm = pick("snowfall_sum");
+            const uvMax = pick("uv_index_max");
+            const shortwaveRadiationMjM2 = pick("shortwave_radiation_sum");
+
+            const usgsJson = usgsRes?.ok ? ((await usgsRes.json()) as any) : null;
+            const features = Array.isArray(usgsJson?.features) ? usgsJson.features : [];
+            const seismicIds: string[] = [];
+            let maxMw: number | null = null;
+            let postSeismicTriggered = false;
+
+            if (typeof doc.ref.collection === "function") {
+                for (const f of features) {
+                    const coords = Array.isArray(f?.geometry?.coordinates) ? f.geometry.coordinates : [];
+                    const qLng = Number(coords[0]);
+                    const qLat = Number(coords[1]);
+                    const depthKm = Number(coords[2] ?? 15);
+                    const mag = Number(f?.properties?.mag);
+                    if (!Number.isFinite(qLat) || !Number.isFinite(qLng) || !Number.isFinite(mag)) continue;
+
+                    const epiKm = Math.round(haversineKmFn(lat, lng, qLat, qLng) * 10) / 10;
+                    const hypoKm = Math.round(Math.sqrt(epiKm * epiKm + depthKm * depthKm) * 10) / 10;
+                    const estMmi = Math.max(
+                        1,
+                        Math.min(12, Math.round((1.5 * mag - 1.8 * Math.log10(Math.max(10, hypoKm)) + 2.1) * 10) / 10)
+                    );
+                    const postSeis =
+                        (mag >= 5.0 && epiKm <= 150) || (mag >= 4.0 && epiKm <= 50) || estMmi >= 4.0;
+                    if (postSeis) postSeismicTriggered = true;
+                    if (maxMw === null || mag > maxMw) maxMw = Math.round(mag * 10) / 10;
+
+                    const eventId = `usgs_${String(f?.id || Date.now())}`;
+                    seismicIds.push(eventId);
+                    await doc.ref
+                        .collection("seismic_events")
+                        .doc(eventId)
+                        .set(
+                            {
+                                eventId,
+                                sourceProvider: "USGS",
+                                occurredAtIso: new Date(Number(f?.properties?.time || now.getTime())).toISOString(),
+                                magnitude: Math.round(mag * 10) / 10,
+                                magnitudeType: String(f?.properties?.magType || "Mw"),
+                                depthKm: Math.round(Math.max(0, depthKm) * 10) / 10,
+                                epicentralDistanceKm: epiKm,
+                                hypocentralDistanceKm: hypoKm,
+                                estimatedMmi: estMmi,
+                                place: String(f?.properties?.place || "Chile").slice(0, 240),
+                                lat: qLat,
+                                lng: qLng,
+                                impactLevel: postSeis ? "POST_SEISMIC_INSPECTION" : "MONITOR",
+                                postSeismicChecklistRequired: postSeis,
+                            },
+                            { merge: true }
+                        );
+                    seismicPersisted += 1;
+                }
+
+                const arid = lat > -31.5;
+                const effWind = gustMaxKph ?? windMaxKph ?? 0;
+                const payloadWithoutSha = {
+                    dateIso,
+                    projectId,
+                    tenantId,
+                    coordinates: { lat: Number(lat.toFixed(6)), lng: Number(lng.toFixed(6)) },
+                    elevationM,
+                    dataOrigin: "MIXED",
+                    weatherSummary: {
+                        tempMinC,
+                        tempMaxC,
+                        windAvgKph: windMaxKph,
+                        windMaxKph,
+                        gustMaxKph,
+                        windDirectionDeg,
+                        rainMm,
+                        snowCm,
+                        uvMax,
+                        shortwaveRadiationMjM2,
+                        thunderstormMaxPct: null,
+                        conditionText: "Captura Scheduler Diario",
+                    },
+                    airQualitySummary: null,
+                    solarWindow: {
+                        dateIso,
+                        sunriseLocal: "--:--",
+                        sunsetLocal: "--:--",
+                        civilDawnLocal: "--:--",
+                        civilDuskLocal: "--:--",
+                        daylightHours: 12,
+                        solarNoonElevationDeg: 0,
+                        glareRiskMorningLocal: "--:--",
+                        glareRiskEveningLocal: "--:--",
+                    },
+                    operationalGates: [
+                        {
+                            code: "CRANE_LIFT",
+                            status: effWind >= 45 ? "NO_GO" : effWind >= 30 ? "ATTENTION" : "GO",
+                            reasonCode: effWind >= 45 ? "CRANE_GUST_GE_45" : effWind >= 30 ? "CRANE_GUST_30_44" : "CRANE_NOMINAL",
+                            detail: `Ráfaga máx ${effWind} km/h`,
+                        },
+                        {
+                            code: "BLASTING",
+                            status: effWind >= 100 || (snowCm ?? 0) > 0 ? "NO_GO" : effWind >= 60 ? "ATTENTION" : "GO",
+                            reasonCode: "DS132_BLAST_SCHEDULED",
+                            detail: `Condición tronadura registrada`,
+                        },
+                        {
+                            code: "FIELD_CREW",
+                            status: (uvMax ?? 0) >= 11 ? "NO_GO" : (uvMax ?? 0) >= 8 || (elevationM ?? 0) >= 3000 ? "ATTENTION" : "GO",
+                            reasonCode: "LEY20096_DS594_DAILY",
+                            detail: `UV máx ${uvMax ?? "--"}`,
+                        },
+                        {
+                            code: "HAUL_ACCESS",
+                            status: (snowCm ?? 0) >= 5 || (arid && (rainMm ?? 0) >= 10) ? "NO_GO" : (rainMm ?? 0) >= 5 ? "ATTENTION" : "GO",
+                            reasonCode: "ACCESS_DAILY",
+                            detail: `Lluvia ${rainMm ?? 0} mm · Nieve ${snowCm ?? 0} cm`,
+                        },
+                    ],
+                    seismicEventsCount: seismicIds.length,
+                    maxSeismicMagnitude: maxMw,
+                    postSeismicTriggered,
+                    seismicEventIds: seismicIds,
+                    geologicalContext: {
+                        nearestVolcanoName: "RNVV-Chile",
+                        nearestVolcanoRegion: String(data.region || "Chile"),
+                        nearestVolcanoDistanceKm: 0,
+                        volcanoProximityAlert: false,
+                        hydroBasinName: "Cuenca DGA Regional",
+                        aridFlashFloodZone: arid,
+                        landslideSusceptibility: elevationM !== null && elevationM >= 3000 ? "HIGH" : "MODERATE",
+                        hipobariaDs594Active: elevationM !== null && elevationM >= 3000,
+                        elevationM,
+                        sourceCatalogs: ["SCHEDULER_DAILY_CL", "USGS_FDSN"],
+                    },
+                    capturedAtIso,
+                    previousRecordSha256: AUDIT_GENESIS_PREV_HASH,
+                };
+                const recordSha256 = crypto
+                    .createHash("sha256")
+                    .update(JSON.stringify(canonicalizeAuditValue(payloadWithoutSha)), "utf8")
+                    .digest("hex");
+
+                await doc.ref.collection("environmental_history").doc(dateIso).set(
+                    {
+                        ...payloadWithoutSha,
+                        recordSha256,
+                    },
+                    { merge: true }
+                );
+                persistedCount += 1;
+            }
+        } catch {
+            // Continuar con siguiente faena sin detener el scheduler global
+        }
+    }
+
+    return { scannedSites, persistedCount, seismicPersisted };
+}
+
+export const siteEnvironmentalHistoryCapture = onSchedule(
+    {
+        schedule: "30 6,23 * * *",
+        timeZone: "America/Santiago",
+        region: "southamerica-west1",
+        maxInstances: 2,
+    },
+    async () => {
+        const result = await captureDailySiteEnvironmentalHistory(getDefaultFirestore());
+        logger.info("MINREPORT siteEnvironmentalHistoryCapture ejecutado", result);
     }
 );

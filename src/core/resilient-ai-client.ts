@@ -353,6 +353,122 @@ let cachedGenAIClient: { key: string; client: GoogleGenAI } | null = null;
 const pilotRulesCache = new Map<string, { expiresAt: number; rulesBlock: string }>();
 const PILOT_RULES_TTL_MS = 60_000;
 
+function isPlainJsonObject(value: unknown): value is Record<string, any> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isEmptyJsonScalar(value: unknown): boolean {
+    return value === undefined || value === null || (typeof value === 'string' && value.trim() === '');
+}
+
+function mergePlainJsonObjectsConservatively(objects: Record<string, any>[]): Record<string, any> {
+    const merged: Record<string, any> = {};
+    for (const obj of objects) {
+        for (const [key, val] of Object.entries(obj)) {
+            if (val === undefined) continue;
+            const existing = merged[key];
+
+            if (Array.isArray(val)) {
+                if (Array.isArray(existing)) {
+                    merged[key] = [...existing, ...val];
+                } else if (!(key in merged) || isEmptyJsonScalar(existing)) {
+                    merged[key] = [...val];
+                }
+                continue;
+            }
+
+            if (isPlainJsonObject(val)) {
+                if (isPlainJsonObject(existing)) {
+                    merged[key] = mergePlainJsonObjectsConservatively([existing, val]);
+                } else if (!(key in merged) || isEmptyJsonScalar(existing)) {
+                    merged[key] = mergePlainJsonObjectsConservatively([val]);
+                }
+                continue;
+            }
+
+            if (!(key in merged) || (isEmptyJsonScalar(existing) && !isEmptyJsonScalar(val))) {
+                merged[key] = val;
+            }
+        }
+    }
+    return merged;
+}
+
+/**
+ * Detecta si un esquema Zod (incluyendo wrappers Optional/Nullable/Default/Effects/Pipeline/Catch/Readonly)
+ * espera en su raíz un objeto plano (`ZodObject`).
+ */
+export function isZodObjectSchema(schema?: z.ZodTypeAny): boolean {
+    let current: z.ZodTypeAny | undefined = schema;
+    const visited = new Set<z.ZodTypeAny>();
+
+    while (current && !visited.has(current)) {
+        visited.add(current);
+        const def = (current as any)._def;
+        const typeName = def?.typeName;
+
+        if (current instanceof z.ZodObject || typeName === z.ZodFirstPartyTypeKind.ZodObject) {
+            return true;
+        }
+
+        if (
+            current instanceof z.ZodOptional ||
+            current instanceof z.ZodNullable ||
+            current instanceof z.ZodDefault ||
+            current instanceof z.ZodCatch ||
+            current instanceof z.ZodReadonly ||
+            typeName === z.ZodFirstPartyTypeKind.ZodOptional ||
+            typeName === z.ZodFirstPartyTypeKind.ZodNullable ||
+            typeName === z.ZodFirstPartyTypeKind.ZodDefault ||
+            typeName === z.ZodFirstPartyTypeKind.ZodCatch ||
+            typeName === z.ZodFirstPartyTypeKind.ZodReadonly
+        ) {
+            current = def?.innerType;
+            continue;
+        }
+
+        if (current instanceof z.ZodEffects || typeName === z.ZodFirstPartyTypeKind.ZodEffects) {
+            current = def?.schema;
+            continue;
+        }
+
+        if (current instanceof z.ZodPipeline || typeName === z.ZodFirstPartyTypeKind.ZodPipeline) {
+            return isZodObjectSchema(def?.out) || isZodObjectSchema(def?.in);
+        }
+
+        break;
+    }
+
+    return false;
+}
+
+/**
+ * Desempaqueta o fusiona conservadoramente respuestas JSON envueltas en array raíz (`[{...}]`)
+ * exclusivamente cuando el esquema Zod raíz espera un `ZodObject`.
+ */
+export function normalizeStructuredJsonForSchema(parsed: unknown, zodSchema?: z.ZodTypeAny): unknown {
+    if (!isZodObjectSchema(zodSchema) || !Array.isArray(parsed)) {
+        return parsed;
+    }
+
+    if (parsed.length === 0) {
+        return {};
+    }
+
+    if (parsed.length === 1 && isPlainJsonObject(parsed[0])) {
+        return parsed[0];
+    }
+
+    const plainObjects = parsed.filter(isPlainJsonObject);
+    if (plainObjects.length === 0) {
+        return {};
+    }
+    if (plainObjects.length === 1) {
+        return plainObjects[0];
+    }
+    return mergePlainJsonObjectsConservatively(plainObjects);
+}
+
 export class ResilientAIClient {
     private static readonly MAX_RETRIES_PER_TIER = 2;
     private static readonly MAX_DECISION_RETRIES = 1;
@@ -917,11 +1033,37 @@ export class ResilientAIClient {
     /**
      * Extrae JSON limpio desde salidas Markdown o texto mixto (especialmente cuando googleSearch está activo)
      */
-    public static extractJsonString(rawText: string): string {
+    public static extractJsonString(rawText: string, preferObject?: boolean): string {
         let cleaned = rawText.replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim();
 
         const firstObj = cleaned.indexOf('{');
         const firstArr = cleaned.indexOf('[');
+
+        if (preferObject === true && firstArr !== -1 && firstObj !== -1 && firstArr < firstObj) {
+            const arrEnd = cleaned.lastIndexOf(']');
+            const arrCandidate =
+                arrEnd > firstArr ? cleaned.substring(firstArr, arrEnd + 1) : cleaned.substring(firstArr);
+            try {
+                const parsedArr = JSON.parse(arrCandidate);
+                if (
+                    Array.isArray(parsedArr) &&
+                    (parsedArr.some(isPlainJsonObject) || arrEnd > firstObj)
+                ) {
+                    return arrCandidate;
+                }
+            } catch {
+                // Fallback al bloque { ... } cuando hay texto no-JSON entre corchetes antes del objeto raíz (ej. "[PÁGINA 1] {...}")
+            }
+
+            const objEnd = cleaned.lastIndexOf('}');
+            if (objEnd > firstObj) {
+                cleaned = cleaned.substring(firstObj, objEnd + 1);
+            } else {
+                cleaned = cleaned.substring(firstObj);
+            }
+            return this.repairTruncatedJson(cleaned);
+        }
+
         let start = -1;
         let isArray = false;
 
@@ -1497,8 +1639,9 @@ export class ResilientAIClient {
         };
 
         const response = await this.generate(effectiveReq);
-        const jsonStr = this.extractJsonString(response.text);
-        const parsed = JSON.parse(jsonStr);
+        const preferObject = isZodObjectSchema(zodSchema);
+        const jsonStr = this.extractJsonString(response.text, preferObject);
+        const parsed = normalizeStructuredJsonForSchema(JSON.parse(jsonStr), zodSchema);
         const validated = zodSchema ? zodSchema.parse(parsed) : (parsed as T);
 
         return {

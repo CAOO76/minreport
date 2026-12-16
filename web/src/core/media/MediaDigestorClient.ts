@@ -355,59 +355,61 @@ class MinreportMediaDigestorEngine {
                 ).toString();
 
                 const srcPdfLib = await PDFDocument.load(currentBuf, { ignoreEncryption: true });
-                const outPdfLib = await PDFDocument.create();
-                const loadingTask = pdfjsLib.getDocument({ data: currentBuf.slice(0) });
-                const pdfDoc = await loadingTask.promise;
+                if (!srcPdfLib.isEncrypted) {
+                    const outPdfLib = await PDFDocument.create();
+                    const loadingTask = pdfjsLib.getDocument({ data: currentBuf.slice(0) });
+                    const pdfDoc = await loadingTask.promise;
 
-                let resampledCount = 0;
-                for (let p = 1; p <= pdfDoc.numPages; p++) {
-                    const page = await pdfDoc.getPage(p);
-                    const textContent = await page.getTextContent();
-                    const charCount = textContent.items
-                        .map((it: any) => String(it.str || ''))
-                        .join('')
-                        .trim().length;
+                    let resampledCount = 0;
+                    for (let p = 1; p <= pdfDoc.numPages; p++) {
+                        const page = await pdfDoc.getPage(p);
+                        const textContent = await page.getTextContent();
+                        const charCount = textContent.items
+                            .map((it: any) => String(it.str || ''))
+                            .join('')
+                            .trim().length;
 
-                    if (charCount < 160) {
-                        const viewport = page.getViewport({ scale: 160 / 72 });
-                        const canvas = document.createElement('canvas');
-                        canvas.width = Math.round(viewport.width);
-                        canvas.height = Math.round(viewport.height);
-                        const ctx = canvas.getContext('2d');
-                        if (ctx) {
-                            await page.render({ canvasContext: ctx, viewport, canvas } as any).promise;
-                            const jpgDataUrl = canvas.toDataURL('image/jpeg', 0.78);
-                            canvas.width = 0;
-                            canvas.height = 0;
+                        if (charCount < 160) {
+                            const viewport = page.getViewport({ scale: 160 / 72 });
+                            const canvas = document.createElement('canvas');
+                            canvas.width = Math.round(viewport.width);
+                            canvas.height = Math.round(viewport.height);
+                            const ctx = canvas.getContext('2d');
+                            if (ctx) {
+                                await page.render({ canvasContext: ctx, viewport, canvas } as any).promise;
+                                const jpgDataUrl = canvas.toDataURL('image/jpeg', 0.78);
+                                canvas.width = 0;
+                                canvas.height = 0;
 
-                            const jpgBase64 = jpgDataUrl.split(',')[1];
-                            const jpgBin = Uint8Array.from(atob(jpgBase64), (c) => c.charCodeAt(0));
-                            const embedded = await outPdfLib.embedJpg(jpgBin);
-                            const baseVp = page.getViewport({ scale: 1 });
-                            const newPage = outPdfLib.addPage([baseVp.width, baseVp.height]);
-                            newPage.drawImage(embedded, {
-                                x: 0,
-                                y: 0,
-                                width: baseVp.width,
-                                height: baseVp.height,
-                            });
-                            resampledCount++;
+                                const jpgBase64 = jpgDataUrl.split(',')[1];
+                                const jpgBin = Uint8Array.from(atob(jpgBase64), (c) => c.charCodeAt(0));
+                                const embedded = await outPdfLib.embedJpg(jpgBin);
+                                const baseVp = page.getViewport({ scale: 1 });
+                                const newPage = outPdfLib.addPage([baseVp.width, baseVp.height]);
+                                newPage.drawImage(embedded, {
+                                    x: 0,
+                                    y: 0,
+                                    width: baseVp.width,
+                                    height: baseVp.height,
+                                });
+                                resampledCount++;
+                            }
+                        } else {
+                            const [copied] = await outPdfLib.copyPages(srcPdfLib, [p - 1]);
+                            outPdfLib.addPage(copied);
                         }
-                    } else {
-                        const [copied] = await outPdfLib.copyPages(srcPdfLib, [p - 1]);
-                        outPdfLib.addPage(copied);
+                        page.cleanup();
                     }
-                    page.cleanup();
-                }
 
-                await (pdfDoc as unknown as { destroy?: () => Promise<void> }).destroy?.();
-                if (resampledCount > 0) {
-                    const outBytes = await outPdfLib.save({ useObjectStreams: true });
-                    if (outBytes.byteLength < currentBuf.byteLength * 0.94) {
-                        currentBuf = outBytes.buffer.slice(
-                            outBytes.byteOffset,
-                            outBytes.byteOffset + outBytes.byteLength
-                        ) as ArrayBuffer;
+                    await (pdfDoc as unknown as { destroy?: () => Promise<void> }).destroy?.();
+                    if (resampledCount > 0) {
+                        const outBytes = await outPdfLib.save({ useObjectStreams: true });
+                        if (outBytes.byteLength < currentBuf.byteLength * 0.94) {
+                            currentBuf = outBytes.buffer.slice(
+                                outBytes.byteOffset,
+                                outBytes.byteOffset + outBytes.byteLength
+                            ) as ArrayBuffer;
+                        }
                     }
                 }
             } catch (err) {

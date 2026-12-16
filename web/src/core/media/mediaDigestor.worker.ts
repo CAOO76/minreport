@@ -203,13 +203,31 @@ self.onmessage = async (ev: MessageEvent<WorkerDigestRequest>) => {
                 ignoreEncryption: true,
                 updateMetadata: false,
             });
+            const pageCount = pdfDoc.getPageCount();
+
+            // Si el PDF tiene cifrado de permisos/propietario (CBR/Notaría/FEA), preservar intacto para descifrado server-side con mupdf
+            if (pdfDoc.isEncrypted) {
+                const sha256 = await computeSha256Hex(req.buffer);
+                const resp: WorkerDigestResponse = {
+                    id: req.id,
+                    ok: true,
+                    buffer: req.buffer,
+                    sha256,
+                    mimeType: 'application/pdf',
+                    pageCount,
+                    originalBytes,
+                    optimizedBytes: req.buffer.byteLength,
+                };
+                (self as unknown as DedicatedWorkerGlobalScope).postMessage(resp, [req.buffer]);
+                return;
+            }
+
             pdfDoc.setAuthor('');
             pdfDoc.setCreator('MINREPORT MediaDigestor Edge v4.0');
             pdfDoc.setProducer('MINREPORT Industrial Core');
             pdfDoc.setSubject('');
             pdfDoc.setKeywords([]);
 
-            const pageCount = pdfDoc.getPageCount();
             const savedBytes = await pdfDoc.save({
                 useObjectStreams: true,
                 addDefaultPage: false,

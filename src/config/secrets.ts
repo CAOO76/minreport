@@ -26,6 +26,7 @@ export const CORE_HYDRATED_SECRETS = [
     'SUPER_ADMIN_PASSWORD',
     'DEV_ROOT_PASSWORD',
     'X402_HMAC_SECRET',
+    'GOOGLE_MAPS_API_KEY',
     'WHATSAPP_ACCESS_TOKEN',
     'WHATSAPP_APP_SECRET',
     'WHATSAPP_VERIFY_TOKEN',
@@ -250,6 +251,7 @@ export async function hydrateCoreSecrets(): Promise<void> {
             'DEV_ROOT_PASSWORD',
             'X402_HMAC_SECRET',
             'FIREBASE_API_KEY',
+            'GOOGLE_MAPS_API_KEY',
         ] as const;
 
         if (isRunningAgainstLocalEmulator()) {
@@ -373,12 +375,67 @@ export async function resolveX402HmacSecret(): Promise<string | null> {
 
 export async function resolveGoogleGeocodingApiKey(): Promise<string | null> {
     try {
-        const key = await getSecret('GOOGLE_GEOCODING_API_KEY');
+        const key = await getSecret('GOOGLE_GEOCODING_API_KEY', { suppressMissingWarn: true });
         const trimmed = typeof key === 'string' ? key.trim() : '';
         return trimmed || null;
     } catch {
         return null;
     }
+}
+
+/**
+ * Resuelve la API Key server-side de Google Maps Platform (Places API New, Routes API,
+ * Elevation API y Photorealistic 3D Tiles) desde Cloud Secret Manager (`southamerica-west1`).
+ * Prioridad estricta: `GOOGLE_MAPS_API_KEY` -> `GOOGLE_GEOCODING_API_KEY` -> `GOOGLE_API_KEY`.
+ * Jamás se expone al cliente navegador.
+ */
+export async function resolveGoogleMapsApiKey(): Promise<string | null> {
+    const candidates = ['GOOGLE_MAPS_API_KEY', 'GOOGLE_GEOCODING_API_KEY', 'GOOGLE_API_KEY'] as const;
+    for (const secretName of candidates) {
+        try {
+            const raw = await getSecret(secretName, { suppressMissingWarn: true });
+            const trimmed = typeof raw === 'string' ? raw.trim() : '';
+            if (trimmed) return trimmed;
+        } catch {
+            // Intentar siguiente candidato soberano
+        }
+    }
+    return null;
+}
+
+/**
+ * Resuelve el token opcional de la API oficial CNE `Bencina en Línea` (`api.cne.cl`)
+ * desde Cloud Secret Manager (`southamerica-west1`) o variables locales.
+ */
+export async function resolveCneApiToken(): Promise<string | null> {
+    try {
+        const raw = await getSecret('CNE_API_TOKEN', { suppressMissingWarn: true });
+        const trimmed = typeof raw === 'string' ? raw.trim() : '';
+        return trimmed || null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Resuelve credenciales opcionales de CNE `Bencina en Línea` (`CNE_API_TOKEN` o
+ * par `CNE_API_EMAIL`/`CNE_API_PASSWORD` para intercambio Bearer vía `/api/login`).
+ */
+export async function resolveCneApiCredentials(): Promise<{
+    token: string | null;
+    email: string | null;
+    password: string | null;
+}> {
+    const [token, emailRaw, passwordRaw] = await Promise.all([
+        resolveCneApiToken(),
+        getSecret('CNE_API_EMAIL', { suppressMissingWarn: true }).catch(() => null),
+        getSecret('CNE_API_PASSWORD', { suppressMissingWarn: true }).catch(() => null),
+    ]);
+    return {
+        token,
+        email: typeof emailRaw === 'string' && emailRaw.trim() ? emailRaw.trim() : null,
+        password: typeof passwordRaw === 'string' && passwordRaw.trim() ? passwordRaw.trim() : null,
+    };
 }
 
 export async function resolveWhatsAppAccessToken(): Promise<string | null> {

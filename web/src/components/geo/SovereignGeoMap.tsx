@@ -7,6 +7,10 @@ import {
     buildCanonicalGeoFix,
     wgs84ToUtm,
 } from '../../core/geo/wgs84UtmProjection';
+import {
+    decodeGooglePolyline,
+    extractGeoJsonPrimitives,
+} from '../../core/geo/google3DTilesLoader';
 import { CopyButton } from '../common/CopyButton';
 
 /**
@@ -33,6 +37,15 @@ const METRIC_STEPS = [
 const ICON_BTN_CLASS =
     'bg-transparent border-0 outline-none p-1 text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer rounded-none shadow-none inline-flex items-center justify-center';
 
+export interface SovereignGeoMapPoi {
+    id: string;
+    category: string;
+    name: string;
+    lat: number;
+    lng: number;
+    isAlert?: boolean;
+}
+
 export interface SovereignGeoMapProps {
     fix: CanonicalGeoFix | null;
     interactive?: boolean;
@@ -44,6 +57,12 @@ export interface SovereignGeoMapProps {
         fix: CanonicalGeoFix;
     }) => void;
     onCaptureCurrent?: () => void;
+    kmzGeoJson?: Record<string, any> | null;
+    criticalPois?: SovereignGeoMapPoi[];
+    activeRoutePolyline?: string | null;
+    selectedPoiId?: string | null;
+    onSelectPoi?: (poiId: string) => void;
+    autoFitBounds?: boolean;
     className?: string;
     heightPx?: number;
 }
@@ -164,6 +183,12 @@ export const SovereignGeoMap: React.FC<SovereignGeoMapProps> = ({
     basemapId = 'minreport-basemap-cl',
     onSelectCoordinates,
     onCaptureCurrent,
+    kmzGeoJson = null,
+    criticalPois,
+    activeRoutePolyline = null,
+    selectedPoiId = null,
+    onSelectPoi,
+    autoFitBounds = false,
     className = '',
     heightPx = 300,
 }) => {
@@ -176,6 +201,7 @@ export const SovereignGeoMap: React.FC<SovereignGeoMapProps> = ({
     const tileCacheRef = useRef<Map<string, DecodedTileAsset>>(new Map());
     const pendingTilesRef = useRef<Set<string>>(new Set());
     const failedTilesRef = useRef<Set<string>>(new Set());
+    const poiHitboxesRef = useRef<Array<{ id: string; x: number; y: number; r: number }>>([]);
 
     const [viewCenter, setViewCenter] = useState<{ lat: number; lng: number }>(() =>
         fix ? { lat: fix.lat, lng: fix.lng } : DEFAULT_CENTER
@@ -212,11 +238,91 @@ export const SovereignGeoMap: React.FC<SovereignGeoMapProps> = ({
 
     // Sincronizar centro cuando llega un nuevo fix
     useEffect(() => {
-        if (fix) {
+        if (fix && !autoFitBounds) {
             setViewCenter({ lat: fix.lat, lng: fix.lng });
             setZoom((prev) => (prev < 11 ? DEFAULT_ZOOM_WITH_FIX : prev));
         }
-    }, [fix]);
+    }, [fix, autoFitBounds]);
+
+    // Auto-ajuste de encuadre (autoFitBounds) cuando cambian ruta activa, POI seleccionado o KMZ
+    useEffect(() => {
+        if (!autoFitBounds) return;
+        const pts: Array<{ lat: number; lng: number }> = [];
+        if (fix) pts.push({ lat: fix.lat, lng: fix.lng });
+
+        if (activeRoutePolyline) {
+            const decoded = decodeGooglePolyline(activeRoutePolyline);
+            for (const p of decoded) pts.push(p);
+        }
+
+        if (selectedPoiId && criticalPois?.length) {
+            const sel = criticalPois.find((p) => p.id === selectedPoiId);
+            if (sel && Number.isFinite(sel.lat) && Number.isFinite(sel.lng)) {
+                pts.push({ lat: sel.lat, lng: sel.lng });
+            }
+        }
+
+        if (pts.length <= 1 && kmzGeoJson) {
+            const prims = extractGeoJsonPrimitives(kmzGeoJson);
+            for (const poly of prims.polygons) pts.push(...poly);
+            for (const line of prims.lines) pts.push(...line);
+            for (const pt of prims.points) pts.push(pt);
+        }
+
+        if (pts.length <= 1 && criticalPois?.length) {
+            for (const p of criticalPois) {
+                if (Number.isFinite(p.lat) && Number.isFinite(p.lng)) {
+                    pts.push({ lat: p.lat, lng: p.lng });
+                }
+            }
+        }
+
+        if (pts.length === 0) return;
+        if (pts.length === 1) {
+            setViewCenter({ lat: pts[0].lat, lng: pts[0].lng });
+            setZoom(DEFAULT_ZOOM_WITH_FIX);
+            return;
+        }
+
+        let minLat = Infinity;
+        let maxLat = -Infinity;
+        let minLng = Infinity;
+        let maxLng = -Infinity;
+        for (const p of pts) {
+            if (p.lat < minLat) minLat = p.lat;
+            if (p.lat > maxLat) maxLat = p.lat;
+            if (p.lng < minLng) minLng = p.lng;
+            if (p.lng > maxLng) maxLng = p.lng;
+        }
+
+        const midLat = (minLat + maxLat) * 0.5;
+        const midLng = (minLng + maxLng) * 0.5;
+        setViewCenter({ lat: midLat, lng: midLng });
+
+        const padW = Math.max(120, viewportSize.width * 0.72);
+        const padH = Math.max(100, viewportSize.height * 0.72);
+        let bestZoom = MIN_ZOOM;
+        for (let z = MAX_ZOOM; z >= MIN_ZOOM; z--) {
+            const pMin = latLngToWorldPx(maxLat, minLng, z);
+            const pMax = latLngToWorldPx(minLat, maxLng, z);
+            const spanX = Math.abs(pMax.x - pMin.x);
+            const spanY = Math.abs(pMax.y - pMin.y);
+            if (spanX <= padW && spanY <= padH) {
+                bestZoom = z;
+                break;
+            }
+        }
+        setZoom(Math.min(16, Math.max(MIN_ZOOM, bestZoom)));
+    }, [
+        autoFitBounds,
+        fix,
+        activeRoutePolyline,
+        selectedPoiId,
+        criticalPois,
+        kmzGeoJson,
+        viewportSize.width,
+        viewportSize.height,
+    ]);
 
     // Observar cambios de tema Light/Dark en <html>
     useEffect(() => {
@@ -476,13 +582,140 @@ export const SovereignGeoMap: React.FC<SovereignGeoMapProps> = ({
                 }
             }
 
-            // 4. Retícula central de referencia cuando no hay fix
+            // 4. Retícula central de referencia y proyección auxiliar
             const viewCenterX = cssW / 2;
             const viewCenterY = cssH / 2;
+            const exactWorldCenter = latLngToWorldPx(viewCenter.lat, viewCenter.lng, zoom);
+            const projectToScreen = (lat: number, lng: number): { x: number; y: number } => {
+                const w = latLngToWorldPx(lat, lng, zoom);
+                return {
+                    x: viewCenterX + (w.x - exactWorldCenter.x),
+                    y: viewCenterY + (w.y - exactWorldCenter.y),
+                };
+            };
+
+            // 4b. Capa GeoJSON .kmz / .kml (pertenencia minera en Cobre #C68346)
+            if (kmzGeoJson) {
+                const prims = extractGeoJsonPrimitives(kmzGeoJson);
+                ctx.save();
+                for (const ring of prims.polygons) {
+                    if (ring.length < 3) continue;
+                    ctx.beginPath();
+                    ring.forEach((pt, idx) => {
+                        const s = projectToScreen(pt.lat, pt.lng);
+                        if (idx === 0) ctx.moveTo(s.x, s.y);
+                        else ctx.lineTo(s.x, s.y);
+                    });
+                    ctx.closePath();
+                    ctx.fillStyle = isDarkTheme
+                        ? 'rgba(198, 131, 70, 0.16)'
+                        : 'rgba(198, 131, 70, 0.14)';
+                    ctx.strokeStyle = '#C68346';
+                    ctx.lineWidth = 2;
+                    ctx.fill();
+                    ctx.stroke();
+                }
+
+                for (const line of prims.lines) {
+                    if (line.length < 2) continue;
+                    ctx.beginPath();
+                    line.forEach((pt, idx) => {
+                        const s = projectToScreen(pt.lat, pt.lng);
+                        if (idx === 0) ctx.moveTo(s.x, s.y);
+                        else ctx.lineTo(s.x, s.y);
+                    });
+                    ctx.strokeStyle = '#C68346';
+                    ctx.lineWidth = 2;
+                    ctx.stroke();
+                }
+
+                for (const pt of prims.points) {
+                    const s = projectToScreen(pt.lat, pt.lng);
+                    ctx.fillStyle = '#C68346';
+                    ctx.fillRect(Math.round(s.x - 3), Math.round(s.y - 3), 6, 6);
+                }
+                ctx.restore();
+            }
+
+            // 4c. Polilínea decodificada de ruta vial real activa (Cian #00AEEF)
+            if (activeRoutePolyline) {
+                const routePts = decodeGooglePolyline(activeRoutePolyline);
+                if (routePts.length >= 2) {
+                    ctx.save();
+                    ctx.beginPath();
+                    routePts.forEach((pt, idx) => {
+                        const s = projectToScreen(pt.lat, pt.lng);
+                        if (idx === 0) ctx.moveTo(s.x, s.y);
+                        else ctx.lineTo(s.x, s.y);
+                    });
+                    ctx.strokeStyle = '#00AEEF';
+                    ctx.lineWidth = 2.5;
+                    ctx.lineJoin = 'miter';
+                    ctx.lineCap = 'butt';
+                    ctx.stroke();
+                    ctx.restore();
+                }
+            }
+
+            // 4d. Marcadores clicables de Puntos Críticos (Emergencia #C68346 / Logística #00AEEF)
+            const nextHitboxes: Array<{ id: string; x: number; y: number; r: number }> = [];
+            if (Array.isArray(criticalPois) && criticalPois.length > 0) {
+                ctx.save();
+                for (const poi of criticalPois) {
+                    if (!Number.isFinite(poi.lat) || !Number.isFinite(poi.lng)) continue;
+                    const s = projectToScreen(poi.lat, poi.lng);
+                    if (s.x < -24 || s.x > cssW + 24 || s.y < -24 || s.y > cssH + 24) continue;
+
+                    const isSelected = Boolean(selectedPoiId && poi.id === selectedPoiId);
+                    const isEmergencyCategory =
+                        poi.isAlert ||
+                        poi.category === 'HEALTH_URGENCY' ||
+                        poi.category === 'FIRE_RESCUE' ||
+                        poi.category === 'POLICE' ||
+                        poi.category === 'SERNAGEOMIN';
+                    const markerColor = isEmergencyCategory ? '#C68346' : '#00AEEF';
+                    const half = isSelected ? 6 : 4;
+
+                    if (isSelected) {
+                        ctx.strokeStyle = markerColor;
+                        ctx.lineWidth = 1.5;
+                        ctx.strokeRect(
+                            Math.round(s.x - half - 4) + 0.5,
+                            Math.round(s.y - half - 4) + 0.5,
+                            (half + 4) * 2 - 1,
+                            (half + 4) * 2 - 1
+                        );
+                    }
+
+                    ctx.fillStyle = markerColor;
+                    ctx.fillRect(Math.round(s.x - half), Math.round(s.y - half), half * 2, half * 2);
+                    ctx.strokeStyle = bg;
+                    ctx.lineWidth = 1.5;
+                    ctx.strokeRect(Math.round(s.x - half), Math.round(s.y - half), half * 2, half * 2);
+
+                    if (isSelected && poi.name) {
+                        const tag = poi.name.trim().slice(0, 32).toUpperCase();
+                        ctx.font = '700 10px "Atkinson Hyperlegible Mono", monospace';
+                        const tw = ctx.measureText(tag).width;
+                        const bx = Math.min(cssW - tw - 18, Math.max(8, s.x + 12));
+                        const by = Math.max(24, Math.min(cssH - 42, s.y - 10));
+                        ctx.fillStyle = isDarkTheme ? '#000000' : '#FFFFFF';
+                        ctx.fillRect(bx, by, tw + 10, 17);
+                        ctx.strokeStyle = markerColor;
+                        ctx.lineWidth = 1;
+                        ctx.strokeRect(bx + 0.5, by + 0.5, tw + 9, 16);
+                        ctx.fillStyle = primaryText;
+                        ctx.fillText(tag, bx + 5, by + 12);
+                    }
+
+                    nextHitboxes.push({ id: poi.id, x: s.x, y: s.y, r: 14 });
+                }
+                ctx.restore();
+            }
+            poiHitboxesRef.current = nextHitboxes;
 
             // 5. Marcador y anillo de incertidumbre si existe fix
             if (fix) {
-                const exactWorldCenter = latLngToWorldPx(viewCenter.lat, viewCenter.lng, zoom);
                 const fixWorld = latLngToWorldPx(fix.lat, fix.lng, zoom);
                 const mx = viewCenterX + (fixWorld.x - exactWorldCenter.x);
                 const my = viewCenterY + (fixWorld.y - exactWorldCenter.y);
@@ -592,11 +825,15 @@ export const SovereignGeoMap: React.FC<SovereignGeoMapProps> = ({
             );
         });
     }, [
+        activeRoutePolyline,
         basemapId,
+        criticalPois,
         ensureTileLoaded,
         fix,
         isDarkTheme,
+        kmzGeoJson,
         label,
+        selectedPoiId,
         tileTick,
         viewCenter,
         viewportSize,
@@ -622,7 +859,7 @@ export const SovereignGeoMap: React.FC<SovereignGeoMapProps> = ({
     };
 
     const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-        if (!interactive) return;
+        if (!interactive && !onSelectPoi) return;
         dragStateRef.current = {
             active: true,
             startX: e.clientX,
@@ -631,7 +868,9 @@ export const SovereignGeoMap: React.FC<SovereignGeoMapProps> = ({
             lastY: e.clientY,
             movedPx: 0,
         };
-        e.currentTarget.setPointerCapture(e.pointerId);
+        if (interactive) {
+            e.currentTarget.setPointerCapture(e.pointerId);
+        }
     };
 
     const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -648,33 +887,54 @@ export const SovereignGeoMap: React.FC<SovereignGeoMapProps> = ({
     };
 
     const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-        if (!interactive || !dragStateRef.current.active) return;
+        if (!dragStateRef.current.active) return;
         const totalMoved = dragStateRef.current.movedPx;
         dragStateRef.current.active = false;
-        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        if (interactive && e.currentTarget.hasPointerCapture(e.pointerId)) {
             e.currentTarget.releasePointerCapture(e.pointerId);
         }
 
-        if (totalMoved < 5 && onSelectCoordinates && canvasRef.current) {
+        if (totalMoved < 6 && canvasRef.current) {
             const rect = canvasRef.current.getBoundingClientRect();
-            const offsetX = e.clientX - rect.left - rect.width / 2;
-            const offsetY = e.clientY - rect.top - rect.height / 2;
-            const centerWorld = latLngToWorldPx(viewCenter.lat, viewCenter.lng, zoom);
-            const selected = worldPxToLatLng(
-                centerWorld.x + offsetX,
-                centerWorld.y + offsetY,
-                zoom
-            );
-            const nextFix = buildCanonicalGeoFix({
-                lat: selected.lat,
-                lng: selected.lng,
-                source: 'MANUAL_INPUT',
-            });
-            onSelectCoordinates({
-                lat: nextFix.lat,
-                lng: nextFix.lng,
-                fix: nextFix,
-            });
+            const clickX = e.clientX - rect.left;
+            const clickY = e.clientY - rect.top;
+
+            if (onSelectPoi && poiHitboxesRef.current.length > 0) {
+                let bestId: string | null = null;
+                let bestDist = Infinity;
+                for (const hb of poiHitboxesRef.current) {
+                    const d = Math.hypot(clickX - hb.x, clickY - hb.y);
+                    if (d <= hb.r && d < bestDist) {
+                        bestDist = d;
+                        bestId = hb.id;
+                    }
+                }
+                if (bestId) {
+                    onSelectPoi(bestId);
+                    return;
+                }
+            }
+
+            if (interactive && onSelectCoordinates) {
+                const offsetX = clickX - rect.width / 2;
+                const offsetY = clickY - rect.height / 2;
+                const centerWorld = latLngToWorldPx(viewCenter.lat, viewCenter.lng, zoom);
+                const selected = worldPxToLatLng(
+                    centerWorld.x + offsetX,
+                    centerWorld.y + offsetY,
+                    zoom
+                );
+                const nextFix = buildCanonicalGeoFix({
+                    lat: selected.lat,
+                    lng: selected.lng,
+                    source: 'MANUAL_INPUT',
+                });
+                onSelectCoordinates({
+                    lat: nextFix.lat,
+                    lng: nextFix.lng,
+                    fix: nextFix,
+                });
+            }
         }
     };
 

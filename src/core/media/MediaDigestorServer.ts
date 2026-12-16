@@ -343,11 +343,57 @@ export class MediaDigestorServer {
                 updateMetadata: false,
             });
         } catch (err: any) {
-            const failErr = new Error(
-                `PDF_SANITIZATION_FAILED: No fue posible parsear ni purgar metadatos XMP/Autor/Productor del PDF (${err?.message || 'archivo corrupto o cifrado'}).`
-            ) as Error & { code?: string };
-            failErr.code = 'PDF_SANITIZATION_FAILED';
-            throw failErr;
+            if (/encrypt/i.test(String(err?.message || ''))) {
+                try {
+                    const decryptedBuffer = await withMupdfSemaphore(async () => {
+                        const mupdfMod = await importEsm<any>('mupdf');
+                        const mupdf = mupdfMod.default || mupdfMod;
+                        let muDoc: any = null;
+                        let muOut: any = null;
+                        try {
+                            muDoc = mupdf.Document.openDocument(pdfBuffer, 'application/pdf');
+                            if (muDoc.needsPassword?.()) {
+                                muDoc.authenticatePassword?.('');
+                            }
+                            if (muDoc.needsPassword?.() || !muDoc.isPDF?.()) {
+                                throw new Error(
+                                    'El PDF exige contraseña de apertura de usuario y no puede sanitizarse.'
+                                );
+                            }
+                            const muPdf = muDoc.asPDF();
+                            muOut = muPdf.saveToBuffer('encrypt=none,garbage=4,compress,clean');
+                            return Buffer.from(muOut.asUint8Array());
+                        } finally {
+                            try {
+                                muOut?.destroy?.();
+                            } catch {
+                                // ignore
+                            }
+                            try {
+                                muDoc?.destroy?.();
+                            } catch {
+                                // ignore
+                            }
+                        }
+                    });
+                    srcDoc = await PDFDocument.load(decryptedBuffer, {
+                        ignoreEncryption: false,
+                        updateMetadata: false,
+                    });
+                } catch (decryptErr: any) {
+                    const failErr = new Error(
+                        `PDF_SANITIZATION_FAILED: No fue posible descifrar ni purgar metadatos XMP/Autor/Productor del PDF (${decryptErr?.message || err?.message || 'archivo cifrado con clave de apertura'}).`
+                    ) as Error & { code?: string };
+                    failErr.code = 'PDF_SANITIZATION_FAILED';
+                    throw failErr;
+                }
+            } else {
+                const failErr = new Error(
+                    `PDF_SANITIZATION_FAILED: No fue posible parsear ni purgar metadatos XMP/Autor/Productor del PDF (${err?.message || 'archivo corrupto o cifrado'}).`
+                ) as Error & { code?: string };
+                failErr.code = 'PDF_SANITIZATION_FAILED';
+                throw failErr;
+            }
         }
 
         let pageCount = 0;

@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import multer from 'multer';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import { db } from '../config/firebase';
 import { env } from '../config/env';
@@ -12,29 +13,73 @@ import {
     EnamiPadronStatusSchema,
     EnamiReadinessReportSchema,
     evaluateMiningTenureFlags,
+    ExploitationTitleTypeSchema,
+    ExtractDocumentPreviewPayloadSchema,
     ExtractProjectDocumentPayloadSchema,
+    InstrumentDigestSchema,
+    KmzGeometrySummarySchema,
     MiningProjectProfileSchema,
     MiningTenureSchema,
+    OnboardingAuditPayloadSchema,
+    OwnershipMatchResultSchema,
     PassiveModuleSnapshotSchema,
+    ProjectOnboardingCommitPayloadSchema,
     RegulatoryStageSchema,
     SernageominMetadataSchema,
     StepUpOtpSendSchema,
     StepUpOtpVerifySchema,
+    ThirdPartyContractTypeSchema,
     UpdateB2BAccountProfilePayloadSchema,
     UpdateCorporateKycPayloadSchema,
     UpdateMiningProjectPayloadSchema,
     UpgradeTopologySchema,
     UpsertMiningTenurePayloadSchema,
     type B2BScope,
+    type ClarificationResolutionStatus,
     type EnamiReadinessItem,
+    type InstrumentCategory,
+    type InstrumentDigest,
+    type KmzGeometrySummary,
+    type MiningDocumentCategory,
     type MiningProjectProfile,
     type MiningTenure,
+    type OnboardingTenureInput,
     type OperationalTopology,
+    type OwnershipEntityKind,
+    type OwnershipMatchResult,
+    type ProjectInstrumentSummary,
+    type ProjectOwnershipSummary,
+    type RegulatoryStage,
+    type ThirdPartyMiningContract,
 } from '../contracts/mining-projects.contracts';
 import { evaluatePilotExpiration } from '../contracts/session.contracts';
 import { AuditLedger } from '../core/audit-ledger';
+import { generateSiteKmzBuffer, parseKmzOrKmlBuffer } from '../core/geo/kmzProcessor';
+import {
+    parseUtmStringToWgs84,
+    resolveSiteCoordinates,
+    SiteGeoIntelligenceService,
+} from '../core/geo/SiteGeoIntelligenceService';
+import {
+    formatHistoryAsCsv,
+    SiteEnvironmentalOperationsService,
+} from '../core/geo/SiteEnvironmentalOperationsService';
+import {
+    formatFuelReportAsCsv,
+    SiteFuelPricesService,
+} from '../core/geo/SiteFuelPricesService';
+import { buildCanonicalGeoFix } from '../core/geo/wgs84UtmProjection';
 import { CasStorageService } from '../core/media/CasStorageService';
-import { MiningLegalDocumentExtractorService } from '../core/mining/MiningLegalDocumentExtractorService';
+import { MediaDigestorServer } from '../core/media/MediaDigestorServer';
+import {
+    evaluateProjectComplianceAlerts,
+    MiningComplianceAlertsEngine,
+    suggestClarificationDocumentForAlert,
+} from '../core/mining/MiningComplianceAlertsEngine';
+import {
+    evaluateCdvFreshnessStatus,
+    MiningLegalDocumentExtractorService,
+} from '../core/mining/MiningLegalDocumentExtractorService';
 import { computeStepUpPayloadHash, StepUpOtpService } from '../core/security/StepUpOtpService';
 import { requireAuth } from '../middleware/auth';
 import {
@@ -64,6 +109,887 @@ import { validateTaxId } from '../utils/taxIdValidator';
  */
 
 const b2bProjectsRouter = Router();
+
+const kmzUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: {
+        fileSize: 25 * 1024 * 1024, // 25 MB máximo para .kmz/.kml
+    },
+});
+
+const CORPORATE_NAME_STOPWORDS = new Set([
+    'sociedad',
+    'soc',
+    'compania',
+    'cia',
+    'minera',
+    'empresa',
+    'spa',
+    'ltda',
+    'limitada',
+    'sa',
+    's',
+    'a',
+    'eirl',
+    'slm',
+    'contractual',
+    'legal',
+    'inversiones',
+    'servicios',
+    'de',
+    'del',
+    'la',
+    'el',
+    'los',
+    'las',
+    'y',
+]);
+
+function normalizeLegalEntityName(raw?: string | null): string {
+    return String(raw || '')
+        .trim()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+function extractCoreEntityTokens(raw?: string | null): string[] {
+    return normalizeLegalEntityName(raw)
+        .split(' ')
+        .filter((t) => t.length >= 2 && !CORPORATE_NAME_STOPWORDS.has(t));
+}
+
+function sendSafePdfExtractionError(res: Response, contextLabel: string, err: any) {
+    console.error(`[B2B-PROJECTS] ${contextLabel} error:`, err);
+    const rawMessage = String(err?.message || '').trim();
+    const isZodError =
+        err?.name === 'ZodError' ||
+        Array.isArray(err?.issues) ||
+        rawMessage.startsWith('[');
+    if (isZodError) {
+        return res.status(422).json({
+            error: 'No fue posible interpretar los datos del documento PDF. Verifique el archivo e intente nuevamente.',
+            code: 'PDF_EXTRACTION_UNREADABLE',
+        });
+    }
+    const status =
+        typeof err?.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 600
+            ? err.statusCode
+            : 500;
+    return res.status(status).json({
+        error: 'No fue posible procesar el documento PDF.',
+        code: 'PDF_EXTRACTION_FAILED',
+    });
+}
+
+function detectOwnershipEntityKind(accountTaxIdNormalized?: string | null, accountData?: Record<string, any>): OwnershipEntityKind {
+    const rawType = String(accountData?.entityKind || accountData?.entityType || '').trim().toUpperCase();
+    if (rawType === 'NATURAL_PERSON_WITH_GIRO' || rawType === 'NATURAL_PERSON') {
+        return 'NATURAL_PERSON_WITH_GIRO';
+    }
+    const clean = String(accountTaxIdNormalized || '').replace(/[^0-9]/g, '');
+    if (clean.length >= 7) {
+        const bodyDigits = Number(clean.slice(0, -1));
+        if (Number.isFinite(bodyDigits) && bodyDigits > 0 && bodyDigits < 50_000_000) {
+            return 'NATURAL_PERSON_WITH_GIRO';
+        }
+    }
+    return 'LEGAL_ENTITY';
+}
+
+/**
+ * Cruce determinista de titularidad CDV vs Cuenta B2B (Empresa o Persona Natural con Giro):
+ * - Nivel 1: Coincidencia exacta de RUT Módulo-11.
+ * - Nivel 2: Coincidencia de razón social / nombre completo normalizado cuando el CDV no imprime RUT.
+ */
+export function resolveTenureOwnershipMatch(
+    accountData: Record<string, any> | null | undefined,
+    kycData: Record<string, any> | null | undefined,
+    extractedCdv: {
+        registeredOwnerName?: string | null;
+        registeredOwnerTaxId?: string | null;
+    } | null | undefined
+): OwnershipMatchResult {
+    const acc = accountData || {};
+    const kyc = kycData || {};
+    const cdvOwnerName = String(extractedCdv?.registeredOwnerName || '').trim();
+    const cdvOwnerTaxRaw = String(extractedCdv?.registeredOwnerTaxId || '').trim();
+
+    const accountTaxRaw = String(acc.taxId || acc.rut || kyc.taxId || '').trim();
+    const accountRutCheck = accountTaxRaw ? validateTaxId(accountTaxRaw, 'CL') : null;
+    const accountTaxNorm = accountRutCheck?.normalized || accountTaxRaw.replace(/[\s.-]/g, '').toUpperCase();
+    const entityKind = detectOwnershipEntityKind(accountTaxNorm, acc);
+
+    const candidateAccountRuts = new Set<string>();
+    if (accountTaxNorm) candidateAccountRuts.add(accountTaxNorm);
+    if (kyc.taxId) {
+        const kChk = validateTaxId(String(kyc.taxId), 'CL');
+        if (kChk.normalized) candidateAccountRuts.add(kChk.normalized);
+    }
+    if (entityKind === 'NATURAL_PERSON_WITH_GIRO' && kyc.legalRepresentative?.taxId) {
+        const repChk = validateTaxId(String(kyc.legalRepresentative.taxId), 'CL');
+        if (repChk.normalized) candidateAccountRuts.add(repChk.normalized);
+    }
+
+    // Nivel 1: Cruce exacto por RUT Módulo-11
+    if (cdvOwnerTaxRaw) {
+        const cdvRutCheck = validateTaxId(cdvOwnerTaxRaw, 'CL');
+        const cdvTaxNorm = cdvRutCheck.normalized || cdvOwnerTaxRaw.replace(/[\s.-]/g, '').toUpperCase();
+        if (cdvTaxNorm && candidateAccountRuts.has(cdvTaxNorm)) {
+            return OwnershipMatchResultSchema.parse({
+                status: 'OWNED_AUTO_MATCHED',
+                requiresThirdPartyDocument: false,
+                entityKind,
+                matchedOwnerName: cdvOwnerName || String(acc.legalName || acc.name || '').trim() || null,
+                matchedOwnerTaxId: cdvRutCheck.formatted || cdvOwnerTaxRaw,
+                matchReason: 'Coincidencia exacta de RUT Módulo-11 entre titular del CDV y cuenta B2B.',
+            });
+        }
+        // Si el CDV trae RUT explícito y NO coincide con ningún RUT de la cuenta → Tercero obligatorio
+        if (cdvTaxNorm && candidateAccountRuts.size > 0) {
+            return OwnershipMatchResultSchema.parse({
+                status: 'THIRD_PARTY_REQUIRED',
+                requiresThirdPartyDocument: true,
+                entityKind,
+                matchedOwnerName: cdvOwnerName || null,
+                matchedOwnerTaxId: cdvRutCheck.formatted || cdvOwnerTaxRaw,
+                matchReason: 'El RUT del titular inscrito en el CDV difiere del RUT de la cuenta B2B.',
+            });
+        }
+    }
+
+    // Nivel 2: Cruce por razón social / nombre completo normalizado (cuando el CDV no imprime RUT)
+    if (cdvOwnerName) {
+        const cdvNorm = normalizeLegalEntityName(cdvOwnerName);
+        const cdvCoreTokens = extractCoreEntityTokens(cdvOwnerName);
+        const accountNameCandidates = [
+            acc.legalName,
+            acc.name,
+            acc.companyName,
+            acc.tradeName,
+            acc.nombreFantasia,
+            kyc.legalName,
+            kyc.tradeName,
+            ...(entityKind === 'NATURAL_PERSON_WITH_GIRO' ? [kyc.legalRepresentative?.fullName] : []),
+        ]
+            .map((v) => String(v || '').trim())
+            .filter((v) => v.length >= 2);
+
+        for (const cand of accountNameCandidates) {
+            const candNorm = normalizeLegalEntityName(cand);
+            if (!candNorm) continue;
+            if (candNorm === cdvNorm) {
+                return OwnershipMatchResultSchema.parse({
+                    status: 'OWNED_NAME_MATCH_CONFIRM',
+                    requiresThirdPartyDocument: false,
+                    entityKind,
+                    matchedOwnerName: cdvOwnerName,
+                    matchedOwnerTaxId: accountRutCheck?.formatted || accountTaxRaw || null,
+                    matchReason:
+                        'Coincidencia exacta de razón social/nombre entre CDV (sin RUT impreso) y cuenta B2B.',
+                });
+            }
+            const candCore = extractCoreEntityTokens(cand);
+            if (cdvCoreTokens.length >= 2 && candCore.length >= 2) {
+                const candSet = new Set(candCore);
+                const overlap = cdvCoreTokens.filter((t) => candSet.has(t)).length;
+                const ratio = overlap / Math.max(cdvCoreTokens.length, candCore.length);
+                if (ratio >= 0.85) {
+                    return OwnershipMatchResultSchema.parse({
+                        status: 'OWNED_NAME_MATCH_CONFIRM',
+                        requiresThirdPartyDocument: false,
+                        entityKind,
+                        matchedOwnerName: cdvOwnerName,
+                        matchedOwnerTaxId: accountRutCheck?.formatted || accountTaxRaw || null,
+                        matchReason:
+                            'Coincidencia normalizada de titular entre CDV (sin RUT impreso) y cuenta B2B; confirmar titularidad propia.',
+                    });
+                }
+            }
+        }
+    }
+
+    return OwnershipMatchResultSchema.parse({
+        status: 'THIRD_PARTY_REQUIRED',
+        requiresThirdPartyDocument: true,
+        entityKind,
+        matchedOwnerName: cdvOwnerName || null,
+        matchedOwnerTaxId: cdvOwnerTaxRaw || null,
+        matchReason:
+            'El titular inscrito en el CDV no coincide con la cuenta B2B; requiere título notariado habilitante de tercero.',
+    });
+}
+
+function buildOwnershipSummaryFromTenure(
+    tenure?: Partial<MiningTenure> | null
+): ProjectOwnershipSummary | null {
+    if (!tenure) return null;
+    const titleType = tenure.exploitationTitleType || 'OWNED';
+    const isOwn = titleType === 'OWNED';
+    const labelMap: Record<string, string> = {
+        OWNED: 'PROPIO',
+        LEASE: 'ARRIENDO',
+        SUBLEASE: 'SUBARRIENDO',
+        CESSION: 'CESIÓN',
+        PURCHASE_SALE: 'COMPRAVENTA',
+        PROMISE_OF_SALE: 'PROMESA COMPRAVENTA',
+        PURCHASE_OPTION_ART169: 'OPCIÓN ART. 169',
+        UNILATERAL_PURCHASE_OPTION: 'OPCIÓN UNILATERAL',
+        EXPLOITATION_CONTRACT: 'CONTRATO EXPLOTACIÓN',
+        USUFRUCT: 'USUFRUCTO',
+        COMODATO: 'COMODATO',
+        SPECIAL_MANDATE: 'MANDATO ESPECIAL',
+        MANDATE_OR_CESSION: 'MANDATO / CESIÓN',
+        OTHER_NOTARIZED_TITLE: tenure.thirdPartyContract?.customTitleLabel || 'TÍTULO TERCERO',
+    };
+    const freshness = evaluateCdvFreshnessStatus(tenure.cdvIssueDate);
+    return {
+        isOwn,
+        titleType,
+        label: labelMap[titleType] || titleType,
+        cdvIssueDate: tenure.cdvIssueDate || null,
+        cdvObsolete: freshness === 'OBSOLETE_90D',
+        registeredOwnerName: tenure.registeredOwnerName || null,
+        rolNacionalMinero: tenure.rolNacionalMinero || null,
+    };
+}
+
+function normalizeIsoDateOnly(raw?: unknown): string | null {
+    if (typeof raw !== 'string') return null;
+    const clean = raw.trim();
+    const m = clean.match(/^(\d{4}-\d{2}-\d{2})/);
+    if (m) return m[1];
+    const cl = clean.match(/^(\d{2})[\/\-](\d{2})[\/\-](\d{4})$/);
+    if (cl) return `${cl[3]}-${cl[2]}-${cl[1]}`;
+    return null;
+}
+
+function computeTgrPatentStatusValue(params: {
+    casSha256?: string | null;
+    paidYears?: number[];
+    periodEndDate?: string | null;
+    paymentDate?: string | null;
+    explicitStatus?: unknown;
+}): 'VALID' | 'OVERDUE' | 'MISSING' {
+    let latestPaidYear = 0;
+    for (const y of params.paidYears || []) {
+        const n = Number(y);
+        if (Number.isInteger(n) && n >= 2000 && n <= 2100 && n > latestPaidYear) {
+            latestPaidYear = n;
+        }
+    }
+    const periodEndIso = normalizeIsoDateOnly(params.periodEndDate);
+    if (periodEndIso) {
+        const d = new Date(`${periodEndIso}T00:00:00.000Z`);
+        const yr = d.getUTCFullYear();
+        const mo = d.getUTCMonth() + 1;
+        const derived = mo <= 2 ? yr - 1 : yr;
+        if (derived > latestPaidYear) latestPaidYear = derived;
+    } else {
+        const payIso = normalizeIsoDateOnly(params.paymentDate);
+        if (payIso) {
+            const d = new Date(`${payIso}T00:00:00.000Z`);
+            const yr = d.getUTCFullYear();
+            const mo = d.getUTCMonth() + 1;
+            const derived = mo >= 3 ? yr : yr - 1;
+            if (derived > latestPaidYear) latestPaidYear = derived;
+        }
+    }
+    if (!params.casSha256 && latestPaidYear <= 0) {
+        return 'MISSING';
+    }
+    if (latestPaidYear > 0) {
+        const evalRes = MiningComplianceAlertsEngine.evaluateTgrPatentTaxPeriod(Date.now(), latestPaidYear);
+        return evalRes.status === 'OVERDUE' ? 'OVERDUE' : 'VALID';
+    }
+    const exp = String(params.explicitStatus || '').trim().toUpperCase();
+    if (exp === 'OVERDUE') return 'OVERDUE';
+    if (exp === 'VALID') return 'VALID';
+    return params.casSha256 ? 'VALID' : 'MISSING';
+}
+
+function cleanTgrTaxIdForCompare(raw?: unknown): string {
+    return String(raw || '')
+        .replace(/[\s.-]/g, '')
+        .trim()
+        .toUpperCase();
+}
+
+function parsePositiveNumericHintForTenure(raw: unknown): number | null {
+    if (typeof raw === 'number') return Number.isFinite(raw) && raw > 0 ? raw : null;
+    const s = String(raw || '').trim();
+    if (!s) return null;
+    const match = s.match(/(\d{1,3}(?:\.\d{3})+|\d+)(?:[.,](\d+))?/);
+    if (!match) return null;
+    const intPart = match[1].replace(/\./g, '');
+    const decPart = match[2] ? `.${match[2]}` : '';
+    const n = Number(`${intPart}${decPart}`);
+    return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function extractRolAndSurfaceFromApprovedFacts(
+    facts: Array<{ label?: string; value?: string }> | undefined
+): { rolNacionalMinero?: string; surfaceHa?: number } {
+    if (!Array.isArray(facts) || facts.length === 0) return {};
+    let rolNacionalMinero: string | undefined;
+    let surfaceHa: number | undefined;
+    for (const f of facts) {
+        const label = String(f?.label || '')
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .trim()
+            .toUpperCase();
+        const val = String(f?.value || '').trim();
+        if (!label || !val) continue;
+        if (
+            !rolNacionalMinero &&
+            /\bROL\s+(?:NACIONAL(?:\s+MINERO)?|MINERO)\b/.test(label) &&
+            !/\bRUT\b/.test(label)
+        ) {
+            rolNacionalMinero = val.slice(0, 64);
+        }
+        if (surfaceHa === undefined && /\b(?:SUPERFICIE|HECTAREA(?:S)?)\b/.test(label)) {
+            const parsed = parsePositiveNumericHintForTenure(val);
+            if (parsed !== null) surfaceHa = parsed;
+        }
+    }
+    return {
+        ...(rolNacionalMinero ? { rolNacionalMinero } : {}),
+        ...(surfaceHa !== undefined ? { surfaceHa } : {}),
+    };
+}
+
+function deriveTgrReceiptPaidYear(params: {
+    explicitYear?: unknown;
+    dueDate?: string | null;
+    paymentDate?: string | null;
+}): number | null {
+    const exp = Number(params.explicitYear || 0);
+    if (Number.isInteger(exp) && exp >= 1990 && exp <= 2100) return exp;
+    const dueIso = normalizeIsoDateOnly(params.dueDate);
+    if (dueIso) {
+        const dy = Number(dueIso.slice(0, 4));
+        const dm = Number(dueIso.slice(5, 7));
+        const yr = dm <= 2 ? dy - 1 : dy;
+        if (Number.isInteger(yr) && yr >= 1990 && yr <= 2100) return yr;
+    }
+    const payIso = normalizeIsoDateOnly(params.paymentDate);
+    if (payIso) {
+        const py = Number(payIso.slice(0, 4));
+        const pm = Number(payIso.slice(5, 7));
+        const yr = pm >= 3 ? py : py - 1;
+        if (Number.isInteger(yr) && yr >= 1990 && yr <= 2100) return yr;
+    }
+    return null;
+}
+
+function inferIncomingTgrSubtype(
+    patch: Record<string, any>,
+    explicitFallback?: unknown
+): 'CERTIFICADO_PAGO' | 'COMPROBANTE_TRANSACCION' {
+    const raw = String(
+        patch.documentSubtype ?? patch.tgrDocumentSubtype ?? explicitFallback ?? ''
+    )
+        .trim()
+        .toUpperCase();
+    if (raw === 'COMPROBANTE_TRANSACCION') return 'COMPROBANTE_TRANSACCION';
+    if (raw === 'CERTIFICADO_PAGO') return 'CERTIFICADO_PAGO';
+
+    const hasCertFields = Boolean(
+        patch.certificateNumber ||
+            patch.tgrCertificateNumber ||
+            patch.fojas ||
+            patch.tgrFojas ||
+            patch.tasaAnual ||
+            patch.tgrTasaAnual ||
+            patch.registroTipo ||
+            patch.tgrRegistroTipo ||
+            patch.regProvComunaCode
+    );
+    if (hasCertFields) return 'CERTIFICADO_PAGO';
+
+    const hasReceiptFields = Boolean(
+        patch.bankInstitution ||
+            patch.tgrReceiptBankInstitution ||
+            patch.tgrReceiptCasSha256 ||
+            (patch.transactionId && !patch.certificateNumber && !patch.fojas)
+    );
+    if (hasReceiptFields) return 'COMPROBANTE_TRANSACCION';
+
+    return 'CERTIFICADO_PAGO';
+}
+
+const AUDIT_GLOBAL_GAP_RULE_CODES = new Set([
+    'CDV_MISSING',
+    'TGR_PATENT_MISSING',
+    'TGR_CERTIFICADO_MISSING',
+    'THIRD_PARTY_TITLE_MISSING',
+    'INSTRUMENT_MISSING',
+    'ROL_NACIONAL_MINERO_MISSING',
+]);
+
+function isGlobalGapRuleCode(ruleCode?: string): boolean {
+    const code = String(ruleCode || '').trim().toUpperCase();
+    return AUDIT_GLOBAL_GAP_RULE_CODES.has(code) || code.endsWith('_MISSING');
+}
+
+function buildConsolidatedOnboardingTenurePayload(params: {
+    tenureId: string;
+    projectId: string;
+    tenantId: string;
+    tIn: Partial<OnboardingTenureInput>;
+    resolvedRegion: string;
+    resolvedCommune: string;
+    cdvDoc?: {
+        casSha256?: string | null;
+        downloadUrl?: string | null;
+        fileName?: string | null;
+        originalBytes?: number;
+        optimizedBytes?: number;
+        savingsPct?: number;
+        extractedFacts?: any[];
+    } | null;
+    certDoc?: {
+        casSha256?: string | null;
+        downloadUrl?: string | null;
+        fileName?: string | null;
+        originalBytes?: number;
+        optimizedBytes?: number;
+        savingsPct?: number;
+    } | null;
+    receiptDoc?: {
+        casSha256?: string | null;
+        downloadUrl?: string | null;
+        fileName?: string | null;
+        originalBytes?: number;
+        optimizedBytes?: number;
+        savingsPct?: number;
+    } | null;
+    primaryTgrIsReceipt: boolean;
+    hasTgrCertFlag?: boolean;
+    hasTgrReceiptFlag?: boolean;
+    hasCdvFlag?: boolean;
+    mergedThirdPartyContract: ThirdPartyMiningContract | null;
+    thirdPartyDoc?: {
+        casSha256?: string | null;
+        downloadUrl?: string | null;
+        fileName?: string | null;
+        originalBytes?: number;
+        optimizedBytes?: number;
+        savingsPct?: number;
+        executiveSummary?: string | null;
+        criticalFacts?: Array<{ label?: string; value?: string }>;
+        extractedDeadlines?: any[];
+    } | null;
+    instrumentCriticalFacts?: Array<{ label?: string; value?: string }>;
+    declaredOwnershipMode?: 'OWNED' | 'THIRD_PARTY';
+    ownershipMatch?: OwnershipMatchResult | null;
+    thirdPartyPrivateDocId?: string | null;
+    permitExpiryDate: string | null;
+    effectiveLegalExpiryDate: string | null;
+    nowIso: string;
+    skipStrictSchemaParse?: boolean;
+}): Record<string, any> {
+    const { tIn, certDoc, receiptDoc, primaryTgrIsReceipt, mergedThirdPartyContract } = params;
+    const cdvIssueIso = normalizeIsoDateOnly(tIn.cdvIssueDate) || null;
+    const tgrPaidYears = Array.isArray(tIn.tgrPatentPaidYears)
+        ? Array.from(
+              new Set(
+                  tIn.tgrPatentPaidYears
+                      .map((y) => Number(y))
+                      .filter((y) => Number.isInteger(y) && y >= 2000 && y <= 2100)
+              )
+          ).sort((a, b) => a - b)
+        : [];
+
+    const resolvedTgrSubtype: 'CERTIFICADO_PAGO' | 'COMPROBANTE_TRANSACCION' | null =
+        certDoc || params.hasTgrCertFlag
+            ? 'CERTIFICADO_PAGO'
+            : receiptDoc || params.hasTgrReceiptFlag || tIn.tgrReceiptCasSha256 || primaryTgrIsReceipt
+            ? 'COMPROBANTE_TRANSACCION'
+            : tIn.tgrDocumentSubtype ?? null;
+
+    const isReceiptOnlyOnboarding =
+        resolvedTgrSubtype === 'COMPROBANTE_TRANSACCION' && !certDoc && !params.hasTgrCertFlag;
+
+    const tgrPatentCasSha256 = isReceiptOnlyOnboarding
+        ? null
+        : tIn.tgrPatentCasSha256 ??
+          certDoc?.casSha256 ??
+          (params.hasTgrCertFlag ? 'a'.repeat(64) : null);
+    const tgrReceiptCasSha256 =
+        tIn.tgrReceiptCasSha256 ??
+        receiptDoc?.casSha256 ??
+        (isReceiptOnlyOnboarding
+            ? tIn.tgrPatentCasSha256 ?? (params.hasTgrReceiptFlag ? 'b'.repeat(64) : null)
+            : params.hasTgrReceiptFlag
+            ? 'b'.repeat(64)
+            : null);
+
+    const tgrPatentPaymentDate = normalizeIsoDateOnly(tIn.tgrPatentPaymentDate);
+    const latestTgrYear =
+        tgrPaidYears.length > 0 ? tgrPaidYears[tgrPaidYears.length - 1] : undefined;
+    const tgrReceiptPaymentDate =
+        normalizeIsoDateOnly(tIn.tgrReceiptPaymentDate) ??
+        (isReceiptOnlyOnboarding ? tgrPatentPaymentDate : null);
+    const tgrReceiptDueDate =
+        normalizeIsoDateOnly(tIn.tgrReceiptDueDate) ??
+        (isReceiptOnlyOnboarding && latestTgrYear !== undefined ? `${latestTgrYear}-03-31` : null);
+    const tgrReceiptPaidYear = deriveTgrReceiptPaidYear({
+        explicitYear:
+            tIn.tgrReceiptPaidYear ?? (isReceiptOnlyOnboarding ? latestTgrYear : undefined),
+        dueDate: tgrReceiptDueDate,
+        paymentDate: tgrReceiptPaymentDate,
+    });
+
+    const effectivePaidYearsForStatus = [...tgrPaidYears];
+    if (tgrReceiptPaidYear !== null) {
+        const certTaxClean = cleanTgrTaxIdForCompare(tIn.tgrPayerTaxId);
+        const receiptTaxClean = cleanTgrTaxIdForCompare(
+            tIn.tgrReceiptPayerTaxId ?? tIn.tgrPayerTaxId
+        );
+        if (!certTaxClean || !receiptTaxClean || certTaxClean === receiptTaxClean) {
+            effectivePaidYearsForStatus.push(tgrReceiptPaidYear);
+        }
+    }
+
+    const tgrPatentPeriodEndDate =
+        normalizeIsoDateOnly(tIn.tgrPatentPeriodEndDate) ??
+        (latestTgrYear !== undefined
+            ? `${latestTgrYear + 1}-02-28`
+            : isReceiptOnlyOnboarding && tgrReceiptPaidYear !== null
+            ? `${tgrReceiptPaidYear + 1}-02-28`
+            : null);
+
+    const tgrPatentStatus = computeTgrPatentStatusValue({
+        casSha256: tgrPatentCasSha256 || tgrReceiptCasSha256,
+        paidYears: effectivePaidYearsForStatus,
+        periodEndDate: tgrPatentPeriodEndDate,
+        paymentDate: tgrPatentPaymentDate ?? tgrReceiptPaymentDate,
+        explicitStatus: tIn.tgrPatentStatus,
+    });
+
+    const rescuedFromInstrument = extractRolAndSurfaceFromApprovedFacts(
+        params.instrumentCriticalFacts
+    );
+    const rescuedFromThirdPartyDoc = extractRolAndSurfaceFromApprovedFacts(
+        params.thirdPartyDoc?.criticalFacts
+    );
+    const rescuedFromThirdPartyContract = extractRolAndSurfaceFromApprovedFacts(
+        mergedThirdPartyContract?.criticalFacts
+    );
+    const resolvedRolNacionalMinero =
+        String(tIn.rolNacionalMinero || '').trim() ||
+        rescuedFromInstrument.rolNacionalMinero ||
+        rescuedFromThirdPartyDoc.rolNacionalMinero ||
+        rescuedFromThirdPartyContract.rolNacionalMinero ||
+        '';
+    const resolvedSurfaceHa =
+        typeof tIn.surfaceHa === 'number' && tIn.surfaceHa > 0
+            ? tIn.surfaceHa
+            : rescuedFromInstrument.surfaceHa ??
+              rescuedFromThirdPartyDoc.surfaceHa ??
+              rescuedFromThirdPartyContract.surfaceHa ??
+              null;
+
+    const isDeclaredThirdParty =
+        params.declaredOwnershipMode === 'THIRD_PARTY' ||
+        Boolean(params.ownershipMatch?.requiresThirdPartyDocument) ||
+        Boolean(mergedThirdPartyContract);
+    const resolvedTitleType =
+        mergedThirdPartyContract?.contractType ||
+        (tIn.exploitationTitleType && tIn.exploitationTitleType !== 'OWNED'
+            ? tIn.exploitationTitleType
+            : isDeclaredThirdParty
+            ? 'LEASE'
+            : 'OWNED');
+    const resolvedOwnershipMatchStatus =
+        tIn.ownershipMatchStatus ??
+        params.ownershipMatch?.status ??
+        (params.declaredOwnershipMode === 'THIRD_PARTY' ? 'THIRD_PARTY_REQUIRED' : null);
+
+    const cdvOrigBytes = tIn.cdvOriginalBytes ?? params.cdvDoc?.originalBytes;
+    const cdvOptBytes = tIn.cdvOptimizedBytes ?? params.cdvDoc?.optimizedBytes;
+    const cdvSavePct = tIn.cdvSavingsPct ?? params.cdvDoc?.savingsPct;
+    const tgrOrigBytes = tIn.tgrPatentOriginalBytes ?? certDoc?.originalBytes;
+    const tgrOptBytes = tIn.tgrPatentOptimizedBytes ?? certDoc?.optimizedBytes;
+    const tgrSavePct = tIn.tgrPatentSavingsPct ?? certDoc?.savingsPct;
+    const receiptOrigBytes =
+        tIn.tgrReceiptOriginalBytes ??
+        receiptDoc?.originalBytes ??
+        (isReceiptOnlyOnboarding ? tIn.tgrPatentOriginalBytes : undefined);
+    const receiptOptBytes =
+        tIn.tgrReceiptOptimizedBytes ??
+        receiptDoc?.optimizedBytes ??
+        (isReceiptOnlyOnboarding ? tIn.tgrPatentOptimizedBytes : undefined);
+    const receiptSavePct =
+        tIn.tgrReceiptSavingsPct ??
+        receiptDoc?.savingsPct ??
+        (isReceiptOnlyOnboarding ? tIn.tgrPatentSavingsPct : undefined);
+
+    const resolvedPaidYears =
+        tgrPaidYears.length > 0
+            ? tgrPaidYears
+            : isReceiptOnlyOnboarding && tgrReceiptPaidYear !== null
+            ? [tgrReceiptPaidYear]
+            : [];
+
+    const rawTenureRecord: Record<string, any> = {
+        tenureId: params.tenureId,
+        projectId: params.projectId,
+        tenantId: params.tenantId,
+        conservadorMinas: tIn.conservadorMinas || '',
+        registroTipo: tIn.registroTipo ?? null,
+        fojas: tIn.fojas || '',
+        vuelta: tIn.vuelta ?? null,
+        numero: tIn.numero || '',
+        anio: tIn.anio ?? null,
+        concessionName: tIn.concessionName || '',
+        cantidadPertenencias: tIn.cantidadPertenencias ?? null,
+        concessionType: tIn.concessionType || 'EXPLOITATION',
+        commune: tIn.commune || params.resolvedCommune || '',
+        region: tIn.region || params.resolvedRegion || '',
+        surfaceHa: resolvedSurfaceHa,
+        rolNacionalMinero: resolvedRolNacionalMinero,
+        crsDatum: tIn.crsDatum || 'SIRGAS-Chile',
+        registeredOwnerName:
+            tIn.registeredOwnerName || params.ownershipMatch?.matchedOwnerName || '',
+        registeredOwnerTaxId:
+            tIn.registeredOwnerTaxId || params.ownershipMatch?.matchedOwnerTaxId || '',
+        cdvIssueDate: cdvIssueIso,
+        cdvFreshnessStatus: tIn.cdvFreshnessStatus || evaluateCdvFreshnessStatus(cdvIssueIso),
+        cdvAdditionalFacts: tIn.cdvAdditionalFacts || params.cdvDoc?.extractedFacts || [],
+        cdvCasSha256:
+            tIn.cdvCasSha256 ??
+            params.cdvDoc?.casSha256 ??
+            (params.hasCdvFlag ? 'c'.repeat(64) : null),
+        cdvDownloadUrl: tIn.cdvDownloadUrl ?? params.cdvDoc?.downloadUrl ?? null,
+        cdvFileName: tIn.cdvFileName ?? params.cdvDoc?.fileName ?? null,
+        ...(cdvOrigBytes !== undefined ? { cdvOriginalBytes: cdvOrigBytes } : {}),
+        ...(cdvOptBytes !== undefined ? { cdvOptimizedBytes: cdvOptBytes } : {}),
+        ...(cdvSavePct !== undefined ? { cdvSavingsPct: cdvSavePct } : {}),
+        tgrDocumentSubtype: resolvedTgrSubtype,
+        tgrPatentPaidYears: resolvedPaidYears,
+        tgrPatentReducedBenefit: Boolean(tIn.tgrPatentReducedBenefit),
+        tgrPatentCasSha256,
+        tgrPatentDownloadUrl: isReceiptOnlyOnboarding
+            ? null
+            : tIn.tgrPatentDownloadUrl ?? certDoc?.downloadUrl ?? null,
+        tgrPatentFileName: isReceiptOnlyOnboarding
+            ? null
+            : tIn.tgrPatentFileName ?? certDoc?.fileName ?? null,
+        ...(!isReceiptOnlyOnboarding && tgrOrigBytes !== undefined
+            ? { tgrPatentOriginalBytes: tgrOrigBytes }
+            : {}),
+        ...(!isReceiptOnlyOnboarding && tgrOptBytes !== undefined
+            ? { tgrPatentOptimizedBytes: tgrOptBytes }
+            : {}),
+        ...(!isReceiptOnlyOnboarding && tgrSavePct !== undefined
+            ? { tgrPatentSavingsPct: tgrSavePct }
+            : {}),
+        tgrPatentFolio: tIn.tgrPatentFolio ?? tIn.tgrReceiptFolio ?? null,
+        tgrPatentPaymentDate: tgrPatentPaymentDate ?? tgrReceiptPaymentDate,
+        tgrPatentPeriodEndDate,
+        tgrPatentStatus,
+        tgrPatentConcessionName: tIn.tgrPatentConcessionName ?? null,
+        tgrPatentCommune: tIn.tgrPatentCommune ?? null,
+        tgrCertificateNumber: isReceiptOnlyOnboarding ? null : tIn.tgrCertificateNumber ?? null,
+        tgrPayerName: isReceiptOnlyOnboarding ? null : tIn.tgrPayerName ?? null,
+        tgrPayerTaxId:
+            tIn.tgrPayerTaxId ??
+            (isReceiptOnlyOnboarding ? tIn.tgrReceiptPayerTaxId ?? null : null),
+        tgrCantidadPertenencias: isReceiptOnlyOnboarding
+            ? null
+            : tIn.tgrCantidadPertenencias ?? null,
+        tgrUbicacionPertenencia: isReceiptOnlyOnboarding
+            ? null
+            : tIn.tgrUbicacionPertenencia ?? null,
+        tgrRegistroTipo: isReceiptOnlyOnboarding ? null : tIn.tgrRegistroTipo ?? null,
+        tgrFojas: isReceiptOnlyOnboarding ? null : tIn.tgrFojas ?? null,
+        tgrNumero: isReceiptOnlyOnboarding ? null : tIn.tgrNumero ?? null,
+        tgrAnio: isReceiptOnlyOnboarding ? null : tIn.tgrAnio ?? null,
+        tgrConservadorComuna: isReceiptOnlyOnboarding ? null : tIn.tgrConservadorComuna ?? null,
+        tgrTasaAnual: isReceiptOnlyOnboarding ? null : tIn.tgrTasaAnual ?? null,
+        tgrValorUtm: isReceiptOnlyOnboarding ? null : tIn.tgrValorUtm ?? null,
+        tgrValorUtmMesPago: isReceiptOnlyOnboarding ? null : tIn.tgrValorUtmMesPago ?? null,
+        tgrTotalPagadoClp: tIn.tgrTotalPagadoClp ?? tIn.tgrReceiptTotalPaidClp ?? null,
+        tgrSancionArt149Clp: isReceiptOnlyOnboarding ? null : tIn.tgrSancionArt149Clp ?? null,
+        tgrLatePaymentWithSurcharge: tIn.tgrLatePaymentWithSurcharge ?? null,
+        tgrReceiptCasSha256,
+        tgrReceiptFilename:
+            tIn.tgrReceiptFilename ??
+            receiptDoc?.fileName ??
+            (isReceiptOnlyOnboarding ? tIn.tgrPatentFileName ?? null : null),
+        tgrReceiptFolio:
+            tIn.tgrReceiptFolio ??
+            (isReceiptOnlyOnboarding ? tIn.tgrPatentFolio ?? null : null),
+        tgrReceiptPaidYear,
+        tgrReceiptDueDate,
+        tgrReceiptPaymentDate,
+        tgrReceiptTotalPaidClp:
+            tIn.tgrReceiptTotalPaidClp ??
+            (isReceiptOnlyOnboarding ? tIn.tgrTotalPagadoClp ?? null : null),
+        tgrReceiptBankInstitution: tIn.tgrReceiptBankInstitution ?? null,
+        tgrReceiptTransactionId: tIn.tgrReceiptTransactionId ?? null,
+        tgrReceiptPayerTaxId:
+            tIn.tgrReceiptPayerTaxId ??
+            (isReceiptOnlyOnboarding ? tIn.tgrPayerTaxId ?? null : null),
+        tgrReceiptOriginalBytes: receiptOrigBytes ?? null,
+        tgrReceiptOptimizedBytes: receiptOptBytes ?? null,
+        tgrReceiptSavingsPct: receiptSavePct ?? null,
+        ownershipMatchStatus: resolvedOwnershipMatchStatus,
+        exploitationTitleType: resolvedTitleType,
+        thirdPartyContract: mergedThirdPartyContract
+            ? {
+                  ...mergedThirdPartyContract,
+                  grantorTaxId: String(mergedThirdPartyContract.grantorTaxId || '').trim(),
+                  contractCasSha256:
+                      mergedThirdPartyContract.contractCasSha256 ??
+                      params.thirdPartyDoc?.casSha256 ??
+                      null,
+                  downloadUrl:
+                      mergedThirdPartyContract.downloadUrl ??
+                      params.thirdPartyDoc?.downloadUrl ??
+                      null,
+                  fileName:
+                      mergedThirdPartyContract.fileName ??
+                      params.thirdPartyDoc?.fileName ??
+                      null,
+                  ...(mergedThirdPartyContract.originalBytes !== undefined ||
+                  params.thirdPartyDoc?.originalBytes !== undefined
+                      ? {
+                            originalBytes:
+                                mergedThirdPartyContract.originalBytes ??
+                                params.thirdPartyDoc?.originalBytes,
+                        }
+                      : {}),
+                  ...(mergedThirdPartyContract.optimizedBytes !== undefined ||
+                  params.thirdPartyDoc?.optimizedBytes !== undefined
+                      ? {
+                            optimizedBytes:
+                                mergedThirdPartyContract.optimizedBytes ??
+                                params.thirdPartyDoc?.optimizedBytes,
+                        }
+                      : {}),
+                  ...(mergedThirdPartyContract.savingsPct !== undefined ||
+                  params.thirdPartyDoc?.savingsPct !== undefined
+                      ? {
+                            savingsPct:
+                                mergedThirdPartyContract.savingsPct ??
+                                params.thirdPartyDoc?.savingsPct,
+                        }
+                      : {}),
+                  executiveSummary:
+                      mergedThirdPartyContract.executiveSummary ??
+                      params.thirdPartyDoc?.executiveSummary ??
+                      null,
+                  criticalFacts:
+                      mergedThirdPartyContract.criticalFacts ??
+                      params.thirdPartyDoc?.criticalFacts ??
+                      [],
+                  extractedDeadlines:
+                      mergedThirdPartyContract.extractedDeadlines ??
+                      params.thirdPartyDoc?.extractedDeadlines ??
+                      [],
+                  dynamicFactsRefId: params.thirdPartyPrivateDocId ?? null,
+              }
+            : null,
+        permitExpiryDate: params.permitExpiryDate,
+        effectiveLegalExpiryDate: params.effectiveLegalExpiryDate,
+        createdAt: params.nowIso,
+        updatedAt: params.nowIso,
+    };
+
+    return params.skipStrictSchemaParse
+        ? rawTenureRecord
+        : MiningTenureSchema.parse(rawTenureRecord);
+}
+
+function buildInstrumentSummaryFromProject(
+    project: Record<string, any>
+): ProjectInstrumentSummary {
+    const digest = project.instrumentDigest as InstrumentDigest | null | undefined;
+    const stage = String(project.regulatoryStage || 'DESIGN_NO_EXPLOITATION');
+    const instrumentCategory: InstrumentCategory =
+        digest?.instrumentCategory ||
+        (stage === 'DESIGN_NO_EXPLOITATION'
+            ? 'PROYECTO_DISENO'
+            : stage === 'DECLARACION_MINERA'
+            ? 'DECLARACION_MINERA'
+            : 'PEC');
+
+    const expiryDate =
+        digest?.expiryDate || project.sernageomin?.expiryDate || null;
+    const expMs = expiryDate ? Date.parse(`${String(expiryDate).slice(0, 10)}T23:59:59.999Z`) : NaN;
+    const isExpired = Number.isFinite(expMs) && Date.now() > expMs;
+
+    const label =
+        instrumentCategory === 'PROYECTO_DISENO'
+            ? project.designTargetInstrument === 'DECLARACION_MINERA'
+                ? 'PROYECTO (DM)'
+                : project.designTargetInstrument === 'PEC'
+                ? 'PROYECTO (PEC)'
+                : 'PROYECTO (DISEÑO)'
+            : instrumentCategory === 'DECLARACION_MINERA'
+            ? 'DECLARACIÓN MINERA'
+            : 'PEC';
+
+    return {
+        instrumentCategory,
+        label,
+        resolutionNumber: digest?.resolutionNumber || project.sernageomin?.resolutionNumber || null,
+        expiryDate,
+        authorizedMonthlyTpm:
+            digest?.authorizedMonthlyTpm ?? project.sernageomin?.authorizedMonthlyTpm ?? null,
+        isExpired,
+    };
+}
+
+function enrichProjectListRecord(raw: Record<string, any>): Record<string, any> {
+    const hasLocation =
+        typeof raw.hasLocation === 'boolean'
+            ? raw.hasLocation
+            : Boolean(
+                  raw.geoFix?.lat !== undefined ||
+                      raw.kmzAsset?.centroid ||
+                      (typeof raw.commune === 'string' && raw.commune.trim().length > 0)
+              );
+    const elevationM =
+        typeof raw.elevationM === 'number'
+            ? raw.elevationM
+            : typeof raw.geoFix?.altitudeM === 'number'
+            ? raw.geoFix.altitudeM
+            : null;
+    const hipobariaDs594Active =
+        typeof raw.hipobariaDs594Active === 'boolean'
+            ? raw.hipobariaDs594Active
+            : elevationM !== null && elevationM >= 3000;
+    const coverMediaUrl =
+        raw.coverMediaUrl ??
+        raw.instrumentDigest?.extractedMedia?.[0]?.downloadUrl ??
+        null;
+    const operationalEligibility =
+        raw.operationalEligibility ??
+        raw.alertsSummary?.operationalEligibility ??
+        (String(raw.regulatoryStage || '').toUpperCase() === 'DESIGN_NO_EXPLOITATION'
+            ? 'DESIGN_ONLY'
+            : undefined);
+
+    return {
+        ...raw,
+        alertsSummary: raw.alertsSummary ?? null,
+        ...(operationalEligibility ? { operationalEligibility } : {}),
+        ownershipSummary: raw.ownershipSummary ?? null,
+        instrumentSummary: raw.instrumentSummary ?? buildInstrumentSummaryFromProject(raw),
+        hasLocation,
+        elevationM,
+        hipobariaDs594Active,
+        coverMediaUrl,
+    };
+}
 
 interface ResolvedB2BContext {
     uid: string;
@@ -991,7 +1917,7 @@ b2bProjectsRouter.post(
             });
             if (!registryEntry) {
                 return res.status(404).json({
-                    error: 'Documento CAS no encontrado en el espacio privado de la cuenta.',
+                    error: 'Documento PDF no encontrado en el espacio privado de la cuenta.',
                     code: 'CAS_DOCUMENT_NOT_FOUND',
                 });
             }
@@ -1001,7 +1927,7 @@ b2bProjectsRouter.post(
                 tenantId: ctx.tenantId,
             });
             if (!blob || !blob.buffer.length) {
-                return res.status(404).json({ error: 'Binario PDF CAS no disponible.' });
+                return res.status(404).json({ error: 'Archivo PDF no disponible para procesamiento.' });
             }
 
             const extraction = await MiningLegalDocumentExtractorService.extractFromPdfBuffer(
@@ -1024,7 +1950,7 @@ b2bProjectsRouter.post(
                 extraction,
             });
         } catch (err: any) {
-            return res.status(500).json({ error: err?.message || 'Error extrayendo antecedentes KYC desde PDF CAS.' });
+            return sendSafePdfExtractionError(res, 'account/kyc/extract', err);
         }
     }
 );
@@ -1271,6 +2197,8 @@ b2bProjectsRouter.post(
 
 /**
  * GET /api/b2b/projects
+ * Enriquecido O(1) con `alertsSummary`, `ownershipSummary`, `instrumentSummary`,
+ * `hasLocation`, `elevationM`, `hipobariaDs594Active` y `coverMediaUrl`.
  */
 b2bProjectsRouter.get('/projects', async (req: B2BScopedRequest, res: Response) => {
     try {
@@ -1281,7 +2209,7 @@ b2bProjectsRouter.get('/projects', async (req: B2BScopedRequest, res: Response) 
             .get();
 
         const projects = snap.docs
-            .map((d) => ({ projectId: d.id, ...(d.data() || {}) }))
+            .map((d) => enrichProjectListRecord({ projectId: d.id, ...(d.data() || {}) }))
             .filter((p) => canAccessProject(ctx, p.projectId, p))
             .sort((a: any, b: any) =>
                 String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || ''))
@@ -1297,6 +2225,1211 @@ b2bProjectsRouter.get('/projects', async (req: B2BScopedRequest, res: Response) 
         return res.status(500).json({ error: err?.message || 'Error listando proyectos mineros.' });
     }
 });
+
+/**
+ * POST /api/b2b/projects/documents/extract-preview
+ * Extracción stateless previa a la creación de `projectId` para el wizard de registro:
+ * CDV (+ auto-cruce de titularidad contra `accounts/{tenantId}`), Título de Tercero ad-hoc,
+ * o PEC/Declaración Minera (+ cosecha óptica WebP CAS vía `PdfVisualHarvester`) + alertas preliminares.
+ */
+b2bProjectsRouter.post(
+    '/projects/documents/extract-preview',
+    requireContractualAdmin,
+    aiRateLimiter,
+    async (req: B2BScopedRequest, res: Response) => {
+        try {
+            const ctx = req.b2bContext!;
+            const parsed = ExtractDocumentPreviewPayloadSchema.safeParse(req.body || {});
+            if (!parsed.success) {
+                return res.status(400).json({
+                    error: 'Parámetros de pre-extracción documental inválidos.',
+                    code: 'INVALID_EXTRACT_PREVIEW_PAYLOAD',
+                });
+            }
+
+            const payload = parsed.data;
+            const registryEntry = await CasStorageService.resolveRegistryEntryBySha256(payload.casSha256, {
+                scope: 'TENANT_PRIVATE',
+                tenantId: ctx.tenantId,
+            });
+            if (!registryEntry) {
+                return res.status(404).json({
+                    error: 'Documento PDF no encontrado en el repositorio privado de la cuenta.',
+                    code: 'CAS_DOCUMENT_NOT_FOUND',
+                });
+            }
+
+            const blob = await CasStorageService.readCasBlob(registryEntry.storagePath, {
+                scope: 'TENANT_PRIVATE',
+                tenantId: ctx.tenantId,
+            });
+            if (!blob || !blob.buffer.length) {
+                return res.status(404).json({ error: 'Archivo PDF no disponible para procesamiento.' });
+            }
+
+            const rawHintUpper = String(payload.hintCategory || '').trim().toUpperCase();
+            const kindToHint: Record<string, MiningDocumentCategory | 'ACLARACION_DOCUMENTAL'> = {
+                CDV: 'CDV',
+                PATENTE_TGR: 'PATENTE_TGR',
+                CONTRATO_TERCERO: 'CONTRATO_TERCERO',
+                TITULO_TERCERO: 'CONTRATO_TERCERO',
+                PEC: 'RES_SERNAGEOMIN_PM',
+                DECLARACION_MINERA: 'RES_SERNAGEOMIN_DM',
+                ACLARACION_DOCUMENTAL: 'ACLARACION_DOCUMENTAL',
+            };
+            const resolvedHint: MiningDocumentCategory | 'ACLARACION_DOCUMENTAL' | undefined =
+                (payload.documentKind && kindToHint[payload.documentKind]) ||
+                (rawHintUpper && kindToHint[rawHintUpper]) ||
+                (payload.hintCategory as MiningDocumentCategory | undefined);
+
+            const extraction = await MiningLegalDocumentExtractorService.extractFromPdfBuffer(
+                blob.buffer,
+                {
+                    tenantId: ctx.tenantId,
+                    actorUid: ctx.uid,
+                    accountTaxId: ctx.accountData.taxId || ctx.accountData.rut || null,
+                    casSha256: payload.casSha256,
+                    downloadUrl: registryEntry.downloadUrl,
+                    originalFilename: payload.originalFilename || registryEntry.originalFilename,
+                    originalBytes: payload.originalBytes ?? registryEntry.originalBytes,
+                    optimizedBytes: payload.optimizedBytes ?? registryEntry.optimizedBytes,
+                    savingsPct: payload.savingsPct ?? registryEntry.savingsPct ?? 0,
+                    accessTier:
+                        payload.documentKind === 'PEC' ||
+                        payload.documentKind === 'DECLARACION_MINERA' ||
+                        payload.documentKind === 'PATENTE_TGR'
+                            ? 'PROJECT_SCOPED'
+                            : 'CONTRACTUAL_PRIVATE',
+                    hintCategory: resolvedHint,
+                    harvestVisuals: payload.harvestVisuals,
+                }
+            );
+
+            // Auto-cruce de titularidad si es CDV o entrega datos de titular registral
+            let ownershipMatch: OwnershipMatchResult | null = null;
+            const tenureProp = extraction.structuredProposal?.tenure;
+            const tgrProp = extraction.structuredProposal?.tgrPatent;
+            const isClarificationPreview =
+                payload.documentKind === 'ACLARACION_DOCUMENTAL' ||
+                rawHintUpper === 'ACLARACION_DOCUMENTAL' ||
+                extraction.mode === 'CLARIFICATION_DOCUMENT';
+            const isTgrPreview =
+                !isClarificationPreview &&
+                (payload.documentKind === 'PATENTE_TGR' ||
+                    rawHintUpper === 'PATENTE_TGR' ||
+                    extraction.documentCategory === 'PATENTE_TGR' ||
+                    Boolean(tgrProp));
+            const isCdvPreview =
+                !isClarificationPreview &&
+                (payload.documentKind === 'CDV' ||
+                    rawHintUpper === 'CDV' ||
+                    extraction.documentCategory === 'CDV');
+            const isThirdPartyPreview =
+                !isClarificationPreview &&
+                (payload.documentKind === 'CONTRATO_TERCERO' ||
+                    rawHintUpper === 'CONTRATO_TERCERO' ||
+                    rawHintUpper === 'TITULO_TERCERO' ||
+                    extraction.mode === 'HYBRID_THIRD_PARTY_CONTRACT' ||
+                    extraction.documentCategory === 'CONTRATO_TERCERO');
+            const isInstrumentPreview =
+                !isClarificationPreview &&
+                (payload.documentKind === 'PEC' ||
+                    payload.documentKind === 'DECLARACION_MINERA' ||
+                    rawHintUpper === 'RES_SERNAGEOMIN_PM' ||
+                    rawHintUpper === 'RES_SERNAGEOMIN_DM' ||
+                    extraction.mode === 'HYBRID_SERNAGEOMIN_INSTRUMENT');
+
+            if (
+                !isClarificationPreview &&
+                (isCdvPreview ||
+                    tenureProp?.registeredOwnerName ||
+                    tenureProp?.registeredOwnerTaxId)
+            ) {
+                const kycSnap = await db
+                    .collection('accounts')
+                    .doc(ctx.tenantId)
+                    .collection('legal_private')
+                    .doc('kyc')
+                    .get()
+                    .catch(() => null);
+                const kycData = kycSnap?.exists ? kycSnap.data() || null : null;
+                ownershipMatch = resolveTenureOwnershipMatch(ctx.accountData, kycData, {
+                    registeredOwnerName: tenureProp?.registeredOwnerName,
+                    registeredOwnerTaxId: tenureProp?.registeredOwnerTaxId,
+                });
+            }
+
+            // Evaluar alertas preliminares puras (cero escritura en Firestore)
+            const previewProjectData: Record<string, any> = {
+                projectName:
+                    payload.projectNameDraft ||
+                    tenureProp?.concessionName ||
+                    tgrProp?.concessionName ||
+                    'Borrador Faena',
+                regulatoryStage:
+                    extraction.structuredProposal?.sernageomin?.regulatoryStage ||
+                    (payload.documentKind === 'DECLARACION_MINERA'
+                        ? 'DECLARACION_MINERA'
+                        : payload.documentKind === 'PEC'
+                        ? 'PROYECTO_MINERO_PEQUENA'
+                        : 'DESIGN_NO_EXPLOITATION'),
+                operationalStatus: 'ACTIVE',
+                sernageomin: extraction.structuredProposal?.sernageomin || {},
+                instrumentDigest: extraction.instrumentDigest || null,
+            };
+
+            let clarificationProposal:
+                | {
+                      documentTitle: string;
+                      extractedSummary: string;
+                      verifiedEffectiveExpiryDate: string | null;
+                      verifiedGrantorOrHolderName: string | null;
+                      rolNacionalMinero?: string;
+                      surfaceHa?: number;
+                      suggestedResolutionStatus: ClarificationResolutionStatus;
+                  }
+                | undefined;
+
+            if (isClarificationPreview) {
+                const clarDoc = extraction.clarificationDocument;
+                const todayIso = new Date().toISOString().slice(0, 10);
+                const hasFutureVerifiedExpiry = Boolean(
+                    clarDoc?.verifiedEffectiveExpiryDate &&
+                        clarDoc.verifiedEffectiveExpiryDate > todayIso
+                );
+                const hasClearGrantor = Boolean(
+                    clarDoc?.verifiedGrantorOrHolderName &&
+                        clarDoc.verifiedGrantorOrHolderName.trim().length >= 2
+                );
+                const hasClearRol = Boolean(
+                    clarDoc?.rolNacionalMinero && clarDoc.rolNacionalMinero.trim().length >= 2
+                );
+                const hasClearSurface =
+                    typeof clarDoc?.surfaceHa === 'number' && clarDoc.surfaceHa > 0;
+                const suggestedResolutionStatus: ClarificationResolutionStatus =
+                    hasFutureVerifiedExpiry ||
+                    hasClearGrantor ||
+                    hasClearRol ||
+                    hasClearSurface
+                        ? 'RESOLVED_BY_DOC'
+                        : 'ATTACHED_PENDING_REVIEW';
+
+                clarificationProposal = {
+                    documentTitle:
+                        clarDoc?.documentTitle ||
+                        extraction.summaryTitle ||
+                        payload.originalFilename ||
+                        registryEntry.originalFilename ||
+                        'Documento Aclaratorio',
+                    extractedSummary:
+                        clarDoc?.executiveSummary || extraction.executiveSummary || '',
+                    verifiedEffectiveExpiryDate: clarDoc?.verifiedEffectiveExpiryDate ?? null,
+                    verifiedGrantorOrHolderName: clarDoc?.verifiedGrantorOrHolderName ?? null,
+                    ...(clarDoc?.rolNacionalMinero
+                        ? { rolNacionalMinero: clarDoc.rolNacionalMinero }
+                        : {}),
+                    ...(typeof clarDoc?.surfaceHa === 'number'
+                        ? { surfaceHa: clarDoc.surfaceHa }
+                        : {}),
+                    suggestedResolutionStatus,
+                };
+            }
+
+            const tgrPaidYears = Array.isArray(tgrProp?.paidYears) ? tgrProp.paidYears : [];
+            const tgrLatestPaidYear =
+                typeof tgrProp?.latestPaidYear === 'number'
+                    ? tgrProp.latestPaidYear
+                    : tgrPaidYears.length > 0
+                    ? Math.max(...tgrPaidYears)
+                    : undefined;
+            const tgrPreviewSubtype = isTgrPreview
+                ? tgrProp?.documentSubtype ||
+                  (tgrProp?.bankInstitution && !tgrProp?.certificateNumber && !tgrProp?.fojas
+                      ? 'COMPROBANTE_TRANSACCION'
+                      : 'CERTIFICADO_PAGO')
+                : undefined;
+            const isTgrPreviewReceipt = tgrPreviewSubtype === 'COMPROBANTE_TRANSACCION';
+            const tgrPreviewPaymentDate = normalizeIsoDateOnly(tgrProp?.paymentDate);
+            const tgrPreviewDueDate = normalizeIsoDateOnly(tgrProp?.dueDate);
+            const tgrPreviewPeriodEndDate = normalizeIsoDateOnly(tgrProp?.periodEndDate);
+            const previewTenures =
+                !isClarificationPreview && (tenureProp || isTgrPreview)
+                    ? [
+                          {
+                              id: 'preview_tenure',
+                              data: {
+                                  concessionName: tenureProp?.concessionName || tgrProp?.concessionName || '',
+                                  concessionType:
+                                      tenureProp?.concessionType || tgrProp?.concessionType || 'EXPLOITATION',
+                                  commune: tenureProp?.commune || tgrProp?.commune || '',
+                                  region: tenureProp?.region || tgrProp?.region || '',
+                                  rolNacionalMinero:
+                                      tenureProp?.rolNacionalMinero ||
+                                      (!isTgrPreviewReceipt ? tgrProp?.rolNacionalMinero : '') ||
+                                      '',
+                                  surfaceHa:
+                                      tenureProp?.surfaceHa ??
+                                      (!isTgrPreviewReceipt ? tgrProp?.surfaceHa : null) ??
+                                      null,
+                                  registeredOwnerName: tenureProp?.registeredOwnerName || '',
+                                  registeredOwnerTaxId: tenureProp?.registeredOwnerTaxId || '',
+                                  cdvIssueDate: tenureProp?.cdvIssueDate || null,
+                                  ...(isCdvPreview ? { cdvCasSha256: payload.casSha256 } : {}),
+                                  ...(isTgrPreview
+                                      ? isTgrPreviewReceipt
+                                          ? {
+                                                tgrDocumentSubtype: 'COMPROBANTE_TRANSACCION',
+                                                tgrPatentCasSha256: null,
+                                                tgrPatentPaidYears: tgrPaidYears,
+                                                patenteTgrPaidYear: tgrLatestPaidYear,
+                                                tgrPatentFolio: tgrProp?.folioNumber || null,
+                                                tgrPatentPaymentDate: tgrPreviewPaymentDate,
+                                                tgrPatentPeriodEndDate: tgrPreviewPeriodEndDate,
+                                                tgrPayerTaxId: tgrProp?.ownerTaxId || null,
+                                                tgrTotalPagadoClp: tgrProp?.totalPagadoClp ?? null,
+                                                tgrLatePaymentWithSurcharge:
+                                                    tgrProp?.latePaymentWithSurcharge ?? null,
+                                                tgrReceiptCasSha256: payload.casSha256,
+                                                tgrReceiptFilename:
+                                                    payload.originalFilename ||
+                                                    registryEntry.originalFilename ||
+                                                    null,
+                                                tgrReceiptFolio: tgrProp?.folioNumber || null,
+                                                tgrReceiptPaidYear: tgrLatestPaidYear ?? null,
+                                                tgrReceiptDueDate: tgrPreviewDueDate,
+                                                tgrReceiptPaymentDate: tgrPreviewPaymentDate,
+                                                tgrReceiptTotalPaidClp: tgrProp?.totalPagadoClp ?? null,
+                                                tgrReceiptBankInstitution:
+                                                    tgrProp?.bankInstitution || null,
+                                                tgrReceiptTransactionId:
+                                                    tgrProp?.transactionId || null,
+                                                tgrReceiptPayerTaxId: tgrProp?.ownerTaxId || null,
+                                            }
+                                          : {
+                                                tgrDocumentSubtype: 'CERTIFICADO_PAGO',
+                                                tgrPatentCasSha256: payload.casSha256,
+                                                tgrPatentPaidYears: tgrPaidYears,
+                                                patenteTgrPaidYear: tgrLatestPaidYear,
+                                                tgrPatentReducedBenefit: Boolean(tgrProp?.reducedBenefit),
+                                                tgrPatentConcessionName: tgrProp?.concessionName || null,
+                                                tgrPatentCommune: tgrProp?.commune || null,
+                                                tgrPatentPaymentDate: tgrPreviewPaymentDate,
+                                                tgrPatentPeriodEndDate: tgrPreviewPeriodEndDate,
+                                                tgrPatentFolio: tgrProp?.folioNumber || null,
+                                                tgrCertificateNumber: tgrProp?.certificateNumber || null,
+                                                tgrPayerName:
+                                                    tgrProp?.payerName || tgrProp?.ownerName || null,
+                                                tgrPayerTaxId: tgrProp?.ownerTaxId || null,
+                                                tgrCantidadPertenencias:
+                                                    tgrProp?.cantidadPertenencias ?? null,
+                                                tgrUbicacionPertenencia:
+                                                    tgrProp?.ubicacionPertenencia || null,
+                                                tgrRegistroTipo: tgrProp?.registroTipo ?? null,
+                                                tgrFojas: tgrProp?.fojas || null,
+                                                tgrNumero: tgrProp?.numero || null,
+                                                tgrAnio: tgrProp?.anio ?? null,
+                                                tgrConservadorComuna:
+                                                    tgrProp?.conservadorComuna || null,
+                                                tgrTasaAnual: tgrProp?.tasaAnual || null,
+                                                tgrValorUtm: tgrProp?.valorUtm ?? null,
+                                                tgrValorUtmMesPago: tgrProp?.valorUtmMesPago ?? null,
+                                                tgrTotalPagadoClp: tgrProp?.totalPagadoClp ?? null,
+                                                tgrSancionArt149Clp: tgrProp?.sancionArt149Clp ?? null,
+                                                tgrLatePaymentWithSurcharge:
+                                                    tgrProp?.latePaymentWithSurcharge ?? null,
+                                            }
+                                      : {}),
+                                  exploitationTitleType:
+                                      tenureProp?.exploitationTitleType ||
+                                      (ownershipMatch?.requiresThirdPartyDocument ? 'LEASE' : 'OWNED'),
+                                  thirdPartyContract:
+                                      extraction.mode === 'HYBRID_THIRD_PARTY_CONTRACT' && tenureProp
+                                          ? {
+                                                contractType: tenureProp.exploitationTitleType || 'LEASE',
+                                                grantorName: tenureProp.thirdPartyGrantorName || '',
+                                                grantorTaxId: tenureProp.thirdPartyGrantorTaxId || '',
+                                                startDate: tenureProp.thirdPartyStartDate || null,
+                                                endDate: tenureProp.thirdPartyEndDate ?? null,
+                                                isIndefinite: Boolean(tenureProp.isIndefinite),
+                                                hipotecasInscribed: Boolean(tenureProp.hipotecasInscribed),
+                                            }
+                                          : null,
+                              },
+                          },
+                      ]
+                    : [];
+
+            const preliminaryEval = isClarificationPreview
+                ? {
+                      alerts: [],
+                      resolvedAlertIds: [],
+                      alertsSummary: MiningComplianceAlertsEngine.buildAlertsSummaryFromList(
+                          [],
+                          Date.now(),
+                          previewProjectData.regulatoryStage
+                      ),
+                      effectiveLegalExpiryDate: null,
+                  }
+                : evaluateProjectComplianceAlerts({
+                      projectId: 'preview',
+                      tenantId: ctx.tenantId,
+                      projectData: previewProjectData,
+                      tenures: previewTenures,
+                      accountTaxId: ctx.accountData.taxId || ctx.accountData.rut || null,
+                  });
+
+            const filteredPreliminaryAlerts = isClarificationPreview
+                ? []
+                : preliminaryEval.alerts.filter((al) => {
+                      const code = String(al.ruleCode || '').trim().toUpperCase();
+                      if (code === 'CDV_MISSING') return isCdvPreview;
+                      if (
+                          code === 'TGR_PATENT_MISSING' ||
+                          code === 'TGR_CERTIFICADO_MISSING' ||
+                          code === 'TGR_CERTIFICADO_VIGENTE_PENDING' ||
+                          code === 'ROL_NACIONAL_MINERO_MISSING'
+                      ) {
+                          return isTgrPreview;
+                      }
+                      if (code === 'INSTRUMENT_MISSING') return isInstrumentPreview;
+                      if (code === 'THIRD_PARTY_TITLE_MISSING') {
+                          return isCdvPreview && !isThirdPartyPreview;
+                      }
+                      if (code.endsWith('_MISSING')) {
+                          return false;
+                      }
+                      return true;
+                  });
+
+            const filteredPreliminarySummary = MiningComplianceAlertsEngine.buildAlertsSummaryFromList(
+                filteredPreliminaryAlerts,
+                preliminaryEval.alertsSummary.evaluatedAtMs,
+                previewProjectData.regulatoryStage
+            );
+
+            return res.status(200).json({
+                success: true,
+                extraction,
+                ...(isTgrPreview && tgrProp ? { tgrPatent: tgrProp } : {}),
+                ...(clarificationProposal ? { clarificationProposal } : {}),
+                ownershipMatch,
+                extractedMedia: extraction.extractedMedia || [],
+                preliminaryAlerts: filteredPreliminaryAlerts,
+                preliminaryAlertsSummary: filteredPreliminarySummary,
+            });
+        } catch (err: any) {
+            return sendSafePdfExtractionError(res, 'extract-preview', err);
+        }
+    }
+);
+
+/**
+ * POST /api/b2b/projects/onboarding-audit
+ * Auditoría previa pura (sin escritura en Firestore) sobre el expediente consolidado en memoria
+ * del wizard de alta de faena (CDV, Patente TGR, Título Tercero, Instrumento y Aclaraciones).
+ */
+b2bProjectsRouter.post(
+    '/projects/onboarding-audit',
+    requireContractualAdmin,
+    async (req: B2BScopedRequest, res: Response) => {
+        try {
+            const ctx = req.b2bContext!;
+            const parsed = OnboardingAuditPayloadSchema.safeParse(req.body || {});
+            if (!parsed.success) {
+                return res.status(400).json({
+                    error: 'Datos de auditoría de cumplimiento inválidos.',
+                    code: 'INVALID_ONBOARDING_AUDIT_PAYLOAD',
+                });
+            }
+
+            const payload = parsed.data;
+            const nowIso = new Date().toISOString();
+            const authorizedTpm = payload.sernageomin?.authorizedMonthlyTpm ?? null;
+            const resolvedStage: RegulatoryStage =
+                payload.instrumentCategory === 'PROYECTO_DISENO'
+                    ? 'DESIGN_NO_EXPLOITATION'
+                    : payload.instrumentCategory === 'DECLARACION_MINERA'
+                    ? 'DECLARACION_MINERA'
+                    : typeof authorizedTpm === 'number' && authorizedTpm > 5000
+                    ? 'REGIMEN_GENERAL_MEDIANA'
+                    : 'PROYECTO_MINERO_PEQUENA';
+
+            const mergedSernageomin = {
+                resolutionNumber: payload.sernageomin?.resolutionNumber || '',
+                resolutionDate: normalizeIsoDateOnly(payload.sernageomin?.resolutionDate) ?? null,
+                expiryDate: normalizeIsoDateOnly(payload.sernageomin?.expiryDate) ?? null,
+                authorizedMonthlyTpm: authorizedTpm,
+                ...(payload.hasInstrumentDocument
+                    ? { resolutionCasSha256: 'd'.repeat(64) }
+                    : {}),
+            };
+
+            const tIn = payload.tenure || null;
+            const mergedThirdPartyContract = tIn?.thirdPartyContract
+                ? {
+                      ...tIn.thirdPartyContract,
+                      grantorTaxId: String(tIn.thirdPartyContract.grantorTaxId || '').trim(),
+                  }
+                : null;
+            const effectiveLegalExpiryDate = computeEffectiveLegalExpiryDate(
+                mergedSernageomin.expiryDate,
+                mergedThirdPartyContract?.endDate ?? null
+            );
+
+            const hasTenurePayloadData = Boolean(
+                tIn &&
+                    (tIn.concessionName ||
+                        tIn.conservadorMinas ||
+                        tIn.fojas ||
+                        tIn.numero ||
+                        tIn.anio ||
+                        tIn.registeredOwnerName ||
+                        tIn.registeredOwnerTaxId ||
+                        tIn.cdvIssueDate ||
+                        tIn.cdvCasSha256 ||
+                        tIn.rolNacionalMinero ||
+                        (typeof tIn.surfaceHa === 'number' && tIn.surfaceHa > 0) ||
+                        tIn.tgrPatentCasSha256 ||
+                        tIn.tgrReceiptCasSha256 ||
+                        (Array.isArray(tIn.tgrPatentPaidYears) &&
+                            tIn.tgrPatentPaidYears.length > 0) ||
+                        tIn.tgrPatentPaymentDate ||
+                        tIn.tgrReceiptPaymentDate ||
+                        tIn.tgrCertificateNumber ||
+                        tIn.tgrPatentFolio ||
+                        tIn.tgrReceiptFolio ||
+                        tIn.thirdPartyContract ||
+                        (tIn.exploitationTitleType && tIn.exploitationTitleType !== 'OWNED') ||
+                        tIn.ownershipMatchStatus)
+            );
+            const shouldBuildTenure = Boolean(
+                hasTenurePayloadData ||
+                    payload.hasCdvDocument ||
+                    payload.hasTgrCertificate ||
+                    payload.hasTgrReceipt ||
+                    payload.hasThirdPartyDocument
+            );
+
+            const tenures: Array<{ id: string; data: Record<string, any> }> = [];
+            if (shouldBuildTenure) {
+                const primaryTgrIsReceipt =
+                    !payload.hasTgrCertificate &&
+                    (payload.hasTgrReceipt ||
+                        tIn?.tgrDocumentSubtype === 'COMPROBANTE_TRANSACCION' ||
+                        (Boolean(tIn?.tgrReceiptCasSha256) && !tIn?.tgrPatentCasSha256));
+
+                const auditTenure = buildConsolidatedOnboardingTenurePayload({
+                    tenureId: 'audit_tenure',
+                    projectId: 'audit_preview',
+                    tenantId: ctx.tenantId,
+                    tIn: tIn || {},
+                    resolvedRegion: tIn?.region || '',
+                    resolvedCommune: tIn?.commune || tIn?.tgrPatentCommune || '',
+                    primaryTgrIsReceipt,
+                    hasTgrCertFlag: payload.hasTgrCertificate,
+                    hasTgrReceiptFlag: payload.hasTgrReceipt,
+                    hasCdvFlag: payload.hasCdvDocument,
+                    mergedThirdPartyContract,
+                    declaredOwnershipMode:
+                        payload.hasThirdPartyDocument ||
+                        mergedThirdPartyContract ||
+                        tIn?.ownershipMatchStatus === 'THIRD_PARTY_REQUIRED'
+                            ? 'THIRD_PARTY'
+                            : 'OWNED',
+                    permitExpiryDate: mergedSernageomin.expiryDate,
+                    effectiveLegalExpiryDate,
+                    nowIso,
+                    skipStrictSchemaParse: true,
+                });
+                tenures.push({ id: 'audit_tenure', data: auditTenure });
+            }
+
+            const legalDocuments: Array<{ id: string; data: Record<string, any> }> = [];
+            if (payload.hasCdvDocument) {
+                legalDocuments.push({ id: 'audit_cdv', data: { documentCategory: 'CDV' } });
+            }
+            if (payload.hasInstrumentDocument) {
+                legalDocuments.push({
+                    id: 'audit_instrument',
+                    data: {
+                        documentCategory:
+                            payload.instrumentCategory === 'DECLARACION_MINERA'
+                                ? 'RES_SERNAGEOMIN_DM'
+                                : 'RES_SERNAGEOMIN_PM',
+                    },
+                });
+            }
+
+            const projectData: Record<string, any> = {
+                projectName: payload.projectName || 'Borrador Faena',
+                regulatoryStage: resolvedStage,
+                designTargetInstrument:
+                    payload.instrumentCategory === 'PROYECTO_DISENO'
+                        ? payload.designTargetInstrument ?? null
+                        : null,
+                operationalStatus: 'ACTIVE',
+                sernageomin: mergedSernageomin,
+                clarificationDocuments: payload.clarificationDocuments || [],
+            };
+
+            const evalResult = evaluateProjectComplianceAlerts({
+                projectId: 'audit_preview',
+                tenantId: ctx.tenantId,
+                projectData,
+                tenures,
+                legalDocuments,
+                accountTaxId: ctx.accountData.taxId || ctx.accountData.rut || null,
+                clarificationDocuments: payload.clarificationDocuments,
+            });
+
+            const globalGaps = evalResult.alerts
+                .filter((al) => isGlobalGapRuleCode(al.ruleCode))
+                .map((al) => ({
+                    ...al,
+                    alertCode: al.ruleCode,
+                    suggestedClarificationDoc: suggestClarificationDocumentForAlert(al.ruleCode),
+                }));
+
+            const crossDocumentConflicts = evalResult.alerts
+                .filter((al) => !isGlobalGapRuleCode(al.ruleCode))
+                .map((al) => ({
+                    ...al,
+                    alertCode: al.ruleCode,
+                    suggestedClarificationDoc: suggestClarificationDocumentForAlert(al.ruleCode),
+                }));
+
+            const operationalEligibility =
+                evalResult.alertsSummary.operationalEligibility ??
+                (resolvedStage === 'DESIGN_NO_EXPLOITATION' ? 'DESIGN_ONLY' : 'BLOCKED_LEGAL');
+
+            return res.status(200).json({
+                success: true,
+                alerts: evalResult.alerts,
+                globalGaps,
+                crossDocumentConflicts,
+                resolvedByClarification: evalResult.resolvedAlertIds,
+                alertsSummary: evalResult.alertsSummary,
+                operationalEligibility,
+            });
+        } catch {
+            return res.status(500).json({
+                error: 'No fue posible ejecutar la auditoría previa de cumplimiento.',
+                code: 'ONBOARDING_AUDIT_FAILED',
+            });
+        }
+    }
+);
+
+/**
+ * POST /api/b2b/projects/onboarding-commit
+ * Commit atómico del wizard de alta de faena con 1 solo Step-Up OTP (`PROJECT_MUTATION`) + `"ACTUALIZAR"`:
+ * crea `project_profiles`, `mining_tenures`, `legal_documents`, `legal_private` (cláusulas económicas
+ * privadas de terceros), dispara `MiningComplianceAlertsEngine.reconcileProjectAlerts` síncrono y
+ * `SiteGeoIntelligenceService` si existen coordenadas o comuna/región.
+ */
+b2bProjectsRouter.post(
+    '/projects/onboarding-commit',
+    requireContractualAdmin,
+    mutationRateLimiter,
+    async (req: B2BScopedRequest, res: Response) => {
+        try {
+            const ctx = req.b2bContext!;
+            const parsed = ProjectOnboardingCommitPayloadSchema.safeParse(req.body || {});
+            if (!parsed.success) {
+                return res.status(400).json({
+                    error: 'Payload de alta de proyecto minero inválido.',
+                    details: parsed.error.format(),
+                });
+            }
+
+            const payload = parsed.data;
+
+            // Validar límite de topología antes de consumir Step-Up OTP
+            const existingSnap = await db
+                .collection('project_profiles')
+                .where('tenantId', '==', ctx.tenantId)
+                .get();
+            const existingActive = existingSnap.docs.filter(
+                (d) => String(d.data()?.operationalStatus || 'ACTIVE').toUpperCase() !== 'CLOSED'
+            );
+
+            if (ctx.operationalTopology === 'SINGLE_SITE_INTEGRATED' && existingActive.length >= 1) {
+                return res.status(409).json({
+                    error: 'La cuenta está configurada en modalidad 1 faena integrada (SINGLE_SITE_INTEGRATED). Complete la conversión a MULTI_SITE_SEGREGATED antes de registrar una segunda faena.',
+                    code: 'TOPOLOGY_UPGRADE_REQUIRED',
+                    currentTopology: ctx.operationalTopology,
+                    existingActiveCount: existingActive.length,
+                });
+            }
+            if (existingActive.length >= ctx.maxSites) {
+                return res.status(409).json({
+                    error: `Se alcanzó el límite de faenas activas (${ctx.maxSites}) configurado para la cuenta.`,
+                    code: 'MAX_SITES_LIMIT_REACHED',
+                    maxSites: ctx.maxSites,
+                });
+            }
+
+            const hashCheck = computeCanonicalRequestStepUpHash(req);
+            if (!hashCheck.ok) {
+                return res.status(hashCheck.status).json({
+                    error: hashCheck.error,
+                    code: hashCheck.errorCode,
+                });
+            }
+
+            const stepUpRes = await StepUpOtpService.consumeStepUpProof({
+                stepUpProof: payload.stepUpProof,
+                uid: ctx.uid,
+                email: ctx.email,
+                tenantId: ctx.tenantId,
+                actionType: 'PROJECT_MUTATION',
+                payloadHash: hashCheck.payloadHash,
+                ipAddress: extractClientIp(req),
+                channel: 'WEB',
+            });
+            if (!stepUpRes.ok) {
+                return res.status(stepUpRes.status).json({
+                    error: stepUpRes.error,
+                    code: stepUpRes.errorCode,
+                });
+            }
+
+            const nowIso = new Date().toISOString();
+            const projectId = `prj_${crypto.randomBytes(8).toString('hex')}`;
+            const primaryManagerUid =
+                ctx.operationalTopology === 'SINGLE_SITE_INTEGRATED' ? ctx.uid : null;
+
+            // Resolver etapa regulatoria desde Paso 4 (`PROYECTO_DISENO` | `PEC` | `DECLARACION_MINERA`)
+            const authorizedTpm =
+                payload.instrumentDigest?.authorizedMonthlyTpm ??
+                payload.sernageomin?.authorizedMonthlyTpm ??
+                null;
+            const resolvedStage: RegulatoryStage =
+                payload.instrumentCategory === 'PROYECTO_DISENO'
+                    ? 'DESIGN_NO_EXPLOITATION'
+                    : payload.instrumentCategory === 'DECLARACION_MINERA'
+                    ? 'DECLARACION_MINERA'
+                    : payload.regulatoryStage ||
+                      (typeof authorizedTpm === 'number' && authorizedTpm > 5000
+                          ? 'REGIMEN_GENERAL_MEDIANA'
+                          : 'PROYECTO_MINERO_PEQUENA');
+
+            const resolvedRegion = payload.region || payload.tenure?.region || '';
+            const resolvedCommune =
+                payload.commune ||
+                payload.tenure?.commune ||
+                payload.tenure?.tgrPatentCommune ||
+                '';
+
+            const mergedSernageomin = {
+                resolutionNumber:
+                    payload.sernageomin?.resolutionNumber ||
+                    payload.instrumentDigest?.resolutionNumber ||
+                    '',
+                resolutionDate:
+                    payload.sernageomin?.resolutionDate ??
+                    payload.instrumentDigest?.resolutionDate ??
+                    null,
+                expiryDate:
+                    payload.sernageomin?.expiryDate ??
+                    payload.instrumentDigest?.expiryDate ??
+                    null,
+                authorizedMonthlyTpm: authorizedTpm,
+                closurePlanResolution: payload.sernageomin?.closurePlanResolution || '',
+                closurePlanType: payload.sernageomin?.closurePlanType || ('PENDING' as const),
+                rcaNumber: payload.sernageomin?.rcaNumber || '',
+                resolutionCasSha256:
+                    payload.sernageomin?.resolutionCasSha256 ??
+                    payload.instrumentDigest?.casSha256 ??
+                    null,
+            };
+
+            const rawThirdPartyPrimary =
+                payload.thirdPartyContract || payload.tenure?.thirdPartyContract || null;
+            const rawThirdPartySecondary = payload.tenure?.thirdPartyContract || null;
+            const mergedThirdPartyContract = rawThirdPartyPrimary
+                ? {
+                      ...rawThirdPartyPrimary,
+                      grantorTaxId: String(
+                          rawThirdPartyPrimary.grantorTaxId ||
+                              rawThirdPartySecondary?.grantorTaxId ||
+                              ''
+                      ).trim(),
+                  }
+                : null;
+            const effectiveLegalExpiryDate = computeEffectiveLegalExpiryDate(
+                mergedSernageomin.expiryDate ?? null,
+                mergedThirdPartyContract?.endDate ?? null
+            );
+
+            // Coordenadas iniciales (geoFix explícito o centroide de KMZ)
+            let resolvedGeoFix = payload.geoFix ?? null;
+            if (!resolvedGeoFix && payload.kmzAsset?.centroid) {
+                try {
+                    resolvedGeoFix = buildCanonicalGeoFix({
+                        lat: payload.kmzAsset.centroid.lat,
+                        lng: payload.kmzAsset.centroid.lng,
+                        source: 'MANUAL_INPUT',
+                    });
+                } catch {
+                    resolvedGeoFix = null;
+                }
+            }
+
+            const hasLocation = Boolean(
+                resolvedGeoFix ||
+                    payload.kmzAsset?.centroid ||
+                    resolvedCommune.trim() ||
+                    resolvedRegion.trim()
+            );
+            const coverMediaUrl =
+                payload.instrumentDigest?.extractedMedia?.[0]?.downloadUrl ?? null;
+
+            const shouldCreateTenure = Boolean(
+                payload.tenure ||
+                    payload.cdvDocument ||
+                    payload.tgrPatentDocument ||
+                    payload.tgrReceiptDocument ||
+                    payload.thirdPartyContract ||
+                    payload.declaredOwnershipMode === 'THIRD_PARTY'
+            );
+            const tenureId = shouldCreateTenure
+                ? `ten_${crypto.randomBytes(6).toString('hex')}`
+                : null;
+            let tenureRecord: Record<string, any> | null = null;
+            let thirdPartyPrivateDocId: string | null = null;
+
+            if (payload.thirdPartyDocument) {
+                thirdPartyPrivateDocId = `lpriv_${crypto.randomBytes(6).toString('hex')}`;
+            }
+
+            if (tenureId) {
+                const tIn = payload.tenure || ({} as NonNullable<typeof payload.tenure>);
+                const primaryTgrIsReceipt =
+                    payload.tgrPatentDocument?.documentSubtype === 'COMPROBANTE_TRANSACCION' ||
+                    (!payload.tgrPatentDocument && Boolean(payload.tgrReceiptDocument)) ||
+                    (!payload.tgrPatentDocument &&
+                        tIn.tgrDocumentSubtype === 'COMPROBANTE_TRANSACCION');
+                const certDoc =
+                    payload.tgrPatentDocument && !primaryTgrIsReceipt
+                        ? payload.tgrPatentDocument
+                        : null;
+                const receiptDoc =
+                    payload.tgrReceiptDocument ??
+                    (primaryTgrIsReceipt ? payload.tgrPatentDocument ?? null : null);
+
+                tenureRecord = buildConsolidatedOnboardingTenurePayload({
+                    tenureId,
+                    projectId,
+                    tenantId: ctx.tenantId,
+                    tIn,
+                    resolvedRegion,
+                    resolvedCommune,
+                    cdvDoc: payload.cdvDocument,
+                    certDoc,
+                    receiptDoc,
+                    primaryTgrIsReceipt,
+                    mergedThirdPartyContract,
+                    thirdPartyDoc: payload.thirdPartyDocument,
+                    instrumentCriticalFacts: payload.instrumentDigest?.criticalFacts,
+                    declaredOwnershipMode: payload.declaredOwnershipMode,
+                    ownershipMatch: payload.ownershipMatch,
+                    thirdPartyPrivateDocId,
+                    permitExpiryDate: mergedSernageomin.expiryDate ?? null,
+                    effectiveLegalExpiryDate,
+                    nowIso,
+                });
+            }
+
+            const ownershipSummary = buildOwnershipSummaryFromTenure(tenureRecord as any);
+            const rawProjectForSummary = {
+                regulatoryStage: resolvedStage,
+                designTargetInstrument:
+                    payload.instrumentCategory === 'PROYECTO_DISENO'
+                        ? payload.designTargetInstrument ?? null
+                        : null,
+                sernageomin: mergedSernageomin,
+                instrumentDigest: payload.instrumentDigest ?? null,
+            };
+            const instrumentSummary = buildInstrumentSummaryFromProject(rawProjectForSummary);
+
+            const projectDoc = MiningProjectProfileSchema.parse({
+                projectId,
+                tenantId: ctx.tenantId,
+                projectName: payload.projectName,
+                projectCode: payload.projectCode,
+                countryCode: 'CL',
+                region: resolvedRegion,
+                commune: resolvedCommune,
+                mineralTargets: payload.mineralTargets,
+                geoFix: resolvedGeoFix,
+                regulatoryStage: resolvedStage,
+                designTargetInstrument:
+                    payload.instrumentCategory === 'PROYECTO_DISENO'
+                        ? payload.designTargetInstrument ?? null
+                        : null,
+                designModuleStatus:
+                    payload.instrumentCategory === 'PROYECTO_DISENO'
+                        ? payload.designModuleStatus || 'PENDING_DEVELOPMENT'
+                        : 'ACTIVE',
+                operationalStatus: 'ACTIVE',
+                primaryManagerUid,
+                actingManagerUid: null,
+                actingValidUntil: null,
+                effectiveManagerUid: primaryManagerUid,
+                assignedMemberIds: primaryManagerUid ? [primaryManagerUid] : [],
+                sernageomin: mergedSernageomin,
+                enamiPadron: {
+                    enrolled: false,
+                    padronNumber: '',
+                    enabledPlants: [],
+                    modality: 'NONE',
+                },
+                instrumentDigest: payload.instrumentDigest ?? null,
+                ownershipSummary,
+                instrumentSummary,
+                hasLocation,
+                elevationM: resolvedGeoFix?.altitudeM ?? null,
+                hipobariaDs594Active:
+                    typeof resolvedGeoFix?.altitudeM === 'number' && resolvedGeoFix.altitudeM >= 3000,
+                coverMediaUrl,
+                kmzAsset: payload.kmzAsset ?? null,
+                effectiveLegalExpiryDate,
+                clarificationDocuments: payload.clarificationDocuments || [],
+                createdAt: nowIso,
+                updatedAt: nowIso,
+                createdByUid: ctx.uid,
+            });
+
+            const finalProjectDoc: MiningProjectProfile = {
+                ...projectDoc,
+                passiveModuleSnapshot: buildPassiveModuleSnapshot(projectDoc),
+            };
+
+            const projectRef = db.collection('project_profiles').doc(projectId);
+            const batch = db.batch();
+            batch.set(projectRef, finalProjectDoc);
+
+            if (tenureRecord && tenureId) {
+                batch.set(projectRef.collection('mining_tenures').doc(tenureId), tenureRecord);
+            }
+
+            // Documentos legales en `legal_documents` (y cláusulas económicas privadas en `legal_private`)
+            if (payload.cdvDocument) {
+                const cdvDocId = `ldoc_cdv_${crypto.randomBytes(5).toString('hex')}`;
+                batch.set(projectRef.collection('legal_documents').doc(cdvDocId), {
+                    documentId: cdvDocId,
+                    projectId,
+                    tenantId: ctx.tenantId,
+                    documentCategory: 'CDV',
+                    accessTier: 'PROJECT_SCOPED',
+                    casSha256: payload.cdvDocument.casSha256,
+                    downloadUrl: payload.cdvDocument.downloadUrl || null,
+                    originalFilename: payload.cdvDocument.fileName || 'cdv.pdf',
+                    originalBytes: payload.cdvDocument.originalBytes,
+                    optimizedBytes: payload.cdvDocument.optimizedBytes,
+                    savingsPct: payload.cdvDocument.savingsPct,
+                    extractedDeadlines: payload.cdvDocument.extractedDeadlines || [],
+                    hitlConfirmed: true,
+                    hitlConfirmedAt: nowIso,
+                    hitlConfirmedByUid: ctx.uid,
+                    stepUpChallengeId: stepUpRes.stepUpChallengeId,
+                    createdAt: nowIso,
+                    updatedAt: nowIso,
+                });
+            }
+
+            if (payload.tgrPatentDocument) {
+                const tgrDocId = `ldoc_tgr_${crypto.randomBytes(5).toString('hex')}`;
+                batch.set(projectRef.collection('legal_documents').doc(tgrDocId), {
+                    documentId: tgrDocId,
+                    projectId,
+                    tenantId: ctx.tenantId,
+                    documentCategory: 'PATENTE_TGR',
+                    documentSubtype:
+                        payload.tgrPatentDocument.documentSubtype ??
+                        tenureRecord?.tgrDocumentSubtype ??
+                        'CERTIFICADO_PAGO',
+                    accessTier: 'PROJECT_SCOPED',
+                    casSha256: payload.tgrPatentDocument.casSha256,
+                    downloadUrl: payload.tgrPatentDocument.downloadUrl || null,
+                    originalFilename: payload.tgrPatentDocument.fileName || 'patente_tgr.pdf',
+                    originalBytes: payload.tgrPatentDocument.originalBytes,
+                    optimizedBytes: payload.tgrPatentDocument.optimizedBytes,
+                    savingsPct: payload.tgrPatentDocument.savingsPct,
+                    extractedFacts: payload.tgrPatentDocument.extractedFacts || [],
+                    extractedDeadlines: payload.tgrPatentDocument.extractedDeadlines || [],
+                    hitlConfirmed: true,
+                    hitlConfirmedAt: nowIso,
+                    hitlConfirmedByUid: ctx.uid,
+                    stepUpChallengeId: stepUpRes.stepUpChallengeId,
+                    createdAt: nowIso,
+                    updatedAt: nowIso,
+                });
+            }
+
+            if (
+                payload.tgrReceiptDocument &&
+                payload.tgrReceiptDocument.casSha256 !== payload.tgrPatentDocument?.casSha256
+            ) {
+                const tgrReceiptDocId = `ldoc_tgr_rcpt_${crypto.randomBytes(5).toString('hex')}`;
+                batch.set(projectRef.collection('legal_documents').doc(tgrReceiptDocId), {
+                    documentId: tgrReceiptDocId,
+                    projectId,
+                    tenantId: ctx.tenantId,
+                    documentCategory: 'PATENTE_TGR',
+                    documentSubtype:
+                        payload.tgrReceiptDocument.documentSubtype ?? 'COMPROBANTE_TRANSACCION',
+                    accessTier: 'PROJECT_SCOPED',
+                    casSha256: payload.tgrReceiptDocument.casSha256,
+                    downloadUrl: payload.tgrReceiptDocument.downloadUrl || null,
+                    originalFilename:
+                        payload.tgrReceiptDocument.fileName || 'comprobante_tgr.pdf',
+                    originalBytes: payload.tgrReceiptDocument.originalBytes,
+                    optimizedBytes: payload.tgrReceiptDocument.optimizedBytes,
+                    savingsPct: payload.tgrReceiptDocument.savingsPct,
+                    extractedFacts: payload.tgrReceiptDocument.extractedFacts || [],
+                    extractedDeadlines: payload.tgrReceiptDocument.extractedDeadlines || [],
+                    hitlConfirmed: true,
+                    hitlConfirmedAt: nowIso,
+                    hitlConfirmedByUid: ctx.uid,
+                    stepUpChallengeId: stepUpRes.stepUpChallengeId,
+                    createdAt: nowIso,
+                    updatedAt: nowIso,
+                });
+            }
+
+            if (payload.thirdPartyDocument) {
+                const tpDocId = `ldoc_tp_${crypto.randomBytes(5).toString('hex')}`;
+                batch.set(projectRef.collection('legal_documents').doc(tpDocId), {
+                    documentId: tpDocId,
+                    projectId,
+                    tenantId: ctx.tenantId,
+                    documentCategory: 'CONTRATO_TERCERO',
+                    accessTier: 'PROJECT_SCOPED',
+                    casSha256: payload.thirdPartyDocument.casSha256,
+                    downloadUrl: payload.thirdPartyDocument.downloadUrl || null,
+                    originalFilename: payload.thirdPartyDocument.fileName || 'contrato_tercero.pdf',
+                    originalBytes: payload.thirdPartyDocument.originalBytes,
+                    optimizedBytes: payload.thirdPartyDocument.optimizedBytes,
+                    savingsPct: payload.thirdPartyDocument.savingsPct,
+                    executiveSummary: payload.thirdPartyDocument.executiveSummary || null,
+                    extractedDeadlines: payload.thirdPartyDocument.extractedDeadlines || [],
+                    hitlConfirmed: true,
+                    hitlConfirmedAt: nowIso,
+                    hitlConfirmedByUid: ctx.uid,
+                    stepUpChallengeId: stepUpRes.stepUpChallengeId,
+                    createdAt: nowIso,
+                    updatedAt: nowIso,
+                });
+
+                // Cláusulas económicas privadas confinadas exclusivamente en `legal_private` (solo ADMIN B2B)
+                if (thirdPartyPrivateDocId) {
+                    batch.set(projectRef.collection('legal_private').doc(thirdPartyPrivateDocId), {
+                        recordId: thirdPartyPrivateDocId,
+                        documentCategory: 'CONTRATO_TERCERO',
+                        casSha256: payload.thirdPartyDocument.casSha256,
+                        privateEconomicFacts: payload.thirdPartyDocument.privateEconomicFacts || [],
+                        executiveSummary: payload.thirdPartyDocument.executiveSummary || null,
+                        stepUpChallengeId: stepUpRes.stepUpChallengeId,
+                        createdAt: nowIso,
+                        updatedAt: nowIso,
+                    });
+                }
+            }
+
+            if (payload.instrumentDigest?.casSha256) {
+                const instDocId = `ldoc_inst_${crypto.randomBytes(5).toString('hex')}`;
+                batch.set(projectRef.collection('legal_documents').doc(instDocId), {
+                    documentId: instDocId,
+                    projectId,
+                    tenantId: ctx.tenantId,
+                    documentCategory:
+                        payload.instrumentCategory === 'DECLARACION_MINERA'
+                            ? 'RES_SERNAGEOMIN_DM'
+                            : 'RES_SERNAGEOMIN_PM',
+                    accessTier: 'PROJECT_SCOPED',
+                    casSha256: payload.instrumentDigest.casSha256,
+                    downloadUrl: payload.instrumentDigest.downloadUrl || null,
+                    originalFilename: payload.instrumentDigest.fileName || 'instrumento_sernageomin.pdf',
+                    originalBytes: payload.instrumentDigest.originalBytes ?? 0,
+                    optimizedBytes: payload.instrumentDigest.optimizedBytes ?? 0,
+                    savingsPct: payload.instrumentDigest.savingsPct ?? 0,
+                    executiveSummary: payload.instrumentDigest.executiveSummary || null,
+                    extractedMedia: payload.instrumentDigest.extractedMedia || [],
+                    extractedDeadlines: payload.instrumentDigest.extractedDeadlines || [],
+                    hitlConfirmed: true,
+                    hitlConfirmedAt: nowIso,
+                    hitlConfirmedByUid: ctx.uid,
+                    stepUpChallengeId: stepUpRes.stepUpChallengeId,
+                    createdAt: nowIso,
+                    updatedAt: nowIso,
+                });
+            }
+
+            for (const clar of payload.clarificationDocuments || []) {
+                const clarDocId =
+                    clar.clarificationId && /^[a-zA-Z0-9_-]{4,80}$/.test(clar.clarificationId)
+                        ? `ldoc_clar_${clar.clarificationId}`
+                        : `ldoc_clar_${crypto.randomBytes(5).toString('hex')}`;
+                batch.set(projectRef.collection('legal_documents').doc(clarDocId), {
+                    documentId: clarDocId,
+                    projectId,
+                    tenantId: ctx.tenantId,
+                    documentCategory: 'ACLARACION_DOCUMENTAL',
+                    accessTier: 'PROJECT_SCOPED',
+                    casSha256: clar.casSha256,
+                    originalFilename: clar.filename,
+                    originalBytes: clar.originalBytes,
+                    optimizedBytes: clar.optimizedBytes,
+                    savingsPct: clar.savingsPct,
+                    documentTitle: clar.documentTitle || clar.filename,
+                    linkedAlertCode: clar.linkedAlertCode,
+                    linkedAlertId: clar.linkedAlertId || null,
+                    resolutionStatus: clar.resolutionStatus || 'ATTACHED_PENDING_REVIEW',
+                    extractedSummary: clar.extractedSummary || '',
+                    verifiedEffectiveExpiryDate: clar.verifiedEffectiveExpiryDate ?? null,
+                    verifiedGrantorOrHolderName: clar.verifiedGrantorOrHolderName ?? null,
+                    uploadedAtIso: clar.uploadedAtIso || nowIso,
+                    hitlConfirmed: true,
+                    hitlConfirmedAt: nowIso,
+                    hitlConfirmedByUid: ctx.uid,
+                    stepUpChallengeId: stepUpRes.stepUpChallengeId,
+                    createdAt: nowIso,
+                    updatedAt: nowIso,
+                });
+            }
+
+            await batch.commit();
+
+            // Vincular manager en `members` y `users` en modalidad `SINGLE_SITE_INTEGRATED`
+            if (primaryManagerUid) {
+                try {
+                    const memberRef = db
+                        .collection('accounts')
+                        .doc(ctx.tenantId)
+                        .collection('members')
+                        .doc(primaryManagerUid);
+                    const userRef = db.collection('users').doc(primaryManagerUid);
+                    await db.runTransaction(async (tx) => {
+                        const [mSnap, uSnap] = await Promise.all([tx.get(memberRef), tx.get(userRef)]);
+                        if (mSnap.exists) {
+                            const prev = Array.isArray(mSnap.data()?.assignedProjectIds)
+                                ? mSnap.data()!.assignedProjectIds
+                                : [];
+                            tx.set(
+                                memberRef,
+                                { assignedProjectIds: Array.from(new Set([...prev, projectId])), updatedAt: nowIso },
+                                { merge: true }
+                            );
+                        }
+                        if (uSnap.exists) {
+                            const uData = uSnap.data() || {};
+                            const memberships = Array.isArray(uData.memberships) ? uData.memberships : [];
+                            const updatedMemberships = memberships.map((m: any) => {
+                                if (m?.accountId !== ctx.tenantId) return m;
+                                const mPrev = Array.isArray(m?.assignedProjectIds) ? m.assignedProjectIds : [];
+                                return {
+                                    ...m,
+                                    assignedProjectIds: Array.from(new Set([...mPrev, projectId])),
+                                    updatedAt: Date.now(),
+                                };
+                            });
+                            tx.update(userRef, { memberships: updatedMemberships, updatedAt: Date.now() });
+                        }
+                    });
+                } catch {
+                    // No bloquear creación si el perfil de usuario no tiene documento aún
+                }
+            }
+
+            // Disparar inteligencia territorial si hay ubicación (timeout acotado para respuesta rápida)
+            let siteGeoIntel = null;
+            if (hasLocation) {
+                try {
+                    siteGeoIntel = await Promise.race([
+                        SiteGeoIntelligenceService.getOrComputeSiteIntelligence({
+                            projectId,
+                            tenantId: ctx.tenantId,
+                            lat: resolvedGeoFix?.lat ?? null,
+                            lng: resolvedGeoFix?.lng ?? null,
+                            altitudeM: resolvedGeoFix?.altitudeM ?? null,
+                            commune: resolvedCommune,
+                            region: resolvedRegion,
+                            kmzAsset: payload.kmzAsset ?? null,
+                            forceRefresh: true,
+                        }),
+                        new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
+                    ]);
+                } catch {
+                    siteGeoIntel = null;
+                }
+            }
+
+            // Motor síncrono determinista de alertas (incluye DS 594 si `siteGeoIntel` resolvió cota >= 3000 m)
+            const alertsResult = await MiningComplianceAlertsEngine.reconcileProjectAlerts(
+                db,
+                ctx.tenantId,
+                projectId
+            ).catch(() => null);
+
+            await AuditLedger.record({
+                tenantId: ctx.tenantId,
+                actorUid: ctx.uid,
+                actorEmail: ctx.email,
+                action: 'B2B_MINING_PROJECT_ONBOARDING_COMMITTED',
+                module: 'b2b-core',
+                targetEntity: `project_profiles/${projectId}`,
+                details: {
+                    projectId,
+                    projectName: finalProjectDoc.projectName,
+                    instrumentCategory: payload.instrumentCategory,
+                    regulatoryStage: resolvedStage,
+                    hasTenure: Boolean(tenureRecord),
+                    hasThirdPartyContract: Boolean(mergedThirdPartyContract),
+                    extractedMediaCount: payload.instrumentDigest?.extractedMedia?.length ?? 0,
+                    clarificationDocumentsCount: payload.clarificationDocuments?.length ?? 0,
+                    openAlertsCount: alertsResult?.alertsSummary?.openCount ?? 0,
+                    hasLocation,
+                    stepUpChallengeId: stepUpRes.stepUpChallengeId,
+                    channel: 'WEB',
+                },
+                ipAddress: extractClientIp(req),
+            });
+
+            const operationalEligibility =
+                alertsResult?.alertsSummary?.operationalEligibility ??
+                (resolvedStage === 'DESIGN_NO_EXPLOITATION' ? 'DESIGN_ONLY' : 'BLOCKED_LEGAL');
+
+            const hydratedProject = enrichProjectListRecord({
+                ...finalProjectDoc,
+                operationalEligibility,
+                ...(alertsResult?.alertsSummary ? { alertsSummary: alertsResult.alertsSummary } : {}),
+                ...(siteGeoIntel
+                    ? {
+                          elevationM: siteGeoIntel.elevationM,
+                          hipobariaDs594Active: siteGeoIntel.hipobariaDs594Active,
+                      }
+                    : {}),
+            });
+
+            return res.status(201).json({
+                success: true,
+                project: hydratedProject,
+                tenure: tenureRecord,
+                alertsSummary: alertsResult?.alertsSummary ?? null,
+                resolvedByClarification: alertsResult?.resolvedAlertIds ?? [],
+                operationalEligibility,
+                geoIntelligence: siteGeoIntel,
+                stepUpChallengeId: stepUpRes.stepUpChallengeId,
+            });
+        } catch (err: any) {
+            return res.status(500).json({
+                error: err?.message || 'Error consolidando alta de faena minera.',
+            });
+        }
+    }
+);
 
 /**
  * GET /api/b2b/projects/assigned
@@ -1666,7 +3799,7 @@ b2bProjectsRouter.get('/projects/:projectId', async (req: B2BScopedRequest, res:
             });
         }
 
-        const [tenuresSnap, legalDocsSnap, digestsSnap, alertsSnap, assignmentsSnap] =
+        const [tenuresSnap, legalDocsSnap, digestsSnap, alertsSnap, assignmentsSnap, privateSnap] =
             await Promise.all([
                 projectRef.collection('mining_tenures').limit(100).get(),
                 projectRef.collection('legal_documents').limit(100).get(),
@@ -1675,9 +3808,19 @@ b2bProjectsRouter.get('/projects/:projectId', async (req: B2BScopedRequest, res:
                     : Promise.resolve(null),
                 projectRef.collection('compliance_alerts').limit(100).get(),
                 projectRef.collection('manager_assignments').limit(50).get(),
+                ctx.canAdminB2B
+                    ? projectRef.collection('legal_private').limit(50).get().catch(() => null)
+                    : Promise.resolve(null),
             ]);
 
-        const tenures = tenuresSnap.docs.map((d) => ({ tenureId: d.id, ...(d.data() || {}) }));
+        const tenures = tenuresSnap.docs.map((d) => {
+            const td = { tenureId: d.id, ...(d.data() || {}) } as Record<string, any>;
+            if (!ctx.canAdminB2B && td.thirdPartyContract) {
+                const { dynamicFactsRefId: _omitRef, ...safeContract } = td.thirdPartyContract;
+                td.thirdPartyContract = safeContract;
+            }
+            return td;
+        });
         const legalDocuments = legalDocsSnap.docs
             .map((d) => ({ documentId: d.id, ...(d.data() || {}) }))
             .filter(
@@ -1691,10 +3834,14 @@ b2bProjectsRouter.get('/projects/:projectId', async (req: B2BScopedRequest, res:
         const managerAssignments = assignmentsSnap.docs
             .map((d) => ({ assignmentId: d.id, ...(d.data() || {}) }))
             .sort((a: any, b: any) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+        const privateLegalRecords =
+            ctx.canAdminB2B && privateSnap
+                ? privateSnap.docs.map((d) => ({ recordId: d.id, ...(d.data() || {}) }))
+                : [];
 
         return res.status(200).json({
             success: true,
-            project: {
+            project: enrichProjectListRecord({
                 projectId,
                 ...projectData,
                 effectiveManagerUid: resolveEffectiveManagerUid({
@@ -1702,12 +3849,13 @@ b2bProjectsRouter.get('/projects/:projectId', async (req: B2BScopedRequest, res:
                     actingManagerUid: projectData.actingManagerUid,
                     actingValidUntil: projectData.actingValidUntil,
                 }),
-            },
+            }),
             tenures,
             legalDocuments,
             offtakeDigests,
             complianceAlerts,
             managerAssignments,
+            ...(ctx.canAdminB2B ? { privateLegalRecords } : {}),
         });
     } catch (err: any) {
         return res.status(500).json({ error: err?.message || 'Error cargando detalle de faena.' });
@@ -1818,6 +3966,21 @@ b2bProjectsRouter.patch(
                 ...(payload.commune !== undefined ? { commune: payload.commune } : {}),
                 ...(payload.mineralTargets !== undefined ? { mineralTargets: payload.mineralTargets } : {}),
                 ...(payload.geoFix !== undefined ? { geoFix: payload.geoFix } : {}),
+                ...(payload.designTargetInstrument !== undefined
+                    ? { designTargetInstrument: payload.designTargetInstrument }
+                    : {}),
+                ...(payload.designModuleStatus !== undefined
+                    ? { designModuleStatus: payload.designModuleStatus }
+                    : {}),
+                ...(payload.instrumentDigest !== undefined
+                    ? { instrumentDigest: payload.instrumentDigest }
+                    : {}),
+                ...(payload.kmzAsset !== undefined ? { kmzAsset: payload.kmzAsset } : {}),
+                ...(payload.elevationM !== undefined ? { elevationM: payload.elevationM } : {}),
+                ...(payload.hipobariaDs594Active !== undefined
+                    ? { hipobariaDs594Active: payload.hipobariaDs594Active }
+                    : {}),
+                ...(payload.coverMediaUrl !== undefined ? { coverMediaUrl: payload.coverMediaUrl } : {}),
                 regulatoryStage: nextStage,
                 operationalStatus: payload.operationalStatus ?? existing.operationalStatus ?? 'ACTIVE',
                 sernageomin: mergedSernageomin,
@@ -1825,6 +3988,16 @@ b2bProjectsRouter.patch(
                 effectiveLegalExpiryDate,
                 updatedAt: nowIso,
             };
+            updatedProject.instrumentSummary = buildInstrumentSummaryFromProject(updatedProject);
+            updatedProject.hasLocation = Boolean(
+                updatedProject.geoFix ||
+                    updatedProject.kmzAsset?.centroid ||
+                    String(updatedProject.commune || '').trim() ||
+                    String(updatedProject.region || '').trim()
+            );
+            if (!updatedProject.coverMediaUrl && updatedProject.instrumentDigest?.extractedMedia?.[0]?.downloadUrl) {
+                updatedProject.coverMediaUrl = updatedProject.instrumentDigest.extractedMedia[0].downloadUrl;
+            }
             updatedProject.passiveModuleSnapshot = buildPassiveModuleSnapshot({
                 projectId,
                 tenantId: resourceTenantId,
@@ -1839,6 +4012,16 @@ b2bProjectsRouter.patch(
             });
 
             await projectRef.set(updatedProject, { merge: true });
+
+            // Reconciliación síncrona de alertas (auto-resuelve alertas subsanadas)
+            const alertsResult = await MiningComplianceAlertsEngine.reconcileProjectAlerts(
+                db,
+                resourceTenantId,
+                projectId
+            ).catch(() => null);
+            if (alertsResult?.alertsSummary) {
+                updatedProject.alertsSummary = alertsResult.alertsSummary;
+            }
 
             await AuditLedger.record({
                 tenantId: resourceTenantId,
@@ -1860,7 +4043,8 @@ b2bProjectsRouter.patch(
 
             return res.status(200).json({
                 success: true,
-                project: updatedProject,
+                project: enrichProjectListRecord(updatedProject),
+                alertsSummary: alertsResult?.alertsSummary ?? updatedProject.alertsSummary ?? null,
                 stepUpChallengeId: stepUpRes.stepUpChallengeId,
             });
         } catch (err: any) {
@@ -1972,14 +4156,25 @@ b2bProjectsRouter.post(
                 projectData.effectiveLegalExpiryDate ?? projectData.sernageomin?.expiryDate ?? null,
                 effectiveLegalExpiryDate
             );
+            const ownershipSummary = buildOwnershipSummaryFromTenure(tenureRecord);
             const projectPatch: Record<string, any> = {
                 effectiveLegalExpiryDate: nextProjectExpiry,
+                ...(ownershipSummary ? { ownershipSummary } : {}),
+                ...(tenureRecord.commune && !projectData.commune ? { commune: tenureRecord.commune, hasLocation: true } : {}),
+                ...(tenureRecord.region && !projectData.region ? { region: tenureRecord.region } : {}),
                 updatedAt: nowIso,
             };
             if (hasExpiredContract && projectData.operationalStatus !== 'CLOSED') {
                 projectPatch.operationalStatus = 'TITLE_EXPIRED';
             }
             await projectRef.set(projectPatch, { merge: true });
+
+            // Reconciliación síncrona de alertas (auto-resuelve alertas al renovar CDV o contrato tercero)
+            const alertsResult = await MiningComplianceAlertsEngine.reconcileProjectAlerts(
+                db,
+                resourceTenantId,
+                projectId
+            ).catch(() => null);
 
             await AuditLedger.record({
                 tenantId: resourceTenantId,
@@ -2006,10 +4201,150 @@ b2bProjectsRouter.post(
                 tenure: tenureRecord,
                 flags,
                 effectiveLegalExpiryDate,
+                alertsSummary: alertsResult?.alertsSummary ?? null,
                 stepUpChallengeId: stepUpRes.stepUpChallengeId,
             });
         } catch (err: any) {
             return res.status(500).json({ error: err?.message || 'Error registrando pertenencia minera.' });
+        }
+    }
+);
+
+/**
+ * PATCH /api/b2b/projects/:projectId/tenures/:tenureId
+ * Alias PATCH para actualización puntual de pertenencia / renovación CDV o título de tercero con reconciliación de alertas.
+ */
+b2bProjectsRouter.patch(
+    '/projects/:projectId/tenures/:tenureId',
+    requireContractualAdmin,
+    mutationRateLimiter,
+    async (req: B2BScopedRequest, res: Response) => {
+        try {
+            const ctx = req.b2bContext!;
+            const projectId = String(req.params.projectId || '').trim();
+            const tenureId = String(req.params.tenureId || '').trim();
+            const projectRef = db.collection('project_profiles').doc(projectId);
+            const projectSnap = await projectRef.get();
+            if (!projectSnap.exists) {
+                return res.status(404).json({ error: 'Proyecto minero no encontrado.' });
+            }
+            const projectData = projectSnap.data() || {};
+            const resourceTenantId = String(projectData.tenantId || '').trim() || ctx.tenantId;
+            if (resourceTenantId !== ctx.tenantId && !ctx.isSuperAdmin && !ctx.isDevRoot) {
+                return res.status(403).json({ error: 'Acceso denegado.' });
+            }
+
+            const existingTenureSnap = await projectRef.collection('mining_tenures').doc(tenureId).get();
+            const existingTenure = existingTenureSnap.exists ? existingTenureSnap.data() || {} : {};
+
+            const parsed = UpsertMiningTenurePayloadSchema.safeParse({
+                ...(req.body || {}),
+                tenure: {
+                    ...existingTenure,
+                    ...(req.body?.tenure || {}),
+                    tenureId,
+                    projectId,
+                    tenantId: resourceTenantId,
+                },
+            });
+            if (!parsed.success) {
+                return res.status(400).json({
+                    error: 'Payload de actualización de pertenencia inválido.',
+                    details: parsed.error.format(),
+                });
+            }
+
+            const hashCheck = computeCanonicalRequestStepUpHash(req);
+            if (!hashCheck.ok) {
+                return res.status(hashCheck.status).json({
+                    error: hashCheck.error,
+                    code: hashCheck.errorCode,
+                });
+            }
+
+            const { tenure, stepUpProof } = parsed.data;
+            const stepUpRes = await StepUpOtpService.consumeStepUpProof({
+                stepUpProof,
+                uid: ctx.uid,
+                email: ctx.email,
+                tenantId: ctx.tenantId,
+                actionType: 'TENURE_UPSERT',
+                payloadHash: hashCheck.payloadHash,
+                ipAddress: extractClientIp(req),
+                channel: 'WEB',
+            });
+            if (!stepUpRes.ok) {
+                return res.status(stepUpRes.status).json({
+                    error: stepUpRes.error,
+                    code: stepUpRes.errorCode,
+                });
+            }
+
+            const nowIso = new Date().toISOString();
+            const permitExpiryDate = tenure.permitExpiryDate ?? projectData.sernageomin?.expiryDate ?? null;
+            const effectiveLegalExpiryDate = computeEffectiveLegalExpiryDate(
+                permitExpiryDate,
+                tenure.thirdPartyContract?.endDate ?? null
+            );
+            const tenureRecord: MiningTenure = MiningTenureSchema.parse({
+                ...tenure,
+                tenureId,
+                projectId,
+                tenantId: resourceTenantId,
+                cdvFreshnessStatus: evaluateCdvFreshnessStatus(tenure.cdvIssueDate),
+                permitExpiryDate,
+                effectiveLegalExpiryDate,
+                createdAt: tenure.createdAt || existingTenure.createdAt || nowIso,
+                updatedAt: nowIso,
+            });
+
+            await projectRef.collection('mining_tenures').doc(tenureId).set(tenureRecord, { merge: true });
+
+            const ownershipSummary = buildOwnershipSummaryFromTenure(tenureRecord);
+            await projectRef.set(
+                {
+                    effectiveLegalExpiryDate: computeEffectiveLegalExpiryDate(
+                        projectData.sernageomin?.expiryDate ?? null,
+                        effectiveLegalExpiryDate
+                    ),
+                    ...(ownershipSummary ? { ownershipSummary } : {}),
+                    updatedAt: nowIso,
+                },
+                { merge: true }
+            );
+
+            const alertsResult = await MiningComplianceAlertsEngine.reconcileProjectAlerts(
+                db,
+                resourceTenantId,
+                projectId
+            ).catch(() => null);
+
+            await AuditLedger.record({
+                tenantId: resourceTenantId,
+                actorUid: ctx.uid,
+                actorEmail: ctx.email,
+                action: 'B2B_MINING_TENURE_UPDATED',
+                module: 'b2b-core',
+                targetEntity: `project_profiles/${projectId}/mining_tenures/${tenureId}`,
+                details: {
+                    projectId,
+                    tenureId,
+                    effectiveLegalExpiryDate,
+                    stepUpChallengeId: stepUpRes.stepUpChallengeId,
+                    channel: 'WEB',
+                },
+                ipAddress: extractClientIp(req),
+            });
+
+            return res.status(200).json({
+                success: true,
+                tenure: tenureRecord,
+                effectiveLegalExpiryDate,
+                alertsSummary: alertsResult?.alertsSummary ?? null,
+                stepUpChallengeId: stepUpRes.stepUpChallengeId,
+            });
+        } catch (err: any) {
+            return res.status(500).json({ error: err?.message || 'Error actualizando pertenencia minera.' });
         }
     }
 );
@@ -2061,7 +4396,7 @@ b2bProjectsRouter.post(
             });
             if (!registryEntry) {
                 return res.status(404).json({
-                    error: 'Documento CAS no encontrado en el repositorio privado de la cuenta.',
+                    error: 'Documento PDF no encontrado en el repositorio privado de la cuenta.',
                     code: 'CAS_DOCUMENT_NOT_FOUND',
                 });
             }
@@ -2071,7 +4406,7 @@ b2bProjectsRouter.post(
                 tenantId: resourceTenantId,
             });
             if (!blob || !blob.buffer.length) {
-                return res.status(404).json({ error: 'Binario PDF CAS no disponible para extracción.' });
+                return res.status(404).json({ error: 'Archivo PDF no disponible para procesamiento.' });
             }
 
             let resourceAccountTaxId = ctx.accountData.taxId || ctx.accountData.rut || null;
@@ -2107,9 +4442,7 @@ b2bProjectsRouter.post(
                 extraction,
             });
         } catch (err: any) {
-            return res.status(500).json({
-                error: err?.message || 'Error ejecutando extracción IA sobre documento legal/comercial.',
-            });
+            return sendSafePdfExtractionError(res, 'projects/documents/extract', err);
         }
     }
 );
@@ -2152,6 +4485,7 @@ b2bProjectsRouter.post(
             let validatedSernageominPatch: Record<string, any> | null = null;
             let validatedEnamiPatch: Record<string, any> | null = null;
             let validatedNextRegulatoryStage: string | null = null;
+            let validatedInstrumentDigest: InstrumentDigest | null = null;
 
             if (payload.approvedStructuredPatch && typeof payload.approvedStructuredPatch === 'object') {
                 const patchObj = payload.approvedStructuredPatch as Record<string, any>;
@@ -2201,6 +4535,16 @@ b2bProjectsRouter.post(
                         });
                     }
                     validatedEnamiPatch = enamiParsed.data;
+                }
+                if (patchObj.instrumentDigest !== undefined && patchObj.instrumentDigest !== null) {
+                    const digParsed = InstrumentDigestSchema.safeParse(patchObj.instrumentDigest);
+                    if (!digParsed.success) {
+                        return res.status(400).json({
+                            error: 'approvedStructuredPatch.instrumentDigest inválido.',
+                            details: digParsed.error.format(),
+                        });
+                    }
+                    validatedInstrumentDigest = digParsed.data;
                 }
 
                 if (
@@ -2252,29 +4596,27 @@ b2bProjectsRouter.post(
             const docId = `ldoc_${crypto.randomBytes(6).toString('hex')}`;
             const batch = db.batch();
 
-            // 1. Puntero CAS liviano + trazabilidad de peso en `legal_documents`
-            const legalDocRecord = {
-                documentId: docId,
-                projectId,
-                tenantId: resourceTenantId,
-                documentCategory: payload.documentCategory,
-                accessTier: payload.accessTier,
-                casSha256: payload.casSha256,
-                originalFilename: payload.originalFilename || '',
-                originalBytes: payload.originalBytes,
-                optimizedBytes: payload.optimizedBytes,
-                savingsPct: payload.savingsPct,
-                hitlConfirmed: true,
-                hitlConfirmedAt: nowIso,
-                hitlConfirmedByUid: ctx.uid,
-                stepUpChallengeId: stepUpRes.stepUpChallengeId,
-                createdAt: nowIso,
-                updatedAt: nowIso,
-            };
-            batch.set(projectRef.collection('legal_documents').doc(docId), legalDocRecord);
+            const patchObj =
+                payload.approvedStructuredPatch &&
+                typeof payload.approvedStructuredPatch === 'object' &&
+                !Array.isArray(payload.approvedStructuredPatch)
+                    ? (payload.approvedStructuredPatch as Record<string, any>)
+                    : {};
 
-            // 2. Si es poder de compra / ENAMI / Maquila o incluye `digest`, persistir digest dinámico + `legal_private`
-            let committedDigestId: string | null = null;
+            const registryEntry = await CasStorageService.resolveRegistryEntryBySha256(
+                payload.casSha256,
+                {
+                    scope: 'TENANT_PRIVATE',
+                    tenantId: resourceTenantId,
+                }
+            ).catch(() => null);
+            const casDownloadUrl =
+                (typeof patchObj.downloadUrl === 'string' && patchObj.downloadUrl.trim()
+                    ? patchObj.downloadUrl.trim()
+                    : null) ||
+                registryEntry?.downloadUrl ||
+                null;
+
             const approvedFacts = (
                 payload.approvedFacts ||
                 payload.digest?.criticalFacts ||
@@ -2286,6 +4628,44 @@ b2bProjectsRouter.post(
                 payload.digest?.extractedDeadlines ||
                 []
             ).filter((d) => d.hitlApproved !== false);
+
+            const hitlTgrPatch =
+                payload.documentCategory === 'PATENTE_TGR'
+                    ? ((patchObj.tgrPatent && typeof patchObj.tgrPatent === 'object'
+                          ? patchObj.tgrPatent
+                          : patchObj) as Record<string, any>)
+                    : null;
+            const hitlTgrSubtype = hitlTgrPatch
+                ? inferIncomingTgrSubtype(hitlTgrPatch, patchObj.documentSubtype)
+                : undefined;
+
+            // 1. Puntero CAS liviano + trazabilidad de peso en `legal_documents`
+            const legalDocRecord = {
+                documentId: docId,
+                projectId,
+                tenantId: resourceTenantId,
+                documentCategory: payload.documentCategory,
+                ...(hitlTgrSubtype ? { documentSubtype: hitlTgrSubtype } : {}),
+                accessTier: payload.accessTier,
+                casSha256: payload.casSha256,
+                downloadUrl: casDownloadUrl,
+                originalFilename: payload.originalFilename || '',
+                originalBytes: payload.originalBytes,
+                optimizedBytes: payload.optimizedBytes,
+                savingsPct: payload.savingsPct,
+                extractedFacts: approvedFacts,
+                extractedDeadlines: approvedDeadlines,
+                hitlConfirmed: true,
+                hitlConfirmedAt: nowIso,
+                hitlConfirmedByUid: ctx.uid,
+                stepUpChallengeId: stepUpRes.stepUpChallengeId,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+            };
+            batch.set(projectRef.collection('legal_documents').doc(docId), legalDocRecord);
+
+            // 2. Si es poder de compra / ENAMI / Maquila o incluye `digest`, persistir digest dinámico + `legal_private`
+            let committedDigestId: string | null = null;
 
             if (
                 payload.digest ||
@@ -2341,27 +4721,955 @@ b2bProjectsRouter.post(
                 });
             }
 
-            // 3. Aplicar parche estructurado validado (SERNAGEOMIN / Padrón ENAMI / RegulatoryStage) + regenerar `passiveModuleSnapshot`
-            if (validatedSernageominPatch || validatedEnamiPatch || validatedNextRegulatoryStage) {
-                const projectUpdate: Record<string, any> = { updatedAt: nowIso };
+            // 2b. Canal Propiedad Minera / Patente TGR / Título de Tercero (`mining_tenures`)
+            let updatedTenureRecord: MiningTenure | null = null;
+            const projectTenurePatch: Record<string, any> = {};
+
+            if (
+                payload.documentCategory === 'PATENTE_TGR' ||
+                payload.documentCategory === 'CDV' ||
+                payload.documentCategory === 'CONTRATO_TERCERO'
+            ) {
+                const tenuresSnap = await projectRef.collection('mining_tenures').limit(50).get();
+                const requestedTenureId =
+                    typeof patchObj.tenureId === 'string' ? patchObj.tenureId.trim() : '';
+                const matchedDoc = requestedTenureId
+                    ? tenuresSnap.docs.find((d) => d.id === requestedTenureId)
+                    : tenuresSnap.docs[0];
+                const targetTenureId =
+                    matchedDoc?.id || requestedTenureId || `ten_${crypto.randomBytes(6).toString('hex')}`;
+                const existingTenure: Record<string, any> = matchedDoc?.data() || {
+                    tenureId: targetTenureId,
+                    projectId,
+                    tenantId: resourceTenantId,
+                    conservadorMinas: '',
+                    registroTipo: null,
+                    fojas: '',
+                    vuelta: null,
+                    numero: '',
+                    anio: null,
+                    concessionName: '',
+                    cantidadPertenencias: null,
+                    concessionType: 'EXPLOITATION',
+                    commune: '',
+                    region: '',
+                    surfaceHa: null,
+                    rolNacionalMinero: '',
+                    crsDatum: 'SIRGAS-Chile',
+                    registeredOwnerName: '',
+                    registeredOwnerTaxId: '',
+                    cdvIssueDate: null,
+                    cdvFreshnessStatus: 'MISSING_DATE',
+                    tgrPatentPaidYears: [],
+                    tgrPatentReducedBenefit: false,
+                    exploitationTitleType: 'OWNED',
+                    thirdPartyContract: null,
+                    permitExpiryDate: projectData.sernageomin?.expiryDate ?? null,
+                    effectiveLegalExpiryDate: projectData.effectiveLegalExpiryDate ?? null,
+                    createdAt: nowIso,
+                };
+
+                if (payload.documentCategory === 'PATENTE_TGR') {
+                    const tgrPatch = (
+                        patchObj.tgrPatent && typeof patchObj.tgrPatent === 'object'
+                            ? patchObj.tgrPatent
+                            : patchObj
+                    ) as Record<string, any>;
+                    const tenureSubPatch = (
+                        patchObj.tenure && typeof patchObj.tenure === 'object' ? patchObj.tenure : {}
+                    ) as Record<string, any>;
+
+                    const incomingSubtype = inferIncomingTgrSubtype(tgrPatch, patchObj.documentSubtype);
+
+                    if (incomingSubtype === 'COMPROBANTE_TRANSACCION') {
+                        const hasPreviousCert =
+                            Boolean(
+                                existingTenure.tgrPatentCasSha256 &&
+                                    existingTenure.tgrDocumentSubtype !== 'COMPROBANTE_TRANSACCION'
+                            ) ||
+                            Boolean(
+                                existingTenure.tgrCertificateNumber ||
+                                    existingTenure.tgrFojas ||
+                                    existingTenure.tgrTasaAnual
+                            );
+
+                        const receiptPaymentDate =
+                            normalizeIsoDateOnly(
+                                tgrPatch.tgrReceiptPaymentDate ??
+                                    tgrPatch.paymentDate ??
+                                    tgrPatch.tgrPatentPaymentDate
+                            ) ??
+                            existingTenure.tgrReceiptPaymentDate ??
+                            null;
+                        const receiptDueDate =
+                            normalizeIsoDateOnly(tgrPatch.tgrReceiptDueDate ?? tgrPatch.dueDate) ??
+                            existingTenure.tgrReceiptDueDate ??
+                            null;
+                        const incomingPaidYears = Array.isArray(tgrPatch.paidYears)
+                            ? tgrPatch.paidYears
+                            : Array.isArray(tgrPatch.tgrPatentPaidYears)
+                            ? tgrPatch.tgrPatentPaidYears
+                            : [];
+                        const explicitReceiptYear =
+                            tgrPatch.tgrReceiptPaidYear ??
+                            tgrPatch.latestPaidYear ??
+                            tgrPatch.patenteTgrPaidYear ??
+                            (incomingPaidYears.length > 0
+                                ? Math.max(...incomingPaidYears.map((y: unknown) => Number(y) || 0))
+                                : undefined);
+                        const receiptPaidYear =
+                            deriveTgrReceiptPaidYear({
+                                explicitYear: explicitReceiptYear,
+                                dueDate: receiptDueDate,
+                                paymentDate: receiptPaymentDate,
+                            }) ??
+                            (typeof existingTenure.tgrReceiptPaidYear === 'number'
+                                ? existingTenure.tgrReceiptPaidYear
+                                : null);
+
+                        const receiptFolio =
+                            String(
+                                tgrPatch.tgrReceiptFolio ??
+                                    tgrPatch.folioNumber ??
+                                    tgrPatch.tgrPatentFolio ??
+                                    existingTenure.tgrReceiptFolio ??
+                                    ''
+                            ).trim() || null;
+                        const rawTotalPaid =
+                            tgrPatch.tgrReceiptTotalPaidClp ??
+                            tgrPatch.totalPagadoClp ??
+                            tgrPatch.tgrTotalPagadoClp;
+                        const receiptTotalPaidClp =
+                            typeof rawTotalPaid === 'number' && Number.isFinite(rawTotalPaid) && rawTotalPaid >= 0
+                                ? rawTotalPaid
+                                : existingTenure.tgrReceiptTotalPaidClp ?? null;
+                        const receiptBankInstitution =
+                            String(
+                                tgrPatch.tgrReceiptBankInstitution ??
+                                    tgrPatch.bankInstitution ??
+                                    existingTenure.tgrReceiptBankInstitution ??
+                                    ''
+                            ).trim() || null;
+                        const receiptTransactionId =
+                            String(
+                                tgrPatch.tgrReceiptTransactionId ??
+                                    tgrPatch.transactionId ??
+                                    existingTenure.tgrReceiptTransactionId ??
+                                    ''
+                            ).trim() || null;
+                        const receiptPayerTaxId =
+                            String(
+                                tgrPatch.tgrReceiptPayerTaxId ??
+                                    tgrPatch.ownerTaxId ??
+                                    tgrPatch.tgrPayerTaxId ??
+                                    existingTenure.tgrReceiptPayerTaxId ??
+                                    ''
+                            ).trim() || null;
+                        const receiptPeriodEndDate =
+                            normalizeIsoDateOnly(
+                                tgrPatch.periodEndDate ?? tgrPatch.tgrPatentPeriodEndDate
+                            ) ??
+                            (receiptPaidYear !== null
+                                ? `${receiptPaidYear + 1}-02-28`
+                                : existingTenure.tgrPatentPeriodEndDate ?? null);
+                        const receiptLateSurcharge =
+                            typeof tgrPatch.latePaymentWithSurcharge === 'boolean'
+                                ? tgrPatch.latePaymentWithSurcharge
+                                : typeof tgrPatch.tgrLatePaymentWithSurcharge === 'boolean'
+                                ? tgrPatch.tgrLatePaymentWithSurcharge
+                                : receiptPaymentDate && receiptDueDate && receiptPaymentDate > receiptDueDate
+                                ? true
+                                : existingTenure.tgrLatePaymentWithSurcharge ?? null;
+
+                        const receiptFieldsPatch = {
+                            tgrReceiptCasSha256: payload.casSha256,
+                            tgrReceiptFilename:
+                                payload.originalFilename ||
+                                existingTenure.tgrReceiptFilename ||
+                                null,
+                            tgrReceiptFolio: receiptFolio,
+                            tgrReceiptPaidYear: receiptPaidYear,
+                            tgrReceiptDueDate: receiptDueDate,
+                            tgrReceiptPaymentDate: receiptPaymentDate,
+                            tgrReceiptTotalPaidClp: receiptTotalPaidClp,
+                            tgrReceiptBankInstitution: receiptBankInstitution,
+                            tgrReceiptTransactionId: receiptTransactionId,
+                            tgrReceiptPayerTaxId: receiptPayerTaxId,
+                            tgrReceiptOriginalBytes: payload.originalBytes,
+                            tgrReceiptOptimizedBytes: payload.optimizedBytes,
+                            tgrReceiptSavingsPct: payload.savingsPct,
+                        };
+
+                        if (hasPreviousCert) {
+                            const certPaidYears = Array.isArray(existingTenure.tgrPatentPaidYears)
+                                ? existingTenure.tgrPatentPaidYears
+                                      .map((y: unknown) => Number(y))
+                                      .filter((y: number) => Number.isInteger(y) && y >= 2000 && y <= 2100)
+                                : [];
+                            const certTaxClean = cleanTgrTaxIdForCompare(existingTenure.tgrPayerTaxId);
+                            const receiptTaxClean = cleanTgrTaxIdForCompare(receiptPayerTaxId);
+                            const sameTaxpayer =
+                                !certTaxClean || !receiptTaxClean || certTaxClean === receiptTaxClean;
+                            const yearsForStatus =
+                                sameTaxpayer && receiptPaidYear !== null
+                                    ? Array.from(new Set([...certPaidYears, receiptPaidYear]))
+                                    : certPaidYears;
+                            const nextTgrStatus = computeTgrPatentStatusValue({
+                                casSha256: existingTenure.tgrPatentCasSha256,
+                                paidYears: yearsForStatus,
+                                periodEndDate:
+                                    existingTenure.tgrPatentPeriodEndDate ?? receiptPeriodEndDate,
+                                paymentDate:
+                                    existingTenure.tgrPatentPaymentDate ?? receiptPaymentDate,
+                                explicitStatus: tgrPatch.tgrPatentStatus,
+                            });
+
+                            updatedTenureRecord = MiningTenureSchema.parse({
+                                ...existingTenure,
+                                tenureId: targetTenureId,
+                                projectId,
+                                tenantId: resourceTenantId,
+                                tgrDocumentSubtype:
+                                    existingTenure.tgrDocumentSubtype || 'CERTIFICADO_PAGO',
+                                tgrPatentStatus: nextTgrStatus,
+                                ...receiptFieldsPatch,
+                                updatedAt: nowIso,
+                            });
+                        } else {
+                            const mergedYearsSet = new Set<number>();
+                            const prevYears = Array.isArray(existingTenure.tgrPatentPaidYears)
+                                ? existingTenure.tgrPatentPaidYears
+                                : [];
+                            for (const y of prevYears) {
+                                const n = Number(y);
+                                if (Number.isInteger(n) && n >= 2000 && n <= 2100) mergedYearsSet.add(n);
+                            }
+                            for (const y of incomingPaidYears) {
+                                const n = Number(y);
+                                if (Number.isInteger(n) && n >= 2000 && n <= 2100) mergedYearsSet.add(n);
+                            }
+                            if (
+                                receiptPaidYear !== null &&
+                                receiptPaidYear >= 2000 &&
+                                receiptPaidYear <= 2100
+                            ) {
+                                mergedYearsSet.add(receiptPaidYear);
+                            }
+                            const mergedPaidYears = Array.from(mergedYearsSet).sort((a, b) => a - b);
+                            const nextTgrStatus = computeTgrPatentStatusValue({
+                                casSha256: payload.casSha256,
+                                paidYears: mergedPaidYears,
+                                periodEndDate: receiptPeriodEndDate,
+                                paymentDate: receiptPaymentDate,
+                                explicitStatus: tgrPatch.tgrPatentStatus,
+                            });
+
+                            updatedTenureRecord = MiningTenureSchema.parse({
+                                ...existingTenure,
+                                tenureId: targetTenureId,
+                                projectId,
+                                tenantId: resourceTenantId,
+                                rolNacionalMinero: String(
+                                    existingTenure.rolNacionalMinero || ''
+                                ).trim(),
+                                surfaceHa: existingTenure.surfaceHa ?? null,
+                                tgrDocumentSubtype: 'COMPROBANTE_TRANSACCION',
+                                tgrPatentCasSha256: null,
+                                tgrPatentPaidYears: mergedPaidYears,
+                                tgrPatentFolio: receiptFolio,
+                                tgrPatentPaymentDate: receiptPaymentDate,
+                                tgrPatentPeriodEndDate: receiptPeriodEndDate,
+                                tgrPatentStatus: nextTgrStatus,
+                                tgrPayerTaxId: receiptPayerTaxId,
+                                tgrTotalPagadoClp: receiptTotalPaidClp,
+                                tgrLatePaymentWithSurcharge: receiptLateSurcharge,
+                                ...receiptFieldsPatch,
+                                updatedAt: nowIso,
+                            });
+                        }
+                    } else {
+                        // Documento entrante es CERTIFICADO_PAGO
+                        const mergedYearsSet = new Set<number>();
+                        const prevYears = Array.isArray(existingTenure.tgrPatentPaidYears)
+                            ? existingTenure.tgrPatentPaidYears
+                            : [];
+                        for (const y of prevYears) {
+                            const n = Number(y);
+                            if (Number.isInteger(n) && n >= 2000 && n <= 2100) mergedYearsSet.add(n);
+                        }
+                        const incomingPaidYears = Array.isArray(tgrPatch.paidYears)
+                            ? tgrPatch.paidYears
+                            : Array.isArray(tgrPatch.tgrPatentPaidYears)
+                            ? tgrPatch.tgrPatentPaidYears
+                            : [];
+                        for (const y of incomingPaidYears) {
+                            const n = Number(y);
+                            if (Number.isInteger(n) && n >= 2000 && n <= 2100) mergedYearsSet.add(n);
+                        }
+                        const latestIncomingYear = Number(
+                            tgrPatch.latestPaidYear ?? tgrPatch.patenteTgrPaidYear
+                        );
+                        if (
+                            Number.isInteger(latestIncomingYear) &&
+                            latestIncomingYear >= 2000 &&
+                            latestIncomingYear <= 2100
+                        ) {
+                            mergedYearsSet.add(latestIncomingYear);
+                        }
+                        const mergedPaidYears = Array.from(mergedYearsSet).sort((a, b) => a - b);
+                        const latestMergedYear =
+                            mergedPaidYears.length > 0
+                                ? mergedPaidYears[mergedPaidYears.length - 1]
+                                : undefined;
+
+                        const tgrPaymentDate =
+                            normalizeIsoDateOnly(
+                                tgrPatch.paymentDate ?? tgrPatch.tgrPatentPaymentDate
+                            ) ??
+                            existingTenure.tgrPatentPaymentDate ??
+                            null;
+                        const tgrPeriodEndDate =
+                            normalizeIsoDateOnly(
+                                tgrPatch.periodEndDate ?? tgrPatch.tgrPatentPeriodEndDate
+                            ) ??
+                            (latestMergedYear !== undefined
+                                ? `${latestMergedYear + 1}-02-28`
+                                : existingTenure.tgrPatentPeriodEndDate ?? null);
+                        const tgrFolio =
+                            String(
+                                tgrPatch.folioNumber ??
+                                    tgrPatch.tgrPatentFolio ??
+                                    existingTenure.tgrPatentFolio ??
+                                    ''
+                            ).trim() || null;
+                        const tgrConcessionName =
+                            String(
+                                tgrPatch.concessionName ??
+                                    tgrPatch.tgrPatentConcessionName ??
+                                    existingTenure.tgrPatentConcessionName ??
+                                    ''
+                            ).trim() || null;
+                        const tgrCommune =
+                            String(
+                                tgrPatch.commune ??
+                                    tgrPatch.tgrPatentCommune ??
+                                    existingTenure.tgrPatentCommune ??
+                                    ''
+                            ).trim() || null;
+                        const tgrReducedBenefit =
+                            typeof tgrPatch.reducedBenefit === 'boolean'
+                                ? tgrPatch.reducedBenefit
+                                : typeof tgrPatch.tgrPatentReducedBenefit === 'boolean'
+                                ? tgrPatch.tgrPatentReducedBenefit
+                                : Boolean(existingTenure.tgrPatentReducedBenefit);
+
+                        const certNumber =
+                            String(
+                                tgrPatch.certificateNumber ??
+                                    tgrPatch.tgrCertificateNumber ??
+                                    existingTenure.tgrCertificateNumber ??
+                                    ''
+                            ).trim() || null;
+                        const payerName =
+                            String(
+                                tgrPatch.payerName ??
+                                    tgrPatch.tgrPayerName ??
+                                    tgrPatch.ownerName ??
+                                    existingTenure.tgrPayerName ??
+                                    ''
+                            ).trim() || null;
+                        const payerTaxId =
+                            String(
+                                tgrPatch.ownerTaxId ??
+                                    tgrPatch.tgrPayerTaxId ??
+                                    existingTenure.tgrPayerTaxId ??
+                                    ''
+                            ).trim() || null;
+                        const cantidadPertRaw = Number(
+                            tgrPatch.cantidadPertenencias ?? tgrPatch.tgrCantidadPertenencias
+                        );
+                        const cantidadPertenencias =
+                            Number.isInteger(cantidadPertRaw) && cantidadPertRaw > 0
+                                ? cantidadPertRaw
+                                : existingTenure.tgrCantidadPertenencias ?? null;
+                        const ubicacionPertenencia =
+                            String(
+                                tgrPatch.ubicacionPertenencia ??
+                                    tgrPatch.tgrUbicacionPertenencia ??
+                                    existingTenure.tgrUbicacionPertenencia ??
+                                    ''
+                            ).trim() || null;
+                        const registroTipo =
+                            tgrPatch.registroTipo ??
+                            tgrPatch.tgrRegistroTipo ??
+                            existingTenure.tgrRegistroTipo ??
+                            null;
+                        const tgrFojas =
+                            String(tgrPatch.fojas ?? tgrPatch.tgrFojas ?? existingTenure.tgrFojas ?? '').trim() ||
+                            null;
+                        const tgrNumero =
+                            String(
+                                tgrPatch.numero ?? tgrPatch.tgrNumero ?? existingTenure.tgrNumero ?? ''
+                            ).trim() || null;
+                        const anioRaw = Number(tgrPatch.anio ?? tgrPatch.tgrAnio);
+                        const tgrAnio =
+                            Number.isInteger(anioRaw) && anioRaw >= 1900 && anioRaw <= 2100
+                                ? anioRaw
+                                : existingTenure.tgrAnio ?? null;
+                        const tgrConservadorComuna =
+                            String(
+                                tgrPatch.conservadorComuna ??
+                                    tgrPatch.tgrConservadorComuna ??
+                                    existingTenure.tgrConservadorComuna ??
+                                    ''
+                            ).trim() || null;
+                        const tgrTasaAnual =
+                            String(
+                                tgrPatch.tasaAnual ??
+                                    tgrPatch.tgrTasaAnual ??
+                                    existingTenure.tgrTasaAnual ??
+                                    ''
+                            ).trim() || null;
+                        const valorUtmRaw = Number(tgrPatch.valorUtm ?? tgrPatch.tgrValorUtm);
+                        const tgrValorUtm =
+                            Number.isFinite(valorUtmRaw) && valorUtmRaw >= 0
+                                ? valorUtmRaw
+                                : existingTenure.tgrValorUtm ?? null;
+                        const valorUtmMesRaw = Number(
+                            tgrPatch.valorUtmMesPago ?? tgrPatch.tgrValorUtmMesPago
+                        );
+                        const tgrValorUtmMesPago =
+                            Number.isFinite(valorUtmMesRaw) && valorUtmMesRaw >= 0
+                                ? valorUtmMesRaw
+                                : existingTenure.tgrValorUtmMesPago ?? null;
+                        const totalClpRaw = Number(
+                            tgrPatch.totalPagadoClp ?? tgrPatch.tgrTotalPagadoClp
+                        );
+                        const tgrTotalPagadoClp =
+                            Number.isFinite(totalClpRaw) && totalClpRaw >= 0
+                                ? totalClpRaw
+                                : existingTenure.tgrTotalPagadoClp ?? null;
+                        const sancionRaw = Number(
+                            tgrPatch.sancionArt149Clp ?? tgrPatch.tgrSancionArt149Clp
+                        );
+                        const tgrSancionArt149Clp =
+                            Number.isFinite(sancionRaw) && sancionRaw >= 0
+                                ? sancionRaw
+                                : existingTenure.tgrSancionArt149Clp ?? null;
+                        const tgrLatePaymentWithSurcharge =
+                            typeof tgrPatch.latePaymentWithSurcharge === 'boolean'
+                                ? tgrPatch.latePaymentWithSurcharge
+                                : typeof tgrPatch.tgrLatePaymentWithSurcharge === 'boolean'
+                                ? tgrPatch.tgrLatePaymentWithSurcharge
+                                : typeof tgrSancionArt149Clp === 'number' && tgrSancionArt149Clp > 0
+                                ? true
+                                : existingTenure.tgrLatePaymentWithSurcharge ?? null;
+
+                        // Conservar `tgrReceipt*` existente si cubre un período vigente posterior con el mismo RUT
+                        const existingReceiptPaidYear = deriveTgrReceiptPaidYear({
+                            explicitYear: existingTenure.tgrReceiptPaidYear,
+                            dueDate: existingTenure.tgrReceiptDueDate,
+                            paymentDate: existingTenure.tgrReceiptPaymentDate,
+                        });
+                        const existingReceiptEval =
+                            existingReceiptPaidYear !== null
+                                ? MiningComplianceAlertsEngine.evaluateTgrPatentTaxPeriod(
+                                      nowMs,
+                                      existingReceiptPaidYear
+                                  )
+                                : null;
+                        const certTaxClean = cleanTgrTaxIdForCompare(payerTaxId);
+                        const receiptTaxClean = cleanTgrTaxIdForCompare(
+                            existingTenure.tgrReceiptPayerTaxId
+                        );
+                        const sameReceiptTaxpayer =
+                            !certTaxClean || !receiptTaxClean || certTaxClean === receiptTaxClean;
+                        const keepExistingReceipt = Boolean(
+                            existingTenure.tgrReceiptCasSha256 &&
+                                existingReceiptPaidYear !== null &&
+                                existingReceiptEval?.status === 'VALID' &&
+                                (latestMergedYear === undefined ||
+                                    existingReceiptPaidYear > latestMergedYear) &&
+                                sameReceiptTaxpayer
+                        );
+
+                        const clearedReceiptPatch = {
+                            tgrReceiptCasSha256: null,
+                            tgrReceiptFilename: null,
+                            tgrReceiptFolio: null,
+                            tgrReceiptPaidYear: null,
+                            tgrReceiptDueDate: null,
+                            tgrReceiptPaymentDate: null,
+                            tgrReceiptTotalPaidClp: null,
+                            tgrReceiptBankInstitution: null,
+                            tgrReceiptTransactionId: null,
+                            tgrReceiptPayerTaxId: null,
+                            tgrReceiptOriginalBytes: null,
+                            tgrReceiptOptimizedBytes: null,
+                            tgrReceiptSavingsPct: null,
+                        };
+
+                        const yearsForStatus = keepExistingReceipt && existingReceiptPaidYear !== null
+                            ? Array.from(new Set([...mergedPaidYears, existingReceiptPaidYear]))
+                            : mergedPaidYears;
+                        const tgrStatus = computeTgrPatentStatusValue({
+                            casSha256: payload.casSha256,
+                            paidYears: yearsForStatus,
+                            periodEndDate: tgrPeriodEndDate,
+                            paymentDate: tgrPaymentDate,
+                            explicitStatus: tgrPatch.tgrPatentStatus,
+                        });
+
+                        const incomingRol = String(
+                            tgrPatch.rolNacionalMinero ?? tenureSubPatch.rolNacionalMinero ?? ''
+                        ).trim();
+                        const rescuedRol =
+                            incomingRol || String(existingTenure.rolNacionalMinero || '').trim();
+                        const incomingSurface = Number(
+                            tgrPatch.surfaceHa ?? tenureSubPatch.surfaceHa
+                        );
+                        const rescuedSurfaceHa =
+                            typeof existingTenure.surfaceHa === 'number' &&
+                            existingTenure.surfaceHa > 0
+                                ? existingTenure.surfaceHa
+                                : Number.isFinite(incomingSurface) && incomingSurface > 0
+                                ? incomingSurface
+                                : existingTenure.surfaceHa ?? null;
+                        const incomingCommune = String(
+                            tgrPatch.commune ??
+                                tgrPatch.tgrPatentCommune ??
+                                tenureSubPatch.commune ??
+                                ''
+                        ).trim();
+                        const rescuedCommune =
+                            String(existingTenure.commune || '').trim() || incomingCommune;
+                        const incomingRegion = String(
+                            tgrPatch.region ?? tenureSubPatch.region ?? ''
+                        ).trim();
+                        const rescuedRegion =
+                            String(existingTenure.region || '').trim() || incomingRegion;
+                        const incomingOwnerTaxId = String(
+                            tgrPatch.ownerTaxId ??
+                                tgrPatch.registeredOwnerTaxId ??
+                                tenureSubPatch.registeredOwnerTaxId ??
+                                ''
+                        ).trim();
+                        const rescuedOwnerTaxId =
+                            String(existingTenure.registeredOwnerTaxId || '').trim() ||
+                            incomingOwnerTaxId;
+
+                        updatedTenureRecord = MiningTenureSchema.parse({
+                            ...existingTenure,
+                            tenureId: targetTenureId,
+                            projectId,
+                            tenantId: resourceTenantId,
+                            rolNacionalMinero: rescuedRol,
+                            surfaceHa: rescuedSurfaceHa,
+                            commune: rescuedCommune,
+                            region: rescuedRegion,
+                            registeredOwnerTaxId: rescuedOwnerTaxId,
+                            tgrDocumentSubtype: 'CERTIFICADO_PAGO',
+                            tgrPatentCasSha256: payload.casSha256,
+                            tgrPatentDownloadUrl:
+                                (typeof tgrPatch.downloadUrl === 'string' &&
+                                tgrPatch.downloadUrl.trim()
+                                    ? tgrPatch.downloadUrl.trim()
+                                    : null) ||
+                                (typeof tgrPatch.tgrPatentDownloadUrl === 'string' &&
+                                tgrPatch.tgrPatentDownloadUrl.trim()
+                                    ? tgrPatch.tgrPatentDownloadUrl.trim()
+                                    : null) ||
+                                casDownloadUrl ||
+                                existingTenure.tgrPatentDownloadUrl ||
+                                null,
+                            tgrPatentFileName:
+                                payload.originalFilename || existingTenure.tgrPatentFileName || null,
+                            tgrPatentOriginalBytes: payload.originalBytes,
+                            tgrPatentOptimizedBytes: payload.optimizedBytes,
+                            tgrPatentSavingsPct: payload.savingsPct,
+                            tgrPatentFolio: tgrFolio,
+                            tgrPatentPaymentDate: tgrPaymentDate,
+                            tgrPatentPeriodEndDate: tgrPeriodEndDate,
+                            tgrPatentStatus: tgrStatus,
+                            tgrPatentConcessionName: tgrConcessionName,
+                            tgrPatentCommune: tgrCommune,
+                            tgrPatentPaidYears: mergedPaidYears,
+                            tgrPatentReducedBenefit: tgrReducedBenefit,
+                            tgrCertificateNumber: certNumber,
+                            tgrPayerName: payerName,
+                            tgrPayerTaxId: payerTaxId,
+                            tgrCantidadPertenencias: cantidadPertenencias,
+                            tgrUbicacionPertenencia: ubicacionPertenencia,
+                            tgrRegistroTipo: registroTipo,
+                            tgrFojas,
+                            tgrNumero,
+                            tgrAnio,
+                            tgrConservadorComuna,
+                            tgrTasaAnual,
+                            tgrValorUtm,
+                            tgrValorUtmMesPago,
+                            tgrTotalPagadoClp,
+                            tgrSancionArt149Clp,
+                            tgrLatePaymentWithSurcharge,
+                            ...(keepExistingReceipt ? {} : clearedReceiptPatch),
+                            updatedAt: nowIso,
+                        });
+
+                        if (!String(projectData.commune || '').trim() && rescuedCommune) {
+                            projectTenurePatch.commune = rescuedCommune;
+                            projectTenurePatch.hasLocation = true;
+                        }
+                        if (!String(projectData.region || '').trim() && rescuedRegion) {
+                            projectTenurePatch.region = rescuedRegion;
+                            projectTenurePatch.hasLocation = true;
+                        }
+                    }
+                } else if (payload.documentCategory === 'CDV') {
+                    const cdvPatch = (
+                        patchObj.tenure && typeof patchObj.tenure === 'object' ? patchObj.tenure : patchObj
+                    ) as Record<string, any>;
+                    const nextCdvIssueDate =
+                        normalizeIsoDateOnly(cdvPatch.cdvIssueDate) ??
+                        existingTenure.cdvIssueDate ??
+                        null;
+                    const nextOwnerName =
+                        String(cdvPatch.registeredOwnerName ?? existingTenure.registeredOwnerName ?? '').trim();
+                    const nextOwnerTaxId =
+                        String(cdvPatch.registeredOwnerTaxId ?? existingTenure.registeredOwnerTaxId ?? '').trim();
+
+                    let nextOwnershipMatchStatus =
+                        cdvPatch.ownershipMatchStatus ?? existingTenure.ownershipMatchStatus ?? null;
+                    if (!cdvPatch.ownershipMatchStatus && (nextOwnerName || nextOwnerTaxId)) {
+                        const [kycSnap, accSnap] = await Promise.all([
+                            db
+                                .collection('accounts')
+                                .doc(resourceTenantId)
+                                .collection('legal_private')
+                                .doc('kyc')
+                                .get()
+                                .catch(() => null),
+                            resourceTenantId !== ctx.tenantId
+                                ? db.collection('accounts').doc(resourceTenantId).get().catch(() => null)
+                                : Promise.resolve(null),
+                        ]);
+                        const kycData = kycSnap?.exists ? kycSnap.data() || null : null;
+                        const resAccData = accSnap?.exists ? accSnap.data() || {} : ctx.accountData;
+                        const matchRes = resolveTenureOwnershipMatch(resAccData, kycData, {
+                            registeredOwnerName: nextOwnerName,
+                            registeredOwnerTaxId: nextOwnerTaxId,
+                        });
+                        nextOwnershipMatchStatus = matchRes.status;
+                    }
+
+                    const nextCommune =
+                        String(cdvPatch.commune ?? existingTenure.commune ?? '').trim();
+                    const nextRegion =
+                        String(cdvPatch.region ?? existingTenure.region ?? '').trim();
+                    const incomingSurface = Number(cdvPatch.surfaceHa);
+                    const nextSurfaceHa =
+                        Number.isFinite(incomingSurface) && incomingSurface >= 0
+                            ? incomingSurface
+                            : existingTenure.surfaceHa ?? null;
+                    const incomingAnio = Number(cdvPatch.anio);
+                    const nextAnio =
+                        Number.isInteger(incomingAnio) && incomingAnio >= 1900 && incomingAnio <= 2100
+                            ? incomingAnio
+                            : existingTenure.anio ?? null;
+                    const incomingPertenencias = Number(cdvPatch.cantidadPertenencias);
+                    const nextPertenencias =
+                        Number.isInteger(incomingPertenencias) && incomingPertenencias > 0
+                            ? incomingPertenencias
+                            : existingTenure.cantidadPertenencias ?? null;
+
+                    updatedTenureRecord = MiningTenureSchema.parse({
+                        ...existingTenure,
+                        tenureId: targetTenureId,
+                        projectId,
+                        tenantId: resourceTenantId,
+                        conservadorMinas:
+                            String(cdvPatch.conservadorMinas ?? existingTenure.conservadorMinas ?? '').trim(),
+                        registroTipo: cdvPatch.registroTipo ?? existingTenure.registroTipo ?? null,
+                        fojas: String(cdvPatch.fojas ?? existingTenure.fojas ?? '').trim(),
+                        vuelta:
+                            typeof cdvPatch.vuelta === 'boolean'
+                                ? cdvPatch.vuelta
+                                : existingTenure.vuelta ?? null,
+                        numero: String(cdvPatch.numero ?? existingTenure.numero ?? '').trim(),
+                        anio: nextAnio,
+                        concessionName:
+                            String(cdvPatch.concessionName ?? existingTenure.concessionName ?? '').trim(),
+                        cantidadPertenencias: nextPertenencias,
+                        concessionType:
+                            cdvPatch.concessionType || existingTenure.concessionType || 'EXPLOITATION',
+                        commune: nextCommune,
+                        region: nextRegion,
+                        surfaceHa: nextSurfaceHa,
+                        rolNacionalMinero:
+                            String(
+                                cdvPatch.rolNacionalMinero ?? existingTenure.rolNacionalMinero ?? ''
+                            ).trim(),
+                        crsDatum: cdvPatch.crsDatum || existingTenure.crsDatum || 'SIRGAS-Chile',
+                        registeredOwnerName: nextOwnerName,
+                        registeredOwnerTaxId: nextOwnerTaxId,
+                        cdvIssueDate: nextCdvIssueDate,
+                        cdvFreshnessStatus: evaluateCdvFreshnessStatus(nextCdvIssueDate),
+                        cdvAdditionalFacts:
+                            approvedFacts.length > 0
+                                ? approvedFacts
+                                : existingTenure.cdvAdditionalFacts || [],
+                        cdvCasSha256: payload.casSha256,
+                        cdvDownloadUrl:
+                            (typeof cdvPatch.cdvDownloadUrl === 'string' &&
+                            cdvPatch.cdvDownloadUrl.trim()
+                                ? cdvPatch.cdvDownloadUrl.trim()
+                                : null) ||
+                            casDownloadUrl ||
+                            existingTenure.cdvDownloadUrl ||
+                            null,
+                        cdvFileName: payload.originalFilename || existingTenure.cdvFileName || null,
+                        cdvOriginalBytes: payload.originalBytes,
+                        cdvOptimizedBytes: payload.optimizedBytes,
+                        cdvSavingsPct: payload.savingsPct,
+                        ownershipMatchStatus: nextOwnershipMatchStatus,
+                        updatedAt: nowIso,
+                    });
+
+                    if (!String(projectData.commune || '').trim() && nextCommune) {
+                        projectTenurePatch.commune = nextCommune;
+                        projectTenurePatch.hasLocation = true;
+                    }
+                    if (!String(projectData.region || '').trim() && nextRegion) {
+                        projectTenurePatch.region = nextRegion;
+                        projectTenurePatch.hasLocation = true;
+                    }
+                } else if (payload.documentCategory === 'CONTRATO_TERCERO') {
+                    const tpPatch = (
+                        patchObj.thirdPartyContract && typeof patchObj.thirdPartyContract === 'object'
+                            ? patchObj.thirdPartyContract
+                            : patchObj.tenure && typeof patchObj.tenure === 'object'
+                            ? patchObj.tenure
+                            : patchObj
+                    ) as Record<string, any>;
+
+                    const rawType =
+                        tpPatch.contractType ||
+                        tpPatch.exploitationTitleType ||
+                        (existingTenure.exploitationTitleType !== 'OWNED'
+                            ? existingTenure.exploitationTitleType
+                            : undefined);
+                    const parsedContractType = ThirdPartyContractTypeSchema.safeParse(rawType);
+                    const resolvedContractType = parsedContractType.success
+                        ? parsedContractType.data
+                        : 'OTHER_NOTARIZED_TITLE';
+
+                    const resolvedGrantorName =
+                        String(
+                            tpPatch.grantorName ??
+                                tpPatch.thirdPartyGrantorName ??
+                                existingTenure.thirdPartyContract?.grantorName ??
+                                existingTenure.registeredOwnerName ??
+                                ''
+                        ).trim() || 'Titular Tercero';
+                    const resolvedEndDate =
+                        tpPatch.isIndefinite === true
+                            ? null
+                            : normalizeIsoDateOnly(
+                                  tpPatch.endDate ?? tpPatch.thirdPartyEndDate
+                              ) ??
+                              existingTenure.thirdPartyContract?.endDate ??
+                              null;
+                    const resolvedStartDate =
+                        normalizeIsoDateOnly(tpPatch.startDate ?? tpPatch.thirdPartyStartDate) ??
+                        existingTenure.thirdPartyContract?.startDate ??
+                        null;
+                    const resolvedNotarizationDate =
+                        normalizeIsoDateOnly(tpPatch.notarizationDate) ??
+                        existingTenure.thirdPartyContract?.notarizationDate ??
+                        null;
+
+                    let privateDocRefId: string | null =
+                        existingTenure.thirdPartyContract?.dynamicFactsRefId || null;
+                    const rawPrivateFacts = Array.isArray(tpPatch.privateEconomicFacts)
+                        ? tpPatch.privateEconomicFacts
+                        : Array.isArray(patchObj.privateEconomicFacts)
+                        ? patchObj.privateEconomicFacts
+                        : null;
+                    if (rawPrivateFacts && rawPrivateFacts.length > 0) {
+                        privateDocRefId =
+                            privateDocRefId || `lpriv_${crypto.randomBytes(6).toString('hex')}`;
+                        batch.set(
+                            projectRef.collection('legal_private').doc(privateDocRefId),
+                            {
+                                recordId: privateDocRefId,
+                                documentCategory: 'CONTRATO_TERCERO',
+                                casSha256: payload.casSha256,
+                                privateEconomicFacts: rawPrivateFacts,
+                                executiveSummary:
+                                    tpPatch.executiveSummary ??
+                                    existingTenure.thirdPartyContract?.executiveSummary ??
+                                    null,
+                                stepUpChallengeId: stepUpRes.stepUpChallengeId,
+                                updatedAt: nowIso,
+                            },
+                            { merge: true }
+                        );
+                    }
+
+                    const nextThirdPartyContract = {
+                        ...(existingTenure.thirdPartyContract || {}),
+                        contractType: resolvedContractType,
+                        customTitleLabel:
+                            tpPatch.customTitleLabel ??
+                            existingTenure.thirdPartyContract?.customTitleLabel ??
+                            null,
+                        grantorName: resolvedGrantorName.length >= 2 ? resolvedGrantorName : 'Titular Tercero',
+                        grantorTaxId: String(
+                            tpPatch.grantorTaxId ??
+                                tpPatch.thirdPartyGrantorTaxId ??
+                                existingTenure.thirdPartyContract?.grantorTaxId ??
+                                ''
+                        ).trim(),
+                        startDate: resolvedStartDate,
+                        endDate: resolvedEndDate,
+                        isIndefinite: Boolean(
+                            tpPatch.isIndefinite ?? existingTenure.thirdPartyContract?.isIndefinite
+                        ),
+                        notaryOrRegistryRef: String(
+                            tpPatch.notaryOrRegistryRef ??
+                                existingTenure.thirdPartyContract?.notaryOrRegistryRef ??
+                                ''
+                        ).trim(),
+                        repertorioNumber:
+                            tpPatch.repertorioNumber ??
+                            existingTenure.thirdPartyContract?.repertorioNumber ??
+                            null,
+                        notarizationDate: resolvedNotarizationDate,
+                        hipotecasInscribed: Boolean(
+                            tpPatch.hipotecasInscribed ??
+                                existingTenure.thirdPartyContract?.hipotecasInscribed ??
+                                false
+                        ),
+                        hasCommercialFacultyEnami:
+                            typeof tpPatch.hasCommercialFacultyEnami === 'boolean'
+                                ? tpPatch.hasCommercialFacultyEnami
+                                : existingTenure.thirdPartyContract?.hasCommercialFacultyEnami ?? null,
+                        patentPayerParty:
+                            tpPatch.patentPayerParty ??
+                            existingTenure.thirdPartyContract?.patentPayerParty ??
+                            'UNSPECIFIED',
+                        executiveSummary:
+                            tpPatch.executiveSummary ??
+                            existingTenure.thirdPartyContract?.executiveSummary ??
+                            null,
+                        dynamicFactsRefId: privateDocRefId,
+                        criticalFacts:
+                            approvedFacts.length > 0
+                                ? approvedFacts
+                                : existingTenure.thirdPartyContract?.criticalFacts || [],
+                        extractedDeadlines:
+                            approvedDeadlines.length > 0
+                                ? approvedDeadlines
+                                : existingTenure.thirdPartyContract?.extractedDeadlines || [],
+                        contractCasSha256: payload.casSha256,
+                        downloadUrl:
+                            (typeof tpPatch.downloadUrl === 'string' && tpPatch.downloadUrl.trim()
+                                ? tpPatch.downloadUrl.trim()
+                                : null) ||
+                            casDownloadUrl ||
+                            existingTenure.thirdPartyContract?.downloadUrl ||
+                            null,
+                        fileName:
+                            payload.originalFilename ||
+                            existingTenure.thirdPartyContract?.fileName ||
+                            null,
+                        originalBytes: payload.originalBytes,
+                        optimizedBytes: payload.optimizedBytes,
+                        savingsPct: payload.savingsPct,
+                    };
+
+                    const nextEffectiveExpiry = computeEffectiveLegalExpiryDate(
+                        existingTenure.permitExpiryDate ?? projectData.sernageomin?.expiryDate ?? null,
+                        resolvedEndDate
+                    );
+
+                    updatedTenureRecord = MiningTenureSchema.parse({
+                        ...existingTenure,
+                        tenureId: targetTenureId,
+                        projectId,
+                        tenantId: resourceTenantId,
+                        exploitationTitleType: resolvedContractType,
+                        thirdPartyContract: nextThirdPartyContract,
+                        effectiveLegalExpiryDate: nextEffectiveExpiry,
+                        updatedAt: nowIso,
+                    });
+
+                    projectTenurePatch.effectiveLegalExpiryDate = computeEffectiveLegalExpiryDate(
+                        projectData.sernageomin?.expiryDate ?? null,
+                        nextEffectiveExpiry
+                    );
+                }
+
+                if (updatedTenureRecord) {
+                    batch.set(
+                        projectRef.collection('mining_tenures').doc(targetTenureId),
+                        updatedTenureRecord,
+                        { merge: true }
+                    );
+                    const ownershipSummary = buildOwnershipSummaryFromTenure(updatedTenureRecord);
+                    if (ownershipSummary) {
+                        projectTenurePatch.ownershipSummary = ownershipSummary;
+                    }
+                    projectTenurePatch.updatedAt = nowIso;
+                }
+            }
+
+            // 3. Aplicar parche estructurado validado (SERNAGEOMIN / Padrón ENAMI / RegulatoryStage / Tenure) + regenerar `passiveModuleSnapshot`
+            const isSernageominCategory =
+                payload.documentCategory === 'RES_SERNAGEOMIN_DM' ||
+                payload.documentCategory === 'RES_SERNAGEOMIN_PM';
+
+            if (
+                validatedSernageominPatch ||
+                validatedEnamiPatch ||
+                validatedNextRegulatoryStage ||
+                validatedInstrumentDigest ||
+                isSernageominCategory ||
+                Object.keys(projectTenurePatch).length > 0
+            ) {
+                const projectUpdate: Record<string, any> = {
+                    ...projectTenurePatch,
+                    updatedAt: nowIso,
+                };
                 let nextSernageomin = projectData.sernageomin || {};
-                if (validatedSernageominPatch) {
+                if (validatedSernageominPatch || isSernageominCategory) {
                     nextSernageomin = {
                         ...(projectData.sernageomin || {}),
-                        ...validatedSernageominPatch,
+                        ...(validatedSernageominPatch || {}),
                         resolutionCasSha256:
-                            validatedSernageominPatch.resolutionCasSha256 || payload.casSha256,
+                            validatedSernageominPatch?.resolutionCasSha256 || payload.casSha256,
                     };
                     projectUpdate.sernageomin = nextSernageomin;
-                    if (validatedSernageominPatch.expiryDate) {
+                    if (validatedSernageominPatch?.expiryDate) {
                         projectUpdate.effectiveLegalExpiryDate = computeEffectiveLegalExpiryDate(
                             validatedSernageominPatch.expiryDate,
-                            projectData.effectiveLegalExpiryDate ?? null
+                            projectTenurePatch.effectiveLegalExpiryDate ??
+                                projectData.effectiveLegalExpiryDate ??
+                                null
                         );
                     }
                 }
                 if (validatedNextRegulatoryStage) {
                     projectUpdate.regulatoryStage = validatedNextRegulatoryStage;
+                }
+                if (validatedInstrumentDigest) {
+                    projectUpdate.instrumentDigest = validatedInstrumentDigest;
+                    if (
+                        !projectData.coverMediaUrl &&
+                        validatedInstrumentDigest.extractedMedia?.[0]?.downloadUrl
+                    ) {
+                        projectUpdate.coverMediaUrl =
+                            validatedInstrumentDigest.extractedMedia[0].downloadUrl;
+                    }
                 }
                 if (validatedEnamiPatch) {
                     projectUpdate.enamiPadron = {
@@ -2371,14 +5679,28 @@ b2bProjectsRouter.post(
                         padronCasSha256: validatedEnamiPatch.padronCasSha256 || payload.casSha256,
                     };
                 }
+                const nextRegulatoryStage = (validatedNextRegulatoryStage ||
+                    projectData.regulatoryStage ||
+                    'DESIGN_NO_EXPLOITATION') as any;
+                if (
+                    validatedSernageominPatch ||
+                    validatedNextRegulatoryStage ||
+                    validatedInstrumentDigest ||
+                    isSernageominCategory
+                ) {
+                    projectUpdate.instrumentSummary = buildInstrumentSummaryFromProject({
+                        regulatoryStage: nextRegulatoryStage,
+                        designTargetInstrument: projectData.designTargetInstrument ?? null,
+                        sernageomin: nextSernageomin,
+                        instrumentDigest: validatedInstrumentDigest ?? projectData.instrumentDigest ?? null,
+                    });
+                }
                 projectUpdate.passiveModuleSnapshot = buildPassiveModuleSnapshot({
                     projectId,
                     tenantId: resourceTenantId,
                     projectName: String(projectData.projectName || projectId),
                     operationalStatus: projectData.operationalStatus || 'ACTIVE',
-                    regulatoryStage: (validatedNextRegulatoryStage ||
-                        projectData.regulatoryStage ||
-                        'DESIGN_NO_EXPLOITATION') as any,
+                    regulatoryStage: nextRegulatoryStage,
                     sernageomin: nextSernageomin,
                     primaryManagerUid: projectData.primaryManagerUid,
                     actingManagerUid: projectData.actingManagerUid,
@@ -2420,6 +5742,13 @@ b2bProjectsRouter.post(
 
             await batch.commit();
 
+            // Reconciliar alertas determinísticamente (renovar CDV/PEC/Patente TGR/Contrato Tercero auto-resuelve alertas al instante)
+            const alertsResult = await MiningComplianceAlertsEngine.reconcileProjectAlerts(
+                db,
+                resourceTenantId,
+                projectId
+            ).catch(() => null);
+
             await AuditLedger.record({
                 tenantId: resourceTenantId,
                 actorUid: ctx.uid,
@@ -2431,6 +5760,7 @@ b2bProjectsRouter.post(
                     projectId,
                     documentId: docId,
                     digestId: committedDigestId,
+                    tenureId: updatedTenureRecord?.tenureId ?? null,
                     documentCategory: payload.documentCategory,
                     casSha256: payload.casSha256,
                     originalBytes: payload.originalBytes,
@@ -2448,7 +5778,11 @@ b2bProjectsRouter.post(
                 success: true,
                 documentId: docId,
                 digestId: committedDigestId,
+                tenure: updatedTenureRecord,
                 registeredAlertIds: createdAlertIds,
+                alertsSummary: alertsResult?.alertsSummary ?? null,
+                operationalEligibility:
+                    alertsResult?.alertsSummary?.operationalEligibility ?? null,
                 stepUpChallengeId: stepUpRes.stepUpChallengeId,
             });
         } catch (err: any) {
@@ -3092,5 +6426,736 @@ b2bProjectsRouter.get('/compliance/alerts', async (req: B2BScopedRequest, res: R
         return res.status(500).json({ error: err?.message || 'Error consultando alertas de cumplimiento.' });
     }
 });
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// 7. SECCIÓN UBICACIÓN — INTELIGENCIA TERRITORIAL, KMZ CAS Y EXPORTACIÓN KMZ
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/**
+ * GET /api/b2b/projects/:projectId/location/intelligence
+ * Lee caché determinista de 30 días en `project_profiles/{projectId}/geo_intelligence/current`
+ * o computa on-demand si existen coordenadas / KMZ / comuna. Soporta `?refresh=1`.
+ */
+b2bProjectsRouter.get(
+    '/projects/:projectId/location/intelligence',
+    async (req: B2BScopedRequest, res: Response) => {
+        try {
+            const ctx = req.b2bContext!;
+            const projectId = String(req.params.projectId || '').trim();
+            const projectRef = db.collection('project_profiles').doc(projectId);
+            const projectSnap = await projectRef.get();
+            if (!projectSnap.exists) {
+                return res.status(404).json({ error: 'Proyecto minero no encontrado.' });
+            }
+            const projectData = projectSnap.data() || {};
+            const resourceTenantId = String(projectData.tenantId || '').trim() || ctx.tenantId;
+            if (resourceTenantId !== ctx.tenantId && !ctx.isSuperAdmin && !ctx.isDevRoot) {
+                return res.status(403).json({ error: 'Acceso denegado.' });
+            }
+            if (!canAccessProject(ctx, projectId, projectData)) {
+                return res.status(403).json({
+                    error: 'Acceso denegado: la faena no está asignada a este usuario.',
+                    code: 'PROJECT_ACCESS_DENIED',
+                });
+            }
+
+            const forceRefresh =
+                String(req.query.refresh || req.query.forceRefresh || '').trim() === '1' ||
+                String(req.query.refresh || req.query.forceRefresh || '')
+                    .trim()
+                    .toLowerCase() === 'true';
+
+            const geoFix = projectData.geoFix || null;
+            const kmzAsset = (projectData.kmzAsset || null) as KmzGeometrySummary | null;
+            const utmQuery = String(req.query.utm || '').trim() || geoFix?.utm?.formatted || null;
+            const latNum = typeof geoFix?.lat === 'number' ? geoFix.lat : null;
+            const lngNum = typeof geoFix?.lng === 'number' ? geoFix.lng : null;
+
+            const prevHipobaria = Boolean(projectData.hipobariaDs594Active);
+            const intelligence = await SiteGeoIntelligenceService.getOrComputeSiteIntelligence({
+                projectId,
+                tenantId: resourceTenantId,
+                lat: latNum,
+                lng: lngNum,
+                altitudeM: typeof geoFix?.altitudeM === 'number' ? geoFix.altitudeM : projectData.elevationM ?? null,
+                utmCoordinate: utmQuery,
+                commune: projectData.commune || null,
+                region: projectData.region || null,
+                datum: geoFix?.utm?.datum || 'SIRGAS-Chile',
+                kmzCentroid: kmzAsset?.centroid ?? null,
+                kmzAsset,
+                forceRefresh,
+            });
+
+            if (!intelligence) {
+                return res.status(200).json({
+                    success: true,
+                    hasLocation: false,
+                    intelligence: null,
+                });
+            }
+
+            if (intelligence.hipobariaDs594Active !== prevHipobaria) {
+                await MiningComplianceAlertsEngine.reconcileProjectAlerts(
+                    db,
+                    resourceTenantId,
+                    projectId
+                ).catch(() => null);
+            }
+
+            return res.status(200).json({
+                success: true,
+                hasLocation: true,
+                intelligence,
+            });
+        } catch (err: any) {
+            return res.status(500).json({
+                error: err?.message || 'Error calculando inteligencia territorial de la faena.',
+            });
+        }
+    }
+);
+
+/**
+ * POST /api/b2b/projects/:projectId/location/kmz
+ * Ingesta multipart (o vía CAS) de `.kmz`/`.kml` anti-XXE -> GeoJSON optimizado en CAS `TENANT_PRIVATE`
+ * + actualización de centroide/coordenadas + recálculo de `site_geo_intelligence` + `AuditLedger`.
+ */
+b2bProjectsRouter.post(
+    '/projects/:projectId/location/kmz',
+    requireContractualAdmin,
+    mutationRateLimiter,
+    kmzUpload.single('file'),
+    async (req: B2BScopedRequest, res: Response) => {
+        try {
+            const ctx = req.b2bContext!;
+            const projectId = String(req.params.projectId || '').trim();
+            const projectRef = db.collection('project_profiles').doc(projectId);
+            const projectSnap = await projectRef.get();
+            if (!projectSnap.exists) {
+                return res.status(404).json({ error: 'Proyecto minero no encontrado.' });
+            }
+            const projectData = projectSnap.data() || {};
+            const resourceTenantId = String(projectData.tenantId || '').trim() || ctx.tenantId;
+            if (resourceTenantId !== ctx.tenantId && !ctx.isSuperAdmin && !ctx.isDevRoot) {
+                return res.status(403).json({ error: 'Acceso denegado.' });
+            }
+
+            const uploadedFile = (req as Request & { file?: Express.Multer.File }).file;
+            let rawBuffer: Buffer | null = null;
+            let fileName = 'faena.kmz';
+
+            if (uploadedFile && Buffer.isBuffer(uploadedFile.buffer) && uploadedFile.buffer.length > 0) {
+                rawBuffer = uploadedFile.buffer;
+                fileName = String(uploadedFile.originalname || 'faena.kmz').slice(0, 240);
+            } else if (typeof req.body?.casSha256 === 'string' && /^[a-f0-9]{64}$/i.test(req.body.casSha256.trim())) {
+                const sha = req.body.casSha256.trim().toLowerCase();
+                const entry = await CasStorageService.resolveRegistryEntryBySha256(sha, {
+                    scope: 'TENANT_PRIVATE',
+                    tenantId: resourceTenantId,
+                });
+                if (!entry) {
+                    return res.status(404).json({ error: 'Archivo KMZ CAS no encontrado.', code: 'CAS_NOT_FOUND' });
+                }
+                const blob = await CasStorageService.readCasBlob(entry.storagePath, {
+                    scope: 'TENANT_PRIVATE',
+                    tenantId: resourceTenantId,
+                });
+                if (!blob?.buffer?.length) {
+                    return res.status(404).json({ error: 'Binario KMZ CAS no disponible.' });
+                }
+                rawBuffer = blob.buffer;
+                fileName = String(req.body.fileName || entry.originalFilename || 'faena.kmz').slice(0, 240);
+            }
+
+            if (!rawBuffer) {
+                return res.status(400).json({
+                    error: 'Debe adjuntar un archivo .kmz o .kml válido en el campo multipart "file".',
+                    code: 'KMZ_FILE_REQUIRED',
+                });
+            }
+
+            let parsedKmz;
+            try {
+                parsedKmz = parseKmzOrKmlBuffer(rawBuffer);
+            } catch (parseErr: any) {
+                return res.status(400).json({
+                    error: parseErr?.message || 'Archivo KMZ/KML inválido o bloqueado por seguridad anti-XXE.',
+                    code: 'KMZ_PARSE_FAILED',
+                });
+            }
+
+            // Persistir versión optimizada única (GeoJSON liviano comprimido / validado) en CAS `TENANT_PRIVATE`
+            const optimizedBuf = parsedKmz.optimizedGeoJsonBuffer;
+            const sha256 = MediaDigestorServer.computeSha256Hex(optimizedBuf);
+            const originalBytes = Math.max(rawBuffer.length, parsedKmz.originalBytes);
+            const optimizedBytes = optimizedBuf.length;
+            const savingsRatio =
+                originalBytes > 0
+                    ? Math.max(0, Number(((originalBytes - optimizedBytes) / originalBytes).toFixed(4)))
+                    : 0;
+            const savingsPct = Number((savingsRatio * 100).toFixed(1));
+
+            const casDescriptor = await CasStorageService.persistDigestedBinary(
+                {
+                    buffer: optimizedBuf,
+                    sha256,
+                    mimeType: 'application/geo+json',
+                    extension: 'geojson',
+                    profile: 'SPATIAL_SESSION_BUNDLE',
+                    originalBytes,
+                    optimizedBytes,
+                    savingsRatio,
+                    savingsPct,
+                },
+                {
+                    scope: 'TENANT_PRIVATE',
+                    tenantId: resourceTenantId,
+                    actorUid: ctx.uid,
+                    originalFilename: fileName,
+                    clientOriginalBytes: originalBytes,
+                    accessTier: 'PROJECT_SCOPED',
+                    projectId,
+                    enablePerceptualDedup: false,
+                }
+            );
+
+            const kmzAsset = KmzGeometrySummarySchema.parse({
+                casSha256: casDescriptor.sha256,
+                downloadUrl: casDescriptor.downloadUrl,
+                fileName,
+                originalBytes: casDescriptor.originalBytes,
+                optimizedBytes: casDescriptor.optimizedBytes,
+                savingsPct: casDescriptor.savingsPct ?? savingsPct,
+                featureCount: parsedKmz.featureCount,
+                bbox: parsedKmz.bbox,
+                centroid: parsedKmz.centroid,
+                geoJson: parsedKmz.geoJson,
+            });
+
+            const nowIso = new Date().toISOString();
+            const projectPatch: Record<string, any> = {
+                kmzAsset,
+                hasLocation: true,
+                updatedAt: nowIso,
+            };
+
+            let nextGeoFix = projectData.geoFix || null;
+            if (parsedKmz.centroid) {
+                try {
+                    nextGeoFix = buildCanonicalGeoFix({
+                        lat: parsedKmz.centroid.lat,
+                        lng: parsedKmz.centroid.lng,
+                        altitudeM: projectData.geoFix?.altitudeM ?? projectData.elevationM ?? null,
+                        source: 'MANUAL_INPUT',
+                    });
+                    projectPatch.geoFix = nextGeoFix;
+                } catch {
+                    // Mantener geoFix anterior si el centroide está fuera de rango UTM
+                }
+            }
+
+            await projectRef.set(projectPatch, { merge: true });
+
+            const intelligence = await SiteGeoIntelligenceService.getOrComputeSiteIntelligence({
+                projectId,
+                tenantId: resourceTenantId,
+                lat: nextGeoFix?.lat ?? parsedKmz.centroid?.lat ?? null,
+                lng: nextGeoFix?.lng ?? parsedKmz.centroid?.lng ?? null,
+                altitudeM: nextGeoFix?.altitudeM ?? projectData.elevationM ?? null,
+                commune: projectData.commune || null,
+                region: projectData.region || null,
+                kmzCentroid: parsedKmz.centroid,
+                kmzAsset,
+                forceRefresh: true,
+            });
+
+            await MiningComplianceAlertsEngine.reconcileProjectAlerts(
+                db,
+                resourceTenantId,
+                projectId
+            ).catch(() => null);
+
+            await AuditLedger.record({
+                tenantId: resourceTenantId,
+                actorUid: ctx.uid,
+                actorEmail: ctx.email,
+                action: 'B2B_PROJECT_KMZ_UPLOADED',
+                module: 'b2b-core',
+                targetEntity: `project_profiles/${projectId}`,
+                details: {
+                    projectId,
+                    fileName,
+                    casSha256: kmzAsset.casSha256,
+                    originalBytes: kmzAsset.originalBytes,
+                    optimizedBytes: kmzAsset.optimizedBytes,
+                    savingsPct: kmzAsset.savingsPct,
+                    featureCount: kmzAsset.featureCount,
+                    channel: 'WEB',
+                },
+                ipAddress: extractClientIp(req),
+            });
+
+            return res.status(200).json({
+                success: true,
+                kmzAsset,
+                intelligence,
+            });
+        } catch (err: any) {
+            return res.status(500).json({
+                error: err?.message || 'Error procesando archivo KMZ/KML de la faena.',
+            });
+        }
+    }
+);
+
+/**
+ * GET /api/b2b/projects/:projectId/location/kmz/export
+ * Genera y descarga un `.kmz` completo con polígono/pin de faena, puntos críticos y rutas trazadas.
+ */
+b2bProjectsRouter.get(
+    '/projects/:projectId/location/kmz/export',
+    async (req: B2BScopedRequest, res: Response) => {
+        try {
+            const ctx = req.b2bContext!;
+            const projectId = String(req.params.projectId || '').trim();
+            const projectRef = db.collection('project_profiles').doc(projectId);
+            const projectSnap = await projectRef.get();
+            if (!projectSnap.exists) {
+                return res.status(404).json({ error: 'Proyecto minero no encontrado.' });
+            }
+            const projectData = projectSnap.data() || {};
+            const resourceTenantId = String(projectData.tenantId || '').trim() || ctx.tenantId;
+            if (resourceTenantId !== ctx.tenantId && !ctx.isSuperAdmin && !ctx.isDevRoot) {
+                return res.status(403).json({ error: 'Acceso denegado.' });
+            }
+            if (!canAccessProject(ctx, projectId, projectData)) {
+                return res.status(403).json({
+                    error: 'Acceso denegado: la faena no está asignada a este usuario.',
+                    code: 'PROJECT_ACCESS_DENIED',
+                });
+            }
+
+            const geoFix = projectData.geoFix || null;
+            const kmzAsset = (projectData.kmzAsset || null) as KmzGeometrySummary | null;
+
+            const intelligence = await SiteGeoIntelligenceService.getOrComputeSiteIntelligence({
+                projectId,
+                tenantId: resourceTenantId,
+                lat: typeof geoFix?.lat === 'number' ? geoFix.lat : null,
+                lng: typeof geoFix?.lng === 'number' ? geoFix.lng : null,
+                altitudeM: typeof geoFix?.altitudeM === 'number' ? geoFix.altitudeM : projectData.elevationM ?? null,
+                commune: projectData.commune || null,
+                region: projectData.region || null,
+                kmzCentroid: kmzAsset?.centroid ?? null,
+                kmzAsset,
+                forceRefresh: false,
+            });
+
+            if (!intelligence) {
+                return res.status(404).json({
+                    error: 'La faena no cuenta con coordenadas geográficas para exportar archivo KMZ.',
+                    code: 'LOCATION_NOT_AVAILABLE',
+                });
+            }
+
+            const kmzBuffer = generateSiteKmzBuffer({
+                projectName: String(projectData.projectName || projectId),
+                projectId,
+                utmFormatted: intelligence.utmFormatted,
+                elevationM: intelligence.elevationM,
+                coordinates: intelligence.coordinates,
+                kmzGeoJson: kmzAsset?.geoJson ?? intelligence.kmzAsset?.geoJson ?? null,
+                criticalPois: intelligence.criticalPois,
+            });
+
+            const safeSlug =
+                String(projectData.projectName || projectId)
+                    .normalize('NFD')
+                    .replace(/[\u0300-\u036f]/g, '')
+                    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+                    .replace(/^_+|_+$/g, '')
+                    .slice(0, 60) || projectId;
+
+            res.setHeader('Content-Type', 'application/vnd.google-earth.kmz');
+            res.setHeader('Content-Disposition', `attachment; filename="minreport_${safeSlug}.kmz"`);
+            res.setHeader('Cache-Control', 'private, no-store');
+            res.setHeader('Content-Length', String(kmzBuffer.length));
+            return res.status(200).send(kmzBuffer);
+        } catch (err: any) {
+            return res.status(500).json({
+                error: err?.message || 'Error generando exportación KMZ de la faena.',
+            });
+        }
+    }
+);
+
+/**
+ * Helper compartido para autorizar acceso multi-tenant + resolver coordenadas de faena.
+ */
+async function authorizeProjectEnvironmentalContext(
+    req: B2BScopedRequest,
+    res: Response
+): Promise<{
+    projectId: string;
+    resourceTenantId: string;
+    projectData: Record<string, any>;
+    lat: number;
+    lng: number;
+    elevationM: number | null;
+} | null> {
+    const ctx = req.b2bContext!;
+    const projectId = String(req.params.projectId || '').trim();
+    const projectSnap = await db.collection('project_profiles').doc(projectId).get();
+    if (!projectSnap.exists) {
+        res.status(404).json({ error: 'Proyecto minero no encontrado.' });
+        return null;
+    }
+    const projectData = projectSnap.data() || {};
+    const resourceTenantId = String(projectData.tenantId || '').trim() || ctx.tenantId;
+    if (resourceTenantId !== ctx.tenantId && !ctx.isSuperAdmin && !ctx.isDevRoot) {
+        res.status(403).json({ error: 'Acceso denegado.' });
+        return null;
+    }
+    if (!canAccessProject(ctx, projectId, projectData)) {
+        res.status(403).json({
+            error: 'Acceso denegado: la faena no está asignada a este usuario.',
+            code: 'PROJECT_ACCESS_DENIED',
+        });
+        return null;
+    }
+
+    const geoFix = projectData.geoFix || null;
+    const kmzAsset = (projectData.kmzAsset || null) as KmzGeometrySummary | null;
+    const utmCoord = String(req.query.utm || '').trim() || geoFix?.utm?.formatted || null;
+    const resolved = await resolveSiteCoordinates({
+        lat: typeof geoFix?.lat === 'number' ? geoFix.lat : null,
+        lng: typeof geoFix?.lng === 'number' ? geoFix.lng : null,
+        altitudeM: typeof geoFix?.altitudeM === 'number' ? geoFix.altitudeM : projectData.elevationM ?? null,
+        utmCoordinate: utmCoord,
+        commune: projectData.commune || null,
+        region: projectData.region || null,
+        kmzCentroid: kmzAsset?.centroid ?? null,
+    });
+    if (!resolved) {
+        res.status(200).json({
+            success: true,
+            hasLocation: false,
+            snapshot: null,
+            records: [],
+            seismicEvents: [],
+        });
+        return null;
+    }
+
+    const cachedGeo = await SiteGeoIntelligenceService.getCachedIntelligence(projectId).catch(
+        () => null
+    );
+    const elevationM =
+        typeof geoFix?.altitudeM === 'number'
+            ? geoFix.altitudeM
+            : typeof projectData.elevationM === 'number'
+              ? projectData.elevationM
+              : cachedGeo?.elevationM ?? null;
+
+    return {
+        projectId,
+        resourceTenantId,
+        projectData,
+        lat: resolved.lat,
+        lng: resolved.lng,
+        elevationM,
+    };
+}
+
+/**
+ * GET /api/b2b/projects/:projectId/location/environmental
+ * Retorna clima en vivo, pronóstico 24h + 7d, 4 compuertas DS 132/Ley 20.096,
+ * calidad del aire (MP10/MP2.5), astronomía solar, sismología CSN/USGS y contexto RNVV/DGA.
+ */
+b2bProjectsRouter.get(
+    '/projects/:projectId/location/environmental',
+    async (req: B2BScopedRequest, res: Response) => {
+        try {
+            const locCtx = await authorizeProjectEnvironmentalContext(req, res);
+            if (!locCtx) return;
+
+            const forceRefresh =
+                String(req.query.refresh || req.query.forceRefresh || '').trim() === '1' ||
+                String(req.query.refresh || req.query.forceRefresh || '')
+                    .trim()
+                    .toLowerCase() === 'true';
+
+            const snapshot = await SiteEnvironmentalOperationsService.getOperationalSnapshot({
+                projectId: locCtx.projectId,
+                tenantId: locCtx.resourceTenantId,
+                lat: locCtx.lat,
+                lng: locCtx.lng,
+                elevationM: locCtx.elevationM,
+                region: locCtx.projectData.region || null,
+                commune: locCtx.projectData.commune || null,
+                forceRefresh,
+            });
+
+            return res.status(200).json({
+                success: true,
+                hasLocation: true,
+                snapshot,
+            });
+        } catch (err: any) {
+            return res.status(500).json({
+                error: err?.message || 'Error calculando telemetría ambiental y sísmica de la faena.',
+            });
+        }
+    }
+);
+
+/**
+ * GET /api/b2b/projects/:projectId/location/history
+ * Lista la caja negra ambiental diaria persistida y los eventos sísmicos de la faena.
+ */
+b2bProjectsRouter.get(
+    '/projects/:projectId/location/history',
+    async (req: B2BScopedRequest, res: Response) => {
+        try {
+            const locCtx = await authorizeProjectEnvironmentalContext(req, res);
+            if (!locCtx) return;
+
+            const fromRaw = String(req.query.from || '').trim();
+            const toRaw = String(req.query.to || '').trim();
+            const limitRaw = Number(req.query.limit || 90);
+            const from = /^\d{4}-\d{2}-\d{2}$/.test(fromRaw) ? fromRaw : undefined;
+            const to = /^\d{4}-\d{2}-\d{2}$/.test(toRaw) ? toRaw : undefined;
+            const limit = Number.isFinite(limitRaw) ? limitRaw : 90;
+
+            const history = await SiteEnvironmentalOperationsService.listEnvironmentalHistory(
+                locCtx.projectId,
+                { from, to, limit }
+            );
+
+            return res.status(200).json({
+                success: true,
+                hasLocation: true,
+                records: history.records,
+                seismicEvents: history.seismicEvents,
+            });
+        } catch (err: any) {
+            return res.status(500).json({
+                error: err?.message || 'Error consultando historial ambiental de la faena.',
+            });
+        }
+    }
+);
+
+/**
+ * GET /api/b2b/projects/:projectId/location/history/date?date=YYYY-MM-DD
+ * Consulta o reconstruye forensemente la ficha ambiental + sísmica para cualquier día.
+ */
+b2bProjectsRouter.get(
+    '/projects/:projectId/location/history/date',
+    async (req: B2BScopedRequest, res: Response) => {
+        try {
+            const dateIso = String(req.query.date || '').trim();
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(dateIso) || dateIso < '2000-01-01') {
+                return res.status(400).json({
+                    error: 'Debe indicar una fecha válida (?date=YYYY-MM-DD, desde 2000-01-01).',
+                    code: 'INVALID_AUDIT_DATE',
+                });
+            }
+
+            const locCtx = await authorizeProjectEnvironmentalContext(req, res);
+            if (!locCtx) return;
+
+            const result = await SiteEnvironmentalOperationsService.getOrBackfillDailyAuditRecord(
+                {
+                    projectId: locCtx.projectId,
+                    tenantId: locCtx.resourceTenantId,
+                    lat: locCtx.lat,
+                    lng: locCtx.lng,
+                    elevationM: locCtx.elevationM,
+                    region: locCtx.projectData.region || null,
+                    commune: locCtx.projectData.commune || null,
+                },
+                dateIso
+            );
+
+            return res.status(200).json({
+                success: true,
+                hasLocation: true,
+                record: result?.record ?? null,
+                seismicEvents: result?.seismicEvents ?? [],
+            });
+        } catch (err: any) {
+            return res.status(400).json({
+                error: err?.message || 'Error consultando fecha de auditoría ambiental.',
+            });
+        }
+    }
+);
+
+/**
+ * GET /api/b2b/projects/:projectId/location/history/export.csv
+ * Exporta el historial ambiental encadenado SHA-256 en CSV auditable.
+ */
+b2bProjectsRouter.get(
+    '/projects/:projectId/location/history/export.csv',
+    async (req: B2BScopedRequest, res: Response) => {
+        try {
+            const locCtx = await authorizeProjectEnvironmentalContext(req, res);
+            if (!locCtx) return;
+
+            const fromRaw = String(req.query.from || '').trim();
+            const toRaw = String(req.query.to || '').trim();
+            const history = await SiteEnvironmentalOperationsService.listEnvironmentalHistory(
+                locCtx.projectId,
+                {
+                    from: /^\d{4}-\d{2}-\d{2}$/.test(fromRaw) ? fromRaw : undefined,
+                    to: /^\d{4}-\d{2}-\d{2}$/.test(toRaw) ? toRaw : undefined,
+                    limit: 365,
+                }
+            );
+
+            const csv = formatHistoryAsCsv(history.records);
+            const safeSlug =
+                String(locCtx.projectData.projectName || locCtx.projectId)
+                    .normalize('NFD')
+                    .replace(/[\u0300-\u036f]/g, '')
+                    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+                    .slice(0, 60) || locCtx.projectId;
+
+            res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+            res.setHeader(
+                'Content-Disposition',
+                `attachment; filename="minreport_auditoria_ambiental_${safeSlug}.csv"`
+            );
+            res.setHeader('Cache-Control', 'private, no-store');
+            return res.status(200).send(`\uFEFF${csv}`);
+        } catch (err: any) {
+            return res.status(500).json({
+                error: err?.message || 'Error exportando historial ambiental CSV.',
+            });
+        }
+    }
+);
+
+/**
+ * GET /api/b2b/projects/:projectId/location/fuel-prices
+ * Reporte de precios de combustibles cercanos (CNE Bencina en Línea v4 + respaldo Google Places).
+ */
+b2bProjectsRouter.get(
+    '/projects/:projectId/location/fuel-prices',
+    async (req: B2BScopedRequest, res: Response) => {
+        try {
+            const locCtx = await authorizeProjectEnvironmentalContext(req, res);
+            if (!locCtx) return;
+
+            const radiusRaw =
+                req.query.radiusKm !== undefined ? Number(req.query.radiusKm) : undefined;
+            const radiusKm =
+                radiusRaw !== undefined && Number.isFinite(radiusRaw) && radiusRaw > 0
+                    ? radiusRaw
+                    : undefined;
+
+            const report = await SiteFuelPricesService.getFuelPricesReport({
+                projectId: locCtx.projectId,
+                tenantId: locCtx.resourceTenantId,
+                lat: locCtx.lat,
+                lng: locCtx.lng,
+                ...(radiusKm !== undefined ? { radiusKm } : {}),
+            });
+
+            return res.status(200).json({
+                success: true,
+                hasLocation: true,
+                report,
+            });
+        } catch (err: any) {
+            return res.status(500).json({
+                error: err?.message || 'Error obteniendo reporte de precios de combustibles.',
+            });
+        }
+    }
+);
+
+/**
+ * GET /api/b2b/projects/:projectId/location/fuel-prices/history
+ * Historial diario encadenado SHA-256 de precios de combustibles por faena.
+ */
+b2bProjectsRouter.get(
+    '/projects/:projectId/location/fuel-prices/history',
+    async (req: B2BScopedRequest, res: Response) => {
+        try {
+            const locCtx = await authorizeProjectEnvironmentalContext(req, res);
+            if (!locCtx) return;
+
+            const fromRaw = String(req.query.from || '').trim();
+            const toRaw = String(req.query.to || '').trim();
+            const limitRaw = Number(req.query.limit || 90);
+            const records = await SiteFuelPricesService.listFuelPriceHistory(locCtx.projectId, {
+                from: /^\d{4}-\d{2}-\d{2}$/.test(fromRaw) ? fromRaw : undefined,
+                to: /^\d{4}-\d{2}-\d{2}$/.test(toRaw) ? toRaw : undefined,
+                limit: Number.isFinite(limitRaw) ? limitRaw : 90,
+            });
+
+            return res.status(200).json({
+                success: true,
+                hasLocation: true,
+                records,
+            });
+        } catch (err: any) {
+            return res.status(500).json({
+                error: err?.message || 'Error consultando historial de combustibles.',
+            });
+        }
+    }
+);
+
+/**
+ * GET /api/b2b/projects/:projectId/location/fuel-prices/export.csv
+ * Exporta reporte comparativo de combustibles en CSV.
+ */
+b2bProjectsRouter.get(
+    '/projects/:projectId/location/fuel-prices/export.csv',
+    async (req: B2BScopedRequest, res: Response) => {
+        try {
+            const locCtx = await authorizeProjectEnvironmentalContext(req, res);
+            if (!locCtx) return;
+
+            const radiusRaw =
+                req.query.radiusKm !== undefined ? Number(req.query.radiusKm) : undefined;
+            const radiusKm =
+                radiusRaw !== undefined && Number.isFinite(radiusRaw) && radiusRaw > 0
+                    ? radiusRaw
+                    : undefined;
+            const report = await SiteFuelPricesService.getFuelPricesReport({
+                projectId: locCtx.projectId,
+                tenantId: locCtx.resourceTenantId,
+                lat: locCtx.lat,
+                lng: locCtx.lng,
+                ...(radiusKm !== undefined ? { radiusKm } : {}),
+            });
+
+            const csv = formatFuelReportAsCsv(report);
+            const safeSlug =
+                String(locCtx.projectData.projectName || locCtx.projectId)
+                    .normalize('NFD')
+                    .replace(/[\u0300-\u036f]/g, '')
+                    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+                    .slice(0, 60) || locCtx.projectId;
+
+            res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+            res.setHeader(
+                'Content-Disposition',
+                `attachment; filename="minreport_combustibles_${safeSlug}_${report.dateIso}.csv"`
+            );
+            res.setHeader('Cache-Control', 'private, no-store');
+            return res.status(200).send(`\uFEFF${csv}`);
+        } catch (err: any) {
+            return res.status(500).json({
+                error: err?.message || 'Error exportando CSV de combustibles.',
+            });
+        }
+    }
+);
 
 export default b2bProjectsRouter;

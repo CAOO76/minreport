@@ -209,6 +209,663 @@ export const PassiveModuleSnapshotSchema = z.object({
 });
 export type PassiveModuleSnapshot = z.infer<typeof PassiveModuleSnapshotSchema>;
 
+export const DesignTargetInstrumentSchema = z.enum(['PEC', 'DECLARACION_MINERA']);
+export type DesignTargetInstrument = z.infer<typeof DesignTargetInstrumentSchema>;
+
+export const DesignModuleStatusSchema = z.enum(['PENDING_DEVELOPMENT', 'ACTIVE']);
+export type DesignModuleStatus = z.infer<typeof DesignModuleStatusSchema>;
+
+export const InstrumentCategorySchema = z.enum([
+    'PROYECTO_DISENO',
+    'PEC',
+    'DECLARACION_MINERA',
+]);
+export type InstrumentCategory = z.infer<typeof InstrumentCategorySchema>;
+
+export const ExtractedProjectMediaKindSchema = z.enum([
+    'PLAN_LAYOUT',
+    'LOCATION_MAP',
+    'CROSS_SECTION',
+    'SITE_PHOTO',
+    'PROCESS_DIAGRAM',
+    'CLOSURE_PLAN',
+]);
+export type ExtractedProjectMediaKind = z.infer<typeof ExtractedProjectMediaKindSchema>;
+
+export const ExtractedProjectMediaSchema = z.object({
+    mediaId: z.string().trim().min(1).max(128),
+    kind: ExtractedProjectMediaKindSchema,
+    caption: z.string().trim().min(1).max(320),
+    sourcePage: z.number().int().min(1).max(2000),
+    casSha256: Sha256HexSchema,
+    downloadUrl: z.string().trim().min(1).max(1024),
+    mimeType: z.string().trim().min(3).max(80),
+    originalBytes: z.number().int().nonnegative(),
+    optimizedBytes: z.number().int().nonnegative(),
+    savingsPct: z.number().min(0).max(100),
+    width: z.number().int().positive().optional(),
+    height: z.number().int().positive().optional(),
+    phashHex: z.string().trim().max(32).optional(),
+});
+export type ExtractedProjectMedia = z.infer<typeof ExtractedProjectMediaSchema>;
+
+export const OwnershipMatchStatusSchema = z.enum([
+    'OWNED_AUTO_MATCHED',
+    'OWNED_NAME_MATCH_CONFIRM',
+    'THIRD_PARTY_REQUIRED',
+]);
+export type OwnershipMatchStatus = z.infer<typeof OwnershipMatchStatusSchema>;
+
+export const OwnershipEntityKindSchema = z.enum([
+    'LEGAL_ENTITY',
+    'NATURAL_PERSON_WITH_GIRO',
+]);
+export type OwnershipEntityKind = z.infer<typeof OwnershipEntityKindSchema>;
+
+export const OwnershipMatchResultSchema = z.object({
+    status: OwnershipMatchStatusSchema,
+    requiresThirdPartyDocument: z.boolean(),
+    entityKind: OwnershipEntityKindSchema.optional(),
+    matchedOwnerName: z.string().trim().max(200).nullable().optional(),
+    matchedOwnerTaxId: z.string().trim().max(32).nullable().optional(),
+    matchReason: z.string().trim().max(300).optional(),
+});
+export type OwnershipMatchResult = z.infer<typeof OwnershipMatchResultSchema>;
+
+export const CdvFreshnessStatusSchema = z.enum([
+    'VALID',
+    'AGING_60D',
+    'OBSOLETE_90D',
+    'MISSING_DATE',
+]);
+export type CdvFreshnessStatus = z.infer<typeof CdvFreshnessStatusSchema>;
+
+export const CriticalPoiCategorySchema = z.enum([
+    'HEALTH_URGENCY',
+    'FIRE_RESCUE',
+    'POLICE',
+    'SERNAGEOMIN',
+    'FUEL_DIESEL',
+    'NEAREST_LOCALITY',
+    'ENAMI_BUYER',
+]);
+export type CriticalPoiCategory = z.infer<typeof CriticalPoiCategorySchema>;
+
+export const CriticalPoiDistanceSourceSchema = z.enum([
+    'GOOGLE_ROUTES',
+    'HAVERSINE_ESTIMATE',
+]);
+export type CriticalPoiDistanceSource = z.infer<typeof CriticalPoiDistanceSourceSchema>;
+
+export const CriticalPoiSourceProviderSchema = z.enum([
+    'DEIS_MINSAL',
+    'CNE_BENCINA',
+    'SERNAGEOMIN_CATALOG',
+    'ENAMI_CATALOG',
+    'GOOGLE_PLACES',
+]);
+export type CriticalPoiSourceProvider = z.infer<typeof CriticalPoiSourceProviderSchema>;
+
+export const CriticalPoiItemSchema = z.object({
+    id: z.string().trim().min(1).max(160),
+    category: CriticalPoiCategorySchema,
+    name: z.string().trim().min(1).max(220),
+    subCategory: z.string().trim().max(120).optional(),
+    address: z.string().trim().max(320).optional(),
+    phone: z.string().trim().max(64).optional(),
+    emergencyNumber: z.string().trim().max(32).optional(),
+    lat: z.number().finite().min(-90).max(90),
+    lng: z.number().finite().min(-180).max(180),
+    distanceKm: z.number().nonnegative().nullable(),
+    durationMin: z.number().nonnegative().nullable(),
+    heavyVehicleDurationMin: z.number().nonnegative().nullable().optional(),
+    distanceSource: CriticalPoiDistanceSourceSchema,
+    routePolyline: z.string().max(100_000).nullable().optional(),
+    hasUnpavedApproachWarning: z.boolean().optional(),
+    sourceProvider: CriticalPoiSourceProviderSchema,
+    open24h: z.boolean().nullable().optional(),
+    dieselPriceClp: z.number().nonnegative().nullable().optional(),
+    googleMapsDirectionsUrl: z.string().trim().min(1).max(1024),
+});
+export type CriticalPoiItem = z.infer<typeof CriticalPoiItemSchema>;
+
+export const KmzGeometrySummarySchema = z.object({
+    casSha256: Sha256HexSchema,
+    downloadUrl: z.string().trim().min(1).max(1024),
+    fileName: z.string().trim().min(1).max(240),
+    originalBytes: z.number().int().nonnegative(),
+    optimizedBytes: z.number().int().nonnegative(),
+    savingsPct: z.number().min(0).max(100),
+    featureCount: z.number().int().nonnegative(),
+    bbox: z
+        .tuple([
+            z.number().finite(),
+            z.number().finite(),
+            z.number().finite(),
+            z.number().finite(),
+        ])
+        .nullable()
+        .optional(),
+    centroid: z
+        .object({
+            lat: z.number().finite().min(-90).max(90),
+            lng: z.number().finite().min(-180).max(180),
+        })
+        .nullable()
+        .optional(),
+    geoJson: z.record(z.string(), z.any()),
+});
+export type KmzGeometrySummary = z.infer<typeof KmzGeometrySummarySchema>;
+
+export const SiteWeatherSnapshotSchema = z.object({
+    temperatureC: z.number().finite().min(-80).max(70).nullable(),
+    feelsLikeC: z.number().finite().min(-90).max(80).nullable(),
+    windKph: z.number().finite().min(0).max(350).nullable(),
+    windGustKph: z.number().finite().min(0).max(400).nullable(),
+    relativeHumidityPct: z.number().finite().min(0).max(100).nullable(),
+    uvIndex: z.number().finite().min(0).max(25).nullable(),
+    conditionType: z.string().trim().max(80).nullable(),
+    conditionText: z.string().trim().max(160).nullable(),
+    isDaytime: z.boolean().nullable(),
+    freezingAlert: z.boolean(),
+    highWindAlert: z.boolean(),
+    stormAlert: z.boolean(),
+    observedAtIso: z.string().trim().max(64).nullable(),
+});
+export type SiteWeatherSnapshot = z.infer<typeof SiteWeatherSnapshotSchema>;
+
+export const SiteGeoIntelligenceSchema = z.object({
+    projectId: z.string().trim().min(1).max(128),
+    tenantId: z.string().trim().min(1).max(128),
+    coordinates: z.object({
+        lat: z.number().finite().min(-90).max(90),
+        lng: z.number().finite().min(-180).max(180),
+    }),
+    utmFormatted: z.string().trim().min(1).max(120),
+    utmZone: z.number().int().min(1).max(60),
+    utmBand: z.string().trim().min(1).max(4),
+    epsg: z.string().trim().min(4).max(32),
+    datum: z.string().trim().min(2).max(40),
+    elevationM: z.number().finite().min(-1000).max(12000).nullable(),
+    hipobariaDs594Active: z.boolean(),
+    weather: SiteWeatherSnapshotSchema.nullable().optional(),
+    addressFormatted: z.string().trim().max(320).nullable().optional(),
+    region: z.string().trim().max(100).nullable().optional(),
+    commune: z.string().trim().max(100).nullable().optional(),
+    kmzAsset: KmzGeometrySummarySchema.nullable().optional(),
+    criticalPois: z.array(CriticalPoiItemSchema).max(100).default([]),
+    google3DTilesAvailable: z.boolean().default(false),
+    sourcesUsed: z.array(z.string().trim().min(1).max(80)).max(32).default([]),
+    computedAtMs: z.number().int().nonnegative(),
+    expiresAtMs: z.number().int().nonnegative(),
+});
+export type SiteGeoIntelligence = z.infer<typeof SiteGeoIntelligenceSchema>;
+
+export const OperationalGateStatusSchema = z.enum(['GO', 'ATTENTION', 'NO_GO']);
+export type OperationalGateStatus = z.infer<typeof OperationalGateStatusSchema>;
+
+export const OperationalGateCodeSchema = z.enum([
+    'CRANE_LIFT',
+    'BLASTING',
+    'FIELD_CREW',
+    'HAUL_ACCESS',
+]);
+export type OperationalGateCode = z.infer<typeof OperationalGateCodeSchema>;
+
+export const OperationalGateEvaluationSchema = z.object({
+    code: OperationalGateCodeSchema,
+    status: OperationalGateStatusSchema,
+    reasonCode: z.string().trim().min(1).max(80),
+    detail: z.string().trim().min(1).max(280),
+    nextGoWindowLocal: z.string().trim().max(40).nullable().optional(),
+});
+export type OperationalGateEvaluation = z.infer<typeof OperationalGateEvaluationSchema>;
+
+export const SiteSolarWindowSchema = z.object({
+    dateIso: IsoDateStringSchema,
+    sunriseLocal: z.string().trim().max(16),
+    sunsetLocal: z.string().trim().max(16),
+    civilDawnLocal: z.string().trim().max(16),
+    civilDuskLocal: z.string().trim().max(16),
+    daylightHours: z.number().nonnegative().max(24),
+    solarNoonElevationDeg: z.number().finite().min(-90).max(90),
+    glareRiskMorningLocal: z.string().trim().max(32),
+    glareRiskEveningLocal: z.string().trim().max(32),
+});
+export type SiteSolarWindow = z.infer<typeof SiteSolarWindowSchema>;
+
+export const SiteHourlyWeatherPointSchema = z.object({
+    timeIso: z.string().trim().max(64),
+    localHourLabel: z.string().trim().max(16),
+    temperatureC: z.number().finite().min(-80).max(70).nullable(),
+    feelsLikeC: z.number().finite().min(-90).max(80).nullable(),
+    windKph: z.number().finite().min(0).max(350).nullable(),
+    windGustKph: z.number().finite().min(0).max(400).nullable(),
+    windDirectionDeg: z.number().finite().min(0).max(360).nullable(),
+    precipitationProbPct: z.number().finite().min(0).max(100).nullable(),
+    rainMm: z.number().finite().min(0).max(1000).nullable(),
+    snowCm: z.number().finite().min(0).max(500).nullable(),
+    uvIndex: z.number().finite().min(0).max(25).nullable(),
+    thunderstormProbPct: z.number().finite().min(0).max(100).nullable(),
+    conditionType: z.string().trim().max(80).nullable(),
+    conditionText: z.string().trim().max(160).nullable(),
+    craneLiftGate: OperationalGateStatusSchema,
+    blastingGate: OperationalGateStatusSchema,
+});
+export type SiteHourlyWeatherPoint = z.infer<typeof SiteHourlyWeatherPointSchema>;
+
+export const SiteDailyWeatherForecastSchema = z.object({
+    dateIso: IsoDateStringSchema,
+    tempMinC: z.number().finite().min(-80).max(70).nullable(),
+    tempMaxC: z.number().finite().min(-80).max(70).nullable(),
+    windMaxKph: z.number().finite().min(0).max(350).nullable(),
+    gustMaxKph: z.number().finite().min(0).max(400).nullable(),
+    windDirectionDeg: z.number().finite().min(0).max(360).nullable(),
+    precipitationProbPct: z.number().finite().min(0).max(100).nullable(),
+    rainMm: z.number().finite().min(0).max(1000).nullable(),
+    snowCm: z.number().finite().min(0).max(500).nullable(),
+    uvMax: z.number().finite().min(0).max(25).nullable(),
+    thunderstormMaxPct: z.number().finite().min(0).max(100).nullable(),
+    conditionType: z.string().trim().max(80).nullable(),
+    conditionText: z.string().trim().max(160).nullable(),
+    craneLiftGate: OperationalGateStatusSchema,
+    blastingGate: OperationalGateStatusSchema,
+    fieldCrewGate: OperationalGateStatusSchema,
+    haulAccessGate: OperationalGateStatusSchema,
+});
+export type SiteDailyWeatherForecast = z.infer<typeof SiteDailyWeatherForecastSchema>;
+
+export const SitePublicWeatherAlertSchema = z.object({
+    id: z.string().trim().min(1).max(120),
+    title: z.string().trim().min(1).max(240),
+    severity: z.string().trim().max(40),
+    eventType: z.string().trim().max(80),
+    effectiveIso: z.string().trim().max(64).nullable(),
+    expiresIso: z.string().trim().max(64).nullable(),
+    source: z.string().trim().max(160).nullable(),
+});
+export type SitePublicWeatherAlert = z.infer<typeof SitePublicWeatherAlertSchema>;
+
+export const SiteAirQualitySnapshotSchema = z.object({
+    universalAqi: z.number().finite().min(0).max(500).nullable(),
+    localAqi: z.number().finite().min(0).max(500).nullable(),
+    category: z.string().trim().max(120).nullable(),
+    dominantPollutant: z.string().trim().max(32).nullable(),
+    pm10UgM3: z.number().finite().min(0).max(5000).nullable(),
+    pm25UgM3: z.number().finite().min(0).max(5000).nullable(),
+    no2Ppb: z.number().finite().min(0).max(5000).nullable(),
+    o3Ppb: z.number().finite().min(0).max(5000).nullable(),
+    dustAlert: z.boolean(),
+    observedAtIso: z.string().trim().max(64).nullable(),
+    sourceProvider: z.string().trim().max(64),
+});
+export type SiteAirQualitySnapshot = z.infer<typeof SiteAirQualitySnapshotSchema>;
+
+export const SiteSeismicEventSchema = z.object({
+    eventId: z.string().trim().min(1).max(128),
+    sourceProvider: z.enum(['CSN_CHILE', 'USGS']),
+    occurredAtIso: z.string().trim().max(64),
+    magnitude: z.number().finite().min(-2).max(10.5),
+    magnitudeType: z.string().trim().max(24),
+    depthKm: z.number().finite().min(0).max(800),
+    epicentralDistanceKm: z.number().finite().min(0).max(25000),
+    hypocentralDistanceKm: z.number().finite().min(0).max(25000),
+    estimatedMmi: z.number().finite().min(1).max(12),
+    place: z.string().trim().max(240),
+    lat: z.number().finite().min(-90).max(90),
+    lng: z.number().finite().min(-180).max(180),
+    impactLevel: z.enum(['MONITOR', 'POST_SEISMIC_INSPECTION']),
+    postSeismicChecklistRequired: z.boolean(),
+});
+export type SiteSeismicEvent = z.infer<typeof SiteSeismicEventSchema>;
+
+export const SiteGeologicalHazardProfileSchema = z.object({
+    nearestVolcanoName: z.string().trim().max(120),
+    nearestVolcanoRegion: z.string().trim().max(120),
+    nearestVolcanoDistanceKm: z.number().finite().min(0).max(25000),
+    volcanoProximityAlert: z.boolean(),
+    hydroBasinName: z.string().trim().max(160),
+    aridFlashFloodZone: z.boolean(),
+    landslideSusceptibility: z.enum(['LOW', 'MODERATE', 'HIGH']),
+    hipobariaDs594Active: z.boolean(),
+    elevationM: z.number().finite().min(-1000).max(12000).nullable(),
+    sourceCatalogs: z.array(z.string().trim().max(80)).max(16),
+});
+export type SiteGeologicalHazardProfile = z.infer<typeof SiteGeologicalHazardProfileSchema>;
+
+export const SiteDailyAuditRecordSchema = z.object({
+    dateIso: IsoDateStringSchema,
+    projectId: z.string().trim().min(1).max(128),
+    tenantId: z.string().trim().min(1).max(128),
+    coordinates: z.object({
+        lat: z.number().finite().min(-90).max(90),
+        lng: z.number().finite().min(-180).max(180),
+    }),
+    elevationM: z.number().finite().min(-1000).max(12000).nullable(),
+    dataOrigin: z.enum(['LIVE_GOOGLE_WEATHER', 'HISTORICAL_ERA5_REANALYSIS', 'MIXED']),
+    weatherSummary: z.object({
+        tempMinC: z.number().finite().min(-80).max(70).nullable(),
+        tempMaxC: z.number().finite().min(-80).max(70).nullable(),
+        windAvgKph: z.number().finite().min(0).max(350).nullable(),
+        windMaxKph: z.number().finite().min(0).max(350).nullable(),
+        gustMaxKph: z.number().finite().min(0).max(400).nullable(),
+        windDirectionDeg: z.number().finite().min(0).max(360).nullable(),
+        rainMm: z.number().finite().min(0).max(1000).nullable(),
+        snowCm: z.number().finite().min(0).max(500).nullable(),
+        uvMax: z.number().finite().min(0).max(25).nullable(),
+        shortwaveRadiationMjM2: z.number().finite().min(0).max(100).nullable().optional(),
+        thunderstormMaxPct: z.number().finite().min(0).max(100).nullable(),
+        conditionText: z.string().trim().max(160).nullable(),
+    }),
+    airQualitySummary: SiteAirQualitySnapshotSchema.nullable().optional(),
+    solarWindow: SiteSolarWindowSchema,
+    operationalGates: z.array(OperationalGateEvaluationSchema).max(8),
+    seismicEventsCount: z.number().int().nonnegative(),
+    maxSeismicMagnitude: z.number().finite().min(0).max(10.5).nullable(),
+    postSeismicTriggered: z.boolean(),
+    seismicEventIds: z.array(z.string().trim().max(128)).max(100).default([]),
+    geologicalContext: SiteGeologicalHazardProfileSchema,
+    capturedAtIso: z.string().trim().max(64),
+    recordSha256: Sha256HexSchema,
+    previousRecordSha256: Sha256HexSchema.nullable(),
+});
+export type SiteDailyAuditRecord = z.infer<typeof SiteDailyAuditRecordSchema>;
+
+export const SiteEnvironmentalOperationsSnapshotSchema = z.object({
+    projectId: z.string().trim().min(1).max(128),
+    tenantId: z.string().trim().min(1).max(128),
+    coordinates: z.object({
+        lat: z.number().finite().min(-90).max(90),
+        lng: z.number().finite().min(-180).max(180),
+    }),
+    elevationM: z.number().finite().min(-1000).max(12000).nullable(),
+    utmFormatted: z.string().trim().min(1).max(120),
+    solarWindow: SiteSolarWindowSchema,
+    currentWeather: SiteWeatherSnapshotSchema.nullable(),
+    hourlyForecast24h: z.array(SiteHourlyWeatherPointSchema).max(48).default([]),
+    dailyForecast7d: z.array(SiteDailyWeatherForecastSchema).max(10).default([]),
+    publicAlerts: z.array(SitePublicWeatherAlertSchema).max(20).default([]),
+    airQuality: SiteAirQualitySnapshotSchema.nullable(),
+    operationalGates: z.array(OperationalGateEvaluationSchema).max(8),
+    seismicEvents: z.array(SiteSeismicEventSchema).max(50).default([]),
+    geologicalHazards: SiteGeologicalHazardProfileSchema,
+    sourcesUsed: z.array(z.string().trim().min(1).max(80)).max(32).default([]),
+    computedAtMs: z.number().int().nonnegative(),
+});
+export type SiteEnvironmentalOperationsSnapshot = z.infer<
+    typeof SiteEnvironmentalOperationsSnapshotSchema
+>;
+
+export const FuelServiceModeSchema = z.enum(['ASISTIDO', 'AUTOSERVICIO', 'MIXTO']);
+export type FuelServiceMode = z.infer<typeof FuelServiceModeSchema>;
+
+export const FuelStationPriceItemSchema = z.object({
+    id: z.string().trim().min(1).max(160),
+    brand: z.string().trim().min(1).max(120),
+    name: z.string().trim().min(1).max(220),
+    address: z.string().trim().max(320),
+    commune: z.string().trim().max(100),
+    lat: z.number().finite().min(-90).max(90),
+    lng: z.number().finite().min(-180).max(180),
+    distanceKm: z.number().nonnegative(),
+    open24h: z.boolean().nullable(),
+    serviceMode: FuelServiceModeSchema.nullable(),
+    dieselClp: z.number().nonnegative().max(20_000).nullable(),
+    gasoline93Clp: z.number().nonnegative().max(20_000).nullable(),
+    gasoline95Clp: z.number().nonnegative().max(20_000).nullable(),
+    gasoline97Clp: z.number().nonnegative().max(20_000).nullable(),
+    keroseneClp: z.number().nonnegative().max(20_000).nullable(),
+    effectiveDieselClpPer1000L: z.number().nonnegative().max(30_000).nullable(),
+    deltaVsAvgDieselClp: z.number().finite().min(-10_000).max(10_000).nullable(),
+    updatedAtIso: z.string().trim().max(64).nullable(),
+    sourceProvider: z.enum(['CNE_BENCINA', 'GOOGLE_PLACES']),
+    googleMapsDirectionsUrl: z.string().trim().min(1).max(1024),
+});
+export type FuelStationPriceItem = z.infer<typeof FuelStationPriceItemSchema>;
+
+export const FuelPriceSummaryStatsSchema = z.object({
+    dieselMinClp: z.number().nonnegative().nullable(),
+    dieselAvgClp: z.number().nonnegative().nullable(),
+    dieselMaxClp: z.number().nonnegative().nullable(),
+    gasoline93AvgClp: z.number().nonnegative().nullable(),
+    gasoline95AvgClp: z.number().nonnegative().nullable(),
+    gasoline97AvgClp: z.number().nonnegative().nullable(),
+    keroseneAvgClp: z.number().nonnegative().nullable(),
+    estimatedSavings1000LClp: z.number().nonnegative().nullable(),
+    cheapestDieselStationId: z.string().trim().max(160).nullable(),
+    cheapestDieselStationName: z.string().trim().max(220).nullable(),
+});
+export type FuelPriceSummaryStats = z.infer<typeof FuelPriceSummaryStatsSchema>;
+
+export const FuelPricesProviderStatusSchema = z.enum([
+    'LIVE_CNE_V4',
+    'STATIONS_ONLY_NO_CNE_CREDENTIALS',
+    'CNE_UPSTREAM_UNAVAILABLE',
+]);
+export type FuelPricesProviderStatus = z.infer<typeof FuelPricesProviderStatusSchema>;
+
+export const SiteFuelPricesReportSchema = z.object({
+    projectId: z.string().trim().min(1).max(128),
+    tenantId: z.string().trim().min(1).max(128),
+    dateIso: IsoDateStringSchema,
+    radiusKm: z.number().positive().max(500),
+    cneConfigured: z.boolean(),
+    providerStatus: FuelPricesProviderStatusSchema,
+    summary: FuelPriceSummaryStatsSchema,
+    stations: z.array(FuelStationPriceItemSchema).max(30).default([]),
+    sourcesUsed: z.array(z.string().trim().min(1).max(80)).max(16).default([]),
+    computedAtMs: z.number().int().nonnegative(),
+});
+export type SiteFuelPricesReport = z.infer<typeof SiteFuelPricesReportSchema>;
+
+export const SiteFuelPriceHistoryRecordSchema = z.object({
+    dateIso: IsoDateStringSchema,
+    projectId: z.string().trim().min(1).max(128),
+    tenantId: z.string().trim().min(1).max(128),
+    radiusKm: z.number().positive().max(500),
+    stationsCount: z.number().int().nonnegative(),
+    summary: FuelPriceSummaryStatsSchema,
+    providerStatus: FuelPricesProviderStatusSchema,
+    capturedAtIso: z.string().trim().max(64),
+    recordSha256: Sha256HexSchema,
+    previousRecordSha256: Sha256HexSchema.nullable(),
+});
+export type SiteFuelPriceHistoryRecord = z.infer<typeof SiteFuelPriceHistoryRecordSchema>;
+
+export const DynamicFactSeveritySchema = z.enum(['NOMINAL', 'ATTENTION', 'CRITICAL']);
+export type DynamicFactSeverity = z.infer<typeof DynamicFactSeveritySchema>;
+
+export const DynamicContractFactSchema = z.object({
+    factId: z.string().trim().min(1).max(80).optional(),
+    section: z.string().trim().min(1).max(120),
+    label: z.string().trim().min(1).max(160),
+    value: z.string().trim().min(1).max(500),
+    unit: z.string().trim().max(40).optional(),
+    severity: DynamicFactSeveritySchema.default('NOMINAL'),
+    sourcePage: z.number().int().min(1).max(2000),
+    verbatimExcerpt: z.string().trim().min(1).max(800),
+    confidence: z.number().min(0).max(1),
+    hitlApproved: z.boolean().optional(),
+    editedValue: z.string().trim().max(500).optional(),
+});
+export type DynamicContractFact = z.infer<typeof DynamicContractFactSchema>;
+
+export const DynamicExtractedDeadlineSchema = z.object({
+    deadlineId: z.string().trim().min(1).max(80).optional(),
+    label: z.string().trim().min(2).max(180),
+    dueDate: IsoDateStringSchema,
+    leadAlertDays: z.number().int().min(1).max(365).default(30),
+    consequence: z.string().trim().min(2).max(300),
+    sourcePage: z.number().int().min(1).max(2000),
+    hitlApproved: z.boolean().optional(),
+});
+export type DynamicExtractedDeadline = z.infer<typeof DynamicExtractedDeadlineSchema>;
+
+export const DynamicContractDeadlineSchema = DynamicExtractedDeadlineSchema;
+export type DynamicContractDeadline = DynamicExtractedDeadline;
+
+export const InstrumentDigestSchema = z.object({
+    instrumentCategory: InstrumentCategorySchema,
+    regulatorySubRegime: z.string().trim().max(160).nullable().optional(),
+    originalDocumentTitle: z.string().trim().max(240).nullable().optional(),
+    resolutionNumber: z.string().trim().max(120).nullable().optional(),
+    resolutionDate: IsoDateStringSchema.nullable().optional(),
+    expiryDate: IsoDateStringSchema.nullable().optional(),
+    authorizedMonthlyTpm: z.number().nonnegative().max(10_000_000).nullable().optional(),
+    usefulLifeYears: z.number().nonnegative().max(200).nullable().optional(),
+    extractionMethod: z.string().trim().max(160).nullable().optional(),
+    executiveSummary: z.string().trim().max(4000).nullable().optional(),
+    criticalFacts: z.array(DynamicContractFactSchema).max(200).default([]),
+    extractedDeadlines: z.array(DynamicExtractedDeadlineSchema).max(100).default([]),
+    extractedMedia: z.array(ExtractedProjectMediaSchema).max(40).default([]),
+    casSha256: Sha256HexSchema.nullable().optional(),
+    downloadUrl: z.string().trim().max(1024).nullable().optional(),
+    fileName: z.string().trim().max(240).nullable().optional(),
+    originalBytes: z.number().int().nonnegative().optional(),
+    optimizedBytes: z.number().int().nonnegative().optional(),
+    savingsPct: z.number().min(0).max(100).optional(),
+});
+export type InstrumentDigest = z.infer<typeof InstrumentDigestSchema>;
+
+export const OperationalEligibilitySchema = z.enum([
+    'ELIGIBLE',
+    'BLOCKED_LEGAL',
+    'DESIGN_ONLY',
+]);
+export type OperationalEligibility = z.infer<typeof OperationalEligibilitySchema>;
+
+export const RemediationTabSchema = z.enum([
+    'OVERVIEW',
+    'DOMINIO',
+    'PATENTE',
+    'TIPO_USO',
+    'INSTRUMENTO',
+    'UBICACION',
+]);
+export type RemediationTab = z.infer<typeof RemediationTabSchema>;
+
+export const TgrPatentStatusSchema = z.enum(['VALID', 'OVERDUE', 'MISSING']);
+export type TgrPatentStatus = z.infer<typeof TgrPatentStatusSchema>;
+
+export const TgrDocumentSubtypeSchema = z.enum(['CERTIFICADO_PAGO', 'COMPROBANTE_TRANSACCION']);
+export type TgrDocumentSubtype = z.infer<typeof TgrDocumentSubtypeSchema>;
+
+export const ExploitationTitleTypeSchema = z.enum([
+    'OWNED',
+    'LEASE',
+    'SUBLEASE',
+    'CESSION',
+    'PURCHASE_SALE',
+    'PROMISE_OF_SALE',
+    'PURCHASE_OPTION_ART169',
+    'UNILATERAL_PURCHASE_OPTION',
+    'EXPLOITATION_CONTRACT',
+    'USUFRUCT',
+    'COMODATO',
+    'SPECIAL_MANDATE',
+    'MANDATE_OR_CESSION',
+    'OTHER_NOTARIZED_TITLE',
+]);
+export type ExploitationTitleType = z.infer<typeof ExploitationTitleTypeSchema>;
+
+export const ThirdPartyContractTypeSchema = z.enum([
+    'LEASE',
+    'SUBLEASE',
+    'CESSION',
+    'PURCHASE_SALE',
+    'PROMISE_OF_SALE',
+    'PURCHASE_OPTION_ART169',
+    'UNILATERAL_PURCHASE_OPTION',
+    'EXPLOITATION_CONTRACT',
+    'USUFRUCT',
+    'COMODATO',
+    'SPECIAL_MANDATE',
+    'MANDATE_OR_CESSION',
+    'OTHER_NOTARIZED_TITLE',
+]);
+export type ThirdPartyContractType = z.infer<typeof ThirdPartyContractTypeSchema>;
+
+export const ProjectAlertSummaryItemSchema = z.object({
+    alertId: z.string().trim().min(1).max(128),
+    category: z.string().trim().min(1).max(80),
+    ruleCode: z.string().trim().max(80).optional(),
+    severity: DynamicFactSeveritySchema,
+    blocking: z.boolean().optional(),
+    remediationTab: RemediationTabSchema.optional(),
+    title: z.string().trim().min(1).max(220),
+    dueDate: IsoDateStringSchema.nullable().optional(),
+    daysRemaining: z.number().int().nullable().optional(),
+});
+export type ProjectAlertSummaryItem = z.infer<typeof ProjectAlertSummaryItemSchema>;
+
+export const ProjectAlertsSummarySchema = z.object({
+    openCount: z.number().int().nonnegative(),
+    criticalCount: z.number().int().nonnegative(),
+    attentionCount: z.number().int().nonnegative(),
+    blockingCount: z.number().int().nonnegative().optional(),
+    operationalEligibility: OperationalEligibilitySchema.optional(),
+    blockingReasons: z
+        .array(
+            z.object({
+                ruleCode: z.string().trim().max(80),
+                title: z.string().trim().max(240),
+                remediationTab: RemediationTabSchema.optional(),
+            })
+        )
+        .max(20)
+        .optional(),
+    topAlerts: z.array(ProjectAlertSummaryItemSchema).max(20).optional(),
+    evaluatedAtMs: z.number().int().nonnegative(),
+});
+export type ProjectAlertsSummary = z.infer<typeof ProjectAlertsSummarySchema>;
+
+export const ProjectOwnershipSummarySchema = z.object({
+    isOwn: z.boolean(),
+    titleType: ExploitationTitleTypeSchema,
+    label: z.string().trim().min(1).max(160),
+    cdvIssueDate: IsoDateStringSchema.nullable().optional(),
+    cdvObsolete: z.boolean().optional(),
+    registeredOwnerName: z.string().trim().max(180).nullable().optional(),
+    rolNacionalMinero: z.string().trim().max(64).nullable().optional(),
+});
+export type ProjectOwnershipSummary = z.infer<typeof ProjectOwnershipSummarySchema>;
+
+export const ProjectInstrumentSummarySchema = z.object({
+    instrumentCategory: InstrumentCategorySchema,
+    label: z.string().trim().min(1).max(160),
+    resolutionNumber: z.string().trim().max(120).nullable().optional(),
+    expiryDate: IsoDateStringSchema.nullable().optional(),
+    authorizedMonthlyTpm: z.number().nonnegative().nullable().optional(),
+    isExpired: z.boolean().optional(),
+});
+export type ProjectInstrumentSummary = z.infer<typeof ProjectInstrumentSummarySchema>;
+
+export const ClarificationResolutionStatusSchema = z.enum([
+    'RESOLVED_BY_DOC',
+    'ATTACHED_PENDING_REVIEW',
+]);
+export type ClarificationResolutionStatus = z.infer<
+    typeof ClarificationResolutionStatusSchema
+>;
+
+export const ClarificationDocumentSchema = z.object({
+    clarificationId: z.string().trim().min(1).max(80).optional(),
+    linkedAlertCode: z.string().trim().min(2).max(80),
+    linkedAlertId: z.string().trim().max(120).optional(),
+    casSha256: Sha256HexSchema,
+    filename: z.string().trim().min(1).max(240),
+    originalBytes: z.number().int().nonnegative(),
+    optimizedBytes: z.number().int().nonnegative(),
+    savingsPct: z.number().min(0).max(100),
+    documentTitle: z.string().trim().max(200).optional(),
+    extractedSummary: z.string().trim().max(1000).optional(),
+    verifiedEffectiveExpiryDate: IsoDateStringSchema.nullable().optional(),
+    verifiedGrantorOrHolderName: z.string().trim().max(200).nullable().optional(),
+    resolutionStatus: ClarificationResolutionStatusSchema.default('ATTACHED_PENDING_REVIEW'),
+    uploadedAtIso: z.string().trim().max(40).optional(),
+});
+export type ClarificationDocument = z.infer<typeof ClarificationDocumentSchema>;
+
 export const MiningProjectProfileSchema = z.object({
     projectId: z.string().min(1).max(128),
     tenantId: z.string().min(1).max(128),
@@ -220,6 +877,8 @@ export const MiningProjectProfileSchema = z.object({
     mineralTargets: z.array(z.string().trim().min(1).max(40)).max(12).optional().default([]),
     geoFix: CanonicalGeoFixSchema.nullable().optional(),
     regulatoryStage: RegulatoryStageSchema.default('DESIGN_NO_EXPLOITATION'),
+    designTargetInstrument: DesignTargetInstrumentSchema.nullable().optional(),
+    designModuleStatus: DesignModuleStatusSchema.optional(),
     operationalStatus: ProjectOperationalStatusSchema.default('ACTIVE'),
     primaryManagerUid: z.string().trim().max(128).nullable().default(null),
     actingManagerUid: z.string().trim().max(128).nullable().default(null),
@@ -238,7 +897,18 @@ export const MiningProjectProfileSchema = z.object({
         enabledPlants: [],
         modality: 'NONE',
     }),
+    instrumentDigest: InstrumentDigestSchema.nullable().optional(),
+    alertsSummary: ProjectAlertsSummarySchema.nullable().optional(),
+    operationalEligibility: OperationalEligibilitySchema.optional(),
+    ownershipSummary: ProjectOwnershipSummarySchema.nullable().optional(),
+    instrumentSummary: ProjectInstrumentSummarySchema.nullable().optional(),
+    hasLocation: z.boolean().optional(),
+    elevationM: z.number().finite().min(-1000).max(12000).nullable().optional(),
+    hipobariaDs594Active: z.boolean().optional(),
+    coverMediaUrl: z.string().trim().max(1024).nullable().optional(),
+    kmzAsset: KmzGeometrySummarySchema.nullable().optional(),
     effectiveLegalExpiryDate: IsoDateStringSchema.nullable().optional(),
+    clarificationDocuments: z.array(ClarificationDocumentSchema).max(20).optional(),
     passiveModuleSnapshot: PassiveModuleSnapshotSchema.optional(),
     createdAt: z.union([z.number(), z.string()]).optional(),
     updatedAt: z.union([z.number(), z.string()]).optional(),
@@ -250,15 +920,19 @@ export const CreateMiningProjectPayloadSchema = z.object({
     projectName: z.string().trim().min(2).max(180),
     projectCode: z.string().trim().max(40).optional().default(''),
     countryCode: z.literal('CL').default('CL'),
-    region: z.string().trim().min(2).max(100),
-    commune: z.string().trim().min(2).max(100),
+    region: z.string().trim().max(100).optional().default(''),
+    commune: z.string().trim().max(100).optional().default(''),
     mineralTargets: z.array(z.string().trim().min(1).max(40)).max(12).optional().default([]),
     geoFix: CanonicalGeoFixSchema.nullable().optional(),
     regulatoryStage: RegulatoryStageSchema.default('DESIGN_NO_EXPLOITATION'),
+    designTargetInstrument: DesignTargetInstrumentSchema.nullable().optional(),
+    designModuleStatus: DesignModuleStatusSchema.optional(),
     operationalStatus: ProjectOperationalStatusSchema.optional().default('ACTIVE'),
     primaryManagerUid: z.string().trim().max(128).nullable().optional(),
     sernageomin: SernageominMetadataSchema.partial().optional(),
     enamiPadron: EnamiPadronStatusSchema.partial().optional(),
+    instrumentDigest: InstrumentDigestSchema.nullable().optional(),
+    kmzAsset: KmzGeometrySummarySchema.nullable().optional(),
     confirmationKeyword: z.literal('ACTUALIZAR'),
     stepUpProof: z.string().trim().min(16).max(256),
 });
@@ -267,14 +941,21 @@ export type CreateMiningProjectPayload = z.infer<typeof CreateMiningProjectPaylo
 export const UpdateMiningProjectPayloadSchema = z.object({
     projectName: z.string().trim().min(2).max(180).optional(),
     projectCode: z.string().trim().max(40).optional(),
-    region: z.string().trim().min(2).max(100).optional(),
-    commune: z.string().trim().min(2).max(100).optional(),
+    region: z.string().trim().max(100).optional(),
+    commune: z.string().trim().max(100).optional(),
     mineralTargets: z.array(z.string().trim().min(1).max(40)).max(12).optional(),
     geoFix: CanonicalGeoFixSchema.nullable().optional(),
     regulatoryStage: RegulatoryStageSchema.optional(),
+    designTargetInstrument: DesignTargetInstrumentSchema.nullable().optional(),
+    designModuleStatus: DesignModuleStatusSchema.optional(),
     operationalStatus: ProjectOperationalStatusSchema.optional(),
     sernageomin: SernageominMetadataSchema.partial().optional(),
     enamiPadron: EnamiPadronStatusSchema.partial().optional(),
+    instrumentDigest: InstrumentDigestSchema.nullable().optional(),
+    kmzAsset: KmzGeometrySummarySchema.nullable().optional(),
+    elevationM: z.number().finite().min(-1000).max(12000).nullable().optional(),
+    hipobariaDs594Active: z.boolean().optional(),
+    coverMediaUrl: z.string().trim().max(1024).nullable().optional(),
     confirmationKeyword: z.literal('ACTUALIZAR'),
     stepUpProof: z.string().trim().min(16).max(256),
 });
@@ -288,58 +969,112 @@ export type ConcessionType = z.infer<typeof ConcessionTypeSchema>;
 export const MiningCrsDatumSchema = z.enum(['SIRGAS-Chile', 'WGS84', 'PSAD56']);
 export type MiningCrsDatum = z.infer<typeof MiningCrsDatumSchema>;
 
-export const ExploitationTitleTypeSchema = z.enum([
-    'OWNED',
-    'LEASE',
-    'EXPLOITATION_CONTRACT',
-    'PURCHASE_OPTION_ART169',
-    'USUFRUCT',
-    'MANDATE_OR_CESSION',
-]);
-export type ExploitationTitleType = z.infer<typeof ExploitationTitleTypeSchema>;
-
 export const ThirdPartyMiningContractSchema = z.object({
-    contractType: z.enum([
-        'LEASE',
-        'EXPLOITATION_CONTRACT',
-        'PURCHASE_OPTION_ART169',
-        'USUFRUCT',
-        'MANDATE_OR_CESSION',
-    ]),
+    contractType: ThirdPartyContractTypeSchema,
+    customTitleLabel: z.string().trim().max(160).nullable().optional(),
     grantorName: z.string().trim().min(2).max(180),
-    grantorTaxId: z.string().trim().min(7).max(32),
-    startDate: IsoDateStringSchema,
-    endDate: IsoDateStringSchema,
+    grantorTaxId: z.string().trim().max(32).optional().default(''),
+    startDate: IsoDateStringSchema.nullable().optional(),
+    endDate: IsoDateStringSchema.nullable().optional(),
+    isIndefinite: z.boolean().optional(),
     notaryOrRegistryRef: z.string().trim().max(160).optional().default(''),
+    repertorioNumber: z.string().trim().max(80).nullable().optional(),
+    notarizationDate: IsoDateStringSchema.nullable().optional(),
     hipotecasInscribed: z.boolean().default(false),
+    hasCommercialFacultyEnami: z.boolean().nullable().optional(),
+    patentPayerParty: z.enum(['GRANTOR', 'OPERATOR', 'SHARED', 'UNSPECIFIED']).nullable().optional(),
+    executiveSummary: z.string().trim().max(4000).nullable().optional(),
+    dynamicFactsRefId: z.string().trim().max(128).nullable().optional(),
+    criticalFacts: z.array(DynamicContractFactSchema).max(200).optional(),
+    extractedDeadlines: z.array(DynamicExtractedDeadlineSchema).max(100).optional(),
     contractCasSha256: Sha256HexSchema.nullable().optional(),
+    downloadUrl: z.string().trim().max(1024).nullable().optional(),
+    fileName: z.string().trim().max(240).nullable().optional(),
+    originalBytes: z.number().int().nonnegative().optional(),
+    optimizedBytes: z.number().int().nonnegative().optional(),
+    savingsPct: z.number().min(0).max(100).optional(),
 });
 export type ThirdPartyMiningContract = z.infer<typeof ThirdPartyMiningContractSchema>;
+export const ThirdPartyContractSchema = ThirdPartyMiningContractSchema;
+export type ThirdPartyContract = ThirdPartyMiningContract;
 
 export const MiningTenureSchema = z
     .object({
         tenureId: z.string().min(1).max(128).optional(),
         projectId: z.string().min(1).max(128),
         tenantId: z.string().min(1).max(128).optional(),
-        conservadorMinas: z.string().trim().min(2).max(140),
-        fojas: z.string().trim().min(1).max(40),
-        numero: z.string().trim().min(1).max(40),
-        anio: z.number().int().min(1900).max(2100),
-        concessionName: z.string().trim().min(2).max(180),
-        concessionType: ConcessionTypeSchema,
+        conservadorMinas: z.string().trim().max(140).optional().default(''),
+        registroTipo: z.enum(['PROPIEDAD', 'DESCUBRIMIENTOS']).nullable().optional(),
+        fojas: z.string().trim().max(40).optional().default(''),
+        vuelta: z.boolean().nullable().optional(),
+        numero: z.string().trim().max(40).optional().default(''),
+        anio: z.number().int().min(1900).max(2100).nullable().optional(),
+        concessionName: z.string().trim().max(180).optional().default(''),
+        cantidadPertenencias: z.number().int().positive().max(10_000).nullable().optional(),
+        concessionType: ConcessionTypeSchema.default('EXPLOITATION'),
         commune: z.string().trim().max(100).optional().default(''),
         region: z.string().trim().max(100).optional().default(''),
-        surfaceHa: z.number().positive().max(1_000_000),
+        surfaceHa: z.number().nonnegative().max(1_000_000).nullable().optional(),
         rolNacionalMinero: z.string().trim().max(64).optional().default(''),
         crsDatum: MiningCrsDatumSchema.default('SIRGAS-Chile'),
-        registeredOwnerName: z.string().trim().min(2).max(180),
-        registeredOwnerTaxId: z.string().trim().min(7).max(32),
-        cdvIssueDate: IsoDateStringSchema,
+        registeredOwnerName: z.string().trim().max(180).optional().default(''),
+        registeredOwnerTaxId: z.string().trim().max(32).optional().default(''),
+        cdvIssueDate: IsoDateStringSchema.nullable().optional(),
+        cdvFreshnessStatus: CdvFreshnessStatusSchema.nullable().optional(),
+        cdvAdditionalFacts: z.array(DynamicContractFactSchema).max(100).optional(),
         cdvCasSha256: Sha256HexSchema.nullable().optional(),
+        cdvDownloadUrl: z.string().trim().max(1024).nullable().optional(),
+        cdvFileName: z.string().trim().max(240).nullable().optional(),
+        cdvOriginalBytes: z.number().int().nonnegative().optional(),
+        cdvOptimizedBytes: z.number().int().nonnegative().optional(),
+        cdvSavingsPct: z.number().min(0).max(100).optional(),
         hipotecasCertCasSha256: Sha256HexSchema.nullable().optional(),
         mensuraCasSha256: Sha256HexSchema.nullable().optional(),
         tgrPatentPaidYears: z.array(z.number().int().min(2000).max(2100)).max(10).optional().default([]),
         tgrPatentReducedBenefit: z.boolean().optional().default(false),
+        tgrPatentCasSha256: Sha256HexSchema.nullable().optional(),
+        tgrPatentDownloadUrl: z.string().trim().max(1024).nullable().optional(),
+        tgrPatentFileName: z.string().trim().max(240).nullable().optional(),
+        tgrPatentOriginalBytes: z.number().int().nonnegative().optional(),
+        tgrPatentOptimizedBytes: z.number().int().nonnegative().optional(),
+        tgrPatentSavingsPct: z.number().min(0).max(100).optional(),
+        tgrPatentFolio: z.string().trim().max(80).nullable().optional(),
+        tgrPatentPaymentDate: IsoDateStringSchema.nullable().optional(),
+        tgrPatentPeriodEndDate: IsoDateStringSchema.nullable().optional(),
+        tgrPatentStatus: TgrPatentStatusSchema.nullable().optional(),
+        tgrPatentConcessionName: z.string().trim().max(180).nullable().optional(),
+        tgrPatentCommune: z.string().trim().max(100).nullable().optional(),
+        tgrDocumentSubtype: TgrDocumentSubtypeSchema.nullable().optional(),
+        tgrCertificateNumber: z.string().trim().max(64).nullable().optional(),
+        tgrPayerName: z.string().trim().max(200).nullable().optional(),
+        tgrPayerTaxId: z.string().trim().max(32).nullable().optional(),
+        tgrCantidadPertenencias: z.number().int().positive().max(10000).nullable().optional(),
+        tgrUbicacionPertenencia: z.string().trim().max(240).nullable().optional(),
+        tgrRegistroTipo: z.enum(['PROPIEDAD', 'DESCUBRIMIENTOS']).nullable().optional(),
+        tgrFojas: z.string().trim().max(32).nullable().optional(),
+        tgrNumero: z.string().trim().max(32).nullable().optional(),
+        tgrAnio: z.number().int().min(1900).max(2100).nullable().optional(),
+        tgrConservadorComuna: z.string().trim().max(120).nullable().optional(),
+        tgrTasaAnual: z.string().trim().max(64).nullable().optional(),
+        tgrValorUtm: z.number().nonnegative().max(1_000_000).nullable().optional(),
+        tgrValorUtmMesPago: z.number().nonnegative().max(10_000_000).nullable().optional(),
+        tgrTotalPagadoClp: z.number().nonnegative().max(100_000_000_000).nullable().optional(),
+        tgrSancionArt149Clp: z.number().nonnegative().max(100_000_000_000).nullable().optional(),
+        tgrLatePaymentWithSurcharge: z.boolean().nullable().optional(),
+        tgrReceiptCasSha256: Sha256HexSchema.nullable().optional(),
+        tgrReceiptFilename: z.string().trim().max(240).nullable().optional(),
+        tgrReceiptFolio: z.string().trim().max(64).nullable().optional(),
+        tgrReceiptPaidYear: z.number().int().min(1990).max(2100).nullable().optional(),
+        tgrReceiptDueDate: IsoDateStringSchema.nullable().optional(),
+        tgrReceiptPaymentDate: IsoDateStringSchema.nullable().optional(),
+        tgrReceiptTotalPaidClp: z.number().nonnegative().max(100_000_000_000).nullable().optional(),
+        tgrReceiptBankInstitution: z.string().trim().max(120).nullable().optional(),
+        tgrReceiptTransactionId: z.string().trim().max(80).nullable().optional(),
+        tgrReceiptPayerTaxId: z.string().trim().max(32).nullable().optional(),
+        tgrReceiptOriginalBytes: z.number().int().nonnegative().nullable().optional(),
+        tgrReceiptOptimizedBytes: z.number().int().nonnegative().nullable().optional(),
+        tgrReceiptSavingsPct: z.number().min(0).max(100).nullable().optional(),
+        ownershipMatchStatus: OwnershipMatchStatusSchema.nullable().optional(),
         exploitationTitleType: ExploitationTitleTypeSchema.default('OWNED'),
         thirdPartyContract: ThirdPartyMiningContractSchema.nullable().optional(),
         permitExpiryDate: IsoDateStringSchema.nullable().optional(),
@@ -348,14 +1083,6 @@ export const MiningTenureSchema = z
         updatedAt: z.union([z.number(), z.string()]).optional(),
     })
     .superRefine((data, ctx) => {
-        if (data.exploitationTitleType !== 'OWNED' && !data.thirdPartyContract) {
-            ctx.addIssue({
-                code: 'custom',
-                path: ['thirdPartyContract'],
-                message:
-                    'Cuando exploitationTitleType no es OWNED se requiere declarar thirdPartyContract vigente.',
-            });
-        }
         if (
             data.exploitationTitleType === 'PURCHASE_OPTION_ART169' &&
             data.thirdPartyContract &&
@@ -370,6 +1097,215 @@ export const MiningTenureSchema = z
         }
     });
 export type MiningTenure = z.infer<typeof MiningTenureSchema>;
+export const MiningTenureRecordSchema = MiningTenureSchema;
+export type MiningTenureRecord = MiningTenure;
+
+export const OnboardingTenureInputSchema = z.object({
+    conservadorMinas: z.string().trim().max(140).optional().default(''),
+    registroTipo: z.enum(['PROPIEDAD', 'DESCUBRIMIENTOS']).nullable().optional(),
+    fojas: z.string().trim().max(40).optional().default(''),
+    vuelta: z.boolean().nullable().optional(),
+    numero: z.string().trim().max(40).optional().default(''),
+    anio: z.number().int().min(1900).max(2100).nullable().optional(),
+    concessionName: z.string().trim().max(180).optional().default(''),
+    cantidadPertenencias: z.number().int().positive().max(10_000).nullable().optional(),
+    concessionType: ConcessionTypeSchema.optional().default('EXPLOITATION'),
+    commune: z.string().trim().max(100).optional().default(''),
+    region: z.string().trim().max(100).optional().default(''),
+    surfaceHa: z.number().nonnegative().max(1_000_000).nullable().optional(),
+    rolNacionalMinero: z.string().trim().max(64).optional().default(''),
+    crsDatum: MiningCrsDatumSchema.optional().default('SIRGAS-Chile'),
+    registeredOwnerName: z.string().trim().max(180).optional().default(''),
+    registeredOwnerTaxId: z.string().trim().max(32).optional().default(''),
+    cdvIssueDate: IsoDateStringSchema.nullable().optional(),
+    cdvFreshnessStatus: CdvFreshnessStatusSchema.nullable().optional(),
+    cdvAdditionalFacts: z.array(DynamicContractFactSchema).max(100).optional(),
+    cdvCasSha256: Sha256HexSchema.nullable().optional(),
+    cdvDownloadUrl: z.string().trim().max(1024).nullable().optional(),
+    cdvFileName: z.string().trim().max(240).nullable().optional(),
+    cdvOriginalBytes: z.number().int().nonnegative().optional(),
+    cdvOptimizedBytes: z.number().int().nonnegative().optional(),
+    cdvSavingsPct: z.number().min(0).max(100).optional(),
+    tgrPatentPaidYears: z.array(z.number().int().min(2000).max(2100)).max(10).optional().default([]),
+    tgrPatentReducedBenefit: z.boolean().optional().default(false),
+    tgrPatentCasSha256: Sha256HexSchema.nullable().optional(),
+    tgrPatentDownloadUrl: z.string().trim().max(1024).nullable().optional(),
+    tgrPatentFileName: z.string().trim().max(240).nullable().optional(),
+    tgrPatentOriginalBytes: z.number().int().nonnegative().optional(),
+    tgrPatentOptimizedBytes: z.number().int().nonnegative().optional(),
+    tgrPatentSavingsPct: z.number().min(0).max(100).optional(),
+    tgrPatentFolio: z.string().trim().max(80).nullable().optional(),
+    tgrPatentPaymentDate: IsoDateStringSchema.nullable().optional(),
+    tgrPatentPeriodEndDate: IsoDateStringSchema.nullable().optional(),
+    tgrPatentStatus: TgrPatentStatusSchema.nullable().optional(),
+    tgrPatentConcessionName: z.string().trim().max(180).nullable().optional(),
+    tgrPatentCommune: z.string().trim().max(100).nullable().optional(),
+    tgrDocumentSubtype: TgrDocumentSubtypeSchema.nullable().optional(),
+    tgrCertificateNumber: z.string().trim().max(64).nullable().optional(),
+    tgrPayerName: z.string().trim().max(200).nullable().optional(),
+    tgrPayerTaxId: z.string().trim().max(32).nullable().optional(),
+    tgrCantidadPertenencias: z.number().int().positive().max(10000).nullable().optional(),
+    tgrUbicacionPertenencia: z.string().trim().max(240).nullable().optional(),
+    tgrRegistroTipo: z.enum(['PROPIEDAD', 'DESCUBRIMIENTOS']).nullable().optional(),
+    tgrFojas: z.string().trim().max(32).nullable().optional(),
+    tgrNumero: z.string().trim().max(32).nullable().optional(),
+    tgrAnio: z.number().int().min(1900).max(2100).nullable().optional(),
+    tgrConservadorComuna: z.string().trim().max(120).nullable().optional(),
+    tgrTasaAnual: z.string().trim().max(64).nullable().optional(),
+    tgrValorUtm: z.number().nonnegative().max(1_000_000).nullable().optional(),
+    tgrValorUtmMesPago: z.number().nonnegative().max(10_000_000).nullable().optional(),
+    tgrTotalPagadoClp: z.number().nonnegative().max(100_000_000_000).nullable().optional(),
+    tgrSancionArt149Clp: z.number().nonnegative().max(100_000_000_000).nullable().optional(),
+    tgrLatePaymentWithSurcharge: z.boolean().nullable().optional(),
+    tgrReceiptCasSha256: Sha256HexSchema.nullable().optional(),
+    tgrReceiptFilename: z.string().trim().max(240).nullable().optional(),
+    tgrReceiptFolio: z.string().trim().max(64).nullable().optional(),
+    tgrReceiptPaidYear: z.number().int().min(1990).max(2100).nullable().optional(),
+    tgrReceiptDueDate: IsoDateStringSchema.nullable().optional(),
+    tgrReceiptPaymentDate: IsoDateStringSchema.nullable().optional(),
+    tgrReceiptTotalPaidClp: z.number().nonnegative().max(100_000_000_000).nullable().optional(),
+    tgrReceiptBankInstitution: z.string().trim().max(120).nullable().optional(),
+    tgrReceiptTransactionId: z.string().trim().max(80).nullable().optional(),
+    tgrReceiptPayerTaxId: z.string().trim().max(32).nullable().optional(),
+    tgrReceiptOriginalBytes: z.number().int().nonnegative().nullable().optional(),
+    tgrReceiptOptimizedBytes: z.number().int().nonnegative().nullable().optional(),
+    tgrReceiptSavingsPct: z.number().min(0).max(100).nullable().optional(),
+    ownershipMatchStatus: OwnershipMatchStatusSchema.nullable().optional(),
+    exploitationTitleType: ExploitationTitleTypeSchema.optional().default('OWNED'),
+    thirdPartyContract: ThirdPartyMiningContractSchema.nullable().optional(),
+});
+export type OnboardingTenureInput = z.infer<typeof OnboardingTenureInputSchema>;
+
+const OnboardingTgrDocumentSchema = z.object({
+    casSha256: Sha256HexSchema,
+    downloadUrl: z.string().trim().max(1024).nullable().optional(),
+    fileName: z.string().trim().max(240).nullable().optional(),
+    originalBytes: z.number().int().nonnegative(),
+    optimizedBytes: z.number().int().nonnegative(),
+    savingsPct: z.number().min(0).max(100),
+    documentSubtype: TgrDocumentSubtypeSchema.nullable().optional(),
+    extractedFacts: z.array(DynamicContractFactSchema).max(120).optional(),
+    extractedDeadlines: z.array(DynamicExtractedDeadlineSchema).max(50).optional(),
+});
+
+export const ProjectOnboardingCommitPayloadSchema = z
+    .object({
+        // Paso 1: Identificación base
+        projectName: z.string().trim().min(2).max(180),
+        projectCode: z.string().trim().max(40).optional().default(''),
+        countryCode: z.literal('CL').default('CL'),
+        region: z.string().trim().max(100).optional().default(''),
+        commune: z.string().trim().max(100).optional().default(''),
+        mineralTargets: z.array(z.string().trim().min(1).max(40)).max(12).optional().default([]),
+        geoFix: CanonicalGeoFixSchema.nullable().optional(),
+        // Paso 2: CDV + cruce automático de titularidad
+        tenure: OnboardingTenureInputSchema.nullable().optional(),
+        ownershipMatch: OwnershipMatchResultSchema.nullable().optional(),
+        cdvDocument: z
+            .object({
+                casSha256: Sha256HexSchema,
+                downloadUrl: z.string().trim().max(1024).nullable().optional(),
+                fileName: z.string().trim().max(240).nullable().optional(),
+                originalBytes: z.number().int().nonnegative(),
+                optimizedBytes: z.number().int().nonnegative(),
+                savingsPct: z.number().min(0).max(100),
+                extractedFacts: z.array(DynamicContractFactSchema).max(120).optional(),
+                extractedDeadlines: z.array(DynamicExtractedDeadlineSchema).max(50).optional(),
+            })
+            .nullable()
+            .optional(),
+        declaredOwnershipMode: z.enum(['OWNED', 'THIRD_PARTY']).optional(),
+        // Canal separado: Patente Minera TGR
+        tgrPatentDocument: OnboardingTgrDocumentSchema.nullable().optional(),
+        tgrReceiptDocument: OnboardingTgrDocumentSchema.nullable().optional(),
+        // Paso 3 (opcional si tercero): Título Notariado Habilitante ad-hoc
+        thirdPartyContract: ThirdPartyMiningContractSchema.nullable().optional(),
+        thirdPartyDocument: z
+            .object({
+                casSha256: Sha256HexSchema,
+                downloadUrl: z.string().trim().max(1024).nullable().optional(),
+                fileName: z.string().trim().max(240).nullable().optional(),
+                originalBytes: z.number().int().nonnegative(),
+                optimizedBytes: z.number().int().nonnegative(),
+                savingsPct: z.number().min(0).max(100),
+                executiveSummary: z.string().trim().max(4000).nullable().optional(),
+                criticalFacts: z.array(DynamicContractFactSchema).max(200).optional(),
+                privateEconomicFacts: z.array(DynamicContractFactSchema).max(120).optional(),
+                extractedDeadlines: z.array(DynamicExtractedDeadlineSchema).max(100).optional(),
+            })
+            .nullable()
+            .optional(),
+        // Paso 4: Etapa / Instrumento (PROYECTO_DISENO | PEC | DECLARACION_MINERA)
+        instrumentCategory: InstrumentCategorySchema,
+        regulatoryStage: RegulatoryStageSchema.optional(),
+        designTargetInstrument: DesignTargetInstrumentSchema.nullable().optional(),
+        designModuleStatus: DesignModuleStatusSchema.optional(),
+        sernageomin: SernageominMetadataSchema.partial().optional(),
+        instrumentDigest: InstrumentDigestSchema.nullable().optional(),
+        // Opcional: KMZ / KML cargado durante el alta
+        kmzAsset: KmzGeometrySummarySchema.nullable().optional(),
+        // Paso 6: Mesa Única de Cierre y Aclaración Documental
+        clarificationDocuments: z.array(ClarificationDocumentSchema).max(20).optional().default([]),
+        // HITL + Step-Up OTP único
+        confirmationKeyword: z.literal('ACTUALIZAR'),
+        stepUpProof: z.string().trim().min(16).max(256),
+    })
+    .superRefine((data, ctx) => {
+        if (data.instrumentCategory === 'PROYECTO_DISENO' && !data.designTargetInstrument) {
+            ctx.addIssue({
+                code: 'custom',
+                path: ['designTargetInstrument'],
+                message:
+                    'Cuando instrumentCategory es PROYECTO_DISENO debe declarar designTargetInstrument (PEC o DECLARACION_MINERA).',
+            });
+        }
+    });
+export type ProjectOnboardingCommitPayload = z.input<typeof ProjectOnboardingCommitPayloadSchema>;
+
+export const OnboardingAuditPayloadSchema = z.object({
+    projectName: z.string().trim().max(180).optional().default(''),
+    instrumentCategory: InstrumentCategorySchema.optional().default('PROYECTO_DISENO'),
+    designTargetInstrument: DesignTargetInstrumentSchema.nullable().optional(),
+    tenure: OnboardingTenureInputSchema.nullable().optional(),
+    hasCdvDocument: z.boolean().optional().default(false),
+    hasTgrCertificate: z.boolean().optional().default(false),
+    hasTgrReceipt: z.boolean().optional().default(false),
+    hasThirdPartyDocument: z.boolean().optional().default(false),
+    hasInstrumentDocument: z.boolean().optional().default(false),
+    sernageomin: z
+        .object({
+            resolutionNumber: z.string().trim().max(80).optional(),
+            resolutionDate: IsoDateStringSchema.nullable().optional(),
+            expiryDate: IsoDateStringSchema.nullable().optional(),
+            authorizedMonthlyTpm: z.number().nonnegative().nullable().optional(),
+        })
+        .nullable()
+        .optional(),
+    clarificationDocuments: z.array(ClarificationDocumentSchema).max(20).optional().default([]),
+});
+export type OnboardingAuditPayload = z.infer<typeof OnboardingAuditPayloadSchema>;
+
+export const ExtractDocumentPreviewPayloadSchema = z.object({
+    casSha256: Sha256HexSchema,
+    documentKind: z
+        .enum([
+            'CDV',
+            'PATENTE_TGR',
+            'CONTRATO_TERCERO',
+            'PEC',
+            'DECLARACION_MINERA',
+            'ACLARACION_DOCUMENTAL',
+        ])
+        .optional(),
+    hintCategory: z.string().trim().max(64).optional(),
+    originalFilename: z.string().trim().max(240).optional(),
+    originalBytes: z.number().int().nonnegative().optional(),
+    optimizedBytes: z.number().int().nonnegative().optional(),
+    savingsPct: z.number().min(0).max(100).optional(),
+    projectNameDraft: z.string().trim().max(180).optional(),
+    harvestVisuals: z.boolean().optional().default(true),
+});
+export type ExtractDocumentPreviewPayload = z.infer<typeof ExtractDocumentPreviewPayloadSchema>;
 
 export const UpsertMiningTenurePayloadSchema = z.object({
     tenure: MiningTenureSchema,
@@ -526,35 +1462,6 @@ export const MiningDocumentCategorySchema = z.enum([
 ]);
 export type MiningDocumentCategory = z.infer<typeof MiningDocumentCategorySchema>;
 
-export const DynamicFactSeveritySchema = z.enum(['NOMINAL', 'ATTENTION', 'CRITICAL']);
-export type DynamicFactSeverity = z.infer<typeof DynamicFactSeveritySchema>;
-
-export const DynamicContractFactSchema = z.object({
-    factId: z.string().trim().min(1).max(80).optional(),
-    section: z.string().trim().min(1).max(120),
-    label: z.string().trim().min(1).max(160),
-    value: z.string().trim().min(1).max(500),
-    unit: z.string().trim().max(40).optional(),
-    severity: DynamicFactSeveritySchema.default('NOMINAL'),
-    sourcePage: z.number().int().min(1).max(2000),
-    verbatimExcerpt: z.string().trim().min(1).max(800),
-    confidence: z.number().min(0).max(1),
-    hitlApproved: z.boolean().optional(),
-    editedValue: z.string().trim().max(500).optional(),
-});
-export type DynamicContractFact = z.infer<typeof DynamicContractFactSchema>;
-
-export const DynamicExtractedDeadlineSchema = z.object({
-    deadlineId: z.string().trim().min(1).max(80).optional(),
-    label: z.string().trim().min(2).max(180),
-    dueDate: IsoDateStringSchema,
-    leadAlertDays: z.number().int().min(1).max(365).default(30),
-    consequence: z.string().trim().min(2).max(300),
-    sourcePage: z.number().int().min(1).max(2000),
-    hitlApproved: z.boolean().optional(),
-});
-export type DynamicExtractedDeadline = z.infer<typeof DynamicExtractedDeadlineSchema>;
-
 export const DynamicCrossCheckFlagSchema = z.object({
     flagCode: z.string().trim().min(2).max(80),
     severity: DynamicFactSeveritySchema,
@@ -623,6 +1530,7 @@ export type CommitHitlDocumentPayload = z.infer<typeof CommitHitlDocumentPayload
 export const ComplianceAlertCategorySchema = z.enum([
     'SERNAGEOMIN_RESOLUTION',
     'THIRD_PARTY_CONTRACT',
+    'THIRD_PARTY_TITLE',
     'CDV_ENAMI_AGING',
     'ENAMI_PADRON',
     'BUYER_CONTRACT_DEADLINE',
@@ -630,6 +1538,10 @@ export const ComplianceAlertCategorySchema = z.enum([
     'SIMIN_MONTHLY',
     'TEMP_SUSPENSION_CLOSURE',
     'ACTING_MANAGER_EXPIRY',
+    'CONCESSION_STATUS',
+    'EFFECTIVE_VALIDITY',
+    'DS594_HYPOBARIA',
+    'LEGAL_DOCUMENT_DEADLINE',
 ]);
 export type ComplianceAlertCategory = z.infer<typeof ComplianceAlertCategorySchema>;
 
@@ -648,11 +1560,15 @@ export const ComplianceAlertSchema = z.object({
     category: ComplianceAlertCategorySchema,
     ruleCode: z.string().trim().min(2).max(80),
     severity: DynamicFactSeveritySchema,
+    blocking: z.boolean().optional(),
+    remediationTab: RemediationTabSchema.optional(),
     title: z.string().trim().min(2).max(220),
-    dueDate: IsoDateStringSchema,
-    daysRemaining: z.number().int(),
+    summary: z.string().trim().max(400).optional(),
+    dueDate: IsoDateStringSchema.nullable().optional(),
+    daysRemaining: z.number().int().nullable().optional(),
     status: ComplianceAlertStatusSchema.default('OPEN'),
     sourceRef: z.string().trim().max(200).optional(),
+    sourceEntityId: z.string().trim().max(128).optional(),
     createdAt: z.union([z.number(), z.string()]).optional(),
     updatedAt: z.union([z.number(), z.string()]).optional(),
 });
@@ -674,6 +1590,8 @@ export const StepUpActionTypeSchema = z.enum([
     'TOPOLOGY_UPGRADE',
     'PROJECT_CREATE',
     'PROJECT_UPDATE',
+    'PROJECT_MUTATION',
+    'PROJECT_ONBOARDING_COMMIT',
     'TENURE_UPSERT',
     'DOCUMENT_COMMIT_HITL',
     'MANAGER_ASSIGN',

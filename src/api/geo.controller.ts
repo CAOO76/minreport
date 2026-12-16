@@ -2,7 +2,7 @@ import { Router, type Request, type Response } from 'express';
 import zlib from 'node:zlib';
 import { db, storage } from '../config/firebase';
 import { env } from '../config/env';
-import { resolveGoogleGeocodingApiKey } from '../config/secrets';
+import { resolveGoogleGeocodingApiKey, resolveGoogleMapsApiKey } from '../config/secrets';
 import { requireAuth, type AuthRequest } from '../middleware/auth';
 import { extractClientIp, mutationRateLimiter } from '../middleware/rateLimiter';
 import { AuditLedger } from '../core/audit-ledger';
@@ -1405,10 +1405,273 @@ export async function getPmtilesTileHandler(req: Request, res: Response) {
     return res.status(200).send(svgTile);
 }
 
+// ═══════════════════════════════════════════════════════════════════════════════
+// PROXY SERVER-SIDE GOOGLE PHOTOREALISTIC 3D TILES (`/api/geo/3dtiles/*`)
+// Cero API Keys en cliente · Protección anti-SSRF / anti-path-traversal estricta
+// ═══════════════════════════════════════════════════════════════════════════════
+
+const GOOGLE_3DTILES_ORIGIN = 'https://tile.googleapis.com';
+const GOOGLE_3DTILES_ALLOWED_PATH_PREFIX = '/v1/3dtiles/';
+
+function sanitizeGoogle3DTilesUri(rawUri: string): URL | null {
+    const clean = String(rawUri || '').trim();
+    if (!clean || clean.length > 2048) return null;
+    if (/[\r\n\0\\]/.test(clean)) return null;
+
+    // Bloquear URIs protocol-relative (`//evil.com/...`) y esquemas arbitrarios distintos de `https://`
+    // (ej. `http:`, `javascript:`, `file:`, `ftp:`, `data:`)
+    if (clean.startsWith('//')) return null;
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(clean) && !clean.toLowerCase().startsWith('https://')) {
+        return null;
+    }
+
+    let parsed: URL;
+    try {
+        if (clean.toLowerCase().startsWith('https://')) {
+            parsed = new URL(clean);
+        } else if (clean.startsWith('/')) {
+            parsed = new URL(clean, GOOGLE_3DTILES_ORIGIN);
+        } else {
+            // Relativo sin slash inicial respecto a /v1/3dtiles/
+            parsed = new URL(`${GOOGLE_3DTILES_ALLOWED_PATH_PREFIX}${clean.replace(/^\/+/, '')}`, GOOGLE_3DTILES_ORIGIN);
+        }
+    } catch {
+        return null;
+    }
+
+    if (
+        parsed.protocol !== 'https:' ||
+        parsed.origin !== GOOGLE_3DTILES_ORIGIN ||
+        parsed.username ||
+        parsed.password
+    ) {
+        return null;
+    }
+
+    // Bloquear traversal codificado o sin codificar (`..`)
+    let decodedPath = parsed.pathname;
+    try {
+        decodedPath = decodeURIComponent(parsed.pathname);
+    } catch {
+        return null;
+    }
+    if (
+        decodedPath.includes('..') ||
+        decodedPath.includes('\\') ||
+        !parsed.pathname.startsWith(GOOGLE_3DTILES_ALLOWED_PATH_PREFIX)
+    ) {
+        return null;
+    }
+
+    // Jamás permitir que el cliente inyecte su propia `key`
+    parsed.searchParams.delete('key');
+    return parsed;
+}
+
+function buildProxied3DTileUri(rawChildUri: string, parentUrl: URL): string {
+    const clean = String(rawChildUri || '').trim();
+    if (!clean) return clean;
+    try {
+        const resolved = new URL(clean, parentUrl);
+        if (resolved.origin !== GOOGLE_3DTILES_ORIGIN || !resolved.pathname.startsWith(GOOGLE_3DTILES_ALLOWED_PATH_PREFIX)) {
+            return clean;
+        }
+        resolved.searchParams.delete('key');
+        // Si el tileset padre traía `session` y el hijo no, preservar `session`
+        const parentSession = parentUrl.searchParams.get('session');
+        if (parentSession && !resolved.searchParams.has('session')) {
+            resolved.searchParams.set('session', parentSession);
+        }
+        const safePathAndQuery = `${resolved.pathname}${resolved.search}`;
+        return `/api/geo/3dtiles/tile?uri=${encodeURIComponent(safePathAndQuery)}`;
+    } catch {
+        return clean;
+    }
+}
+
+function rewrite3DTilesetJsonRecursive(node: unknown, parentUrl: URL, depth = 0): unknown {
+    if (depth > 40 || node === null || node === undefined) return node;
+    if (Array.isArray(node)) {
+        return node.map((item) => rewrite3DTilesetJsonRecursive(item, parentUrl, depth + 1));
+    }
+    if (typeof node !== 'object') return node;
+
+    const record = node as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(record)) {
+        if (key === 'content' && value && typeof value === 'object' && !Array.isArray(value)) {
+            const contentObj = { ...(value as Record<string, unknown>) };
+            if (typeof contentObj.uri === 'string') {
+                contentObj.uri = buildProxied3DTileUri(contentObj.uri, parentUrl);
+            }
+            if (typeof contentObj.url === 'string') {
+                contentObj.url = buildProxied3DTileUri(contentObj.url, parentUrl);
+            }
+            out[key] = rewrite3DTilesetJsonRecursive(contentObj, parentUrl, depth + 1);
+        } else if (key === 'contents' && Array.isArray(value)) {
+            out[key] = value.map((item) => {
+                if (item && typeof item === 'object' && !Array.isArray(item)) {
+                    const c = { ...(item as Record<string, unknown>) };
+                    if (typeof c.uri === 'string') {
+                        c.uri = buildProxied3DTileUri(c.uri, parentUrl);
+                    }
+                    if (typeof c.url === 'string') {
+                        c.url = buildProxied3DTileUri(c.url, parentUrl);
+                    }
+                    return rewrite3DTilesetJsonRecursive(c, parentUrl, depth + 1);
+                }
+                return item;
+            });
+        } else {
+            out[key] = rewrite3DTilesetJsonRecursive(value, parentUrl, depth + 1);
+        }
+    }
+    return out;
+}
+
+/**
+ * GET /api/geo/3dtiles/status
+ * Informa disponibilidad de Google Photorealistic 3D Tiles sin revelar ninguna llave.
+ */
+export async function get3DTilesStatusHandler(_req: Request, res: Response) {
+    try {
+        const apiKey = await resolveGoogleMapsApiKey();
+        res.setHeader('Cache-Control', 'private, max-age=120');
+        return res.status(200).json({
+            configured: Boolean(apiKey),
+            provider: 'GOOGLE_PHOTOREALISTIC_3D_TILES',
+            fallbackMode: 'SOVEREIGN_TERRAIN_3D',
+        });
+    } catch {
+        return res.status(200).json({
+            configured: false,
+            provider: 'GOOGLE_PHOTOREALISTIC_3D_TILES',
+            fallbackMode: 'SOVEREIGN_TERRAIN_3D',
+        });
+    }
+}
+
+/**
+ * GET /api/geo/3dtiles/root.json
+ * Proxy autenticado del tileset raíz de Google Photorealistic 3D Tiles.
+ * Reescribe recursivamente todos los `content.uri` a `/api/geo/3dtiles/tile?uri=...`.
+ */
+export async function get3DTilesRootHandler(_req: Request, res: Response) {
+    try {
+        const apiKey = await resolveGoogleMapsApiKey();
+        if (!apiKey) {
+            return res.status(503).json({
+                error: 'GOOGLE_3D_TILES_KEY_UNCONFIGURED',
+                code: 'GOOGLE_3D_TILES_KEY_UNCONFIGURED',
+            });
+        }
+
+        const upstreamUrl = new URL('/v1/3dtiles/root.json', GOOGLE_3DTILES_ORIGIN);
+        const parentUrlForRewrite = new URL(upstreamUrl.toString());
+        upstreamUrl.searchParams.set('key', apiKey);
+
+        const upstreamRes = await fetch(upstreamUrl.toString(), {
+            method: 'GET',
+            headers: { Accept: 'application/json' },
+            signal: AbortSignal.timeout(8000),
+        });
+
+        if (!upstreamRes.ok) {
+            return res.status(upstreamRes.status >= 500 ? 502 : upstreamRes.status).json({
+                error: 'No se pudo obtener root.json de Google Photorealistic 3D Tiles.',
+                code: 'GOOGLE_3D_TILES_UPSTREAM_ERROR',
+            });
+        }
+
+        const rawJson = await upstreamRes.json();
+        const rewritten = rewrite3DTilesetJsonRecursive(rawJson, parentUrlForRewrite);
+
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Cache-Control', 'private, max-age=300');
+        return res.status(200).json(rewritten);
+    } catch (err: any) {
+        console.warn('[GEO-3DTILES] Error obteniendo root.json:', err?.message || err);
+        return res.status(502).json({
+            error: 'Fallo temporal consultando Google Photorealistic 3D Tiles.',
+            code: 'GOOGLE_3D_TILES_FETCH_FAILED',
+        });
+    }
+}
+
+/**
+ * GET /api/geo/3dtiles/tile?uri=...
+ * Proxy autenticado anti-SSRF para sub-tilesets JSON y mallas binarias `.glb`/`.b3dm`.
+ */
+export async function get3DTilesTileHandler(req: Request, res: Response) {
+    try {
+        const apiKey = await resolveGoogleMapsApiKey();
+        if (!apiKey) {
+            return res.status(503).json({
+                error: 'GOOGLE_3D_TILES_KEY_UNCONFIGURED',
+                code: 'GOOGLE_3D_TILES_KEY_UNCONFIGURED',
+            });
+        }
+
+        const rawUri = String(req.query.uri || '').trim();
+        const safeUrl = sanitizeGoogle3DTilesUri(rawUri);
+        if (!safeUrl) {
+            return res.status(400).json({
+                error: 'Parámetro uri inválido o fuera del dominio permitido tile.googleapis.com/v1/3dtiles/.',
+                code: 'INVALID_3DTILES_URI',
+            });
+        }
+
+        const parentUrlForRewrite = new URL(safeUrl.toString());
+        const upstreamUrl = new URL(safeUrl.toString());
+        upstreamUrl.searchParams.set('key', apiKey);
+
+        const upstreamRes = await fetch(upstreamUrl.toString(), {
+            method: 'GET',
+            signal: AbortSignal.timeout(12000),
+        });
+
+        if (!upstreamRes.ok) {
+            return res.status(upstreamRes.status >= 500 ? 502 : upstreamRes.status).json({
+                error: 'Error descargando tesela 3D desde proveedor upstream.',
+                code: 'GOOGLE_3D_TILES_TILE_ERROR',
+            });
+        }
+
+        const contentType = String(upstreamRes.headers.get('content-type') || 'application/octet-stream');
+        const isJsonTileset =
+            contentType.toLowerCase().includes('application/json') ||
+            safeUrl.pathname.toLowerCase().endsWith('.json');
+
+        res.setHeader('Cache-Control', 'private, max-age=3600');
+
+        if (isJsonTileset) {
+            const rawJson = await upstreamRes.json();
+            const rewritten = rewrite3DTilesetJsonRecursive(rawJson, parentUrlForRewrite);
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            return res.status(200).json(rewritten);
+        }
+
+        const arrayBuf = await upstreamRes.arrayBuffer();
+        const binaryBuffer = Buffer.from(arrayBuf);
+        res.setHeader('Content-Type', contentType);
+        res.setHeader('Content-Length', String(binaryBuffer.length));
+        return res.status(200).send(binaryBuffer);
+    } catch (err: any) {
+        console.warn('[GEO-3DTILES] Error sirviendo tesela 3D:', err?.message || err);
+        return res.status(502).json({
+            error: 'Fallo temporal descargando tesela 3D.',
+            code: 'GOOGLE_3D_TILES_TILE_FETCH_FAILED',
+        });
+    }
+}
+
 router.post('/resolve', requireAuth, mutationRateLimiter, resolveGeoHandler);
 router.post('/report-stamp', requireAuth, mutationRateLimiter, createGeoReportStampHandler);
 router.get('/pmtiles/:basemapId/metadata', requireAuth, getPmtilesMetadataHandler);
 router.get('/pmtiles/:basemapId/tile/:z/:x/:y', requireAuth, getPmtilesTileHandler);
+router.get('/3dtiles/status', requireAuth, get3DTilesStatusHandler);
+router.get('/3dtiles/root.json', requireAuth, get3DTilesRootHandler);
+router.get('/3dtiles/tile', requireAuth, get3DTilesTileHandler);
 
 export { router as geoRoutes };
 export default router;

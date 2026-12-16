@@ -1,7 +1,6 @@
-import React, { useCallback, useEffect, useId, useState } from 'react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '../../utils/cn';
-import M3CircularProgress from '../common/M3CircularProgress';
 import M3LinearProgress from '../common/M3LinearProgress';
 import HitlDiffList, {
     getHitlDiffItemKey,
@@ -61,64 +60,68 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
 
     const [challengeId, setChallengeId] = useState<string>('');
     const [payloadHash, setPayloadHash] = useState<string>('');
-    const [maskedEmail, setMaskedEmail] = useState<string>('');
     const [remainingSec, setRemainingSec] = useState<number>(0);
-    const [resendCooldownSec, setResendCooldownSec] = useState<number>(0);
     const [otpCode, setOtpCode] = useState<string>('');
     const [typedKeyword, setTypedKeyword] = useState<string>('');
     const [sendingOtp, setSendingOtp] = useState<boolean>(false);
+    const [sendFailed, setSendFailed] = useState<boolean>(false);
     const [verifyingOtp, setVerifyingOtp] = useState<boolean>(false);
+    const [isShakingOtp, setIsShakingOtp] = useState<boolean>(false);
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
     const [approvedMap, setApprovedMap] = useState<Record<string, boolean>>({});
+
+    const wasOpenRef = useRef<boolean>(false);
+    const autoSentChallengeRef = useRef<boolean>(false);
+    const sendingInFlightRef = useRef<boolean>(false);
+    const isOpenRef = useRef<boolean>(open);
+    isOpenRef.current = open;
+
+    const payloadForHashRef = useRef<unknown>(payloadForHash);
+    payloadForHashRef.current = payloadForHash;
+    const actionTypeRef = useRef<StepUpActionType>(actionType);
+    actionTypeRef.current = actionType;
+    const accountIdRef = useRef<string | undefined>(accountId);
+    accountIdRef.current = accountId;
+    const comparisonDiffRef = useRef<HitlComparisonDiffItem[] | undefined>(comparisonDiff);
+    comparisonDiffRef.current = comparisonDiff;
+
+    const otpInputRef = useRef<HTMLInputElement | null>(null);
+    const shakeTimerRef = useRef<number | null>(null);
 
     const hasDiff = Boolean(comparisonDiff && comparisonDiff.length > 0);
     const isGranular = Boolean(granularSelection && hasDiff);
 
-    useEffect(() => {
-        if (open) {
-            setChallengeId('');
-            setPayloadHash('');
-            setMaskedEmail('');
-            setRemainingSec(0);
-            setResendCooldownSec(0);
-            setOtpCode('');
-            setTypedKeyword('');
-            setErrorMsg(null);
-            if (comparisonDiff && comparisonDiff.length > 0) {
-                const init: Record<string, boolean> = {};
-                comparisonDiff.forEach((item, idx) => {
-                    init[getHitlDiffItemKey(item, idx)] = true;
-                });
-                setApprovedMap(init);
-            } else {
-                setApprovedMap({});
-            }
+    const triggerOtpDenyShake = useCallback(() => {
+        if (shakeTimerRef.current !== null) {
+            window.clearTimeout(shakeTimerRef.current);
+            shakeTimerRef.current = null;
         }
-    }, [open, comparisonDiff]);
-
-    useEffect(() => {
-        if (!open || (remainingSec <= 0 && resendCooldownSec <= 0)) return;
-        const timer = window.setInterval(() => {
-            setRemainingSec((prev) => (prev > 0 ? prev - 1 : 0));
-            setResendCooldownSec((prev) => (prev > 0 ? prev - 1 : 0));
-        }, 1000);
-        return () => window.clearInterval(timer);
-    }, [open, remainingSec > 0, resendCooldownSec > 0]);
+        setIsShakingOtp(false);
+        window.requestAnimationFrame(() => {
+            setIsShakingOtp(true);
+            shakeTimerRef.current = window.setTimeout(() => {
+                setIsShakingOtp(false);
+                shakeTimerRef.current = null;
+            }, 450);
+        });
+    }, []);
 
     const handleSendOtp = useCallback(async () => {
-        if (sendingOtp || resendCooldownSec > 0) return;
+        if (sendingInFlightRef.current) return;
+        sendingInFlightRef.current = true;
         setSendingOtp(true);
+        setSendFailed(false);
         setErrorMsg(null);
         try {
             const { challenge, payloadHash: computedHash } =
                 await b2bProjectsService.sendStepUpOtpForObject(
-                    actionType,
-                    payloadForHash,
-                    accountId
+                    actionTypeRef.current,
+                    payloadForHashRef.current,
+                    accountIdRef.current
                 );
+            if (!isOpenRef.current) return;
             setChallengeId(challenge.challengeId);
             setPayloadHash(computedHash);
-            setMaskedEmail(challenge.maskedEmail || '');
             const ttl =
                 typeof challenge.expiresInSeconds === 'number' && challenge.expiresInSeconds > 0
                     ? challenge.expiresInSeconds
@@ -130,13 +133,76 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
                           ? Math.max(1, Math.round((Date.parse(challenge.expiresAt) - Date.now()) / 1000))
                           : 300;
             setRemainingSec(Number.isFinite(ttl) ? ttl : 300);
-            setResendCooldownSec(challenge.resendCooldownSeconds ?? 25);
+            setSendFailed(false);
+            window.requestAnimationFrame(() => {
+                otpInputRef.current?.focus();
+            });
         } catch (err: any) {
+            if (!isOpenRef.current) return;
+            setSendFailed(true);
             setErrorMsg(err?.message || t('b2b_stepup.err_send'));
         } finally {
+            sendingInFlightRef.current = false;
             setSendingOtp(false);
         }
-    }, [accountId, actionType, payloadForHash, resendCooldownSec, sendingOtp, t]);
+    }, [t]);
+
+    useEffect(() => {
+        if (!open) {
+            wasOpenRef.current = false;
+            autoSentChallengeRef.current = false;
+            if (shakeTimerRef.current !== null) {
+                window.clearTimeout(shakeTimerRef.current);
+                shakeTimerRef.current = null;
+            }
+            return;
+        }
+
+        if (!wasOpenRef.current) {
+            wasOpenRef.current = true;
+            setChallengeId('');
+            setPayloadHash('');
+            setRemainingSec(0);
+            setOtpCode('');
+            setTypedKeyword('');
+            setErrorMsg(null);
+            setSendFailed(false);
+            setIsShakingOtp(false);
+
+            const currentDiff = comparisonDiffRef.current;
+            if (currentDiff && currentDiff.length > 0) {
+                const init: Record<string, boolean> = {};
+                currentDiff.forEach((item, idx) => {
+                    init[getHitlDiffItemKey(item, idx)] = true;
+                });
+                setApprovedMap(init);
+            } else {
+                setApprovedMap({});
+            }
+
+            if (!autoSentChallengeRef.current) {
+                autoSentChallengeRef.current = true;
+                void handleSendOtp();
+            }
+        }
+    }, [open, handleSendOtp]);
+
+    useEffect(() => {
+        if (!open || remainingSec <= 0) return;
+        const timer = window.setInterval(() => {
+            setRemainingSec((prev) => (prev > 0 ? prev - 1 : 0));
+        }, 1000);
+        return () => window.clearInterval(timer);
+    }, [open, remainingSec > 0]);
+
+    useEffect(() => {
+        return () => {
+            if (shakeTimerRef.current !== null) {
+                window.clearTimeout(shakeTimerRef.current);
+                shakeTimerRef.current = null;
+            }
+        };
+    }, []);
 
     if (!open) return null;
 
@@ -166,6 +232,7 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
         if (!canConfirm) return;
         setErrorMsg(null);
         setVerifyingOtp(true);
+        let verifyCompleted = false;
         try {
             const effectivePayloadHash =
                 payloadHash || (await computeCanonicalPayloadHash(payloadForHash));
@@ -179,8 +246,13 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
                 accountId
             );
             if (!verifyRes.stepUpProof || (verifyRes.success === false && verifyRes.verified !== true)) {
-                throw new Error(t('b2b_stepup.err_verify'));
+                const invalidErr = new Error(t('b2b_stepup.err_verify')) as Error & {
+                    code?: string;
+                };
+                invalidErr.code = 'STEPUP_INVALID_OTP';
+                throw invalidErr;
             }
+            verifyCompleted = true;
             let outApprovedMap: Record<string, boolean> | undefined;
             if (isGranular) {
                 outApprovedMap = {};
@@ -197,46 +269,73 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
                 payloadHash: effectivePayloadHash,
             });
         } catch (err: any) {
-            setErrorMsg(err?.message || t('b2b_stepup.err_verify'));
+            const errCode = String(err?.code || '').toUpperCase();
+            const errStatus = typeof err?.status === 'number' ? err.status : undefined;
+            const errMessage = String(err?.message || '');
+            const isSessionExpiredMsg = /sesi[oó]n expirada|session expired|sess[aã]o expirada/i.test(
+                errMessage
+            );
+            const isInvalidOtp =
+                errCode === 'STEPUP_INVALID_OTP' ||
+                errMessage.toUpperCase().includes('STEPUP_INVALID_OTP') ||
+                (!verifyCompleted && errStatus === 401 && !isSessionExpiredMsg);
+
+            if (isInvalidOtp) {
+                setErrorMsg(null);
+                setOtpCode('');
+                triggerOtpDenyShake();
+                window.requestAnimationFrame(() => {
+                    otpInputRef.current?.focus();
+                });
+            } else {
+                setErrorMsg(err?.message || t('b2b_stepup.err_verify'));
+            }
         } finally {
             setVerifyingOtp(false);
         }
     };
 
+    const showRefreshButton =
+        (Boolean(challengeId) && remainingSec <= 0) ||
+        (!challengeId && !sendingOtp && sendFailed);
+
     return (
         <div
-            className="fixed inset-0 z-50 flex items-center justify-center p-fib-21 bg-black/75 select-none overflow-y-auto"
+            className="fixed inset-0 z-[200] flex items-center justify-center p-fib-21 bg-black/75 select-none overflow-y-auto"
             role="dialog"
             aria-modal="true"
             aria-labelledby={`${baseId}-title`}
         >
-            <div className="w-full max-w-2xl bg-[#FFFFFF] dark:bg-[#07090D] border border-[#C68346] rounded-none shadow-none my-auto">
-                <header className="flex items-center justify-between px-fib-21 py-fib-13 bg-[#F8FAFC] dark:bg-[#000000] border-b border-[#E2E8F0] dark:border-[#12151C] gap-fib-8">
-                    <div className="min-w-0">
-                        <span className="block font-mono text-microcopy uppercase tracking-wider text-[#C68346]">
-                            {t('b2b_stepup.kicker')}
-                        </span>
-                        <h3
-                            id={`${baseId}-title`}
-                            className="text-h2-section font-semibold text-[#0F172A] dark:text-[#F3F4F6] truncate"
-                        >
-                            {title || t('b2b_stepup.title_default')}
-                        </h3>
-                    </div>
+            <div
+                className={cn(
+                    'w-full bg-[#FFFFFF] dark:bg-[#07090D] border border-[#E2E8F0] dark:border-[#12151C] rounded-none shadow-none my-auto',
+                    isGranular ? 'max-w-xl' : 'max-w-sm'
+                )}
+            >
+                <header className="flex items-center justify-between px-fib-21 h-[55px] bg-[#FFFFFF] dark:bg-[#000000] border-b border-[#E2E8F0] dark:border-[#12151C] gap-fib-8">
+                    <h3
+                        id={`${baseId}-title`}
+                        className="min-w-0 font-mono text-microcopy font-bold uppercase tracking-[0.05em] text-[#0F172A] dark:text-[#F3F4F6] truncate"
+                    >
+                        {description || title || t('b2b_stepup.title_default')}
+                    </h3>
                     <button
                         type="button"
                         onClick={onCancel}
                         disabled={isBusy}
                         aria-label={t('b2b_stepup.close_aria')}
                         title={t('b2b_stepup.close_aria')}
-                        className="min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] cursor-pointer rounded-none shadow-none disabled:opacity-40 flex items-center justify-center"
+                        className="min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] cursor-pointer rounded-none shadow-none disabled:opacity-40 flex items-center justify-center shrink-0"
                     >
                         <span className="material-symbols-outlined text-[20px]">close</span>
                     </button>
                 </header>
 
                 {isBusy && (
-                    <M3LinearProgress indeterminate ariaLabel={t('b2b_stepup.verifying')} />
+                    <M3LinearProgress
+                        indeterminate
+                        ariaLabel={sendingOtp ? t('b2b_stepup.sending') : t('b2b_stepup.verifying')}
+                    />
                 )}
 
                 <form
@@ -245,199 +344,121 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
                     spellCheck={false}
                     className="p-fib-21 space-y-fib-21"
                 >
-                    {description && (
-                        <p className="text-data-dense font-mono text-[#475569] dark:text-[#8A93A6]">
-                            {description}
-                        </p>
-                    )}
-
-                    {hasDiff && comparisonDiff && (
+                    {isGranular && comparisonDiff && (
                         <HitlDiffList
                             items={comparisonDiff}
-                            granularSelection={isGranular}
+                            granularSelection={true}
                             approvedMap={approvedMap}
                             onToggleKey={toggleItem}
                             onSetAll={setAllItems}
                             headerLabel={t('b2b_stepup.diff_header')}
-                            countLabel={
-                                isGranular
-                                    ? t('b2b_stepup.selected_count', {
-                                          selected: approvedCount,
-                                          total: comparisonDiff.length,
-                                      })
-                                    : undefined
-                            }
+                            countLabel={t('b2b_stepup.selected_count', {
+                                selected: approvedCount,
+                                total: comparisonDiff.length,
+                            })}
                             maxHeightClass="max-h-[32vh]"
                         />
                     )}
 
-                    {/* PASO 1: EMISIÓN DE CÓDIGO DINÁMICO 6D */}
-                    <div className="border border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#000000] p-fib-13 space-y-fib-13 rounded-none shadow-none">
-                        <div className="flex flex-wrap items-center justify-between gap-fib-8">
-                            <span className="font-mono text-microcopy uppercase text-[#475569] dark:text-[#8A93A6]">
-                                {t('b2b_stepup.step_send')}
+                    {/* Fila 1: Código dinámico de 6 dígitos + MM:SS / reenvío */}
+                    <div
+                        onAnimationEnd={() => setIsShakingOtp(false)}
+                        className={cn(
+                            'flex items-center gap-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] focus-within:border-[#00AEEF]',
+                            isShakingOtp && 'animate-mr-shake-deny'
+                        )}
+                    >
+                        <label htmlFor={`${baseId}-otp`} className="sr-only">
+                            {t('b2b_stepup.otp_label')}
+                        </label>
+                        <input
+                            ref={otpInputRef}
+                            id={`${baseId}-otp`}
+                            type="text"
+                            inputMode="numeric"
+                            maxLength={6}
+                            value={otpCode}
+                            disabled={!challengeId || isBusy || remainingSec <= 0}
+                            onChange={(e) =>
+                                setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))
+                            }
+                            onPaste={(e) => {
+                                const pasted = e.clipboardData
+                                    .getData('text')
+                                    .replace(/\D/g, '')
+                                    .slice(0, 6);
+                                if (pasted) {
+                                    e.preventDefault();
+                                    setOtpCode(pasted);
+                                }
+                            }}
+                            placeholder="000000"
+                            aria-label={t('b2b_stepup.otp_label')}
+                            autoComplete="off"
+                            spellCheck={false}
+                            className="text-center font-mono text-h2-section tabular-nums tracking-[0.35em] bg-transparent border-0 outline-none flex-1 min-h-[48px] text-[#0F172A] dark:text-[#F3F4F6] select-text placeholder:text-[#94A3B8] dark:placeholder:text-[#5A6072] disabled:opacity-40"
+                        />
+                        {challengeId && remainingSec > 0 ? (
+                            <span className="shrink-0 font-mono text-microcopy tabular-nums text-[#475569] dark:text-[#8A93A6] pr-fib-8">
+                                {formatSecondsCountdown(remainingSec)}
                             </span>
-                            {challengeId && (
-                                <span
-                                    className={cn(
-                                        'font-mono text-microcopy tabular-nums uppercase',
-                                        remainingSec > 0 ? 'text-[#00AEEF]' : 'text-[#C68346]'
-                                    )}
-                                >
-                                    {remainingSec > 0
-                                        ? `${t('b2b_stepup.expires_in')} ${formatSecondsCountdown(remainingSec)}`
-                                        : t('b2b_stepup.expired')}
-                                </span>
-                            )}
-                        </div>
-
-                        {challengeId ? (
-                            <div className="flex flex-wrap items-center justify-between gap-fib-13">
-                                <div className="flex items-center gap-fib-8 min-w-0 font-mono text-data-dense">
-                                    <span className="material-symbols-outlined text-[18px] text-[#00AEEF] shrink-0">
-                                        mark_email_read
-                                    </span>
-                                    <span className="text-[#475569] dark:text-[#8A93A6] uppercase text-microcopy">
-                                        {t('b2b_stepup.sent_to')}:
-                                    </span>
-                                    <span className="text-[#0F172A] dark:text-[#F3F4F6] truncate select-text">
-                                        {maskedEmail}
-                                    </span>
-                                </div>
-                                <button
-                                    type="button"
-                                    onClick={() => void handleSendOtp()}
-                                    disabled={sendingOtp || resendCooldownSec > 0}
-                                    className="min-h-[48px] px-fib-13 py-fib-8 border border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#07090D] hover:border-[#00AEEF] font-mono text-microcopy tabular-nums uppercase text-[#00AEEF] disabled:opacity-40 cursor-pointer rounded-none shadow-none"
-                                >
-                                    {resendCooldownSec > 0
-                                        ? t('b2b_stepup.resend_cooldown', {
-                                              sec: resendCooldownSec,
-                                          })
-                                        : t('b2b_stepup.resend_btn')}
-                                </button>
-                            </div>
-                        ) : (
+                        ) : showRefreshButton ? (
                             <button
                                 type="button"
                                 onClick={() => void handleSendOtp()}
-                                disabled={sendingOtp}
-                                aria-label={t('b2b_stepup.send_btn_aria')}
-                                className="w-full min-h-[48px] px-fib-21 py-fib-13 bg-[#FFFFFF] dark:bg-[#07090D] border border-[#C68346] text-[#C68346] hover:bg-[#C68346] hover:text-[#000000] font-mono text-microcopy font-bold uppercase tracking-wider flex items-center justify-center gap-fib-8 cursor-pointer disabled:opacity-50 rounded-none shadow-none transition-colors"
+                                disabled={isBusy}
+                                aria-label={t('b2b_stepup.resend_aria')}
+                                title={t('b2b_stepup.resend_aria')}
+                                className="min-w-[48px] min-h-[48px] flex items-center justify-center shrink-0 bg-transparent border-0 outline-none p-1 text-[#C68346] hover:opacity-80 cursor-pointer disabled:opacity-40 rounded-none shadow-none transition-opacity"
                             >
-                                {sendingOtp && (
-                                    <M3CircularProgress
-                                        size={16}
-                                        ariaLabel={t('b2b_stepup.sending')}
-                                    />
-                                )}
-                                <span>
-                                    {sendingOtp
-                                        ? t('b2b_stepup.sending')
-                                        : t('b2b_stepup.send_btn')}
+                                <span className="material-symbols-outlined text-[20px]">
+                                    refresh
                                 </span>
                             </button>
-                        )}
+                        ) : null}
                     </div>
 
-                    {/* PASO 2: OTP 6 DÍGITOS + PALABRA CLAVE HITL "ACTUALIZAR" */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-fib-13">
-                        <div className="space-y-fib-8">
-                            <label
-                                htmlFor={`${baseId}-otp`}
-                                className="block font-mono text-microcopy uppercase text-[#475569] dark:text-[#8A93A6]"
-                            >
-                                {t('b2b_stepup.otp_label')}
-                            </label>
-                            <input
-                                id={`${baseId}-otp`}
-                                type="text"
-                                inputMode="numeric"
-                                maxLength={6}
-                                value={otpCode}
-                                disabled={!challengeId || isBusy}
-                                onChange={(e) =>
-                                    setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))
-                                }
-                                onPaste={(e) => {
-                                    const pasted = e.clipboardData
-                                        .getData('text')
-                                        .replace(/\D/g, '')
-                                        .slice(0, 6);
-                                    if (pasted) {
-                                        e.preventDefault();
-                                        setOtpCode(pasted);
-                                    }
-                                }}
-                                placeholder={t('b2b_stepup.otp_placeholder')}
-                                autoComplete="off"
-                                spellCheck={false}
-                                className="w-full min-h-[52px] px-fib-13 py-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#00AEEF] text-[#0F172A] dark:text-[#F3F4F6] text-h2-section font-mono tabular-nums tracking-[0.35em] text-center outline-none rounded-none shadow-none select-text disabled:opacity-40"
-                            />
-                        </div>
-
-                        <div className="space-y-fib-8">
-                            <label
-                                htmlFor={`${baseId}-kw`}
-                                className="block font-mono text-microcopy uppercase text-[#475569] dark:text-[#8A93A6]"
-                            >
-                                {t('b2b_stepup.keyword_label')}:{' '}
-                                <span className="text-[#C68346] select-text">ACTUALIZAR</span>
-                            </label>
-                            <input
-                                id={`${baseId}-kw`}
-                                type="text"
-                                value={typedKeyword}
-                                disabled={isBusy}
-                                onChange={(e) => setTypedKeyword(e.target.value)}
-                                placeholder={t('b2b_stepup.keyword_placeholder')}
-                                autoComplete="off"
-                                spellCheck={false}
-                                className="w-full min-h-[52px] px-fib-13 py-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] focus:border-[#C68346] text-[#0F172A] dark:text-[#F3F4F6] text-body-main font-mono tracking-widest text-center uppercase outline-none rounded-none shadow-none select-text disabled:opacity-40"
-                            />
-                        </div>
+                    {/* Fila 2: Palabra clave de autorización ACTUALIZAR */}
+                    <div className="border-b border-[#E2E8F0] dark:border-[#12151C] focus-within:border-[#C68346]">
+                        <label htmlFor={`${baseId}-kw`} className="sr-only">
+                            {t('b2b_stepup.keyword_label')}
+                        </label>
+                        <input
+                            id={`${baseId}-kw`}
+                            type="text"
+                            value={typedKeyword}
+                            disabled={isBusy}
+                            onChange={(e) => setTypedKeyword(e.target.value)}
+                            placeholder="ACTUALIZAR"
+                            aria-label={t('b2b_stepup.keyword_label')}
+                            autoComplete="off"
+                            spellCheck={false}
+                            className="w-full min-h-[48px] bg-transparent border-0 outline-none font-mono text-body-main uppercase tracking-widest text-center text-[#0F172A] dark:text-[#F3F4F6] select-text placeholder:text-[#94A3B8] dark:placeholder:text-[#5A6072] disabled:opacity-40"
+                        />
                     </div>
 
                     {errorMsg && (
-                        <div className="p-fib-13 border border-[#C68346] bg-[#C68346]/10 font-mono text-data-dense text-[#C68346] flex items-start gap-fib-8 rounded-none shadow-none">
-                            <span className="material-symbols-outlined text-[18px] shrink-0">
-                                warning
-                            </span>
-                            <span>{errorMsg}</span>
+                        <div
+                            role="alert"
+                            className="pl-fib-13 py-fib-8 border-l-[3px] border-l-[#C68346] font-mono text-data-dense text-[#C68346]"
+                        >
+                            {errorMsg}
                         </div>
                     )}
 
-                    <div className="flex flex-wrap items-center justify-end gap-fib-13 pt-fib-13 border-t border-[#E2E8F0] dark:border-[#12151C]">
-                        <button
-                            type="button"
-                            onClick={onCancel}
-                            disabled={isBusy}
-                            className="min-h-[48px] px-fib-21 py-fib-13 bg-transparent border border-[#E2E8F0] dark:border-[#12151C] text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] font-mono text-microcopy font-semibold uppercase tracking-wider rounded-none shadow-none cursor-pointer disabled:opacity-40"
-                        >
-                            {t('b2b_stepup.cancel_btn')}
-                        </button>
+                    <div className="flex justify-end">
                         <button
                             type="submit"
                             disabled={!canConfirm}
                             aria-label={t('b2b_stepup.confirm_btn_aria')}
                             className={cn(
-                                'min-h-[48px] px-fib-21 py-fib-13 font-mono text-microcopy font-bold uppercase tracking-wider rounded-none shadow-none flex items-center gap-fib-8 border transition-colors',
+                                'min-h-[48px] px-fib-21 font-mono text-microcopy font-bold uppercase tracking-wider rounded-none shadow-none transition-colors',
                                 canConfirm
-                                    ? 'bg-[#C68346] border-[#C68346] text-[#000000] cursor-pointer hover:opacity-90'
-                                    : 'bg-[#E2E8F0] dark:bg-[#12151C] border-[#E2E8F0] dark:border-[#12151C] text-[#475569] dark:text-[#8A93A6] cursor-not-allowed'
+                                    ? 'bg-[#C68346] border border-[#C68346] text-[#000000] cursor-pointer hover:opacity-90'
+                                    : 'bg-transparent border border-[#E2E8F0] dark:border-[#12151C] text-[#94A3B8] dark:text-[#5A6072] cursor-not-allowed'
                             )}
                         >
-                            {(verifyingOtp || loading) && (
-                                <M3CircularProgress
-                                    size={16}
-                                    ariaLabel={t('b2b_stepup.verifying')}
-                                />
-                            )}
-                            <span>
-                                {verifyingOtp || loading
-                                    ? t('b2b_stepup.verifying')
-                                    : t('b2b_stepup.confirm_btn')}
-                            </span>
+                            {t('b2b_stepup.confirm_short')}
                         </button>
                     </div>
                 </form>
