@@ -59,7 +59,7 @@ export default defineConfig({
         VitePWA({
             registerType: 'autoUpdate',
             devOptions: {
-                enabled: true
+                enabled: process.env.VITE_DEV_PWA === 'true'
             },
             includeAssets: ['favicon.ico', 'favicon.svg', 'pwa-192x192.png', 'pwa-512x512.png', 'theme-init.js'],
             manifest: {
@@ -106,7 +106,7 @@ export default defineConfig({
                 maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
                 navigateFallback: 'index.html',
                 navigateFallbackAllowlist: [/^(?!\/__).*/],
-                navigateFallbackDenylist: [/^\/api\//, /^\/health$/, /^\/\.well-known\//, /^\/src/, /^\/node_modules/, /^\/@/],
+                navigateFallbackDenylist: [/^\/api\//, /^\/draco\//, /^\/health$/, /^\/\.well-known\//, /^\/src/, /^\/node_modules/, /^\/@/],
                 runtimeCaching: [
                     {
                         urlPattern: ({ url }) =>

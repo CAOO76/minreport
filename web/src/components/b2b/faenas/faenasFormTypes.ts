@@ -1,8 +1,6 @@
 import type { CanonicalGeoFix } from '../../../contracts/geo.contracts';
 import type {
-    ClarificationDocument,
     ClarificationResolutionStatus,
-    InstrumentCategory,
     MiningProjectProfile,
     ProjectOperationalStatus,
     StepUpActionType,
@@ -12,23 +10,21 @@ import type { HitlComparisonDiffItem } from '../../common/HitlDiffList';
 import type { AdminStepUpOtpConfirmResult } from '../AdminStepUpOtpModal';
 import {
     formatBytesCompact,
-    type DocumentExtractionPreviewResponse,
     type MiningProjectDetailResponse,
-    type OnboardingAuditAlertItem,
     type TgrPatentStructuredProposal,
 } from '../../../services/b2bProjectsService';
 
 export const FAENAS_LBL =
-    'block font-mono text-microcopy uppercase text-[#475569] dark:text-[#8A93A6] mb-fib-8';
+    'block font-sans text-data-dense uppercase text-[#475569] dark:text-[#8A93A6] mb-fib-8';
 
 export const FAENAS_INP =
-    'w-full min-h-[48px] bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] px-fib-13 py-fib-8 text-data-dense font-mono text-[#0F172A] dark:text-[#F3F4F6] focus:outline-none focus:border-[#C68346] rounded-none shadow-none transition-colors disabled:opacity-50 select-text';
+    'w-full min-h-[48px] bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] px-fib-13 py-fib-8 text-body-main font-mono text-[#0F172A] dark:text-[#F3F4F6] focus:outline-none focus:border-[#C68346] rounded-none shadow-none transition-colors disabled:opacity-50 select-text';
 
 export const FAENAS_FLAT_ICON_BTN =
     'min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors cursor-pointer rounded-none shadow-none inline-flex items-center justify-center disabled:opacity-40 disabled:cursor-not-allowed';
 
 export const FAENAS_PRIMARY_BTN =
-    'min-h-[48px] px-fib-21 py-fib-8 bg-[#C68346] hover:opacity-90 text-[#000000] font-mono text-microcopy font-bold uppercase border-0 cursor-pointer rounded-none shadow-none transition-opacity disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center justify-center gap-fib-8';
+    'min-h-[48px] px-fib-21 py-fib-8 bg-[#C68346] hover:opacity-90 text-[#000000] font-mono text-data-dense font-bold uppercase border-0 cursor-pointer rounded-none shadow-none transition-opacity disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center justify-center gap-fib-8';
 
 export type FaenaTab =
     | 'OVERVIEW'
@@ -36,7 +32,10 @@ export type FaenaTab =
     | 'PATENTE'
     | 'TIPO_USO'
     | 'INSTRUMENTO'
-    | 'UBICACION';
+    | 'COMERCIAL'
+    | 'UBICACION'
+    | 'ENAMI'
+    | 'PODERES_COMPRA';
 
 export type FaenaListFilter = 'ALL' | 'ALERTS' | 'PEC' | 'DECLARACION_MINERA' | 'PROYECTO';
 
@@ -49,6 +48,7 @@ export interface PendingStepUpAction {
     payloadForHash: unknown;
     comparisonDiff?: HitlComparisonDiffItem[];
     granularSelection?: boolean;
+    beforeVerify?: () => string | null;
     execute: (res: AdminStepUpOtpConfirmResult) => Promise<void>;
 }
 
@@ -461,103 +461,117 @@ export function resolveTgrPaidYearsFromRaw(
     ).sort((a, b) => a - b);
 }
 
-function parsePositiveNumber(raw: unknown): number | null {
-    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw;
+export function parseChileanDecimalNumber(raw: unknown): number | null {
+    if (typeof raw === 'number') {
+        return Number.isFinite(raw) ? raw : null;
+    }
     if (typeof raw !== 'string') return null;
-    const cleaned = raw
-        .replace(/ha|hect[aá]reas?/gi, '')
-        .replace(/\./g, '')
-        .replace(',', '.')
-        .trim();
-    const m = cleaned.match(/\d+(?:\.\d+)?/);
-    if (!m) return null;
-    const n = Number(m[0]);
-    return Number.isFinite(n) && n > 0 ? n : null;
+
+    const trimmed = raw.replace(/\u00a0/g, ' ').trim();
+    if (!trimmed || !/^[+-]?\d+(?:[.,]\d+)*$/.test(trimmed)) {
+        return null;
+    }
+
+    const sign = trimmed.startsWith('-') ? '-' : '';
+    const unsigned = trimmed.replace(/^[+-]/, '');
+    const hasDot = unsigned.includes('.');
+    const hasComma = unsigned.includes(',');
+
+    let normalizedNumeric: string;
+
+    if (hasDot && hasComma) {
+        if (unsigned.lastIndexOf(',') > unsigned.lastIndexOf('.')) {
+            normalizedNumeric = unsigned.replace(/\./g, '').replace(',', '.');
+        } else {
+            normalizedNumeric = unsigned.replace(/,/g, '');
+        }
+    } else if (hasComma) {
+        const parts = unsigned.split(',');
+        if (parts.length === 2) {
+            normalizedNumeric = `${parts[0]}.${parts[1]}`;
+        } else if (
+            parts[0].length >= 1 &&
+            parts[0].length <= 3 &&
+            parts.slice(1).every((g) => g.length === 3)
+        ) {
+            normalizedNumeric = parts.join('');
+        } else {
+            return null;
+        }
+    } else if (hasDot) {
+        const parts = unsigned.split('.');
+        if (parts.length === 2) {
+            const [intPart, fracPart] = parts;
+            if (intPart === '0' || intPart.length > 3 || fracPart.length !== 3) {
+                normalizedNumeric = unsigned;
+            } else {
+                normalizedNumeric = `${intPart}${fracPart}`;
+            }
+        } else if (
+            parts[0].length >= 1 &&
+            parts[0].length <= 3 &&
+            parts.slice(1).every((g) => g.length === 3)
+        ) {
+            normalizedNumeric = parts.join('');
+        } else {
+            return null;
+        }
+    } else {
+        normalizedNumeric = unsigned;
+    }
+
+    const parsed = Number(`${sign}${normalizedNumeric}`);
+    return Number.isFinite(parsed) ? parsed : null;
 }
 
-function extractRolAndSurfaceFromPreview(
-    preview?: DocumentExtractionPreviewResponse | null,
-    isTgrDoc: boolean = false
-): { rol: string | null; surfaceHa: number | null } {
-    if (!preview?.extraction) return { rol: null, surfaceHa: null };
-    const ext = preview.extraction;
-    const sp = ext.structuredProposal || {};
-    const tgrRaw = (sp.tgrPatent || {}) as Record<string, any>;
-    const tenureRaw = (sp.tenure || {}) as Record<string, any>;
-    const sernRaw = (sp.sernageomin || {}) as Record<string, any>;
-
-    let rol: string | null = null;
-    let surfaceHa: number | null = null;
-
-    if (isTgrDoc) {
-        const subtype = resolveTgrDocumentSubtype(tgrRaw);
-        if (subtype !== 'COMPROBANTE_TRANSACCION') {
-            const candidate = String(tgrRaw.rolNacionalMinero || '').trim();
-            if (candidate) rol = candidate;
-            const s = parsePositiveNumber(tgrRaw.surfaceHa);
-            if (s !== null) surfaceHa = s;
-        }
-    }
-
-    if (!rol) {
-        const tRol = String(tenureRaw.rolNacionalMinero || sernRaw.rolNacionalMinero || '').trim();
-        if (tRol) rol = tRol;
-    }
-    if (surfaceHa === null) {
-        const tSurf = parsePositiveNumber(tenureRaw.surfaceHa ?? sernRaw.surfaceHa);
-        if (tSurf !== null) surfaceHa = tSurf;
-    }
-
-    const candidates: Array<{ fieldPath?: string; field?: string; label?: string; value?: unknown; suggested?: unknown }> = [
-        ...(Array.isArray(ext.proposedFields) ? ext.proposedFields : []),
-        ...(Array.isArray(ext.criticalFacts) ? ext.criticalFacts : []),
-        ...(Array.isArray(ext.additionalFacts) ? ext.additionalFacts : []),
-        ...(Array.isArray(ext.digest?.criticalFacts) ? ext.digest.criticalFacts : []),
-        ...(Array.isArray(ext.instrumentDigest?.criticalFacts) ? ext.instrumentDigest.criticalFacts : []),
-    ];
-
-    for (const item of candidates) {
-        const path = String(item.fieldPath || item.field || '').toLowerCase();
-        const label = String(item.label || '').toLowerCase();
-        const rawVal = item.value ?? item.suggested;
-        const valStr = String(rawVal || '').trim();
-        if (!valStr) continue;
-
-        if (!rol) {
-            const isExplicitRolPath = path.includes('rolnacionalminero');
-            const isExplicitRolLabel =
-                /\brol\s+nacional\s+minero\b|\brol\s+minero\b/i.test(label) &&
-                !/\brut\b/i.test(label);
-            if ((isExplicitRolPath || isExplicitRolLabel) && !isTgrDoc) {
-                rol = valStr;
-            } else if (
-                (isExplicitRolPath || isExplicitRolLabel) &&
-                isTgrDoc &&
-                resolveTgrDocumentSubtype(tgrRaw) !== 'COMPROBANTE_TRANSACCION'
-            ) {
-                rol = valStr;
-            }
-        }
-
-        if (surfaceHa === null) {
-            const isSurfPath = path.includes('surfaceha');
-            const isSurfLabel = /superficie|hect[aá]rea/i.test(label);
-            if (isSurfPath || isSurfLabel) {
-                const parsed = parsePositiveNumber(rawVal);
-                if (parsed !== null) surfaceHa = parsed;
-            }
-        }
-    }
-
-    return { rol, surfaceHa };
+function addMonthsPreservingEndClient(isoDate: string, monthsToAdd: number): string | null {
+    const clean = isoDate.slice(0, 10);
+    const match = clean.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!match || !Number.isFinite(monthsToAdd) || monthsToAdd <= 0) return null;
+    const baseYear = Number(match[1]);
+    const baseMonth = Number(match[2]);
+    const baseDay = Number(match[3]);
+    const totalMonths = baseYear * 12 + (baseMonth - 1) + Math.round(monthsToAdd);
+    const targetYear = Math.floor(totalMonths / 12);
+    const targetMonthIndex = ((totalMonths % 12) + 12) % 12;
+    const lastDayOfTargetMonth = new Date(Date.UTC(targetYear, targetMonthIndex + 1, 0)).getUTCDate();
+    const clampedDay = Math.min(baseDay, lastDayOfTargetMonth);
+    return new Date(Date.UTC(targetYear, targetMonthIndex, clampedDay)).toISOString().slice(0, 10);
 }
 
-export type GlobalGapCode =
-    | 'MISSING_CDV'
-    | 'MISSING_TGR_CERTIFICATE'
-    | 'MISSING_TGR_CURRENT_PERIOD'
-    | 'MISSING_THIRD_PARTY_TITLE'
-    | 'MISSING_SERNAGEOMIN_INSTRUMENT';
+/**
+ * Derivación local determinista de vencimiento para instrumentos SERNAGEOMIN
+ * cuando el extractor entrega `resolutionDate` / `art21NoticeDate` + `usefulLifeYears`.
+ */
+export function deriveInstrumentExpiryLocal(input: {
+    explicitExpiryDate?: string | null;
+    resolutionDate?: string | null;
+    notificationDate?: string | null;
+    usefulLifeYears?: unknown;
+}): {
+    expiryDate: string | null;
+    expiryBasis: 'EXPLICIT_DATE' | 'COMPUTED_FROM_USEFUL_LIFE' | 'RELATIVE_FROM_NOTIFICATION' | 'UNVERIFIED';
+} {
+    const cleanExplicit = String(input.explicitExpiryDate || '').trim().slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(cleanExplicit)) {
+        return { expiryDate: cleanExplicit, expiryBasis: 'EXPLICIT_DATE' };
+    }
+    const years = parseChileanDecimalNumber(input.usefulLifeYears);
+    if (years !== null && years > 0 && years <= 200) {
+        const cleanRes = String(input.resolutionDate || '').trim().slice(0, 10);
+        const cleanNotif = String(input.notificationDate || '').trim().slice(0, 10);
+        const months = Math.round(years * 12);
+        if (/^\d{4}-\d{2}-\d{2}$/.test(cleanRes)) {
+            const derived = addMonthsPreservingEndClient(cleanRes, months);
+            if (derived) return { expiryDate: derived, expiryBasis: 'COMPUTED_FROM_USEFUL_LIFE' };
+        }
+        if (/^\d{4}-\d{2}-\d{2}$/.test(cleanNotif)) {
+            const derived = addMonthsPreservingEndClient(cleanNotif, months);
+            if (derived) return { expiryDate: derived, expiryBasis: 'RELATIVE_FROM_NOTIFICATION' };
+        }
+    }
+    return { expiryDate: null, expiryBasis: 'UNVERIFIED' };
+}
 
 export type GlobalGapUploadTarget =
     | 'CDV'
@@ -566,160 +580,202 @@ export type GlobalGapUploadTarget =
     | 'THIRD_PARTY'
     | 'INSTRUMENT';
 
-export interface GlobalRegistrationGap {
-    code: GlobalGapCode;
-    uploadTarget: GlobalGapUploadTarget;
-    missingFields: string[];
-    severity: 'CRITICAL' | 'ATTENTION';
-    requiredYear?: number;
+export interface LocationHintsLike {
+    utmCoordinate?: string | null;
+    gpsCoordinate?: string | null;
+    lat?: number | null;
+    lng?: number | null;
+    crsDatum?: string | null;
+    datum?: string | null;
+    utmZone?: number | string | null;
+    eastingM?: number | null;
+    northingM?: number | null;
+    elevationM?: number | null;
+    utmVertices?: Array<Record<string, unknown>> | null;
+    commune?: string | null;
+    region?: string | null;
+    siteSector?: string | null;
+    address?: string | null;
+    [key: string]: unknown;
 }
 
-export interface GlobalRegistrationGapInput {
-    cdvPreview?: DocumentExtractionPreviewResponse | null;
-    tgrPreview?: DocumentExtractionPreviewResponse | null;
-    tgrComplementPreview?: DocumentExtractionPreviewResponse | null;
-    thirdPreview?: DocumentExtractionPreviewResponse | null;
-    instPreview?: DocumentExtractionPreviewResponse | null;
-    isThirdPartyFlow?: boolean;
-    instrumentCategory?: InstrumentCategory;
-    nowMs?: number;
+export interface MergedLocationHints {
+    utmCoordinate?: string;
+    gpsCoordinate?: string;
+    lat?: number;
+    lng?: number;
+    crsDatum?: string;
+    datum?: string;
+    utmZone?: number | string;
+    eastingM?: number;
+    northingM?: number;
+    elevationM?: number;
+    utmVertices?: Array<Record<string, unknown>>;
+    commune?: string;
+    region?: string;
+    siteSector?: string;
+    address?: string;
 }
 
-export interface GlobalRegistrationGapResult {
-    gaps: GlobalRegistrationGap[];
-    resolvedRol: string | null;
-    resolvedSurfaceHa: number | null;
-    combinedPaidYears: number[];
-    tgrEval: TgrPatentClientEvaluation;
-    hasReceiptTaxIdMismatch: boolean;
+function cleanHintString(raw: unknown): string | undefined {
+    if (typeof raw !== 'string') return undefined;
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
 }
 
-export function evaluateGlobalRegistrationGaps(
-    input: GlobalRegistrationGapInput
-): GlobalRegistrationGapResult {
-    const {
-        cdvPreview,
-        tgrPreview,
-        tgrComplementPreview,
-        thirdPreview,
-        instPreview,
-        isThirdPartyFlow = false,
-        instrumentCategory = 'PROYECTO_DISENO',
-        nowMs = Date.now(),
-    } = input;
-
-    const extracted = [
-        extractRolAndSurfaceFromPreview(tgrPreview, true),
-        extractRolAndSurfaceFromPreview(tgrComplementPreview, true),
-        extractRolAndSurfaceFromPreview(cdvPreview, false),
-        extractRolAndSurfaceFromPreview(thirdPreview, false),
-        extractRolAndSurfaceFromPreview(instPreview, false),
-    ];
-
-    const resolvedRol = extracted.find((e) => Boolean(e.rol))?.rol || null;
-    const resolvedSurfaceHa = extracted.find((e) => e.surfaceHa !== null)?.surfaceHa ?? null;
-
-    const tgrPreviews = [tgrPreview, tgrComplementPreview].filter(
-        (p): p is DocumentExtractionPreviewResponse => Boolean(p)
-    );
-    const certPreview =
-        tgrPreviews.find(
-            (p) =>
-                resolveTgrDocumentSubtype(p.extraction.structuredProposal?.tgrPatent) ===
-                'CERTIFICADO_PAGO'
-        ) || null;
-    const receiptPreview =
-        tgrPreviews.find(
-            (p) =>
-                resolveTgrDocumentSubtype(p.extraction.structuredProposal?.tgrPatent) ===
-                'COMPROBANTE_TRANSACCION'
-        ) || null;
-
-    const certTaxId = cleanTaxIdSimple(certPreview?.extraction.structuredProposal?.tgrPatent?.ownerTaxId);
-    const receiptTaxId = cleanTaxIdSimple(
-        receiptPreview?.extraction.structuredProposal?.tgrPatent?.ownerTaxId
-    );
-    const hasReceiptTaxIdMismatch = Boolean(certTaxId && receiptTaxId && certTaxId !== receiptTaxId);
-
-    const yearSet = new Set<number>();
-    if (hasReceiptTaxIdMismatch && certPreview) {
-        resolveTgrPaidYearsFromRaw(certPreview.extraction.structuredProposal?.tgrPatent).forEach((y) =>
-            yearSet.add(y)
-        );
-    } else {
-        for (const p of tgrPreviews) {
-            resolveTgrPaidYearsFromRaw(p.extraction.structuredProposal?.tgrPatent).forEach((y) =>
-                yearSet.add(y)
-            );
+function cleanFiniteCoord(raw: unknown, maxAbs: number): number | undefined {
+    if (typeof raw === 'number' && Number.isFinite(raw) && Math.abs(raw) <= maxAbs) {
+        return raw;
+    }
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+        const parsed = parseChileanDecimalNumber(raw);
+        if (parsed !== null && Number.isFinite(parsed) && Math.abs(parsed) <= maxAbs) {
+            return parsed;
         }
     }
-    const combinedPaidYears = Array.from(yearSet).sort((a, b) => a - b);
-    const tgrEval = evaluateTgrPatentClientStatus(combinedPaidYears, nowMs);
+    return undefined;
+}
 
-    const gaps: GlobalRegistrationGap[] = [];
+function cleanFiniteElevation(raw: unknown): number | undefined {
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw >= -500 && raw <= 9000) {
+        return raw;
+    }
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+        const parsed = parseChileanDecimalNumber(raw);
+        if (parsed !== null && Number.isFinite(parsed) && parsed >= -500 && parsed <= 9000) {
+            return parsed;
+        }
+    }
+    return undefined;
+}
 
-    if (!cdvPreview) {
-        gaps.push({
-            code: 'MISSING_CDV',
-            uploadTarget: 'CDV',
-            missingFields: ['CDV'],
-            severity: 'CRITICAL',
-        });
+function cleanUtmZone(raw: unknown): number | string | undefined {
+    if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 && raw <= 60) {
+        return raw;
+    }
+    if (typeof raw === 'string') {
+        const trimmed = raw.trim().toUpperCase();
+        if (trimmed.length > 0) return trimmed;
+    }
+    return undefined;
+}
+
+function cleanPositiveUtmScalar(raw: unknown): number | undefined {
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+        return raw;
+    }
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+        const parsed = parseChileanDecimalNumber(raw);
+        if (parsed !== null && Number.isFinite(parsed) && parsed > 0) {
+            return parsed;
+        }
+    }
+    return undefined;
+}
+
+/**
+ * Combina objetos `locationHints` de múltiples pilares campo a campo en orden de precedencia,
+ * evitando cortocircuitos destructivos (`||`) que descarten coordenadas o vértices al existir
+ * un objeto parcial con solo `commune`.
+ */
+export function mergeLocationHintsByField(
+    hintsList: ReadonlyArray<LocationHintsLike | Record<string, unknown> | null | undefined>
+): MergedLocationHints | null {
+    const validHints = (hintsList || []).filter(
+        (item): item is LocationHintsLike => Boolean(item && typeof item === 'object')
+    );
+    if (validHints.length === 0) return null;
+
+    const merged: MergedLocationHints = {};
+
+    // Primero buscar pares completos (lat, lng) y (eastingM, northingM) del mismo documento
+    for (const hint of validHints) {
+        if (merged.lat === undefined && merged.lng === undefined) {
+            const lat = cleanFiniteCoord(hint.lat, 90);
+            const lng = cleanFiniteCoord(hint.lng, 180);
+            if (lat !== undefined && lng !== undefined && (lat !== 0 || lng !== 0)) {
+                merged.lat = lat;
+                merged.lng = lng;
+            }
+        }
+        if (merged.eastingM === undefined && merged.northingM === undefined) {
+            const easting = cleanPositiveUtmScalar(hint.eastingM);
+            const northing = cleanPositiveUtmScalar(hint.northingM);
+            if (easting !== undefined && northing !== undefined) {
+                merged.eastingM = easting;
+                merged.northingM = northing;
+            }
+        }
     }
 
-    if (!resolvedRol || resolvedSurfaceHa === null) {
-        const missingFields: string[] = [];
-        if (!resolvedRol) missingFields.push('ROL_NACIONAL_MINERO');
-        if (resolvedSurfaceHa === null) missingFields.push('SURFACE_HA');
-        gaps.push({
-            code: 'MISSING_TGR_CERTIFICATE',
-            uploadTarget: 'TGR_CERTIFICADO',
-            missingFields,
-            severity: 'CRITICAL',
-        });
+    // Fusión campo a campo por precedencia sin pisar valores ya resueltos
+    for (const hint of validHints) {
+        if (merged.utmCoordinate === undefined) {
+            const utmCoordinate = cleanHintString(hint.utmCoordinate);
+            if (utmCoordinate) merged.utmCoordinate = utmCoordinate;
+        }
+        if (merged.gpsCoordinate === undefined) {
+            const gpsCoordinate = cleanHintString(hint.gpsCoordinate);
+            if (gpsCoordinate) merged.gpsCoordinate = gpsCoordinate;
+        }
+        if (merged.lat === undefined) {
+            const lat = cleanFiniteCoord(hint.lat, 90);
+            if (lat !== undefined && lat !== 0) merged.lat = lat;
+        }
+        if (merged.lng === undefined) {
+            const lng = cleanFiniteCoord(hint.lng, 180);
+            if (lng !== undefined && lng !== 0) merged.lng = lng;
+        }
+        if (merged.eastingM === undefined) {
+            const easting = cleanPositiveUtmScalar(hint.eastingM);
+            if (easting !== undefined) merged.eastingM = easting;
+        }
+        if (merged.northingM === undefined) {
+            const northing = cleanPositiveUtmScalar(hint.northingM);
+            if (northing !== undefined) merged.northingM = northing;
+        }
+        if (merged.crsDatum === undefined) {
+            const resolvedDatum = cleanHintString(hint.crsDatum) || cleanHintString(hint.datum);
+            if (resolvedDatum) {
+                merged.crsDatum = resolvedDatum;
+                merged.datum = resolvedDatum;
+            }
+        }
+        if (merged.utmZone === undefined) {
+            const utmZone = cleanUtmZone(hint.utmZone);
+            if (utmZone !== undefined) merged.utmZone = utmZone;
+        }
+        if (merged.elevationM === undefined) {
+            const elevationM = cleanFiniteElevation(hint.elevationM);
+            if (elevationM !== undefined) merged.elevationM = elevationM;
+        }
+        if (merged.utmVertices === undefined && Array.isArray(hint.utmVertices)) {
+            const cleanVertices = hint.utmVertices.filter(
+                (v): v is Record<string, unknown> => Boolean(v && typeof v === 'object')
+            );
+            if (cleanVertices.length > 0) {
+                merged.utmVertices = cleanVertices;
+            }
+        }
+        if (merged.commune === undefined) {
+            const commune = cleanHintString(hint.commune);
+            if (commune) merged.commune = commune;
+        }
+        if (merged.region === undefined) {
+            const region = cleanHintString(hint.region);
+            if (region) merged.region = region;
+        }
+        if (merged.siteSector === undefined) {
+            const siteSector = cleanHintString(hint.siteSector);
+            if (siteSector) merged.siteSector = siteSector;
+        }
+        if (merged.address === undefined) {
+            const address = cleanHintString(hint.address);
+            if (address) merged.address = address;
+        }
     }
 
-    const hasAnyTgr = tgrPreviews.length > 0;
-    const needsCurrentTgrPeriod = hasAnyTgr
-        ? tgrEval.status === 'OVERDUE' || tgrEval.status === 'MISSING'
-        : instrumentCategory !== 'PROYECTO_DISENO';
-
-    if (needsCurrentTgrPeriod) {
-        gaps.push({
-            code: 'MISSING_TGR_CURRENT_PERIOD',
-            uploadTarget: 'TGR_COMPROBANTE',
-            missingFields: ['PATENT_PERIOD'],
-            severity: 'CRITICAL',
-            requiredYear: tgrEval.requiredYear,
-        });
-    }
-
-    if (isThirdPartyFlow && !thirdPreview) {
-        gaps.push({
-            code: 'MISSING_THIRD_PARTY_TITLE',
-            uploadTarget: 'THIRD_PARTY',
-            missingFields: ['THIRD_PARTY_TITLE'],
-            severity: 'CRITICAL',
-        });
-    }
-
-    if (instrumentCategory !== 'PROYECTO_DISENO' && !instPreview) {
-        gaps.push({
-            code: 'MISSING_SERNAGEOMIN_INSTRUMENT',
-            uploadTarget: 'INSTRUMENT',
-            missingFields: ['SERNAGEOMIN_INSTRUMENT'],
-            severity: 'CRITICAL',
-        });
-    }
-
-    return {
-        gaps,
-        resolvedRol,
-        resolvedSurfaceHa,
-        combinedPaidYears,
-        tgrEval,
-        hasReceiptTaxIdMismatch,
-    };
+    return Object.keys(merged).length > 0 ? merged : null;
 }
 
 export interface ClarificationAttachmentDraft {
@@ -889,6 +945,66 @@ const ALERT_CLARIFICATION_RULE_MAP: Record<
         remediationTab: 'INSTRUMENTO',
         suggestionKey: 'b2b_faenas.clarify_doc_instrument_expiring',
     },
+    INSTRUMENT_EXPIRY_UNVERIFIED: {
+        remediationTab: 'INSTRUMENTO',
+        suggestionKey: 'b2b_faenas.clarify_doc_instrument_unverified',
+    },
+    CLOSURE_PLAN_EXPIRED: {
+        remediationTab: 'INSTRUMENTO',
+        suggestionKey: 'b2b_faenas.clarify_doc_instrument_expired',
+    },
+    CROSS_PILLAR_ROL_CONFLICT: {
+        remediationTab: 'PATENTE',
+        suggestionKey: 'b2b_faenas.clarify_doc_rol_missing',
+    },
+    CROSS_PILLAR_COMMUNE_CONFLICT: {
+        remediationTab: 'UBICACION',
+        suggestionKey: 'b2b_faenas.clarify_doc_default',
+    },
+    SITE_EXACT_COORDS_MISSING: {
+        remediationTab: 'UBICACION',
+        suggestionKey: 'b2b_faenas.clarify_doc_default',
+    },
+    ART169_NOT_INSCRIBED: {
+        remediationTab: 'TIPO_USO',
+        suggestionKey: 'b2b_faenas.clarify_doc_art169',
+    },
+    MISSING_ENAMI_COMMERCIAL_FACULTY: {
+        remediationTab: 'TIPO_USO',
+        suggestionKey: 'b2b_faenas.clarify_doc_enami',
+    },
+    CDV_EXPIRED_FOR_ENAMI: {
+        remediationTab: 'DOMINIO',
+        suggestionKey: 'b2b_faenas.clarify_doc_cdv_obsolete',
+    },
+    ENAMI_PADRON_EXPIRED: {
+        remediationTab: 'ENAMI',
+        suggestionKey: 'b2b_faenas.clarify_doc_enami',
+    },
+    ENAMI_PADRON_EXPIRING_30D: {
+        remediationTab: 'ENAMI',
+        suggestionKey: 'b2b_faenas.clarify_doc_enami',
+    },
+    ENAMI_QUOTA_EXCEEDS_SERNAGEOMIN: {
+        remediationTab: 'ENAMI',
+        suggestionKey: 'b2b_faenas.clarify_doc_enami',
+    },
+    ENAMI_CORP_CERT_EXPIRED_90D: {
+        remediationTab: 'ENAMI',
+        suggestionKey: 'b2b_faenas.clarify_doc_enami',
+    },
+    ENAMI_THIRD_PARTY_DURATION_UNDER_1Y: {
+        remediationTab: 'ENAMI',
+        suggestionKey: 'b2b_faenas.clarify_doc_enami',
+    },
+    COMERCIAL_QUOTA_EXCEEDS_TPM: {
+        remediationTab: 'PODERES_COMPRA',
+        suggestionKey: 'b2b_faenas.clarify_doc_offtake',
+    },
+    OFFTAKE_DEADLINE_EXPIRED: {
+        remediationTab: 'PODERES_COMPRA',
+        suggestionKey: 'b2b_faenas.clarify_doc_offtake',
+    },
 };
 
 export function resolveAlertClarificationMeta(alertCode?: string | null): AlertClarificationMapping {
@@ -897,7 +1013,7 @@ export function resolveAlertClarificationMeta(alertCode?: string | null): AlertC
     if (mapped) {
         return { ruleCode: code, ...mapped };
     }
-    if (code.startsWith('THIRD_PARTY') || code.includes('VALIDITY')) {
+    if (code.startsWith('THIRD_PARTY') || code.includes('VALIDITY') || code.includes('ART169')) {
         return {
             ruleCode: code,
             remediationTab: 'TIPO_USO',
@@ -918,11 +1034,36 @@ export function resolveAlertClarificationMeta(alertCode?: string | null): AlertC
             suggestionKey: 'b2b_faenas.clarify_doc_default',
         };
     }
-    if (code.startsWith('INSTRUMENT')) {
+    if (code.startsWith('INSTRUMENT') || code.includes('CLOSURE_PLAN')) {
         return {
             ruleCode: code,
             remediationTab: 'INSTRUMENTO',
             suggestionKey: 'b2b_faenas.clarify_doc_default',
+        };
+    }
+    if (
+        code.includes('COORD') ||
+        code.includes('COMMUNE_CONFLICT') ||
+        code.includes('LOCATION')
+    ) {
+        return {
+            ruleCode: code,
+            remediationTab: 'UBICACION',
+            suggestionKey: 'b2b_faenas.clarify_doc_default',
+        };
+    }
+    if (code.startsWith('ENAMI_')) {
+        return {
+            ruleCode: code,
+            remediationTab: 'ENAMI',
+            suggestionKey: 'b2b_faenas.clarify_doc_enami',
+        };
+    }
+    if (code.startsWith('OFFTAKE_') || code.startsWith('COMERCIAL_')) {
+        return {
+            ruleCode: code,
+            remediationTab: 'PODERES_COMPRA',
+            suggestionKey: 'b2b_faenas.clarify_doc_offtake',
         };
     }
     return {
@@ -934,7 +1075,11 @@ export function resolveAlertClarificationMeta(alertCode?: string | null): AlertC
 
 export function isAlertForFaenaTab(alertCode: string | undefined | null, tab: FaenaTab): boolean {
     if (!alertCode) return false;
-    return resolveAlertClarificationMeta(alertCode).remediationTab === tab;
+    const target = resolveAlertClarificationMeta(alertCode).remediationTab;
+    if (tab === 'COMERCIAL') {
+        return target === 'COMERCIAL' || target === 'ENAMI' || target === 'PODERES_COMPRA';
+    }
+    return target === tab;
 }
 
 export interface TabClarificationDisplayItem {
@@ -993,284 +1138,4 @@ export function collectClarificationDocsForTab(
     }
 
     return Array.from(byKey.values());
-}
-
-const CLARIFICATION_ALIASES_LOCAL: Record<string, readonly string[]> = {
-    THIRD_PARTY_CONTRACT_EXPIRED: ['THIRD_PARTY_TITLE_EXPIRED'],
-    THIRD_PARTY_TITLE_EXPIRED: ['THIRD_PARTY_CONTRACT_EXPIRED'],
-    THIRD_PARTY_CONTRACT_EXPIRING: ['THIRD_PARTY_TITLE_30D', 'THIRD_PARTY_TITLE_90D'],
-    THIRD_PARTY_TITLE_30D: ['THIRD_PARTY_CONTRACT_EXPIRING'],
-    THIRD_PARTY_TITLE_90D: ['THIRD_PARTY_CONTRACT_EXPIRING'],
-    INSTRUMENT_EXPIRING: ['INSTRUMENT_EXPIRING_60D', 'INSTRUMENT_EXPIRING_180D'],
-    INSTRUMENT_EXPIRING_60D: ['INSTRUMENT_EXPIRING'],
-    INSTRUMENT_EXPIRING_180D: ['INSTRUMENT_EXPIRING'],
-    CDV_AGING_60D: ['CDV_AGING_61_75D', 'CDV_AGING_76_90D'],
-    CDV_AGING_61_75D: ['CDV_AGING_60D'],
-    CDV_AGING_76_90D: ['CDV_AGING_60D'],
-    EXPLORATION_STAGE_MISMATCH: ['CONCESSION_EXPLORATION_ONLY'],
-    CONCESSION_EXPLORATION_ONLY: ['EXPLORATION_STAGE_MISMATCH'],
-};
-
-const LOCAL_ENTITY_STOPWORDS = new Set([
-    'SLM',
-    'SPA',
-    'LTDA',
-    'LIMITADA',
-    'SA',
-    'EIRL',
-    'MINERA',
-    'CIA',
-    'COMPANIA',
-    'DE',
-    'DEL',
-    'LA',
-    'LAS',
-    'LOS',
-    'Y',
-]);
-
-function extractSignificantEntityTokensLocal(raw?: string | null): string[] {
-    const norm = normalizeMiningText(raw)
-        .replace(/\bSOCIEDAD\s+LEGAL\s+MINERA\b/g, ' ')
-        .replace(/\bS\s+L\s+M\b/g, ' ')
-        .replace(/\bS\s+P\s+A\b/g, ' ')
-        .replace(/\bE\s+I\s+R\s+L\b/g, ' ')
-        .replace(/\bS\s+A\b/g, ' ');
-    return Array.from(
-        new Set(
-            norm
-                .split(/\s+/)
-                .map((tok) => tok.trim())
-                .filter((tok) => tok.length > 0 && !LOCAL_ENTITY_STOPWORDS.has(tok))
-        )
-    );
-}
-
-function entityNamesMatchLocal(ownerRaw?: string | null, grantorRaw?: string | null): boolean {
-    const ownerTokens = extractSignificantEntityTokensLocal(ownerRaw);
-    const grantorTokens = extractSignificantEntityTokensLocal(grantorRaw);
-    const minLen = Math.min(ownerTokens.length, grantorTokens.length);
-    if (minLen === 0) return false;
-    const set = new Set(grantorTokens);
-    let shared = 0;
-    for (const tok of ownerTokens) {
-        if (set.has(tok)) shared += 1;
-    }
-    return shared >= (minLen === 1 ? 1 : 2);
-}
-
-export function evaluateLocalCrossDocumentConflicts(input: {
-    cdvPreview?: DocumentExtractionPreviewResponse | null;
-    tgrPreview?: DocumentExtractionPreviewResponse | null;
-    tgrComplementPreview?: DocumentExtractionPreviewResponse | null;
-    instPreview?: DocumentExtractionPreviewResponse | null;
-    isThirdPartyFlow?: boolean;
-    thirdGrantorName?: string | null;
-    thirdGrantorTaxId?: string | null;
-    thirdEndDate?: string | null;
-    thirdIsIndefinite?: boolean;
-    instrumentCategory?: InstrumentCategory;
-    clarificationDocs?: ClarificationDocument[];
-}): OnboardingAuditAlertItem[] {
-    const candidates: OnboardingAuditAlertItem[] = [];
-    const cdvTenure = (input.cdvPreview?.extraction.structuredProposal?.tenure || {}) as Record<
-        string,
-        any
-    >;
-    const tgrRaw = (input.tgrPreview?.extraction.structuredProposal?.tgrPatent || {}) as Record<
-        string,
-        any
-    >;
-    const tgrCompRaw = (input.tgrComplementPreview?.extraction.structuredProposal?.tgrPatent ||
-        {}) as Record<string, any>;
-
-    const cdvFresh = evaluateCdvFreshness(String(cdvTenure.cdvIssueDate || '').slice(0, 10));
-    if (
-        cdvFresh.level === 'OBSOLETE_90D' ||
-        input.cdvPreview?.extraction.cdvFreshnessStatus === 'OBSOLETE_90D'
-    ) {
-        candidates.push({
-            alertId: 'local_cdv_obsolete_90d',
-            category: 'CDV_ENAMI_AGING',
-            ruleCode: 'CDV_OBSOLETE_90D',
-            severity: 'CRITICAL',
-            blocking: input.instrumentCategory !== 'PROYECTO_DISENO',
-            remediationTab: 'DOMINIO',
-            title: `CDV emitido hace ${cdvFresh.ageDays ?? '> 90'} días supera el tope de 90 días.`,
-        });
-    } else if (cdvFresh.level === 'AGING_76_90' || cdvFresh.level === 'AGING_61_75') {
-        candidates.push({
-            alertId: 'local_cdv_aging',
-            category: 'CDV_ENAMI_AGING',
-            ruleCode: cdvFresh.level === 'AGING_76_90' ? 'CDV_AGING_76_90D' : 'CDV_AGING_61_75D',
-            severity: cdvFresh.level === 'AGING_76_90' ? 'CRITICAL' : 'ATTENTION',
-            blocking: false,
-            remediationTab: 'DOMINIO',
-            title: `CDV emitido hace ${cdvFresh.ageDays} días próximo al tope de 90 días.`,
-        });
-    }
-
-    if (String(cdvTenure.concessionType || '').toUpperCase() === 'EXPLORATION') {
-        candidates.push({
-            alertId: 'local_exploration_stage',
-            category: 'CONCESSION_STATUS',
-            ruleCode: 'CONCESSION_EXPLORATION_ONLY',
-            severity: input.instrumentCategory !== 'PROYECTO_DISENO' ? 'CRITICAL' : 'ATTENTION',
-            blocking: input.instrumentCategory !== 'PROYECTO_DISENO',
-            remediationTab: 'DOMINIO',
-            title: 'Concesión de exploración (pedimento/manifestación) no habilita explotación minera.',
-        });
-    }
-
-    const gapEval = evaluateGlobalRegistrationGaps({
-        cdvPreview: input.cdvPreview,
-        tgrPreview: input.tgrPreview,
-        tgrComplementPreview: input.tgrComplementPreview,
-        instPreview: input.instPreview,
-        isThirdPartyFlow: input.isThirdPartyFlow,
-        instrumentCategory: input.instrumentCategory,
-    });
-
-    if (gapEval.hasReceiptTaxIdMismatch) {
-        candidates.push({
-            alertId: 'local_tgr_receipt_taxpayer_mismatch',
-            category: 'TGR_PATENT',
-            ruleCode: 'TGR_RECEIPT_TAXPAYER_MISMATCH',
-            severity: 'CRITICAL',
-            blocking: false,
-            remediationTab: 'PATENTE',
-            title: 'RUT contribuyente del Comprobante TGR difiere del Certificado TGR.',
-        });
-    }
-
-    const certRaw =
-        resolveTgrDocumentSubtype(tgrRaw) === 'CERTIFICADO_PAGO'
-            ? tgrRaw
-            : resolveTgrDocumentSubtype(tgrCompRaw) === 'CERTIFICADO_PAGO'
-              ? tgrCompRaw
-              : null;
-
-    if (input.cdvPreview && certRaw) {
-        const mismatch = evaluateCdvTgrMismatch(
-            cdvTenure.concessionName,
-            cdvTenure.commune,
-            certRaw.concessionName,
-            certRaw.commune
-        );
-        if (mismatch.hasMismatch) {
-            candidates.push({
-                alertId: 'local_tgr_cdv_concession_mismatch',
-                category: 'TGR_PATENT',
-                ruleCode: 'TGR_CDV_CONCESSION_MISMATCH',
-                severity: 'CRITICAL',
-                blocking: false,
-                remediationTab: 'PATENTE',
-                title: `Cruce CDV ↔ TGR: concesión o comuna TGR (${certRaw.concessionName || certRaw.commune || '—'}) difiere del CDV (${cdvTenure.concessionName || cdvTenure.commune || '—'}).`,
-            });
-        }
-    }
-
-    if (
-        (input.tgrPreview || input.tgrComplementPreview) &&
-        gapEval.tgrEval.status === 'OVERDUE'
-    ) {
-        candidates.push({
-            alertId: 'local_tgr_patent_overdue',
-            category: 'TGR_PATENT',
-            ruleCode: 'TGR_PATENT_OVERDUE',
-            severity: 'CRITICAL',
-            blocking: false,
-            remediationTab: 'PATENTE',
-            title: `Patente Minera TGR morosa para período ${gapEval.tgrEval.requiredYear} (Art. 146–149).`,
-        });
-    }
-
-    if (input.isThirdPartyFlow && input.thirdGrantorName) {
-        const ownerName = String(cdvTenure.registeredOwnerName || '').trim();
-        const ownerTax = cleanTaxIdSimple(cdvTenure.registeredOwnerTaxId);
-        const grantorTax = cleanTaxIdSimple(input.thirdGrantorTaxId);
-        const sameTax = Boolean(ownerTax && grantorTax && ownerTax === grantorTax);
-        if (
-            ownerName &&
-            !sameTax &&
-            !entityNamesMatchLocal(ownerName, input.thirdGrantorName)
-        ) {
-            candidates.push({
-                alertId: 'local_third_party_grantor_mismatch',
-                category: 'THIRD_PARTY_TITLE',
-                ruleCode: 'THIRD_PARTY_GRANTOR_CDV_MISMATCH',
-                severity: 'ATTENTION',
-                blocking: false,
-                remediationTab: 'TIPO_USO',
-                title: `Otorgante (${input.thirdGrantorName}) difiere del titular inscrito en CDV (${ownerName}).`,
-            });
-        }
-    }
-
-    if (input.isThirdPartyFlow && !input.thirdIsIndefinite && input.thirdEndDate) {
-        const days = computeDaysUntilIso(input.thirdEndDate);
-        if (days !== null && days <= 0) {
-            candidates.push({
-                alertId: 'local_third_party_expired',
-                category: 'THIRD_PARTY_CONTRACT',
-                ruleCode: 'THIRD_PARTY_TITLE_EXPIRED',
-                severity: 'CRITICAL',
-                blocking: true,
-                remediationTab: 'TIPO_USO',
-                title: `Título habilitante de tercero vencido (${input.thirdEndDate.slice(0, 10)}).`,
-            });
-        } else if (days !== null && days <= 90) {
-            candidates.push({
-                alertId: 'local_third_party_expiring',
-                category: 'THIRD_PARTY_CONTRACT',
-                ruleCode: days <= 30 ? 'THIRD_PARTY_TITLE_30D' : 'THIRD_PARTY_TITLE_90D',
-                severity: days <= 30 ? 'CRITICAL' : 'ATTENTION',
-                blocking: false,
-                remediationTab: 'TIPO_USO',
-                title: `Título habilitante de tercero vence en ${days} días (${input.thirdEndDate.slice(0, 10)}).`,
-            });
-        }
-    }
-
-    const instExpiry = String(
-        input.instPreview?.extraction.instrumentDigest?.expiryDate ||
-            input.instPreview?.extraction.structuredProposal?.sernageomin?.expiryDate ||
-            ''
-    ).slice(0, 10);
-    if (instExpiry) {
-        const instDays = computeDaysUntilIso(instExpiry);
-        if (instDays !== null && instDays <= 0) {
-            candidates.push({
-                alertId: 'local_instrument_expired',
-                category: 'SERNAGEOMIN_RESOLUTION',
-                ruleCode: 'INSTRUMENT_EXPIRED',
-                severity: 'CRITICAL',
-                blocking: true,
-                remediationTab: 'INSTRUMENTO',
-                title: `Instrumento SERNAGEOMIN vencido (${instExpiry}).`,
-            });
-        } else if (instDays !== null && instDays <= 180) {
-            candidates.push({
-                alertId: 'local_instrument_expiring',
-                category: 'SERNAGEOMIN_RESOLUTION',
-                ruleCode: instDays <= 60 ? 'INSTRUMENT_EXPIRING_60D' : 'INSTRUMENT_EXPIRING_180D',
-                severity: instDays <= 60 ? 'CRITICAL' : 'ATTENTION',
-                blocking: false,
-                remediationTab: 'INSTRUMENTO',
-                title: `Instrumento SERNAGEOMIN vence en ${instDays} días (${instExpiry}).`,
-            });
-        }
-    }
-
-    const docs = input.clarificationDocs || [];
-    return candidates.filter((al) => {
-        const codeUpper = al.ruleCode.toUpperCase();
-        const aliases = CLARIFICATION_ALIASES_LOCAL[codeUpper] || [];
-        const matched = docs.find((d) => {
-            const dCode = String(d.linkedAlertCode || '').trim().toUpperCase();
-            return dCode === codeUpper || aliases.includes(dCode);
-        });
-        if (!matched) return true;
-        return matched.resolutionStatus !== 'RESOLVED_BY_DOC';
-    });
 }

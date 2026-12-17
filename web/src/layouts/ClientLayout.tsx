@@ -1,6 +1,5 @@
-import { Fragment, useState } from 'react';
+import { Fragment } from 'react';
 import { useTranslation } from 'react-i18next';
-import { MiningAICopilot } from '../components/ai/MiningAICopilot';
 import { Link, Outlet, NavLink, useLocation } from 'react-router-dom';
 import BrandLogo from '../components/BrandLogo';
 import SecureImage from '../components/common/SecureImage';
@@ -20,8 +19,9 @@ const ClientLayout = () => {
         location.pathname.startsWith('/stockpile') ||
         location.pathname.startsWith('/geolapp') ||
         location.pathname.startsWith('/abastecimiento') ||
-        location.pathname.startsWith('/supply');
-    const [activeFloatingPanel, setActiveFloatingPanel] = useState<'none' | 'copilot'>('none');
+        location.pathname.startsWith('/supply') ||
+        location.pathname.startsWith('/b2b/faenas') ||
+        location.pathname.startsWith('/operacion/faenas');
     const { signOut: signOutContext, profile, currentAccount } = useAuth();
     const { session, hasModuleAccess } = useMinReportSession();
 
@@ -81,7 +81,7 @@ const ClientLayout = () => {
         `group relative min-w-[48px] min-h-[48px] w-12 h-12 flex items-center justify-center rounded-none shadow-none bg-transparent border-y-0 border-r-0 border-l-2 transition-colors mb-fib-8 cursor-pointer ${
             isActive
                 ? 'border-l-[#C68346] text-[#C68346]'
-                : 'border-l-transparent text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
+                : 'border-l-transparent text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
         }`;
 
     return (
@@ -120,38 +120,41 @@ const ClientLayout = () => {
 
                 <div className="flex items-center gap-fib-13 shrink-0">
                     {companyLabel && (
-                        <span className="hidden md:inline-block font-mono text-microcopy uppercase text-[#475569] dark:text-[#8A93A6] truncate max-w-[220px]">
+                        <span className="hidden md:inline-block font-mono text-data-dense uppercase text-[#475569] dark:text-[#94A3B8] truncate max-w-[220px]">
                             {companyLabel}
                         </span>
                     )}
 
                     {!isEduSandbox && isIntegratedDualHolder && (
-                        <div className="flex items-center border border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000]">
+                        <nav
+                            aria-label={t('core_shell.profile_mode_aria', 'Modo de vista')}
+                            className="flex items-center gap-fib-8"
+                        >
                             <Link
                                 to="/b2b/faenas"
-                                className={`min-h-[36px] px-fib-13 inline-flex items-center font-mono text-microcopy uppercase transition-colors ${
+                                className={`min-h-[48px] px-fib-13 inline-flex items-center bg-transparent border-0 border-b-2 font-mono text-data-dense uppercase rounded-none shadow-none transition-colors ${
                                     activeB2BMode === 'ADMIN'
-                                        ? 'bg-[#C68346] text-[#000000] font-bold'
-                                        : 'text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
+                                        ? 'border-[#C68346] text-[#0F172A] dark:text-[#F3F4F6] font-bold'
+                                        : 'border-transparent text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
                                 }`}
                             >
                                 {t('core_shell.profile_admin_badge', 'ADMIN')}
                             </Link>
                             <Link
                                 to="/operacion/faenas"
-                                className={`min-h-[36px] px-fib-13 inline-flex items-center font-mono text-microcopy uppercase transition-colors border-l border-[#E2E8F0] dark:border-[#12151C] ${
+                                className={`min-h-[48px] px-fib-13 inline-flex items-center bg-transparent border-0 border-b-2 font-mono text-data-dense uppercase rounded-none shadow-none transition-colors ${
                                     activeB2BMode === 'OPERATIONS'
-                                        ? 'bg-[#C68346] text-[#000000] font-bold'
-                                        : 'text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
+                                        ? 'border-[#C68346] text-[#0F172A] dark:text-[#F3F4F6] font-bold'
+                                        : 'border-transparent text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
                                 }`}
                             >
                                 {t('core_shell.profile_ops_badge', 'OPERACIONES')}
                             </Link>
-                        </div>
+                        </nav>
                     )}
 
                     {!isEduSandbox && !isIntegratedDualHolder && (
-                        <span className="px-fib-8 py-fib-8 border border-[#E2E8F0] dark:border-[#12151C] font-mono text-microcopy uppercase text-[#C68346]">
+                        <span className="min-h-[48px] px-fib-8 inline-flex items-center border-b-2 border-[#C68346] font-mono text-data-dense font-bold uppercase text-[#0F172A] dark:text-[#F3F4F6]">
                             {activeB2BMode === 'OPERATIONS'
                                 ? t('core_shell.profile_ops_badge', 'OPERACIONES')
                                 : t('core_shell.profile_admin_badge', 'ADMIN')}
@@ -303,12 +306,6 @@ const ClientLayout = () => {
                         <Outlet />
                     </div>
                 </main>
-
-                <MiningAICopilot
-                    externalOpen={activeFloatingPanel === 'copilot'}
-                    hideTrigger={activeFloatingPanel !== 'none'}
-                    onOpenChange={(next) => setActiveFloatingPanel(next ? 'copilot' : 'none')}
-                />
             </div>
         </div>
     );

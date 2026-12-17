@@ -166,19 +166,38 @@ export function createEphemeralLegalTokenizer(): EphemeralLegalTokenizer {
         // 4. GPS (coordenadas decimales WGS84 lat, lon)
         replacePattern(/[-+]?\d{1,2}\.\d{4,}\s*,\s*[-+]?\d{1,3}\.\d{4,}/g, 'GPS');
 
-        // 5. UTM (coordenadas UTM mineras Chile/globales: zona+banda+E+N y formatos Norte/Este)
+        // 5. UTM (coordenadas UTM mineras Chile/globales: zona+banda+E+N, prefijo N/E, sufijo chileno N-E y tablas de vértices L1..L6)
         replacePattern(
             /\b(?:(?:UTM|ZONA|ZONE)\s*[:#-]?\s*)?(?:0?[1-9]|[1-5]\d|60)\s*[C-HJ-NP-X](?:\s+|\s*[,;/-]\s*)\d{6}(?:[.,]\d+)?(?:\s*m?\s*E)?[\s,;/-]+(?:10000000|0?\d{6,7}|\d{1,8}(?=(?:[.,]\d+)?\s*m\s*N\b))(?:[.,]\d+)?(?:\s*m?\s*N)?\b/gi,
             'UTM'
         );
+        // 5.a Formato chileno sufijo (ej. "7.416.719 N - 375.931 E", "7.416.719 mN / 375.931 mE", "375.931 E - 7.416.719 N")
         replacePattern(
-            /\b(?:NORTE|N)\s*[:=]?\s*\d{1,2}\.?\d{3}\.?\d{3}(?:[.,]\d+)?\s*[,;/\s]+\s*(?:ESTE|E)\s*[:=]?\s*\d{3}\.?\d{3}(?:[.,]\d+)?\b/gi,
+            /\b(?:[1-9]\.\d{3}\.\d{3}|[1-9]\d{6})(?:[.,]\d+)?\s*(?:m\.?\s*)?(?:N(?:orte)?)\b\s*[,;/\s–—-]+\s*(?:[1-9]\d{2}\.\d{3}|[1-9]\d{5})(?:[.,]\d+)?\s*(?:m\.?\s*)?(?:E(?:ste)?)\b/gi,
             'UTM'
         );
         replacePattern(
-            /\b(?:ESTE|E)\s*[:=]?\s*\d{3}\.?\d{3}(?:[.,]\d+)?\s*[,;/\s]+\s*(?:NORTE|N)\s*[:=]?\s*\d{1,2}\.?\d{3}\.?\d{3}(?:[.,]\d+)?\b/gi,
+            /\b(?:[1-9]\d{2}\.\d{3}|[1-9]\d{5})(?:[.,]\d+)?\s*(?:m\.?\s*)?(?:E(?:ste)?)\b\s*[,;/\s–—-]+\s*(?:[1-9]\.\d{3}\.\d{3}|[1-9]\d{6})(?:[.,]\d+)?\s*(?:m\.?\s*)?(?:N(?:orte)?)\b/gi,
             'UTM'
         );
+        // 5.b Formato chileno prefijo (ej. "NORTE 7.416.719 ESTE 375.931", "N: 7.416.719 - E: 375.931")
+        replacePattern(
+            /\b(?:NORTE|N)\s*[:=]?\s*\d{1,2}\.?\d{3}\.?\d{3}(?:[.,]\d+)?(?:\s*m\.?\s*N(?:orte)?)?\s*[,;/\s–—-]+\s*(?:ESTE|E)\s*[:=]?\s*\d{3}\.?\d{3}(?:[.,]\d+)?(?:\s*m\.?\s*E(?:ste)?)?\b/gi,
+            'UTM'
+        );
+        replacePattern(
+            /\b(?:ESTE|E)\s*[:=]?\s*\d{3}\.?\d{3}(?:[.,]\d+)?(?:\s*m\.?\s*E(?:ste)?)?\s*[,;/\s–—-]+\s*(?:NORTE|N)\s*[:=]?\s*\d{1,2}\.?\d{3}\.?\d{3}(?:[.,]\d+)?(?:\s*m\.?\s*N(?:orte)?)?\b/gi,
+            'UTM'
+        );
+        // 5.c Tablas de vértices mineros L1..L6 / V1..V99 / Boca Mina / Campamento / Polvorín / Botadero / Acopio
+        // Preserva la etiqueta del vértice fuera del placeholder para no corromper la estructura tabular ni las coordenadas
+        const tabularVertexUtmRegex =
+            /(\b(?:[LV]\s*-?\s*\d{1,2}|V[EÉ]RTICE\s*\d{1,2}|HITO\s*\d{1,2}|BOCA\s*MINA|BOCAMINA|CAMPAMENTO|POLVOR[IÍ]N|BOTADERO|ACOPIO|CHIMENEA\s*\d{1,2}|PIQUE|PORTAL|RAMPA)\b[\s|:,;\t-]+)((?:[3-8]\.\d{3}\.\d{3}|[3-8]\d{6})(?:[.,]\d+)?[\s|/,;\t-]+(?:[1-9]\d{2}\.\d{3}|[1-9]\d{5})(?:[.,]\d+)?|(?:[1-9]\d{2}\.\d{3}|[1-9]\d{5})(?:[.,]\d+)?[\s|/,;\t-]+(?:[3-8]\.\d{3}\.\d{3}|[3-8]\d{6})(?:[.,]\d+)?)(?![\d.,])/gi;
+        text = text.replace(tabularVertexUtmRegex, (full, prefix: string, coordPair: string) => {
+            if (coordPair.includes('<<UTM_')) return full;
+            localCats.add('UTM');
+            return `${prefix}${registerToken('UTM', coordPair)}`;
+        });
 
         // 6. CONTRACT (contratos, órdenes de compra, licitaciones y referencias comerciales con dígitos)
         replacePattern(
@@ -353,12 +372,39 @@ export class ConfidentialityAirlockService {
         // 4. Coordenadas GPS decimales explícitas (WGS84)
         applyRule(/[-+]?\d{1,2}\.\d{4,}\s*,\s*[-+]?\d{1,3}\.\d{4,}/g, '[COORD_FAENA_RESERVADA]', 'GPS_FAENA');
 
-        // 5. Coordenadas UTM globales (husos 01..60, bandas latitudinales C..X excluyendo I y O y Northings ecuatoriales hasta 10000000 mN)
+        // 5. Coordenadas UTM globales y chilenas (prefijo N/E, sufijo chileno 7.416.719 N - 375.931 E y tablas L1..L6)
         applyRule(
             /\b(?:(?:UTM|ZONA|ZONE)\s*[:#-]?\s*)?(?:0?[1-9]|[1-5]\d|60)\s*[C-HJ-NP-X](?:\s+|\s*[,;/-]\s*)\d{6}(?:[.,]\d+)?(?:\s*m?\s*E)?[\s,;/-]+(?:10000000|0?\d{6,7}|\d{1,8}(?=(?:[.,]\d+)?\s*m\s*N\b))(?:[.,]\d+)?(?:\s*m?\s*N)?\b/gi,
             '[UTM_FAENA_RESERVADA]',
             'UTM_FAENA'
         );
+        applyRule(
+            /\b(?:[1-9]\.\d{3}\.\d{3}|[1-9]\d{6})(?:[.,]\d+)?\s*(?:m\.?\s*)?(?:N(?:orte)?)\b\s*[,;/\s–—-]+\s*(?:[1-9]\d{2}\.\d{3}|[1-9]\d{5})(?:[.,]\d+)?\s*(?:m\.?\s*)?(?:E(?:ste)?)\b/gi,
+            '[UTM_FAENA_RESERVADA]',
+            'UTM_FAENA'
+        );
+        applyRule(
+            /\b(?:[1-9]\d{2}\.\d{3}|[1-9]\d{5})(?:[.,]\d+)?\s*(?:m\.?\s*)?(?:E(?:ste)?)\b\s*[,;/\s–—-]+\s*(?:[1-9]\.\d{3}\.\d{3}|[1-9]\d{6})(?:[.,]\d+)?\s*(?:m\.?\s*)?(?:N(?:orte)?)\b/gi,
+            '[UTM_FAENA_RESERVADA]',
+            'UTM_FAENA'
+        );
+        applyRule(
+            /\b(?:NORTE|N)\s*[:=]?\s*\d{1,2}\.?\d{3}\.?\d{3}(?:[.,]\d+)?(?:\s*m\.?\s*N(?:orte)?)?\s*[,;/\s–—-]+\s*(?:ESTE|E)\s*[:=]?\s*\d{3}\.?\d{3}(?:[.,]\d+)?(?:\s*m\.?\s*E(?:ste)?)?\b/gi,
+            '[UTM_FAENA_RESERVADA]',
+            'UTM_FAENA'
+        );
+        applyRule(
+            /\b(?:ESTE|E)\s*[:=]?\s*\d{3}\.?\d{3}(?:[.,]\d+)?(?:\s*m\.?\s*E(?:ste)?)?\s*[,;/\s–—-]+\s*(?:NORTE|N)\s*[:=]?\s*\d{1,2}\.?\d{3}\.?\d{3}(?:[.,]\d+)?(?:\s*m\.?\s*N(?:orte)?)?\b/gi,
+            '[UTM_FAENA_RESERVADA]',
+            'UTM_FAENA'
+        );
+        const scrubTabularVertexUtmRegex =
+            /(\b(?:[LV]\s*-?\s*\d{1,2}|V[EÉ]RTICE\s*\d{1,2}|HITO\s*\d{1,2}|BOCA\s*MINA|BOCAMINA|CAMPAMENTO|POLVOR[IÍ]N|BOTADERO|ACOPIO|CHIMENEA\s*\d{1,2}|PIQUE|PORTAL|RAMPA)\b[\s|:,;\t-]+)((?:[3-8]\.\d{3}\.\d{3}|[3-8]\d{6})(?:[.,]\d+)?[\s|/,;\t-]+(?:[1-9]\d{2}\.\d{3}|[1-9]\d{5})(?:[.,]\d+)?|(?:[1-9]\d{2}\.\d{3}|[1-9]\d{5})(?:[.,]\d+)?[\s|/,;\t-]+(?:[3-8]\.\d{3}\.\d{3}|[3-8]\d{6})(?:[.,]\d+)?)(?![\d.,])/gi;
+        if (scrubTabularVertexUtmRegex.test(s)) {
+            cats.add('UTM_FAENA');
+            scrubTabularVertexUtmRegex.lastIndex = 0;
+            s = s.replace(scrubTabularVertexUtmRegex, '$1[UTM_FAENA_RESERVADA]');
+        }
 
         // 6. Contratos, órdenes de compra, licitaciones y referencias comerciales con dígitos
         applyRule(

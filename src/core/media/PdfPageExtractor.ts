@@ -17,7 +17,16 @@ export interface ExtractedPdfPageText {
     pageNumber: number; // 1-based
     text: string;
     charCount: number;
+    effectiveBodyChars?: number;
+    isVisualFirst?: boolean;
     isScannedCandidate: boolean;
+    effectiveBodyText?: string;
+}
+
+export interface ComputedPdfPageText extends ExtractedPdfPageText {
+    effectiveBodyChars: number;
+    isVisualFirst: boolean;
+    effectiveBodyText: string;
 }
 
 export interface RenderedPdfPagePng {
@@ -29,17 +38,116 @@ export interface RenderedPdfPagePng {
 }
 
 export const DEFAULT_NATIVE_TEXT_THRESHOLD_CHARS = 160;
+export const DEFAULT_EFFECTIVE_BODY_THRESHOLD_CHARS = 250;
 export const DEFAULT_LEGAL_SCAN_DPI = 180;
 
 /**
+ * Normaliza una línea de texto PDF para detección determinista de pies de página / encabezados
+ * institucionales repetidos (ej. "Antonino Toro 956 – Antofagasta ... Página 1 | 29").
+ */
+export function normalizePdfBoilerplateLine(line: string): string {
+    return String(line || '')
+        .replace(/\u00a0/g, ' ')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/\s+/g, ' ')
+        .trim()
+        .replace(/\bpag(?:ina)?\.?\s*\d+\s*(?:de|\||\/|-)\s*\d+\b/g, 'pag #/#')
+        .replace(/\bpage\.?\s*\d+\s*(?:of|\||\/|-)\s*\d+\b/g, 'pag #/#')
+        .replace(/\d+/g, '#')
+        .trim();
+}
+
+/**
+ * Descuenta líneas boilerplate repetidas en >= 50% de las páginas (trampa del pie de página SERNAGEOMIN)
+ * para calcular `effectiveBodyChars`, `isVisualFirst` y `isScannedCandidate`.
+ */
+export function computeEffectivePageTexts(
+    rawPages: Array<{ pageIndex: number; pageNumber: number; text: string }>,
+    nativeTextThresholdChars: number = DEFAULT_NATIVE_TEXT_THRESHOLD_CHARS
+): ComputedPdfPageText[] {
+    if (!Array.isArray(rawPages) || rawPages.length === 0) {
+        return [];
+    }
+
+    const safeThreshold = Math.max(1, Math.floor(nativeTextThresholdChars || DEFAULT_NATIVE_TEXT_THRESHOLD_CHARS));
+    const totalPages = rawPages.length;
+    const linePagePresence = new Map<string, Set<number>>();
+
+    const pageLinesList = rawPages.map((p) => {
+        const lines = String(p.text || '').split(/\r?\n/);
+        const seenOnPage = new Set<string>();
+        for (const rawLine of lines) {
+            const norm = normalizePdfBoilerplateLine(rawLine);
+            if (!norm || seenOnPage.has(norm)) continue;
+            seenOnPage.add(norm);
+            let pagesSet = linePagePresence.get(norm);
+            if (!pagesSet) {
+                pagesSet = new Set<number>();
+                linePagePresence.set(norm, pagesSet);
+            }
+            pagesSet.add(p.pageIndex);
+        }
+        return lines;
+    });
+
+    const boilerplateLines = new Set<string>();
+    if (totalPages >= 2) {
+        const minRepeatedPages = Math.max(2, Math.ceil(totalPages * 0.5));
+        for (const [normLine, pagesSet] of linePagePresence.entries()) {
+            if (pagesSet.size < minRepeatedPages) continue;
+            if (totalPages >= 3) {
+                boilerplateLines.add(normLine);
+            } else if (
+                normLine.length >= 8 ||
+                /^(?:pag(?:ina)?|page)?\s*#(?:\s*(?:de|\||\/|-)\s*#)?$/i.test(normLine) ||
+                /(?:sernageomin|antonino\s+toro|www\.|https?:|fono|telefono|casilla|direccion)/i.test(normLine)
+            ) {
+                boilerplateLines.add(normLine);
+            }
+        }
+    }
+
+    return rawPages.map((p, idx) => {
+        const rawText = String(p.text || '');
+        const trimmedLen = rawText.trim().length;
+        const lines = pageLinesList[idx] || [];
+        const bodyLines =
+            boilerplateLines.size > 0
+                ? lines.filter((line) => {
+                      const norm = normalizePdfBoilerplateLine(line);
+                      return Boolean(norm) && !boilerplateLines.has(norm);
+                  })
+                : lines.filter((line) => line.trim().length > 0);
+        const effectiveBodyText = bodyLines.join('\n').trim();
+        const effectiveBodyChars = effectiveBodyText.length;
+        const isVisualFirst = effectiveBodyChars < DEFAULT_EFFECTIVE_BODY_THRESHOLD_CHARS;
+        const isScannedCandidate = isVisualFirst || effectiveBodyChars < safeThreshold;
+
+        return {
+            pageIndex: p.pageIndex,
+            pageNumber: p.pageNumber,
+            text: rawText,
+            charCount: trimmedLen,
+            effectiveBodyChars,
+            isVisualFirst,
+            isScannedCandidate,
+            effectiveBodyText,
+        };
+    });
+}
+
+/**
  * Extrae el texto nativo por página (`mupdf` WASM) de un buffer PDF, acotado a `maxPages`,
- * liberando determinísticamente `sText`, `page` y `doc` en memoria WASM.
+ * aplicando detección anti-boilerplate (>= 50% de páginas) para calcular `effectiveBodyChars`
+ * e `isVisualFirst`, liberando determinísticamente `sText`, `page` y `doc` en memoria WASM.
  */
 export async function extractPdfPageTexts(
     buffer: Buffer,
     maxPages: number = 60,
     nativeTextThresholdChars: number = DEFAULT_NATIVE_TEXT_THRESHOLD_CHARS
-): Promise<ExtractedPdfPageText[]> {
+): Promise<ComputedPdfPageText[]> {
     if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
         return [];
     }
@@ -51,7 +159,7 @@ export async function extractPdfPageTexts(
         const mupdfMod = await importEsm<any>('mupdf');
         const mupdf = mupdfMod.default || mupdfMod;
         let doc: any = null;
-        const out: ExtractedPdfPageText[] = [];
+        const rawPages: Array<{ pageIndex: number; pageNumber: number; text: string }> = [];
 
         try {
             doc = mupdf.Document.openDocument(buffer, 'application/pdf');
@@ -65,21 +173,16 @@ export async function extractPdfPageTexts(
                     page = doc.loadPage(i);
                     sText = page.toStructuredText('preserve-whitespace');
                     const text = String(sText.asText() || '');
-                    const trimmedLen = text.trim().length;
-                    out.push({
+                    rawPages.push({
                         pageIndex: i,
                         pageNumber: i + 1,
                         text,
-                        charCount: trimmedLen,
-                        isScannedCandidate: trimmedLen < safeThreshold,
                     });
                 } catch {
-                    out.push({
+                    rawPages.push({
                         pageIndex: i,
                         pageNumber: i + 1,
                         text: '',
-                        charCount: 0,
-                        isScannedCandidate: true,
                     });
                 } finally {
                     try {
@@ -95,7 +198,7 @@ export async function extractPdfPageTexts(
                 }
             }
         } catch {
-            return out;
+            return computeEffectivePageTexts(rawPages, safeThreshold);
         } finally {
             try {
                 doc?.destroy?.();
@@ -104,7 +207,7 @@ export async function extractPdfPageTexts(
             }
         }
 
-        return out;
+        return computeEffectivePageTexts(rawPages, safeThreshold);
     });
 }
 

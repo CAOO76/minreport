@@ -3,15 +3,21 @@ import { useTranslation } from 'react-i18next';
 import type {
     CriticalPoiCategory,
     CriticalPoiItem,
+    OperationalGateEvaluation,
+    ProjectLocationPrecision,
     SiteEnvironmentalOperationsSnapshot,
     SiteGeoIntelligence,
+    SiteGeoPrecision,
 } from '../../../contracts/mining-projects.contracts';
 import type { CanonicalGeoFix } from '../../../contracts/geo.contracts';
+import { b2bProjectsService } from '../../../services/b2bProjectsService';
 import {
-    b2bProjectsService,
-    formatBytesCompact,
-} from '../../../services/b2bProjectsService';
-import { buildCanonicalGeoFix } from '../../../core/geo/wgs84UtmProjection';
+    buildCanonicalGeoFix,
+    parseChileanUtmString,
+    utmToWgs84WithDatum,
+    wgs84ToUtm,
+    type ChileanGeodeticDatum,
+} from '../../../core/geo/wgs84UtmProjection';
 import {
     loadSiteLocationCache,
     saveSiteLocationCache,
@@ -21,6 +27,9 @@ import { SovereignGeoMapLazy } from '../../geo/SovereignGeoMapLazy';
 import { SitePhotorealistic3DStageLazy } from '../../geo/SitePhotorealistic3DStageLazy';
 import { CopyButton } from '../../common/CopyButton';
 import { M3LinearProgress } from '../../common/M3LinearProgress';
+import AdminStepUpOtpModal, {
+    type AdminStepUpOtpConfirmResult,
+} from '../AdminStepUpOtpModal';
 import {
     FaenaEnvironmentalPanel,
     type LocationPanelSubView,
@@ -28,11 +37,14 @@ import {
 import { FaenaFuelPricesPanel } from './FaenaFuelPricesPanel';
 
 /**
- * MINREPORT — SECCIÓN ESPECIAL UBICACIÓN (Inteligencia Territorial de Faenas)
- * - Macro-Layout Áureo 61.8% / 38.2% (`rounded-none`, `shadow-none`, `Atkinson Hyperlegible Next/Mono`).
- * - Visor Dual 2D (`SovereignGeoMapLazy`) / 3D (`SitePhotorealistic3DStageLazy` con desmontaje real al cambiar a 2D).
- * - Flujo `.kmz`/`.kml` bidireccional + Ficha PDF de Emergencia DS 132 + Caché Offline IndexedDB.
- * - ANSI/ISA-101 Color por Excepción (>= 85% neutro, `#C68346` foco/excepción, `#00AEEF` ruta/técnico).
+ * MINREPORT — SECCIÓN UBICACIÓN DE FAENA (Minimalismo Operativo Absoluto · GEMINI.md §3)
+ * - Macro-Layout Full-Bleed Áureo estricto 61.8% / 38.2% (`lg:border-l` hairline, cero cajas externas).
+ * - Estado Dual Cero-Falsos:
+ *   1. Sin Coordenadas Exactas (`COMMUNE_CENTROID` / `NONE`): sin pin urbano, sin 3D/clima/cota falsa,
+ *      2 acciones únicas (`INGRESAR UTM / GPS` con modal vacío y `CARGAR KMZ / KML`) + tira `131|132|133`.
+ *   2. Coordenadas Exactas Verificadas (`EXACT_KMZ | EXACT_UTM | EXACT_GPS`): 1 sola barra superior
+ *      contextual `56px` Icon-First, visor `<SovereignGeoMapLazy embedBare />` / 3D, 1 sola cinta inferior
+ *      unificada con clima vivo (`envSnapshot.currentWeather`) y 4 sub-tabs Icon-First puras.
  */
 
 export interface FaenaLocationTabProps {
@@ -43,14 +55,30 @@ export interface FaenaLocationTabProps {
     utmCoordinate?: string | null;
     region?: string | null;
     commune?: string | null;
+    locationPrecision?: ProjectLocationPrecision | null;
+    hasExactLocation?: boolean | null;
+    hasDocuments?: boolean;
     readOnly?: boolean;
     onRequestRefreshProject?: () => Promise<void> | void;
+    onReprocessCas?: () => Promise<void> | void;
 }
 
 type StageViewMode = '2D' | '3D';
+type LocationEditMode = 'UTM' | 'WGS84';
+
+interface PendingLocationPayload {
+    mode: LocationEditMode;
+    eastingM?: number;
+    northingM?: number;
+    zone?: number;
+    hemisphere?: 'S' | 'N';
+    datum?: ChileanGeodeticDatum;
+    lat?: number;
+    lng?: number;
+}
 
 const FLAT_ICON_BTN_CLASS =
-    'bg-transparent border-0 outline-none p-1.5 text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer rounded-none shadow-none inline-flex items-center justify-center';
+    'min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer rounded-none shadow-none inline-flex items-center justify-center';
 
 const EMERGENCY_CATEGORIES: ReadonlySet<CriticalPoiCategory> = new Set([
     'HEALTH_URGENCY',
@@ -71,6 +99,22 @@ const LOGISTICS_ORDER: CriticalPoiCategory[] = [
     'FUEL_DIESEL',
     'ENAMI_BUYER',
 ];
+
+function inferDefaultZoneFromRegion(region?: string | null): number {
+    const norm = String(region || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toUpperCase();
+    if (
+        norm &&
+        /(NUBLE|BIOBIO|BIO[\s-]*BIO|ARAUCANIA|LOS RIOS|LOS LAGOS|AYSEN|AISEN|MAGALLANES)/.test(
+            norm
+        )
+    ) {
+        return 18;
+    }
+    return 19;
+}
 
 function getPoiCategoryIcon(category: CriticalPoiCategory): string {
     switch (category) {
@@ -111,6 +155,24 @@ function getPoiCategoryI18nKey(category: CriticalPoiCategory): [string, string] 
             return ['b2b_location.cat_enami', 'PLANTA / PODER ENAMI'];
         default:
             return ['b2b_location.cat_locality', category];
+    }
+}
+
+function getGateShortLabel(
+    code: OperationalGateEvaluation['code'],
+    t: (key: string, fallback: string) => string
+): string {
+    switch (code) {
+        case 'CRANE_LIFT':
+            return t('b2b_location.gate_crane_short', 'IZAJE');
+        case 'BLASTING':
+            return t('b2b_location.gate_blasting_short', 'TRONADURA');
+        case 'FIELD_CREW':
+            return t('b2b_location.gate_crew_short', 'PERSONAL');
+        case 'HAUL_ACCESS':
+            return t('b2b_location.gate_access_short', 'ACCESOS');
+        default:
+            return code;
     }
 }
 
@@ -170,6 +232,12 @@ function sanitizeTelHref(phone: string): string {
     return `tel:${phone.replace(/[^\d+]/g, '')}`;
 }
 
+function isExactGeoPrecision(
+    precision: ProjectLocationPrecision | SiteGeoPrecision | null | undefined
+): precision is Exclude<SiteGeoPrecision, 'COMMUNE_CENTROID'> {
+    return precision === 'EXACT_KMZ' || precision === 'EXACT_UTM' || precision === 'EXACT_GPS';
+}
+
 function buildLocalFallbackIntelligence(props: FaenaLocationTabProps): SiteGeoIntelligence | null {
     if (
         !props.coordinates ||
@@ -178,16 +246,32 @@ function buildLocalFallbackIntelligence(props: FaenaLocationTabProps): SiteGeoIn
     ) {
         return null;
     }
+    if (
+        props.hasExactLocation === false ||
+        props.locationPrecision === 'COMMUNE_CENTROID' ||
+        props.locationPrecision === 'NONE'
+    ) {
+        return null;
+    }
     try {
+        const normLat = Number(props.coordinates.lat.toFixed(6));
+        const normLng = Number(props.coordinates.lng.toFixed(6));
         const fix = buildCanonicalGeoFix({
-            lat: props.coordinates.lat,
-            lng: props.coordinates.lng,
+            lat: normLat,
+            lng: normLng,
             source: 'MANUAL_INPUT',
         });
+        const precision: SiteGeoPrecision = isExactGeoPrecision(props.locationPrecision)
+            ? props.locationPrecision
+            : props.utmCoordinate
+              ? 'EXACT_UTM'
+              : 'EXACT_GPS';
         return {
             projectId: props.projectId,
             tenantId: props.accountId,
             coordinates: { lat: fix.lat, lng: fix.lng },
+            precision,
+            hasExactLocation: true,
             utmFormatted: props.utmCoordinate || fix.utm.formatted,
             utmZone: fix.utm.zone,
             utmBand: fix.utm.band,
@@ -218,8 +302,12 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
     utmCoordinate = null,
     region = null,
     commune = null,
+    locationPrecision = null,
+    hasExactLocation = null,
+    hasDocuments = false,
     readOnly = false,
     onRequestRefreshProject,
+    onReprocessCas,
 }) => {
     const { t } = useTranslation();
     const kmzInputRef = useRef<HTMLInputElement | null>(null);
@@ -231,13 +319,34 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
         null
     );
     const [envLoading, setEnvLoading] = useState(false);
+    const [fuelRefreshSignal, setFuelRefreshSignal] = useState(0);
     const [selectedPoiId, setSelectedPoiId] = useState<string | null>(null);
     const [isFromOfflineCache, setIsFromOfflineCache] = useState(false);
     const [loading, setLoading] = useState(true);
     const [uploadingKmz, setUploadingKmz] = useState(false);
     const [exportingKmz, setExportingKmz] = useState(false);
     const [exportingPdf, setExportingPdf] = useState(false);
+    const [reprocessingCas, setReprocessingCas] = useState(false);
     const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+    // Estado del modal de ingreso/edición in-situ de coordenadas UTM / WGS84
+    const [coordModalOpen, setCoordModalOpen] = useState(false);
+    const [coordMode, setCoordMode] = useState<LocationEditMode>('UTM');
+    const [utmPasteText, setUtmPasteText] = useState('');
+    const [eastingInput, setEastingInput] = useState('');
+    const [northingInput, setNorthingInput] = useState('');
+    const [zoneInput, setZoneInput] = useState<number>(() => inferDefaultZoneFromRegion(region));
+    const [hemisphereInput, setHemisphereInput] = useState<'S' | 'N'>('S');
+    const [datumInput, setDatumInput] = useState<ChileanGeodeticDatum>('SIRGAS_CHILE');
+    const [latInput, setLatInput] = useState('');
+    const [lngInput, setLngInput] = useState('');
+    const [coordFormError, setCoordFormError] = useState<string | null>(null);
+
+    // Estado del gate Step-Up OTP + palabra "ACTUALIZAR"
+    const [stepUpOpen, setStepUpOpen] = useState(false);
+    const [pendingLocationPayload, setPendingLocationPayload] =
+        useState<PendingLocationPayload | null>(null);
+    const [savingLocation, setSavingLocation] = useState(false);
 
     const loadIntelligence = useCallback(
         async (forceRefresh: boolean = false) => {
@@ -269,6 +378,8 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                         utmCoordinate,
                         region,
                         commune,
+                        locationPrecision,
+                        hasExactLocation,
                     });
                     if (fallback) {
                         setIntelligence(fallback);
@@ -299,6 +410,8 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                         utmCoordinate,
                         region,
                         commune,
+                        locationPrecision,
+                        hasExactLocation,
                     });
                     if (fallback) {
                         setIntelligence(fallback);
@@ -309,7 +422,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                 ? err.message
                                 : t(
                                       'b2b_location.load_err',
-                                      'No se pudo cargar la inteligencia territorial.'
+                                      'No se pudo cargar la ubicación de la faena.'
                                   )
                         );
                     }
@@ -320,7 +433,18 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                 setLoading(false);
             }
         },
-        [accountId, commune, coordinates, projectId, projectName, region, t, utmCoordinate]
+        [
+            accountId,
+            commune,
+            coordinates,
+            hasExactLocation,
+            locationPrecision,
+            projectId,
+            projectName,
+            region,
+            t,
+            utmCoordinate,
+        ]
     );
 
     const loadEnvironmental = useCallback(
@@ -334,9 +458,9 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                     accountId,
                     refresh: forceRefresh,
                 });
-                if (snap) setEnvSnapshot(snap);
+                setEnvSnapshot(snap ?? null);
             } catch {
-                // Degradación silenciosa sin bloquear el mapa ni POIs
+                // Degradación silenciosa sin bloquear el mapa ni emergencias
             } finally {
                 setEnvLoading(false);
             }
@@ -347,38 +471,89 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
     useEffect(() => {
         setSelectedPoiId(null);
         void loadIntelligence(false);
-        void loadEnvironmental(false);
-    }, [loadEnvironmental, loadIntelligence]);
+    }, [loadIntelligence]);
 
-    const activeCoordinates = useMemo(() => {
-        if (intelligence?.coordinates) return intelligence.coordinates;
+    // Precisión efectiva y detección estricta de coordenadas exactas
+    const effectivePrecision = useMemo<ProjectLocationPrecision | null>(() => {
+        if (intelligence) {
+            if (intelligence.hasExactLocation === false) return 'COMMUNE_CENTROID';
+            if (intelligence.precision) return intelligence.precision;
+        }
+        if (hasExactLocation === false) {
+            return locationPrecision === 'NONE' ? 'NONE' : 'COMMUNE_CENTROID';
+        }
+        if (locationPrecision) return locationPrecision;
         if (
             coordinates &&
             Number.isFinite(coordinates.lat) &&
             Number.isFinite(coordinates.lng)
         ) {
-            return coordinates;
+            return utmCoordinate ? 'EXACT_UTM' : 'EXACT_GPS';
+        }
+        return 'NONE';
+    }, [coordinates, hasExactLocation, intelligence, locationPrecision, utmCoordinate]);
+
+    const rawCoordinates = useMemo(() => {
+        if (!effectivePrecision || effectivePrecision === 'COMMUNE_CENTROID' || effectivePrecision === 'NONE') {
+            return null;
+        }
+        if (
+            intelligence?.coordinates &&
+            Number.isFinite(intelligence.coordinates.lat) &&
+            Number.isFinite(intelligence.coordinates.lng)
+        ) {
+            return {
+                lat: Number(intelligence.coordinates.lat.toFixed(6)),
+                lng: Number(intelligence.coordinates.lng.toFixed(6)),
+            };
+        }
+        if (
+            coordinates &&
+            Number.isFinite(coordinates.lat) &&
+            Number.isFinite(coordinates.lng)
+        ) {
+            return {
+                lat: Number(coordinates.lat.toFixed(6)),
+                lng: Number(coordinates.lng.toFixed(6)),
+            };
         }
         return null;
-    }, [coordinates, intelligence?.coordinates]);
+    }, [coordinates, effectivePrecision, intelligence?.coordinates]);
 
     const canonicalFix = useMemo<CanonicalGeoFix | null>(() => {
-        if (!activeCoordinates) return null;
+        if (!rawCoordinates) return null;
         try {
             return buildCanonicalGeoFix({
-                lat: activeCoordinates.lat,
-                lng: activeCoordinates.lng,
+                lat: rawCoordinates.lat,
+                lng: rawCoordinates.lng,
                 altitudeM: intelligence?.elevationM ?? null,
                 source: 'BACKEND_GEOCODER',
             });
         } catch {
             return null;
         }
-    }, [activeCoordinates, intelligence?.elevationM]);
+    }, [rawCoordinates, intelligence?.elevationM]);
+
+    const hasExactCoordinates = Boolean(
+        effectivePrecision &&
+            effectivePrecision !== 'COMMUNE_CENTROID' &&
+            effectivePrecision !== 'NONE' &&
+            canonicalFix
+    );
+
+    // Cargar entorno en vivo exclusivamente cuando hay coordenadas exactas verificadas
+    useEffect(() => {
+        if (hasExactCoordinates) {
+            void loadEnvironmental(false);
+        } else {
+            setEnvSnapshot(null);
+            if (viewMode === '3D') setViewMode('2D');
+        }
+    }, [hasExactCoordinates, loadEnvironmental, viewMode]);
 
     const criticalPois = useMemo<CriticalPoiItem[]>(
-        () => intelligence?.criticalPois || [],
-        [intelligence?.criticalPois]
+        () => (hasExactCoordinates ? intelligence?.criticalPois || [] : []),
+        [hasExactCoordinates, intelligence?.criticalPois]
     );
 
     const emergencyPois = useMemo(() => {
@@ -425,6 +600,225 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
         setSelectedPoiId((prev) => (prev === poiId ? null : poiId));
     }, []);
 
+    const openCoordinateModal = () => {
+        if (readOnly) return;
+        setCoordFormError(null);
+        setUtmPasteText('');
+        setCoordMode('UTM');
+        if (hasExactCoordinates && canonicalFix) {
+            setEastingInput(String(Math.round(canonicalFix.utm.eastingM)));
+            setNorthingInput(String(Math.round(canonicalFix.utm.northingM)));
+            setZoneInput(canonicalFix.utm.zone);
+            setHemisphereInput(canonicalFix.utm.hemisphere);
+            setDatumInput('SIRGAS_CHILE');
+            setLatInput(canonicalFix.lat.toFixed(6));
+            setLngInput(canonicalFix.lng.toFixed(6));
+        } else {
+            // Modal estrictamente VACÍO cuando no existen coordenadas exactas (jamás centroide comunal)
+            setEastingInput('');
+            setNorthingInput('');
+            setZoneInput(inferDefaultZoneFromRegion(region));
+            setHemisphereInput('S');
+            setDatumInput('SIRGAS_CHILE');
+            setLatInput('');
+            setLngInput('');
+        }
+        setCoordModalOpen(true);
+    };
+
+    const handleUtmPasteChange = (rawVal: string) => {
+        setUtmPasteText(rawVal);
+        setCoordFormError(null);
+        const parsed = parseChileanUtmString(rawVal, region);
+        if (parsed) {
+            setEastingInput(String(Math.round(parsed.eastingM * 100) / 100));
+            setNorthingInput(String(Math.round(parsed.northingM * 100) / 100));
+            setZoneInput(parsed.zone);
+            setHemisphereInput(parsed.hemisphere);
+            setDatumInput(parsed.datum);
+        }
+    };
+
+    const liveCoordPreview = useMemo(() => {
+        try {
+            if (coordMode === 'UTM') {
+                const east = Number(eastingInput.replace(',', '.'));
+                const north = Number(northingInput.replace(',', '.'));
+                if (
+                    !Number.isFinite(east) ||
+                    !Number.isFinite(north) ||
+                    east < 100_000 ||
+                    east > 900_000 ||
+                    north < 0 ||
+                    north > 10_000_000
+                ) {
+                    return null;
+                }
+                const wgs = utmToWgs84WithDatum(
+                    east,
+                    north,
+                    zoneInput,
+                    hemisphereInput,
+                    datumInput
+                );
+                const fix = buildCanonicalGeoFix({
+                    lat: Number(wgs.lat.toFixed(6)),
+                    lng: Number(wgs.lng.toFixed(6)),
+                    source: 'MANUAL_INPUT',
+                    forcedZone: zoneInput,
+                });
+                return {
+                    wgsText: `${fix.lat.toFixed(6)}, ${fix.lng.toFixed(6)}`,
+                    utmText: fix.utm.formatted,
+                };
+            }
+            const lat = Number(latInput.replace(',', '.'));
+            const lng = Number(lngInput.replace(',', '.'));
+            if (
+                !Number.isFinite(lat) ||
+                !Number.isFinite(lng) ||
+                lat < -80 ||
+                lat > 84 ||
+                lng < -180 ||
+                lng > 180
+            ) {
+                return null;
+            }
+            const normLat = Number(lat.toFixed(6));
+            const normLng = Number(lng.toFixed(6));
+            const utm = wgs84ToUtm(normLat, normLng);
+            return {
+                wgsText: `${normLat.toFixed(6)}, ${normLng.toFixed(6)}`,
+                utmText: utm.formatted,
+            };
+        } catch {
+            return null;
+        }
+    }, [
+        coordMode,
+        datumInput,
+        eastingInput,
+        hemisphereInput,
+        latInput,
+        lngInput,
+        northingInput,
+        zoneInput,
+    ]);
+
+    const handleSubmitCoordinateForm = (e: React.FormEvent) => {
+        e.preventDefault();
+        setCoordFormError(null);
+
+        if (coordMode === 'UTM') {
+            const east = Number(eastingInput.replace(',', '.'));
+            const north = Number(northingInput.replace(',', '.'));
+            if (!Number.isFinite(east) || east < 100_000 || east > 900_000) {
+                setCoordFormError(
+                    t(
+                        'b2b_location.utm_easting_err',
+                        'Ingrese coordenada Este válida entre 100.000 y 900.000 metros.'
+                    )
+                );
+                return;
+            }
+            if (!Number.isFinite(north) || north < 0 || north > 10_000_000) {
+                setCoordFormError(
+                    t(
+                        'b2b_location.utm_northing_err',
+                        'Ingrese coordenada Norte válida entre 0 y 10.000.000 metros.'
+                    )
+                );
+                return;
+            }
+            try {
+                utmToWgs84WithDatum(east, north, zoneInput, hemisphereInput, datumInput);
+            } catch {
+                setCoordFormError(
+                    t(
+                        'b2b_location.utm_conversion_err',
+                        'Las coordenadas UTM ingresadas no son válidas para el huso seleccionado.'
+                    )
+                );
+                return;
+            }
+
+            setPendingLocationPayload({
+                mode: 'UTM',
+                eastingM: east,
+                northingM: north,
+                zone: zoneInput,
+                hemisphere: hemisphereInput,
+                datum: datumInput,
+            });
+            setStepUpOpen(true);
+            return;
+        }
+
+        const lat = Number(latInput.replace(',', '.'));
+        const lng = Number(lngInput.replace(',', '.'));
+        if (!Number.isFinite(lat) || lat < -80 || lat > 84) {
+            setCoordFormError(
+                t('b2b_location.wgs_lat_err', 'Ingrese Latitud válida entre -80 y 84 grados.')
+            );
+            return;
+        }
+        if (!Number.isFinite(lng) || lng < -180 || lng > 180) {
+            setCoordFormError(
+                t('b2b_location.wgs_lng_err', 'Ingrese Longitud válida entre -180 y 180 grados.')
+            );
+            return;
+        }
+
+        setPendingLocationPayload({
+            mode: 'WGS84',
+            lat,
+            lng,
+        });
+        setStepUpOpen(true);
+    };
+
+    const handleLocationStepUpConfirmed = async (res: AdminStepUpOtpConfirmResult) => {
+        if (!pendingLocationPayload) return;
+        setSavingLocation(true);
+        setErrorMessage(null);
+        try {
+            const result = await b2bProjectsService.updateProjectLocation(projectId, {
+                ...pendingLocationPayload,
+                confirmationKeyword: 'ACTUALIZAR',
+                stepUpProof: res.stepUpProof,
+            });
+            if (result?.intelligence) {
+                setIntelligence(result.intelligence);
+                setIsFromOfflineCache(false);
+                void saveSiteLocationCache(accountId, projectId, result.intelligence).catch(
+                    () => {}
+                );
+            } else {
+                await loadIntelligence(true);
+            }
+            setStepUpOpen(false);
+            setCoordModalOpen(false);
+            setPendingLocationPayload(null);
+            if (onRequestRefreshProject) {
+                await onRequestRefreshProject();
+            }
+            void loadEnvironmental(true);
+            setFuelRefreshSignal((n) => n + 1);
+        } catch (err) {
+            setErrorMessage(
+                err instanceof Error && err.message
+                    ? err.message
+                    : t(
+                          'b2b_location.update_coords_err',
+                          'No se pudieron guardar las coordenadas de la faena.'
+                      )
+            );
+            throw err;
+        } finally {
+            setSavingLocation(false);
+        }
+    };
+
     const handleKmzFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
         const file = e.target.files?.[0];
         e.target.value = '';
@@ -446,6 +840,8 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
             if (onRequestRefreshProject) {
                 await onRequestRefreshProject();
             }
+            void loadEnvironmental(true);
+            setFuelRefreshSignal((n) => n + 1);
         } catch (err) {
             setErrorMessage(
                 err instanceof Error && err.message
@@ -458,6 +854,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
     };
 
     const handleExportKmz = async () => {
+        if (!hasExactCoordinates) return;
         setExportingKmz(true);
         setErrorMessage(null);
         try {
@@ -488,7 +885,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
     };
 
     const handleExportEmergencyPdf = async () => {
-        if (!intelligence) return;
+        if (!hasExactCoordinates || !intelligence) return;
         setExportingPdf(true);
         setErrorMessage(null);
         try {
@@ -504,24 +901,118 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
         }
     };
 
+    const handleRefreshAll = async () => {
+        await loadIntelligence(true);
+        if (hasExactCoordinates) {
+            void loadEnvironmental(true);
+            setFuelRefreshSignal((n) => n + 1);
+        }
+    };
+
+    const handleTriggerReprocess = async () => {
+        if (!onReprocessCas || readOnly) return;
+        setReprocessingCas(true);
+        setErrorMessage(null);
+        try {
+            await onReprocessCas();
+            await loadIntelligence(true);
+        } catch (err) {
+            setErrorMessage(
+                err instanceof Error && err.message
+                    ? err.message
+                    : t('b2b_location.load_err', 'No se pudo actualizar la ubicación de la faena.')
+            );
+        } finally {
+            setReprocessingCas(false);
+        }
+    };
+
     const externalGoogleMapsUrl = useMemo(() => {
+        if (!hasExactCoordinates || !rawCoordinates) return null;
         if (selectedPoi?.googleMapsDirectionsUrl) {
             return selectedPoi.googleMapsDirectionsUrl;
         }
-        if (!activeCoordinates) return null;
-        return `https://www.google.com/maps/search/?api=1&query=${activeCoordinates.lat.toFixed(
+        return `https://www.google.com/maps/search/?api=1&query=${rawCoordinates.lat.toFixed(
             6
-        )},${activeCoordinates.lng.toFixed(6)}`;
-    }, [activeCoordinates, selectedPoi?.googleMapsDirectionsUrl]);
+        )},${rawCoordinates.lng.toFixed(6)}`;
+    }, [hasExactCoordinates, rawCoordinates, selectedPoi?.googleMapsDirectionsUrl]);
 
-    const utmDisplay =
-        intelligence?.utmFormatted || utmCoordinate || canonicalFix?.utm.formatted || '';
-    const elevationM = intelligence?.elevationM ?? null;
+    const utmDisplay = hasExactCoordinates
+        ? canonicalFix?.utm.formatted || intelligence?.utmFormatted || utmCoordinate || ''
+        : '';
+    const wgsDisplay =
+        hasExactCoordinates && canonicalFix
+            ? `${canonicalFix.lat.toFixed(6)}, ${canonicalFix.lng.toFixed(6)}`
+            : '';
+    const elevationM = hasExactCoordinates ? intelligence?.elevationM ?? null : null;
     const hipobariaActive = Boolean(
-        intelligence?.hipobariaDs594Active ||
-            (typeof elevationM === 'number' && elevationM >= 3000)
+        hasExactCoordinates &&
+            (intelligence?.hipobariaDs594Active ||
+                (typeof elevationM === 'number' && elevationM >= 3000))
     );
-    const isBusy = loading || uploadingKmz || exportingKmz || exportingPdf;
+    const liveWeather = hasExactCoordinates ? envSnapshot?.currentWeather ?? null : null;
+    const activeGateExceptions = useMemo(
+        () =>
+            hasExactCoordinates
+                ? (envSnapshot?.operationalGates || []).filter(
+                      (g) => g.status === 'NO_GO' || g.status === 'ATTENTION'
+                  )
+                : [],
+        [envSnapshot?.operationalGates, hasExactCoordinates]
+    );
+    const communeDisplay = (commune || intelligence?.commune || '').trim();
+    const isBusy =
+        loading || uploadingKmz || exportingKmz || exportingPdf || savingLocation || reprocessingCas;
+
+    const renderEmergencyStrip = () => (
+        <div className="grid grid-cols-3 divide-x divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#07090D]">
+            <a
+                href="tel:131"
+                aria-label="SAMU 131"
+                className="min-h-[56px] px-fib-8 py-fib-8 flex flex-col items-center justify-center hover:bg-[#FFFFFF] dark:hover:bg-[#000000] transition-colors rounded-none shadow-none"
+            >
+                <span className="inline-flex items-center gap-1 text-[16px] font-mono font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
+                    <span className="material-symbols-outlined text-[18px] text-[#C68346]">
+                        call
+                    </span>
+                    131
+                </span>
+                <span className="text-[13px] font-mono uppercase text-[#475569] dark:text-[#8A93A6]">
+                    SAMU
+                </span>
+            </a>
+            <a
+                href="tel:132"
+                aria-label="BOMBEROS 132"
+                className="min-h-[56px] px-fib-8 py-fib-8 flex flex-col items-center justify-center hover:bg-[#FFFFFF] dark:hover:bg-[#000000] transition-colors rounded-none shadow-none"
+            >
+                <span className="inline-flex items-center gap-1 text-[16px] font-mono font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
+                    <span className="material-symbols-outlined text-[18px] text-[#C68346]">
+                        call
+                    </span>
+                    132
+                </span>
+                <span className="text-[13px] font-mono uppercase text-[#475569] dark:text-[#8A93A6]">
+                    BOMBEROS
+                </span>
+            </a>
+            <a
+                href="tel:133"
+                aria-label="CARABINEROS 133"
+                className="min-h-[56px] px-fib-8 py-fib-8 flex flex-col items-center justify-center hover:bg-[#FFFFFF] dark:hover:bg-[#000000] transition-colors rounded-none shadow-none"
+            >
+                <span className="inline-flex items-center gap-1 text-[16px] font-mono font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
+                    <span className="material-symbols-outlined text-[18px] text-[#475569] dark:text-[#8A93A6]">
+                        call
+                    </span>
+                    133
+                </span>
+                <span className="text-[13px] font-mono uppercase text-[#475569] dark:text-[#8A93A6]">
+                    CARABINEROS
+                </span>
+            </a>
+        </div>
+    );
 
     const renderPoiRow = (poi: CriticalPoiItem) => {
         const isSelected = selectedPoiId === poi.id;
@@ -549,14 +1040,14 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                 }}
                 className={`border-l-[3px] ${leftBorderClass} px-fib-13 py-fib-13 cursor-pointer transition-colors ${
                     isSelected
-                        ? 'bg-[#F8FAFC] dark:bg-[#07090D]'
-                        : 'bg-[#FFFFFF] dark:bg-[#000000] hover:bg-[#F8FAFC] dark:hover:bg-[#07090D]'
+                        ? 'bg-[#FFFFFF] dark:bg-[#000000]'
+                        : 'bg-[#F8FAFC] dark:bg-[#07090D] hover:bg-[#FFFFFF] dark:hover:bg-[#000000]'
                 } rounded-none shadow-none`}
             >
                 <div className="flex items-start justify-between gap-fib-8">
-                    <div className="flex items-start gap-fib-8 min-w-0 flex-1">
+                    <div className="flex items-start gap-fib-13 min-w-0 flex-1">
                         <span
-                            className={`material-symbols-outlined text-[18px] mt-0.5 shrink-0 ${
+                            className={`material-symbols-outlined text-[22px] mt-0.5 shrink-0 ${
                                 exception.isAlert
                                     ? 'text-[#C68346]'
                                     : isSelected
@@ -566,19 +1057,19 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                         >
                             {getPoiCategoryIcon(poi.category)}
                         </span>
-                        <div className="min-w-0 flex-1">
+                        <div className="min-w-0 flex-1 space-y-1">
                             <div className="flex items-center gap-fib-8 flex-wrap">
-                                <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-[#475569] dark:text-[#8A93A6]">
+                                <span className="text-[13px] font-mono font-bold uppercase tracking-wider text-[#475569] dark:text-[#8A93A6]">
                                     {t(catKey, catFallback)}
                                 </span>
                                 {poi.open24h && (
-                                    <span className="text-[10px] font-mono font-bold uppercase text-[#00AEEF]">
+                                    <span className="text-[13px] font-mono font-bold uppercase text-[#0F172A] dark:text-[#F3F4F6]">
                                         {t('b2b_location.open_24h', '24H')}
                                     </span>
                                 )}
                                 {exception.isAlert && exception.reasonKey && (
-                                    <span className="inline-flex items-center gap-1 text-[10px] font-mono font-bold uppercase text-[#C68346]">
-                                        <span className="material-symbols-outlined text-[13px]">
+                                    <span className="inline-flex items-center gap-1 text-[13px] font-mono font-bold uppercase text-[#0F172A] dark:text-[#F3F4F6]">
+                                        <span className="material-symbols-outlined text-[16px] text-[#C68346]">
                                             warning
                                         </span>
                                         {t(exception.reasonKey, exception.reasonDefault)}
@@ -586,51 +1077,47 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                 )}
                             </div>
 
-                            <div className="text-data-dense font-semibold text-[#0F172A] dark:text-[#F3F4F6] truncate mt-0.5">
+                            <div className="text-[15px] font-semibold text-[#0F172A] dark:text-[#F3F4F6] truncate">
                                 {poi.name}
                             </div>
 
-                            <div className="flex items-center gap-fib-8 flex-wrap mt-0.5 text-[12px] font-mono tabular-nums">
-                                <span
-                                    className={
-                                        exception.isAlert
-                                            ? 'font-bold text-[#C68346]'
-                                            : isSelected
-                                              ? 'font-bold text-[#00AEEF]'
-                                              : 'font-semibold text-[#0F172A] dark:text-[#F3F4F6]'
-                                    }
-                                >
+                            <div className="flex items-center gap-fib-13 flex-wrap text-[14px] font-mono tabular-nums">
+                                <span className="font-bold text-[#0F172A] dark:text-[#F3F4F6]">
                                     {formatDistanceMin(poi.distanceKm, poi.durationMin)}
                                 </span>
                                 {typeof poi.heavyVehicleDurationMin === 'number' &&
                                     Number.isFinite(poi.heavyVehicleDurationMin) && (
-                                        <span className="text-[11px] text-[#475569] dark:text-[#8A93A6]">
-                                            {t('b2b_location.heavy_vehicle_prefix', 'PESADO')}{' '}
+                                        <span className="text-[13px] text-[#475569] dark:text-[#8A93A6]">
+                                            {t(
+                                                'b2b_location.heavy_vehicle_clear',
+                                                'CAMIÓN PESADO'
+                                            )}{' '}
                                             {Math.round(poi.heavyVehicleDurationMin)} min
                                         </span>
                                     )}
                                 {poi.distanceSource === 'HAVERSINE_ESTIMATE' && (
-                                    <span className="text-[10px] uppercase text-[#94A3B8] dark:text-[#5A6072]">
-                                        {t('b2b_location.estimate_haversine', 'EST. LINEAL')}
+                                    <span className="text-[13px] uppercase text-[#475569] dark:text-[#8A93A6]">
+                                        {t('b2b_location.estimate_linear_clear', 'ESTIMADA')}
                                     </span>
                                 )}
                                 {typeof poi.dieselPriceClp === 'number' &&
                                     Number.isFinite(poi.dieselPriceClp) && (
-                                        <span className="text-[11px] text-[#00AEEF]">
-                                            ${Math.round(poi.dieselPriceClp).toLocaleString('es-CL')}/L
+                                        <span className="text-[14px] font-bold text-[#0F172A] dark:text-[#F3F4F6]">
+                                            ${Math.round(poi.dieselPriceClp).toLocaleString('es-CL')}
+                                            /L
                                         </span>
                                     )}
                             </div>
 
                             {poi.address && (
-                                <div className="text-[11px] text-[#475569] dark:text-[#8A93A6] truncate mt-0.5">
+                                <div className="text-[13px] text-[#475569] dark:text-[#8A93A6] truncate">
                                     {poi.address}
                                 </div>
                             )}
 
                             {phoneToShow && (
                                 <div
-                                    className="flex items-center gap-1 mt-1"
+                                    className="flex items-center gap-fib-8 pt-1 flex-wrap"
                                     onClick={(e) => e.stopPropagation()}
                                 >
                                     <a
@@ -640,9 +1127,9 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                             'b2b_location.call_aria',
                                             'Llamar por teléfono'
                                         )}
-                                        className="inline-flex items-center gap-1 text-[12px] font-mono tabular-nums text-[#00AEEF] hover:underline select-text"
+                                        className="min-h-[48px] inline-flex items-center gap-fib-8 text-[16px] font-mono font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6] hover:underline rounded-none shadow-none select-text"
                                     >
-                                        <span className="material-symbols-outlined text-[15px]">
+                                        <span className="material-symbols-outlined text-[20px] text-[#00AEEF]">
                                             call
                                         </span>
                                         {phoneToShow}
@@ -656,9 +1143,9 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                         </div>
                     </div>
 
-                    {/* Acciones planas a la derecha (icon-first, sin cajas ni texto redundante) */}
+                    {/* Acciones planas 48x48 a la derecha */}
                     <div
-                        className="flex items-center gap-0.5 shrink-0"
+                        className="flex items-center shrink-0"
                         onClick={(e) => e.stopPropagation()}
                     >
                         <button
@@ -672,11 +1159,13 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                 'b2b_location.directions_aria',
                                 'Trazar ruta hacia punto crítico'
                             )}
-                            className={`${FLAT_ICON_BTN_CLASS} ${
-                                isSelected ? 'text-[#00AEEF]' : ''
-                            }`}
+                            className={FLAT_ICON_BTN_CLASS}
                         >
-                            <span className="material-symbols-outlined text-[18px]">
+                            <span
+                                className={`material-symbols-outlined text-[22px] ${
+                                    isSelected ? 'text-[#00AEEF]' : ''
+                                }`}
+                            >
                                 directions
                             </span>
                         </button>
@@ -695,7 +1184,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                 )}
                                 className={FLAT_ICON_BTN_CLASS}
                             >
-                                <span className="material-symbols-outlined text-[16px]">
+                                <span className="material-symbols-outlined text-[20px]">
                                     open_in_new
                                 </span>
                             </a>
@@ -706,487 +1195,1040 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
         );
     };
 
-    return (
-        <div className="w-full grid grid-cols-1 lg:grid-cols-[minmax(0,61.8fr)_minmax(0,38.2fr)] gap-fib-21 select-none font-sans rounded-none shadow-none">
-            {/* ── ÁREA MAYOR (61.8%): VISOR CARTOGRÁFICO 2D / 3D + BARRA DE HERRAMIENTAS + TELEMETRÍA ── */}
-            <div className="min-w-0 flex flex-col border border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000] rounded-none shadow-none">
-                {/* Barra superior plana de herramientas (Icon-First ad hoc, sin cajas ni prosa) */}
-                <div className="px-fib-13 py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#07090D] flex items-center justify-between gap-fib-8">
-                    <div className="flex items-center gap-fib-8">
-                        <button
-                            type="button"
-                            onClick={() => setViewMode('2D')}
-                            title={t('b2b_location.mode_2d_aria', 'Vista cartográfica 2D')}
-                            aria-label={t('b2b_location.mode_2d_aria', 'Vista cartográfica 2D')}
-                            aria-pressed={viewMode === '2D'}
-                            className={`${FLAT_ICON_BTN_CLASS} ${
-                                viewMode === '2D'
-                                    ? 'text-[#C68346] border-b-2 border-[#C68346]'
-                                    : ''
-                            }`}
-                        >
-                            <span className="material-symbols-outlined text-[20px]">layers</span>
-                        </button>
-                        <button
-                            type="button"
-                            onClick={() => setViewMode('3D')}
-                            disabled={!activeCoordinates}
-                            title={t('b2b_location.mode_3d_aria', 'Vista fotorrealista 3D')}
-                            aria-label={t('b2b_location.mode_3d_aria', 'Vista fotorrealista 3D')}
-                            aria-pressed={viewMode === '3D'}
-                            className={`${FLAT_ICON_BTN_CLASS} ${
-                                viewMode === '3D'
-                                    ? 'text-[#C68346] border-b-2 border-[#C68346]'
-                                    : ''
-                            }`}
-                        >
-                            <span className="material-symbols-outlined text-[20px]">
-                                deployed_code
-                            </span>
-                        </button>
+    const allPoisOrdered = useMemo(
+        () => [...emergencyPois, ...logisticsPois],
+        [emergencyPois, logisticsPois]
+    );
 
-                        {intelligence?.kmzAsset && (
-                            <span className="text-[11px] font-mono tabular-nums text-[#475569] dark:text-[#8A93A6] ml-fib-8 truncate max-w-[240px]">
-                                {t('b2b_location.kmz_loaded', 'KMZ')}{' '}
-                                {formatBytesCompact(intelligence.kmzAsset.originalBytes)} ➔{' '}
-                                {formatBytesCompact(intelligence.kmzAsset.optimizedBytes)} (-
-                                {intelligence.kmzAsset.savingsPct.toFixed(0)}%)
-                            </span>
+    return (
+        <div className="w-full flex flex-col lg:flex-row select-none font-sans rounded-none shadow-none bg-[#FFFFFF] dark:bg-[#000000]">
+            {/* Input oculto único compartido para carga KMZ/KML */}
+            {!readOnly && (
+                <input
+                    ref={kmzInputRef}
+                    type="file"
+                    accept=".kmz,.kml,application/vnd.google-earth.kmz,application/vnd.google-earth.kml+xml"
+                    autoComplete="off"
+                    spellCheck={false}
+                    onChange={handleKmzFileChange}
+                    className="hidden"
+                />
+            )}
+
+            {!hasExactCoordinates ? (
+                <>
+                    {/* ══ ESTADO 1 — SIN COORDENADAS EXACTAS · ÁREA MAYOR (61.8%) ══ */}
+                    <div className="w-full lg:w-[61.8%] min-w-0 flex flex-col bg-[#FFFFFF] dark:bg-[#000000]">
+                        {isBusy && (
+                            <M3LinearProgress
+                                indeterminate
+                                ariaLabel={t(
+                                    'b2b_location.loading_intelligence',
+                                    'ACTUALIZANDO UBICACIÓN'
+                                )}
+                            />
                         )}
+
+                        {errorMessage && (
+                            <div className="px-fib-21 py-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] border-l-[3px] border-l-[#C68346] bg-[#FFFFFF] dark:bg-[#000000] text-[14px] font-mono font-semibold text-[#0F172A] dark:text-[#F3F4F6] flex items-center gap-fib-8">
+                                <span className="material-symbols-outlined text-[20px] text-[#C68346] shrink-0">
+                                    warning
+                                </span>
+                                <span className="truncate">{errorMessage}</span>
+                            </div>
+                        )}
+
+                        <div className="px-fib-21 py-fib-34 space-y-fib-21">
+                            {/* Encabezado de excepción 1 línea con barra 3px cobre */}
+                            <div className="border-l-[3px] border-l-[#C68346] pl-fib-13 flex items-center justify-between gap-fib-13">
+                                <div className="flex items-center gap-fib-8 min-w-0">
+                                    <span className="material-symbols-outlined text-[22px] text-[#C68346] shrink-0">
+                                        warning
+                                    </span>
+                                    <h2 className="text-[15px] font-mono font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                                        {t(
+                                            'b2b_location.exact_pending_header',
+                                            'UBICACIÓN EXACTA PENDIENTE'
+                                        )}
+                                        {communeDisplay
+                                            ? ` · ${t('b2b_location.commune_of', 'COMUNA DE')} ${communeDisplay.toUpperCase()}`
+                                            : ''}
+                                    </h2>
+                                </div>
+                                {!readOnly && hasDocuments && onReprocessCas && (
+                                    <button
+                                        type="button"
+                                        onClick={() => void handleTriggerReprocess()}
+                                        disabled={isBusy}
+                                        title={t(
+                                            'b2b_location.reextract_utm_aria',
+                                            'Re-extraer coordenadas desde documentos cargados'
+                                        )}
+                                        aria-label={t(
+                                            'b2b_location.reextract_utm_aria',
+                                            'Re-extraer coordenadas desde documentos cargados'
+                                        )}
+                                        className={FLAT_ICON_BTN_CLASS}
+                                    >
+                                        <span className="material-symbols-outlined text-[22px]">
+                                            refresh
+                                        </span>
+                                    </button>
+                                )}
+                            </div>
+
+                            {/* Únicamente 2 acciones limpias (>= 56px), jamás duplicadas */}
+                            {!readOnly ? (
+                                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-fib-13 pt-fib-8">
+                                    <button
+                                        type="button"
+                                        onClick={openCoordinateModal}
+                                        disabled={savingLocation}
+                                        className="min-h-[56px] px-fib-21 border border-[#E2E8F0] dark:border-[#12151C] border-l-[3px] border-l-[#C68346] bg-[#FFFFFF] dark:bg-[#000000] hover:bg-[#F8FAFC] dark:hover:bg-[#07090D] text-[15px] font-mono font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6] inline-flex items-center justify-center gap-fib-13 transition-colors cursor-pointer rounded-none shadow-none disabled:opacity-40"
+                                    >
+                                        <span className="material-symbols-outlined text-[22px] text-[#C68346]">
+                                            edit_location_alt
+                                        </span>
+                                        <span>
+                                            {t(
+                                                'b2b_location.enter_utm_gps_btn',
+                                                'INGRESAR UTM / GPS'
+                                            )}
+                                        </span>
+                                    </button>
+
+                                    <button
+                                        type="button"
+                                        onClick={() => kmzInputRef.current?.click()}
+                                        disabled={uploadingKmz}
+                                        className="min-h-[56px] px-fib-21 border border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000] hover:bg-[#F8FAFC] dark:hover:bg-[#07090D] text-[15px] font-mono font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6] inline-flex items-center justify-center gap-fib-13 transition-colors cursor-pointer rounded-none shadow-none disabled:opacity-40"
+                                    >
+                                        <span className="material-symbols-outlined text-[22px] text-[#475569] dark:text-[#8A93A6]">
+                                            upload_file
+                                        </span>
+                                        <span>
+                                            {t(
+                                                'b2b_location.upload_kmz_kml_btn',
+                                                'CARGAR KMZ / KML'
+                                            )}
+                                        </span>
+                                    </button>
+                                </div>
+                            ) : (
+                                <div className="text-[15px] font-mono text-[#475569] dark:text-[#8A93A6]">
+                                    {t(
+                                        'b2b_location.pending_registration',
+                                        '[Pendiente de registro]'
+                                    )}
+                                </div>
+                            )}
+                        </div>
                     </div>
 
-                    <div className="flex items-center gap-fib-8 shrink-0">
-                        {!readOnly && (
-                            <>
-                                <input
-                                    ref={kmzInputRef}
-                                    type="file"
-                                    accept=".kmz,.kml,application/vnd.google-earth.kmz,application/vnd.google-earth.kml+xml"
-                                    autoComplete="off"
-                                    spellCheck={false}
-                                    onChange={handleKmzFileChange}
-                                    className="hidden"
-                                />
+                    {/* ══ ESTADO 1 — SIN COORDENADAS EXACTAS · ÁREA MENOR (38.2%) ══ */}
+                    <aside className="w-full lg:w-[38.2%] min-w-0 flex flex-col border-t lg:border-t-0 lg:border-l border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#07090D]">
+                        {renderEmergencyStrip()}
+
+                        <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C]">
+                            <div className="px-fib-13 py-fib-13 flex items-center justify-between gap-fib-13">
+                                <span className="inline-flex items-center gap-fib-8 text-[15px] font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
+                                    <span className="material-symbols-outlined text-[20px] text-[#475569] dark:text-[#8A93A6]">
+                                        local_hospital
+                                    </span>
+                                    {t('b2b_location.cap_rescue_ds132', 'Rescate DS 132')}
+                                </span>
+                                <span className="text-[13px] font-mono text-[#475569] dark:text-[#8A93A6]">
+                                    {t(
+                                        'b2b_location.pending_registration',
+                                        '[Pendiente de registro]'
+                                    )}
+                                </span>
+                            </div>
+
+                            <div className="px-fib-13 py-fib-13 flex items-center justify-between gap-fib-13">
+                                <span className="inline-flex items-center gap-fib-8 text-[15px] font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
+                                    <span className="material-symbols-outlined text-[20px] text-[#475569] dark:text-[#8A93A6]">
+                                        air
+                                    </span>
+                                    {t('b2b_location.cap_climate_crane', 'Clima e Izaje')}
+                                </span>
+                                <span className="text-[13px] font-mono text-[#475569] dark:text-[#8A93A6]">
+                                    {t(
+                                        'b2b_location.pending_registration',
+                                        '[Pendiente de registro]'
+                                    )}
+                                </span>
+                            </div>
+
+                            <div className="px-fib-13 py-fib-13 flex items-center justify-between gap-fib-13">
+                                <span className="inline-flex items-center gap-fib-8 text-[15px] font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
+                                    <span className="material-symbols-outlined text-[20px] text-[#475569] dark:text-[#8A93A6]">
+                                        sensors
+                                    </span>
+                                    {t('b2b_location.cap_seismic_diesel', 'Sismos y Diésel')}
+                                </span>
+                                <span className="text-[13px] font-mono text-[#475569] dark:text-[#8A93A6]">
+                                    {t(
+                                        'b2b_location.pending_registration',
+                                        '[Pendiente de registro]'
+                                    )}
+                                </span>
+                            </div>
+                        </div>
+                    </aside>
+                </>
+            ) : (
+                <>
+                    {/* ══ ESTADO 2 — CON COORDENADAS EXACTAS · ÁREA MAYOR (61.8%) ══ */}
+                    <div className="w-full lg:w-[61.8%] min-w-0 flex flex-col bg-[#FFFFFF] dark:bg-[#000000]">
+                        {/* 1 SOLA barra superior contextual (56px, MBUX Zero-Layer, Icon-First puro 48x48) */}
+                        <div className="h-14 px-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000] flex items-center justify-between gap-fib-8">
+                            <div className="flex items-center shrink-0">
                                 <button
                                     type="button"
-                                    onClick={() => kmzInputRef.current?.click()}
-                                    disabled={uploadingKmz}
+                                    onClick={() => setViewMode('2D')}
+                                    title={t('b2b_location.mode_2d_label', 'Mapa satelital 2D')}
+                                    aria-label={t(
+                                        'b2b_location.mode_2d_label',
+                                        'Mapa satelital 2D'
+                                    )}
+                                    aria-pressed={viewMode === '2D'}
+                                    className={`min-w-[48px] min-h-[48px] h-14 bg-transparent border-0 border-b-2 outline-none inline-flex items-center justify-center transition-colors cursor-pointer rounded-none shadow-none ${
+                                        viewMode === '2D'
+                                            ? 'border-[#C68346] text-[#C68346]'
+                                            : 'border-transparent text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
+                                    }`}
+                                >
+                                    <span className="material-symbols-outlined text-[22px]">
+                                        satellite_alt
+                                    </span>
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setViewMode('3D')}
+                                    title={t('b2b_location.mode_3d_label', 'Vista 3D')}
+                                    aria-label={t('b2b_location.mode_3d_label', 'Vista 3D')}
+                                    aria-pressed={viewMode === '3D'}
+                                    className={`min-w-[48px] min-h-[48px] h-14 bg-transparent border-0 border-b-2 outline-none inline-flex items-center justify-center transition-colors cursor-pointer rounded-none shadow-none ${
+                                        viewMode === '3D'
+                                            ? 'border-[#C68346] text-[#C68346]'
+                                            : 'border-transparent text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
+                                    }`}
+                                >
+                                    <span className="material-symbols-outlined text-[22px]">
+                                        deployed_code
+                                    </span>
+                                </button>
+                            </div>
+
+                            <div className="flex items-center shrink-0">
+                                {!readOnly && (
+                                    <>
+                                        <button
+                                            type="button"
+                                            onClick={openCoordinateModal}
+                                            disabled={savingLocation}
+                                            title={t(
+                                                'b2b_location.edit_coords_btn',
+                                                'Ingresar coordenadas UTM o WGS84'
+                                            )}
+                                            aria-label={t(
+                                                'b2b_location.edit_coords_btn',
+                                                'Ingresar coordenadas UTM o WGS84'
+                                            )}
+                                            className={FLAT_ICON_BTN_CLASS}
+                                        >
+                                            <span className="material-symbols-outlined text-[22px]">
+                                                edit_location_alt
+                                            </span>
+                                        </button>
+
+                                        <button
+                                            type="button"
+                                            onClick={() => kmzInputRef.current?.click()}
+                                            disabled={uploadingKmz}
+                                            title={t(
+                                                'b2b_location.upload_kmz_aria',
+                                                'Cargar archivo KMZ o KML'
+                                            )}
+                                            aria-label={t(
+                                                'b2b_location.upload_kmz_aria',
+                                                'Cargar archivo KMZ o KML'
+                                            )}
+                                            className={FLAT_ICON_BTN_CLASS}
+                                        >
+                                            <span className="material-symbols-outlined text-[22px]">
+                                                upload_file
+                                            </span>
+                                        </button>
+                                    </>
+                                )}
+
+                                <button
+                                    type="button"
+                                    onClick={() => void handleExportKmz()}
+                                    disabled={exportingKmz}
                                     title={t(
-                                        'b2b_location.upload_kmz_aria',
-                                        'Cargar archivo KMZ o KML'
+                                        'b2b_location.export_kmz_aria',
+                                        'Exportar archivo KMZ'
                                     )}
                                     aria-label={t(
-                                        'b2b_location.upload_kmz_aria',
-                                        'Cargar archivo KMZ o KML'
+                                        'b2b_location.export_kmz_aria',
+                                        'Exportar archivo KMZ'
                                     )}
                                     className={FLAT_ICON_BTN_CLASS}
                                 >
-                                    <span className="material-symbols-outlined text-[20px]">
-                                        upload_file
+                                    <span className="material-symbols-outlined text-[22px]">
+                                        download
                                     </span>
                                 </button>
-                            </>
-                        )}
 
-                        <button
-                            type="button"
-                            onClick={handleExportKmz}
-                            disabled={exportingKmz || !activeCoordinates}
-                            title={t('b2b_location.export_kmz_aria', 'Exportar archivo KMZ')}
-                            aria-label={t('b2b_location.export_kmz_aria', 'Exportar archivo KMZ')}
-                            className={FLAT_ICON_BTN_CLASS}
-                        >
-                            <span className="material-symbols-outlined text-[20px]">download</span>
-                        </button>
-
-                        <button
-                            type="button"
-                            onClick={handleExportEmergencyPdf}
-                            disabled={exportingPdf || !intelligence}
-                            title={t(
-                                'b2b_location.export_pdf_aria',
-                                'Descargar ficha de emergencia DS 132 en PDF'
-                            )}
-                            aria-label={t(
-                                'b2b_location.export_pdf_aria',
-                                'Descargar ficha de emergencia DS 132 en PDF'
-                            )}
-                            className={FLAT_ICON_BTN_CLASS}
-                        >
-                            <span className="material-symbols-outlined text-[20px]">
-                                picture_as_pdf
-                            </span>
-                        </button>
-
-                        {externalGoogleMapsUrl && (
-                            <a
-                                href={externalGoogleMapsUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                title={t(
-                                    'b2b_location.open_gmaps_aria',
-                                    'Abrir ubicación en Google Maps'
-                                )}
-                                aria-label={t(
-                                    'b2b_location.open_gmaps_aria',
-                                    'Abrir ubicación en Google Maps'
-                                )}
-                                className={FLAT_ICON_BTN_CLASS}
-                            >
-                                <span className="material-symbols-outlined text-[20px]">
-                                    open_in_new
-                                </span>
-                            </a>
-                        )}
-
-                        <button
-                            type="button"
-                            onClick={() => void loadIntelligence(true)}
-                            disabled={loading}
-                            title={t(
-                                'b2b_location.refresh_aria',
-                                'Actualizar inteligencia territorial'
-                            )}
-                            aria-label={t(
-                                'b2b_location.refresh_aria',
-                                'Actualizar inteligencia territorial'
-                            )}
-                            className={FLAT_ICON_BTN_CLASS}
-                        >
-                            <span className="material-symbols-outlined text-[20px]">refresh</span>
-                        </button>
-                    </div>
-                </div>
-
-                {/* Progreso lineal M3 (4px, rounded-none, sin texto efímero) */}
-                {isBusy && (
-                    <M3LinearProgress
-                        indeterminate
-                        ariaLabel={t(
-                            'b2b_location.loading_intelligence',
-                            'CARGANDO INTELIGENCIA TERRITORIAL'
-                        )}
-                    />
-                )}
-
-                {errorMessage && (
-                    <div className="px-fib-13 py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] border-l-[3px] border-l-[#C68346] bg-[#FFFFFF] dark:bg-[#000000] text-[12px] font-mono text-[#C68346] flex items-center gap-fib-8">
-                        <span className="material-symbols-outlined text-[16px]">warning</span>
-                        <span className="truncate">{errorMessage}</span>
-                    </div>
-                )}
-
-                {/* Visor Principal: desmontaje real de 3D al conmutar a 2D */}
-                <div className="w-full">
-                    {viewMode === '3D' && activeCoordinates ? (
-                        <SitePhotorealistic3DStageLazy
-                            coordinates={activeCoordinates}
-                            elevationM={elevationM}
-                            projectName={projectName}
-                            accountId={accountId}
-                            kmzGeoJson={intelligence?.kmzAsset?.geoJson ?? null}
-                            criticalPois={criticalPois}
-                            activeRoutePolyline={selectedPoi?.routePolyline ?? null}
-                            selectedPoiId={selectedPoiId}
-                            onSelectPoi={handleSelectPoi}
-                            heightPx={440}
-                            className="border-0"
-                        />
-                    ) : (
-                        <SovereignGeoMapLazy
-                            fix={canonicalFix}
-                            interactive={true}
-                            label={projectName}
-                            kmzGeoJson={intelligence?.kmzAsset?.geoJson ?? null}
-                            criticalPois={map2DPois}
-                            activeRoutePolyline={selectedPoi?.routePolyline ?? null}
-                            selectedPoiId={selectedPoiId}
-                            onSelectPoi={handleSelectPoi}
-                            autoFitBounds={true}
-                            heightPx={440}
-                            className="border-0"
-                        />
-                    )}
-                </div>
-
-                {/* Cinta inferior mono tabular-nums (UTM SIRGAS · Cota m.s.n.m. · Ruta activa · DS 594 · Offline) */}
-                <div className="px-fib-13 py-fib-8 border-t border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#07090D] flex items-center justify-between gap-fib-13 flex-wrap text-[12px] font-mono tabular-nums">
-                    <div className="flex items-center gap-fib-13 flex-wrap min-w-0">
-                        <div className="inline-flex items-center gap-1 min-w-0">
-                            <span className="text-[#0F172A] dark:text-[#F3F4F6] select-text truncate">
-                                {utmDisplay ||
-                                    t(
-                                        'b2b_location.no_coordinates',
-                                        '[Información técnica no declarada en ficha]'
+                                <button
+                                    type="button"
+                                    onClick={() => void handleExportEmergencyPdf()}
+                                    disabled={exportingPdf || !intelligence}
+                                    title={t(
+                                        'b2b_location.export_pdf_aria',
+                                        'Descargar ficha de emergencia DS 132 en PDF'
                                     )}
-                            </span>
-                            {utmDisplay && <CopyButton value={utmDisplay} />}
+                                    aria-label={t(
+                                        'b2b_location.export_pdf_aria',
+                                        'Descargar ficha de emergencia DS 132 en PDF'
+                                    )}
+                                    className={FLAT_ICON_BTN_CLASS}
+                                >
+                                    <span className="material-symbols-outlined text-[22px]">
+                                        picture_as_pdf
+                                    </span>
+                                </button>
+
+                                {externalGoogleMapsUrl && (
+                                    <a
+                                        href={externalGoogleMapsUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        title={t(
+                                            'b2b_location.open_gmaps_aria',
+                                            'Abrir ubicación en Google Maps'
+                                        )}
+                                        aria-label={t(
+                                            'b2b_location.open_gmaps_aria',
+                                            'Abrir ubicación en Google Maps'
+                                        )}
+                                        className={FLAT_ICON_BTN_CLASS}
+                                    >
+                                        <span className="material-symbols-outlined text-[22px]">
+                                            open_in_new
+                                        </span>
+                                    </a>
+                                )}
+
+                                <button
+                                    type="button"
+                                    onClick={() => void handleRefreshAll()}
+                                    disabled={loading || envLoading}
+                                    title={t(
+                                        'b2b_location.refresh_aria',
+                                        'Actualizar ubicación y servicios'
+                                    )}
+                                    aria-label={t(
+                                        'b2b_location.refresh_aria',
+                                        'Actualizar ubicación y servicios'
+                                    )}
+                                    className={FLAT_ICON_BTN_CLASS}
+                                >
+                                    <span className="material-symbols-outlined text-[22px]">
+                                        refresh
+                                    </span>
+                                </button>
+                            </div>
                         </div>
 
-                        <span className="inline-flex items-center gap-1 text-[#475569] dark:text-[#8A93A6]">
-                            <span className="material-symbols-outlined text-[15px]">altitude</span>
-                            {typeof elevationM === 'number' && Number.isFinite(elevationM)
-                                ? `${Math.round(elevationM)} ${t('b2b_location.elevation_unit', 'm.s.n.m.')}`
-                                : '-- m.s.n.m.'}
-                        </span>
+                        {(isBusy || envLoading) && (
+                            <M3LinearProgress
+                                indeterminate
+                                ariaLabel={t(
+                                    'b2b_location.loading_intelligence',
+                                    'ACTUALIZANDO UBICACIÓN'
+                                )}
+                            />
+                        )}
 
-                        {intelligence?.weather &&
-                            typeof intelligence.weather.temperatureC === 'number' &&
-                            Number.isFinite(intelligence.weather.temperatureC) && (() => {
-                                const w = intelligence.weather!;
-                                const isWeatherAlert =
-                                    w.freezingAlert || w.highWindAlert || w.stormAlert;
-                                const weatherAlertCode = w.stormAlert
-                                    ? t('b2b_location.weather_storm_alert', 'TORMENTA')
-                                    : w.freezingAlert
-                                      ? t('b2b_location.weather_freezing_alert', 'HELADA')
-                                      : w.highWindAlert
-                                        ? t('b2b_location.weather_high_wind_alert', 'VIENTO >=50')
-                                        : '';
-                                return (
+                        {errorMessage && (
+                            <div className="px-fib-13 py-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] border-l-[3px] border-l-[#C68346] bg-[#FFFFFF] dark:bg-[#000000] text-[14px] font-mono font-semibold text-[#0F172A] dark:text-[#F3F4F6] flex items-center gap-fib-8">
+                                <span className="material-symbols-outlined text-[20px] text-[#C68346] shrink-0">
+                                    warning
+                                </span>
+                                <span className="truncate">{errorMessage}</span>
+                            </div>
+                        )}
+
+                        {/* Visor Principal (500px, embedBare sin cabecera ni footer duplicados) */}
+                        <div className="w-full">
+                            {viewMode === '3D' && rawCoordinates ? (
+                                <SitePhotorealistic3DStageLazy
+                                    coordinates={rawCoordinates}
+                                    elevationM={elevationM}
+                                    projectName={projectName}
+                                    accountId={accountId}
+                                    kmzGeoJson={intelligence?.kmzAsset?.geoJson ?? null}
+                                    criticalPois={criticalPois}
+                                    activeRoutePolyline={selectedPoi?.routePolyline ?? null}
+                                    selectedPoiId={selectedPoiId}
+                                    onSelectPoi={handleSelectPoi}
+                                    heightPx={500}
+                                    className="border-0"
+                                />
+                            ) : (
+                                <SovereignGeoMapLazy
+                                    fix={canonicalFix}
+                                    interactive={true}
+                                    embedBare={true}
+                                    basemapId="google-hybrid"
+                                    label={projectName}
+                                    kmzGeoJson={intelligence?.kmzAsset?.geoJson ?? null}
+                                    criticalPois={map2DPois}
+                                    activeRoutePolyline={selectedPoi?.routePolyline ?? null}
+                                    selectedPoiId={selectedPoiId}
+                                    onSelectPoi={handleSelectPoi}
+                                    autoFitBounds={true}
+                                    heightPx={500}
+                                    className="border-0"
+                                />
+                            )}
+                        </div>
+
+                        {/* 1 SOLA cinta inferior unificada (Fila 1: UTM · WGS84 · Altitud | Fila 2: Clima vivo · Luz día · Excepciones ISA-101) */}
+                        <div className="border-t border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000] divide-y divide-[#E2E8F0] dark:divide-[#12151C] font-mono tabular-nums">
+                            {/* Fila 1: UTM · WGS84 · Altitud */}
+                            <div className="px-fib-13 py-fib-13 flex items-center gap-fib-21 flex-wrap text-[15px]">
+                                <div className="inline-flex items-center gap-fib-8 min-w-0">
+                                    <span className="text-[13px] font-bold uppercase text-[#475569] dark:text-[#8A93A6]">
+                                        UTM
+                                    </span>
+                                    <span className="font-semibold text-[#0F172A] dark:text-[#F3F4F6] select-text">
+                                        {utmDisplay}
+                                    </span>
+                                    {utmDisplay && (
+                                        <CopyButton
+                                            value={utmDisplay}
+                                            title={t('core_geo.copy_utm', 'Copiar UTM')}
+                                        />
+                                    )}
+                                </div>
+
+                                <div className="inline-flex items-center gap-fib-8 min-w-0">
+                                    <span className="text-[13px] font-bold uppercase text-[#475569] dark:text-[#8A93A6]">
+                                        WGS84
+                                    </span>
+                                    <span className="font-semibold text-[#0F172A] dark:text-[#F3F4F6] select-text">
+                                        {wgsDisplay}
+                                    </span>
+                                    {wgsDisplay && (
+                                        <CopyButton
+                                            value={wgsDisplay}
+                                            title={t('core_geo.copy_wgs84', 'Copiar WGS84')}
+                                        />
+                                    )}
+                                </div>
+
+                                <div
+                                    className={`inline-flex items-center gap-fib-8 ${
+                                        hipobariaActive
+                                            ? 'border-l-[3px] border-l-[#C68346] pl-fib-8'
+                                            : ''
+                                    }`}
+                                >
                                     <span
-                                        aria-label={t(
-                                            'b2b_location.weather_aria',
-                                            'Condición meteorológica en faena'
-                                        )}
-                                        title={w.conditionText || undefined}
-                                        className={`inline-flex items-center gap-1 ${
-                                            isWeatherAlert
-                                                ? 'font-bold text-[#C68346]'
+                                        className={`material-symbols-outlined text-[18px] ${
+                                            hipobariaActive
+                                                ? 'text-[#C68346]'
                                                 : 'text-[#475569] dark:text-[#8A93A6]'
                                         }`}
                                     >
-                                        <span className="material-symbols-outlined text-[15px]">
-                                            device_thermostat
-                                        </span>
-                                        {`${Math.round(w.temperatureC!)}°C`}
-                                        {typeof w.windKph === 'number' &&
-                                        Number.isFinite(w.windKph)
-                                            ? ` · ${Math.round(w.windKph)} km/h`
-                                            : ''}
-                                        {isWeatherAlert && weatherAlertCode
-                                            ? ` · ${weatherAlertCode}`
-                                            : ''}
+                                        altitude
                                     </span>
-                                );
-                            })()}
+                                    <span className="font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
+                                        {typeof elevationM === 'number' &&
+                                        Number.isFinite(elevationM)
+                                            ? `${Math.round(elevationM).toLocaleString('es-CL')} ${t('b2b_location.elevation_unit', 'm.s.n.m.')}`
+                                            : '-- m.s.n.m.'}
+                                    </span>
+                                    {hipobariaActive && (
+                                        <span className="text-[13px] font-bold uppercase text-[#0F172A] dark:text-[#F3F4F6]">
+                                            {t('b2b_location.hipobaria_alert', 'DS 594 HIPOBARIA')}
+                                        </span>
+                                    )}
+                                </div>
+                            </div>
 
-                        {selectedPoi && (
-                            <span className="inline-flex items-center gap-1 text-[#00AEEF] font-bold">
-                                <span className="material-symbols-outlined text-[15px]">
-                                    directions
-                                </span>
-                                {formatDistanceMin(selectedPoi.distanceKm, selectedPoi.durationMin)}
-                            </span>
-                        )}
+                            {/* Fila 2: Clima vivo (envSnapshot.currentWeather) · Luz día · Excepciones ISA-101 reales */}
+                            {(liveWeather ||
+                                envSnapshot?.solarWindow ||
+                                selectedPoi ||
+                                activeGateExceptions.length > 0 ||
+                                envSnapshot?.seismicEvents?.some(
+                                    (ev) => ev.postSeismicChecklistRequired
+                                ) ||
+                                isFromOfflineCache) && (
+                                <div className="px-fib-13 py-fib-13 flex items-center justify-between gap-fib-13 flex-wrap text-[14px]">
+                                    <div className="flex items-center gap-fib-21 flex-wrap min-w-0">
+                                        {liveWeather &&
+                                            typeof liveWeather.temperatureC === 'number' &&
+                                            Number.isFinite(liveWeather.temperatureC) && (
+                                                <span
+                                                    aria-label={t(
+                                                        'b2b_location.weather_aria',
+                                                        'Condición meteorológica en faena'
+                                                    )}
+                                                    title={liveWeather.conditionText || undefined}
+                                                    className="inline-flex items-center gap-1.5 text-[#0F172A] dark:text-[#F3F4F6]"
+                                                >
+                                                    <span className="material-symbols-outlined text-[18px] text-[#475569] dark:text-[#8A93A6]">
+                                                        device_thermostat
+                                                    </span>
+                                                    <span className="font-semibold">
+                                                        {`${Math.round(liveWeather.temperatureC)}°C`}
+                                                    </span>
+                                                    {typeof liveWeather.windKph === 'number' &&
+                                                        Number.isFinite(liveWeather.windKph) && (
+                                                            <span className="text-[#475569] dark:text-[#8A93A6]">
+                                                                ·{' '}
+                                                                {Math.round(liveWeather.windKph)}
+                                                                {typeof liveWeather.windGustKph ===
+                                                                    'number' &&
+                                                                Number.isFinite(
+                                                                    liveWeather.windGustKph
+                                                                ) &&
+                                                                liveWeather.windGustKph >
+                                                                    liveWeather.windKph
+                                                                    ? ` / ${Math.round(
+                                                                          liveWeather.windGustKph
+                                                                      )}`
+                                                                    : ''}{' '}
+                                                                km/h
+                                                            </span>
+                                                        )}
+                                                </span>
+                                            )}
 
-                        {envSnapshot?.solarWindow && (
-                            <span className="inline-flex items-center gap-1 text-[#475569] dark:text-[#8A93A6]">
-                                <span className="material-symbols-outlined text-[15px]">wb_sunny</span>
-                                {envSnapshot.solarWindow.sunriseLocal}–
-                                {envSnapshot.solarWindow.sunsetLocal}
-                            </span>
-                        )}
+                                        {envSnapshot?.solarWindow && (
+                                            <span className="inline-flex items-center gap-1.5 text-[#475569] dark:text-[#8A93A6]">
+                                                <span className="material-symbols-outlined text-[18px]">
+                                                    wb_sunny
+                                                </span>
+                                                {envSnapshot.solarWindow.sunriseLocal}–
+                                                {envSnapshot.solarWindow.sunsetLocal}
+                                            </span>
+                                        )}
+
+                                        {selectedPoi && (
+                                            <span className="inline-flex items-center gap-1.5 font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
+                                                <span className="material-symbols-outlined text-[18px] text-[#00AEEF]">
+                                                    directions
+                                                </span>
+                                                {formatDistanceMin(
+                                                    selectedPoi.distanceKm,
+                                                    selectedPoi.durationMin
+                                                )}
+                                            </span>
+                                        )}
+                                    </div>
+
+                                    {/* Excepciones ISA-101 activas con summary/triggerMetric explícito */}
+                                    <div className="flex items-center gap-fib-13 flex-wrap shrink-0">
+                                        {activeGateExceptions.map((gate) => {
+                                            const reasonText =
+                                                gate.summary ||
+                                                gate.triggerMetric ||
+                                                gate.detail;
+                                            return (
+                                                <span
+                                                    key={gate.code}
+                                                    className="border-l-[3px] border-l-[#C68346] pl-fib-8 inline-flex items-center gap-1.5 font-bold uppercase text-[13px] text-[#0F172A] dark:text-[#F3F4F6]"
+                                                >
+                                                    <span className="material-symbols-outlined text-[18px] text-[#C68346]">
+                                                        warning
+                                                    </span>
+                                                    <span>
+                                                        {getGateShortLabel(gate.code, t)} ·{' '}
+                                                        {reasonText}
+                                                    </span>
+                                                </span>
+                                            );
+                                        })}
+
+                                        {envSnapshot?.seismicEvents?.some(
+                                            (ev) => ev.postSeismicChecklistRequired
+                                        ) && (
+                                            <span className="border-l-[3px] border-l-[#C68346] pl-fib-8 inline-flex items-center gap-1.5 font-bold uppercase text-[13px] text-[#0F172A] dark:text-[#F3F4F6]">
+                                                <span className="material-symbols-outlined text-[18px] text-[#C68346]">
+                                                    sensors
+                                                </span>
+                                                {t(
+                                                    'b2b_location.post_seismic_clear',
+                                                    'REVISIÓN POST-SISMO'
+                                                )}
+                                            </span>
+                                        )}
+
+                                        {isFromOfflineCache && (
+                                            <span className="inline-flex items-center gap-1.5 font-semibold uppercase text-[13px] text-[#475569] dark:text-[#8A93A6]">
+                                                <span className="material-symbols-outlined text-[18px] text-[#C68346]">
+                                                    cloud_off
+                                                </span>
+                                                {t(
+                                                    'b2b_location.saved_local_clear',
+                                                    'DATOS EN EQUIPO'
+                                                )}
+                                            </span>
+                                        )}
+                                    </div>
+                                </div>
+                            )}
+                        </div>
                     </div>
 
-                    <div className="flex items-center gap-fib-13 shrink-0">
-                        {envSnapshot?.operationalGates?.some(
-                            (g) => g.code === 'CRANE_LIFT' && g.status === 'NO_GO'
-                        ) && (
-                            <span className="inline-flex items-center gap-1 font-bold uppercase text-[#C68346]">
-                                <span className="material-symbols-outlined text-[15px]">
-                                    warning
+                    {/* ══ ESTADO 2 — CON COORDENADAS EXACTAS · ÁREA MENOR (38.2%) ══ */}
+                    <aside className="w-full lg:w-[38.2%] min-w-0 flex flex-col border-t lg:border-t-0 lg:border-l border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#07090D]">
+                        {/* 4 pestañas Icon-First puras (grid-cols-4, h-12 / 48px, cero truncamiento) */}
+                        <div className="grid grid-cols-4 h-12 border-b border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#07090D]">
+                            <button
+                                type="button"
+                                onClick={() => setPanelSubView('POIS')}
+                                title={t(
+                                    'b2b_location.subview_emergencies',
+                                    'EMERGENCIAS Y RESCATE'
+                                )}
+                                aria-label={t(
+                                    'b2b_location.subview_emergencies',
+                                    'EMERGENCIAS Y RESCATE'
+                                )}
+                                aria-pressed={panelSubView === 'POIS'}
+                                className={`h-12 min-w-[48px] bg-transparent border-0 border-b-2 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none transition-colors ${
+                                    panelSubView === 'POIS'
+                                        ? 'border-[#C68346] text-[#C68346]'
+                                        : 'border-transparent text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
+                                }`}
+                            >
+                                <span className="material-symbols-outlined text-[22px]">
+                                    local_hospital
                                 </span>
-                                {t('b2b_location.crane_nogo_badge', 'IZAJE NO-GO')}
-                            </span>
-                        )}
+                            </button>
 
-                        {envSnapshot?.seismicEvents?.some(
-                            (ev) => ev.postSeismicChecklistRequired
-                        ) && (
-                            <span className="inline-flex items-center gap-1 font-bold uppercase text-[#C68346]">
-                                <span className="material-symbols-outlined text-[15px]">
+                            <button
+                                type="button"
+                                onClick={() => setPanelSubView('CLIMATE')}
+                                title={t('b2b_location.ops_climate_header_short', 'CLIMA Y OPERACIÓN')}
+                                aria-label={t(
+                                    'b2b_location.ops_climate_header_short',
+                                    'CLIMA Y OPERACIÓN'
+                                )}
+                                aria-pressed={panelSubView === 'CLIMATE'}
+                                className={`h-12 min-w-[48px] bg-transparent border-0 border-b-2 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none transition-colors ${
+                                    panelSubView === 'CLIMATE'
+                                        ? 'border-[#C68346] text-[#C68346]'
+                                        : 'border-transparent text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
+                                }`}
+                            >
+                                <span className="material-symbols-outlined text-[22px]">air</span>
+                            </button>
+
+                            <button
+                                type="button"
+                                onClick={() => setPanelSubView('SEISMIC')}
+                                title={t('b2b_location.seismic_header_short', 'SISMOS · 250 KM')}
+                                aria-label={t(
+                                    'b2b_location.seismic_header_short',
+                                    'SISMOS · 250 KM'
+                                )}
+                                aria-pressed={panelSubView === 'SEISMIC'}
+                                className={`h-12 min-w-[48px] bg-transparent border-0 border-b-2 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none transition-colors ${
+                                    panelSubView === 'SEISMIC'
+                                        ? 'border-[#C68346] text-[#C68346]'
+                                        : 'border-transparent text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
+                                }`}
+                            >
+                                <span className="material-symbols-outlined text-[22px]">
                                     sensors
                                 </span>
-                                {t('b2b_location.post_seismic_badge', 'POST-SISMO')}
-                            </span>
-                        )}
+                            </button>
 
-                        {hipobariaActive && (
-                            <span className="inline-flex items-center gap-1 font-bold uppercase text-[#C68346]">
-                                <span className="material-symbols-outlined text-[15px]">
-                                    warning
+                            <button
+                                type="button"
+                                onClick={() => setPanelSubView('FUEL')}
+                                title={t('b2b_location.fuel_header_short', 'DIÉSEL CERCANO')}
+                                aria-label={t('b2b_location.fuel_header_short', 'DIÉSEL CERCANO')}
+                                aria-pressed={panelSubView === 'FUEL'}
+                                className={`h-12 min-w-[48px] bg-transparent border-0 border-b-2 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none transition-colors ${
+                                    panelSubView === 'FUEL'
+                                        ? 'border-[#C68346] text-[#C68346]'
+                                        : 'border-transparent text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
+                                }`}
+                            >
+                                <span className="material-symbols-outlined text-[22px]">
+                                    local_gas_station
                                 </span>
-                                {t('b2b_location.hipobaria_alert', 'DS 594 HIPOBARIA')}
-                            </span>
-                        )}
-
-                        {isFromOfflineCache && (
-                            <span className="inline-flex items-center gap-1 uppercase text-[#C68346]">
-                                <span className="material-symbols-outlined text-[15px]">
-                                    cloud_off
-                                </span>
-                                {t('b2b_location.offline_cache_label', 'CACHÉ OFFLINE')}
-                            </span>
-                        )}
-                    </div>
-                </div>
-            </div>
-
-            {/* ── ÁREA MENOR (38.2%): CONMUTADOR ICON-FIRST (PUNTOS CRÍTICOS | CLIMA/AUDITORÍA | SISMOLOGÍA) ── */}
-            <div className="min-w-0 flex flex-col border border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000] rounded-none shadow-none">
-                <div className="px-fib-13 py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#07090D] flex items-center justify-between gap-fib-8">
-                    <div className="flex items-center gap-fib-8">
-                        <button
-                            type="button"
-                            onClick={() => setPanelSubView('POIS')}
-                            aria-label={t('b2b_location.tab_pois_aria', 'Puntos críticos y emergencias')}
-                            title={t('b2b_location.tab_pois_aria', 'Puntos críticos y emergencias')}
-                            aria-pressed={panelSubView === 'POIS'}
-                            className={`${FLAT_ICON_BTN_CLASS} ${
-                                panelSubView === 'POIS'
-                                    ? 'text-[#C68346] border-b-2 border-[#C68346]'
-                                    : ''
-                            }`}
-                        >
-                            <span className="material-symbols-outlined text-[19px]">
-                                local_hospital
-                            </span>
-                        </button>
-                        <button
-                            type="button"
-                            onClick={() => setPanelSubView('CLIMATE')}
-                            aria-label={t(
-                                'b2b_location.tab_climate_aria',
-                                'Clima, compuertas DS 132 y caja negra histórica'
-                            )}
-                            title={t(
-                                'b2b_location.tab_climate_aria',
-                                'Clima, compuertas DS 132 y caja negra histórica'
-                            )}
-                            aria-pressed={panelSubView === 'CLIMATE'}
-                            className={`${FLAT_ICON_BTN_CLASS} ${
-                                panelSubView === 'CLIMATE'
-                                    ? 'text-[#C68346] border-b-2 border-[#C68346]'
-                                    : ''
-                            }`}
-                        >
-                            <span className="material-symbols-outlined text-[19px]">air</span>
-                        </button>
-                        <button
-                            type="button"
-                            onClick={() => setPanelSubView('SEISMIC')}
-                            aria-label={t(
-                                'b2b_location.tab_seismic_aria',
-                                'Sismología y protocolo post-sismo'
-                            )}
-                            title={t(
-                                'b2b_location.tab_seismic_aria',
-                                'Sismología y protocolo post-sismo'
-                            )}
-                            aria-pressed={panelSubView === 'SEISMIC'}
-                            className={`${FLAT_ICON_BTN_CLASS} ${
-                                panelSubView === 'SEISMIC'
-                                    ? 'text-[#C68346] border-b-2 border-[#C68346]'
-                                    : ''
-                            }`}
-                        >
-                            <span className="material-symbols-outlined text-[19px]">sensors</span>
-                        </button>
-                        <button
-                            type="button"
-                            onClick={() => setPanelSubView('FUEL')}
-                            aria-label={t(
-                                'b2b_location.tab_fuel_aria',
-                                'Reporte de precios de combustibles'
-                            )}
-                            title={t(
-                                'b2b_location.tab_fuel_aria',
-                                'Reporte de precios de combustibles'
-                            )}
-                            aria-pressed={panelSubView === 'FUEL'}
-                            className={`${FLAT_ICON_BTN_CLASS} ${
-                                panelSubView === 'FUEL'
-                                    ? 'text-[#C68346] border-b-2 border-[#C68346]'
-                                    : ''
-                            }`}
-                        >
-                            <span className="material-symbols-outlined text-[19px]">
-                                local_gas_station
-                            </span>
-                        </button>
-                    </div>
-                    <span className="text-[11px] font-mono tabular-nums text-[#475569] dark:text-[#8A93A6]">
-                        {panelSubView === 'POIS'
-                            ? criticalPois.length
-                            : panelSubView === 'SEISMIC'
-                              ? envSnapshot?.seismicEvents?.length ?? 0
-                              : panelSubView === 'FUEL'
-                                ? 'CNE'
-                                : envSnapshot?.dailyForecast7d?.length ?? 0}
-                    </span>
-                </div>
-
-                {panelSubView === 'FUEL' ? (
-                    <FaenaFuelPricesPanel
-                        projectId={projectId}
-                        projectName={projectName}
-                        accountId={accountId}
-                        utmFormatted={utmDisplay}
-                    />
-                ) : panelSubView !== 'POIS' ? (
-                    <FaenaEnvironmentalPanel
-                        projectId={projectId}
-                        projectName={projectName}
-                        accountId={accountId}
-                        utmFormatted={utmDisplay}
-                        subView={panelSubView}
-                        snapshot={envSnapshot}
-                        loading={envLoading}
-                        onRefreshSnapshot={() => void loadEnvironmental(true)}
-                    />
-                ) : (
-                    <>
-                        {/* Grupo 1: EMERGENCIAS Y AUTORIDAD */}
-                        <div className="px-fib-13 py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#07090D] flex items-center justify-between">
-                            <span className="text-microcopy font-mono font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
-                                {t('b2b_location.group_emergency', 'EMERGENCIAS Y AUTORIDAD')}
-                            </span>
-                            <span className="text-[11px] font-mono tabular-nums text-[#475569] dark:text-[#8A93A6]">
-                                {emergencyPois.length}
-                            </span>
+                            </button>
                         </div>
-                        <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C]">
-                            {emergencyPois.length > 0 ? (
-                                emergencyPois.map(renderPoiRow)
+
+                        {panelSubView === 'FUEL' ? (
+                            <FaenaFuelPricesPanel
+                                projectId={projectId}
+                                projectName={projectName}
+                                accountId={accountId}
+                                utmFormatted={utmDisplay}
+                                hasExactLocation={hasExactCoordinates}
+                                isApproxLocation={!hasExactCoordinates}
+                                refreshSignal={fuelRefreshSignal}
+                            />
+                        ) : panelSubView !== 'POIS' ? (
+                            <FaenaEnvironmentalPanel
+                                projectId={projectId}
+                                projectName={projectName}
+                                accountId={accountId}
+                                utmFormatted={utmDisplay}
+                                subView={panelSubView}
+                                snapshot={envSnapshot}
+                                loading={envLoading}
+                            />
+                        ) : (
+                            <>
+                                {/* Encabezado completo de la subvista activa */}
+                                <div className="px-fib-13 h-12 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
+                                    <span className="text-[13px] font-mono font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
+                                        {t(
+                                            'b2b_location.subview_emergencies',
+                                            'EMERGENCIAS Y RESCATE'
+                                        )}
+                                    </span>
+                                    <span className="text-[13px] font-mono font-bold tabular-nums text-[#475569] dark:text-[#8A93A6]">
+                                        {allPoisOrdered.length}
+                                    </span>
+                                </div>
+
+                                {/* Tira 131 | 132 | 133 en 1 sola fila hairline */}
+                                {renderEmergencyStrip()}
+
+                                {/* Lista plana de POIs (Emergencias + Logística) */}
+                                <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C]">
+                                    {allPoisOrdered.length > 0 ? (
+                                        allPoisOrdered.map(renderPoiRow)
+                                    ) : (
+                                        <div className="px-fib-13 py-fib-21 text-[15px] font-mono text-[#475569] dark:text-[#8A93A6]">
+                                            {t(
+                                                'b2b_location.no_pois',
+                                                '[Pendiente de registro]'
+                                            )}
+                                        </div>
+                                    )}
+                                </div>
+                            </>
+                        )}
+                    </aside>
+                </>
+            )}
+
+            {/* Modal in-situ para ingreso de coordenadas UTM / WGS84 */}
+            {coordModalOpen && (
+                <div
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label={t(
+                        'b2b_location.coord_modal_title',
+                        'INGRESAR COORDENADAS DE LA FAENA'
+                    )}
+                    className="fixed inset-0 z-[150] flex items-center justify-center p-fib-21 bg-black/75 overflow-y-auto"
+                >
+                    <div className="w-full max-w-lg bg-[#FFFFFF] dark:bg-[#07090D] border border-[#E2E8F0] dark:border-[#12151C] rounded-none shadow-none my-auto">
+                        <header className="flex items-center justify-between px-fib-21 min-h-[55px] bg-[#FFFFFF] dark:bg-[#000000] border-b border-[#E2E8F0] dark:border-[#12151C] gap-fib-8">
+                            <h3 className="font-mono text-[15px] font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
+                                {t(
+                                    'b2b_location.coord_modal_title',
+                                    'COORDENADAS EXACTAS DE FAENA'
+                                )}
+                            </h3>
+                            <button
+                                type="button"
+                                onClick={() => setCoordModalOpen(false)}
+                                disabled={savingLocation}
+                                aria-label={t('b2b_location.close_modal_aria', 'Cerrar ventana')}
+                                className={FLAT_ICON_BTN_CLASS}
+                            >
+                                <span className="material-symbols-outlined text-[22px]">
+                                    close
+                                </span>
+                            </button>
+                        </header>
+
+                        <form
+                            onSubmit={handleSubmitCoordinateForm}
+                            autoComplete="off"
+                            spellCheck={false}
+                            className="p-fib-21 space-y-fib-13"
+                        >
+                            {/* Selector plano hairline UTM | WGS84 */}
+                            <div className="grid grid-cols-2 border-b border-[#E2E8F0] dark:border-[#12151C]">
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setCoordMode('UTM');
+                                        setCoordFormError(null);
+                                    }}
+                                    className={`min-h-[48px] bg-transparent border-0 border-b-2 font-mono text-[14px] font-bold uppercase cursor-pointer rounded-none shadow-none ${
+                                        coordMode === 'UTM'
+                                            ? 'border-[#C68346] text-[#0F172A] dark:text-[#F3F4F6]'
+                                            : 'border-transparent text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
+                                    }`}
+                                >
+                                    {t('b2b_location.coord_mode_utm', 'COORDENADAS UTM')}
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setCoordMode('WGS84');
+                                        setCoordFormError(null);
+                                    }}
+                                    className={`min-h-[48px] bg-transparent border-0 border-b-2 font-mono text-[14px] font-bold uppercase cursor-pointer rounded-none shadow-none ${
+                                        coordMode === 'WGS84'
+                                            ? 'border-[#C68346] text-[#0F172A] dark:text-[#F3F4F6]'
+                                            : 'border-transparent text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
+                                    }`}
+                                >
+                                    {t('b2b_location.coord_mode_wgs84', 'LATITUD / LONGITUD')}
+                                </button>
+                            </div>
+
+                            {coordMode === 'UTM' ? (
+                                <>
+                                    <div>
+                                        <label
+                                            htmlFor="faena-utm-paste"
+                                            className="block text-[13px] font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6] mb-1"
+                                        >
+                                            {t(
+                                                'b2b_location.utm_paste_label',
+                                                'PEGAR TEXTO UTM COMPLETO (OPCIONAL)'
+                                            )}
+                                        </label>
+                                        <input
+                                            id="faena-utm-paste"
+                                            type="text"
+                                            value={utmPasteText}
+                                            onChange={(e) => handleUtmPasteChange(e.target.value)}
+                                            placeholder="7.416.719 N - 375.931 E PSAD56"
+                                            autoComplete="off"
+                                            spellCheck={false}
+                                            className="w-full min-h-[48px] px-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] text-[15px] font-mono text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none outline-none focus:border-[#00AEEF] select-text"
+                                        />
+                                    </div>
+
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-fib-13">
+                                        <div>
+                                            <label
+                                                htmlFor="faena-utm-easting"
+                                                className="block text-[13px] font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6] mb-1"
+                                            >
+                                                {t('b2b_location.utm_easting_label', 'ESTE (mE)')}
+                                            </label>
+                                            <input
+                                                id="faena-utm-easting"
+                                                type="text"
+                                                inputMode="decimal"
+                                                value={eastingInput}
+                                                onChange={(e) => setEastingInput(e.target.value)}
+                                                placeholder="375931"
+                                                autoComplete="off"
+                                                spellCheck={false}
+                                                className="w-full min-h-[48px] px-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] text-[16px] font-mono tabular-nums text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none outline-none focus:border-[#00AEEF] select-text"
+                                            />
+                                        </div>
+
+                                        <div>
+                                            <label
+                                                htmlFor="faena-utm-northing"
+                                                className="block text-[13px] font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6] mb-1"
+                                            >
+                                                {t('b2b_location.utm_northing_label', 'NORTE (mN)')}
+                                            </label>
+                                            <input
+                                                id="faena-utm-northing"
+                                                type="text"
+                                                inputMode="decimal"
+                                                value={northingInput}
+                                                onChange={(e) => setNorthingInput(e.target.value)}
+                                                placeholder="7416719"
+                                                autoComplete="off"
+                                                spellCheck={false}
+                                                className="w-full min-h-[48px] px-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] text-[16px] font-mono tabular-nums text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none outline-none focus:border-[#00AEEF] select-text"
+                                            />
+                                        </div>
+                                    </div>
+
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-fib-13">
+                                        <div>
+                                            <span className="block text-[13px] font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6] mb-1">
+                                                {t('b2b_location.utm_zone_label', 'HUSO UTM')}
+                                            </span>
+                                            <div className="grid grid-cols-2 border border-[#E2E8F0] dark:border-[#12151C] divide-x divide-[#E2E8F0] dark:divide-[#12151C]">
+                                                {[18, 19].map((z) => {
+                                                    const active =
+                                                        zoneInput === z &&
+                                                        hemisphereInput === 'S';
+                                                    return (
+                                                        <button
+                                                            key={z}
+                                                            type="button"
+                                                            onClick={() => {
+                                                                setZoneInput(z);
+                                                                setHemisphereInput('S');
+                                                            }}
+                                                            className={`min-h-[48px] font-mono text-[15px] font-bold border-0 border-b-2 cursor-pointer rounded-none shadow-none ${
+                                                                active
+                                                                    ? 'border-b-[#C68346] bg-[#F8FAFC] dark:bg-[#000000] text-[#0F172A] dark:text-[#F3F4F6]'
+                                                                    : 'border-b-transparent bg-[#FFFFFF] dark:bg-[#07090D] text-[#475569] dark:text-[#8A93A6]'
+                                                            }`}
+                                                        >
+                                                            {z}S
+                                                        </button>
+                                                    );
+                                                })}
+                                            </div>
+                                        </div>
+
+                                        <div>
+                                            <label
+                                                htmlFor="faena-utm-datum"
+                                                className="block text-[13px] font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6] mb-1"
+                                            >
+                                                {t('b2b_location.utm_datum_label', 'DATUM GEODÉSICO')}
+                                            </label>
+                                            <select
+                                                id="faena-utm-datum"
+                                                value={datumInput}
+                                                autoComplete="off"
+                                                onChange={(e) =>
+                                                    setDatumInput(
+                                                        e.target.value as ChileanGeodeticDatum
+                                                    )
+                                                }
+                                                className="w-full min-h-[48px] px-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] text-[15px] font-mono font-semibold text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none outline-none focus:border-[#00AEEF]"
+                                            >
+                                                <option value="SIRGAS_CHILE">SIRGAS-CHILE</option>
+                                                <option value="WGS84">WGS84</option>
+                                                <option value="PSAD56">PSAD56 (LA CANOA)</option>
+                                                <option value="SAD69">SAD69</option>
+                                            </select>
+                                        </div>
+                                    </div>
+                                </>
                             ) : (
-                                <div className="px-fib-13 py-fib-13 text-data-dense font-mono text-[#94A3B8] dark:text-[#5A6072]">
-                                    {t('b2b_location.no_pois', '[Pendiente de registro]')}
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-fib-13">
+                                    <div>
+                                        <label
+                                            htmlFor="faena-wgs-lat"
+                                            className="block text-[13px] font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6] mb-1"
+                                        >
+                                            {t('b2b_location.wgs_lat_label', 'LATITUD')}
+                                        </label>
+                                        <input
+                                            id="faena-wgs-lat"
+                                            type="text"
+                                            inputMode="decimal"
+                                            value={latInput}
+                                            onChange={(e) => setLatInput(e.target.value)}
+                                            placeholder="-23.356000"
+                                            autoComplete="off"
+                                            spellCheck={false}
+                                            className="w-full min-h-[48px] px-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] text-[16px] font-mono tabular-nums text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none outline-none focus:border-[#00AEEF] select-text"
+                                        />
+                                    </div>
+                                    <div>
+                                        <label
+                                            htmlFor="faena-wgs-lng"
+                                            className="block text-[13px] font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6] mb-1"
+                                        >
+                                            {t('b2b_location.wgs_lng_label', 'LONGITUD')}
+                                        </label>
+                                        <input
+                                            id="faena-wgs-lng"
+                                            type="text"
+                                            inputMode="decimal"
+                                            value={lngInput}
+                                            onChange={(e) => setLngInput(e.target.value)}
+                                            placeholder="-70.214000"
+                                            autoComplete="off"
+                                            spellCheck={false}
+                                            className="w-full min-h-[48px] px-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] text-[16px] font-mono tabular-nums text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none outline-none focus:border-[#00AEEF] select-text"
+                                        />
+                                    </div>
                                 </div>
                             )}
-                        </div>
 
-                        {/* Grupo 2: LOGÍSTICA Y OPERACIÓN */}
-                        <div className="px-fib-13 py-fib-8 border-y border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#07090D] flex items-center justify-between">
-                            <span className="text-microcopy font-mono font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
-                                {t('b2b_location.group_logistics', 'LOGÍSTICA Y OPERACIÓN')}
-                            </span>
-                            <span className="text-[11px] font-mono tabular-nums text-[#475569] dark:text-[#8A93A6]">
-                                {logisticsPois.length}
-                            </span>
-                        </div>
-                        <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C]">
-                            {logisticsPois.length > 0 ? (
-                                logisticsPois.map(renderPoiRow)
-                            ) : (
-                                <div className="px-fib-13 py-fib-13 text-data-dense font-mono text-[#94A3B8] dark:text-[#5A6072]">
-                                    {t('b2b_location.no_pois', '[Pendiente de registro]')}
+                            {liveCoordPreview && (
+                                <div className="px-fib-13 py-fib-13 border-l-[3px] border-l-[#00AEEF] bg-[#F8FAFC] dark:bg-[#000000] text-[14px] font-mono tabular-nums space-y-1">
+                                    <div className="text-[#0F172A] dark:text-[#F3F4F6] font-bold">
+                                        {liveCoordPreview.utmText}
+                                    </div>
+                                    <div className="text-[#475569] dark:text-[#8A93A6]">
+                                        {liveCoordPreview.wgsText}
+                                    </div>
                                 </div>
                             )}
-                        </div>
-                    </>
+
+                            {coordFormError && (
+                                <div
+                                    role="alert"
+                                    className="px-fib-13 py-fib-8 border-l-[3px] border-l-[#C68346] text-[14px] font-mono font-semibold text-[#0F172A] dark:text-[#F3F4F6]"
+                                >
+                                    {coordFormError}
+                                </div>
+                            )}
+
+                            <div className="flex items-center justify-end gap-fib-8 pt-fib-8 border-t border-[#E2E8F0] dark:border-[#12151C]">
+                                <button
+                                    type="button"
+                                    onClick={() => setCoordModalOpen(false)}
+                                    disabled={savingLocation}
+                                    className="min-h-[48px] px-fib-13 bg-transparent border-0 text-[14px] font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] cursor-pointer rounded-none shadow-none disabled:opacity-40"
+                                >
+                                    {t('b2b_location.btn_cancel', 'CANCELAR')}
+                                </button>
+                                <button
+                                    type="submit"
+                                    disabled={savingLocation}
+                                    className="min-h-[48px] px-fib-21 bg-[#0F172A] dark:bg-[#F3F4F6] border-0 text-[#FFFFFF] dark:text-[#000000] font-mono text-[14px] font-bold uppercase cursor-pointer rounded-none shadow-none hover:opacity-90 disabled:opacity-40"
+                                >
+                                    {t(
+                                        'b2b_location.btn_confirm_coords',
+                                        'AUTORIZAR Y GUARDAR'
+                                    )}
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            )}
+
+            {/* Gate criptográfico Step-Up OTP + palabra clave "ACTUALIZAR" */}
+            <AdminStepUpOtpModal
+                open={stepUpOpen}
+                accountId={accountId}
+                actionType="PROJECT_UPDATE"
+                payloadForHash={pendingLocationPayload}
+                title={t(
+                    'b2b_location.stepup_location_title',
+                    'ACTUALIZAR UBICACIÓN DE LA FAENA'
                 )}
-            </div>
+                loading={savingLocation}
+                onConfirmed={handleLocationStepUpConfirmed}
+                onCancel={() => {
+                    if (!savingLocation) {
+                        setStepUpOpen(false);
+                        setPendingLocationPayload(null);
+                    }
+                }}
+            />
         </div>
     );
 };

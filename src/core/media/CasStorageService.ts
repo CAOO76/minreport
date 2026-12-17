@@ -52,6 +52,7 @@ export function buildMediaRegistryDocId(
 
 export type ExtendedDigestedMediaDescriptor = DigestedMediaDescriptor & {
     projectIds?: string[];
+    rawInputSha256?: string;
 };
 
 const ACCESS_TIER_RANK: Record<MediaAccessTier, number> = {
@@ -116,8 +117,13 @@ export class CasStorageService {
             (typeof data.projectId === 'string' && data.projectId.trim()) ||
             projectIds[0] ||
             undefined;
+        const rawInputSha256 =
+            typeof data.rawInputSha256 === 'string' && /^[a-f0-9]{64}$/i.test(data.rawInputSha256.trim())
+                ? data.rawInputSha256.trim().toLowerCase()
+                : undefined;
         return {
             sha256: resolvedSha,
+            ...(rawInputSha256 ? { rawInputSha256 } : {}),
             phashHex: data.phashHex || undefined,
             scope: data.scope,
             tenantId: data.tenantId || undefined,
@@ -501,6 +507,64 @@ export class CasStorageService {
     }
 
     /**
+     * Busca una entrada activa existente en `media_registry` por `rawInputSha256` dentro del mismo
+     * ámbito/tenant (y perfil compatible) para evitar crear blobs CAS duplicados ante re-subidas del
+     * mismo archivo crudo (ej. mismo CDV/PEC subido múltiples veces).
+     */
+    public static async findActiveByRawInputSha256(
+        rawInputSha256: string,
+        scope: CasStorageScope,
+        tenantId?: string,
+        profile?: ExtendedMediaDigestionProfile
+    ): Promise<{ docId: string; data: Record<string, any> } | null> {
+        const cleanRawHash = String(rawInputSha256 || '').trim().toLowerCase();
+        if (!/^[a-f0-9]{64}$/.test(cleanRawHash)) return null;
+
+        const cleanTenant = String(tenantId || '').trim();
+        if (scope === 'TENANT_PRIVATE' && !cleanTenant) {
+            return null;
+        }
+
+        try {
+            const snap = await db
+                .collection(this.REGISTRY_COLLECTION)
+                .where('rawInputSha256', '==', cleanRawHash)
+                .limit(20)
+                .get();
+
+            for (const docSnap of snap.docs) {
+                const d = docSnap.data() || {};
+                const docScope = String(d.scope || '').trim().toUpperCase();
+                if (docScope !== scope) continue;
+
+                if (scope === 'TENANT_PRIVATE') {
+                    const docTenant = String(d.tenantId || d.tenant_id || '').trim();
+                    if (!docTenant || docTenant !== cleanTenant) continue;
+                }
+
+                if (d.status === 'DELETED' || d.deleted === true || d.active === false) {
+                    continue;
+                }
+
+                if (profile && d.profile && String(d.profile) !== String(profile)) {
+                    continue;
+                }
+
+                const existingSha = String(d.sha256 || '').trim().toLowerCase();
+                if (!/^[a-f0-9]{64}$/.test(existingSha) || !d.storagePath || !d.downloadUrl) {
+                    continue;
+                }
+
+                return { docId: docSnap.id, data: d };
+            }
+        } catch {
+            // Si falta índice o el mock no soporta query por rawInputSha256, no bloquear persistencia
+        }
+
+        return null;
+    }
+
+    /**
      * Persiste un binario ya digerido por `MediaDigestorServer` en Cloud Storage CAS + `media_registry`
      */
     public static async persistDigestedBinary(
@@ -517,6 +581,11 @@ export class CasStorageService {
         }
 
         const cleanHash = digested.sha256.toLowerCase();
+        const cleanRawInputHash =
+            typeof digested.rawInputSha256 === 'string' &&
+            /^[a-f0-9]{64}$/i.test(digested.rawInputSha256.trim())
+                ? digested.rawInputSha256.trim().toLowerCase()
+                : undefined;
         const cleanProjectId = options.projectId?.trim() || undefined;
         const resolvedAccessTier: MediaAccessTier | undefined =
             options.scope === 'TENANT_PRIVATE'
@@ -577,6 +646,9 @@ export class CasStorageService {
                     }
                     updatePatch.projectIds = FieldValue.arrayUnion(cleanProjectId);
                 }
+                if (cleanRawInputHash && !existingLookup.data.rawInputSha256) {
+                    updatePatch.rawInputSha256 = cleanRawInputHash;
+                }
                 await db
                     .collection(this.REGISTRY_COLLECTION)
                     .doc(existingLookup.docId)
@@ -587,12 +659,83 @@ export class CasStorageService {
                 cleanHash,
                 {
                     ...existingLookup.data,
+                    ...(cleanRawInputHash && !existingLookup.data.rawInputSha256
+                        ? { rawInputSha256: cleanRawInputHash }
+                        : {}),
                     ...(effectiveTier ? { accessTier: effectiveTier } : {}),
                     ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
                     ...(mergedProjectIds.length > 0 ? { projectIds: mergedProjectIds } : {}),
                 },
                 true
             );
+        }
+
+        // 1.5. Verificar deduplicación activa por `rawInputSha256` dentro del mismo tenant/scope y perfil
+        if (cleanRawInputHash) {
+            const existingRawHit = await this.findActiveByRawInputSha256(
+                cleanRawInputHash,
+                options.scope,
+                options.tenantId,
+                digested.profile
+            );
+            if (existingRawHit) {
+                const existingSha = String(existingRawHit.data.sha256).trim().toLowerCase();
+                const existingTier = normalizeAccessTier(existingRawHit.data.accessTier);
+                const effectiveTier =
+                    resolvedAccessTier &&
+                    (!existingTier || ACCESS_TIER_RANK[resolvedAccessTier] > ACCESS_TIER_RANK[existingTier])
+                        ? resolvedAccessTier
+                        : existingTier;
+                const existingProjectIds = Array.isArray(existingRawHit.data.projectIds)
+                    ? existingRawHit.data.projectIds
+                          .map((p: unknown) => String(p || '').trim())
+                          .filter(Boolean)
+                    : [];
+                const mergedProjectIds = Array.from(
+                    new Set([
+                        ...existingProjectIds,
+                        ...(typeof existingRawHit.data.projectId === 'string' &&
+                        existingRawHit.data.projectId.trim()
+                            ? [existingRawHit.data.projectId.trim()]
+                            : []),
+                        ...(options.scope === 'TENANT_PRIVATE' && cleanProjectId ? [cleanProjectId] : []),
+                    ])
+                );
+                const effectiveProjectId =
+                    (typeof existingRawHit.data.projectId === 'string' &&
+                        existingRawHit.data.projectId.trim()) ||
+                    cleanProjectId;
+
+                const updatePatch: Record<string, any> = {
+                    refCount: FieldValue.increment(1),
+                    lastReferencedAt: new Date().toISOString(),
+                };
+                if (effectiveTier && effectiveTier !== existingTier) {
+                    updatePatch.accessTier = effectiveTier;
+                }
+                if (options.scope === 'TENANT_PRIVATE' && cleanProjectId) {
+                    if (!existingRawHit.data.projectId) {
+                        updatePatch.projectId = cleanProjectId;
+                    }
+                    updatePatch.projectIds = FieldValue.arrayUnion(cleanProjectId);
+                }
+                await db
+                    .collection(this.REGISTRY_COLLECTION)
+                    .doc(existingRawHit.docId)
+                    .set(updatePatch, { merge: true })
+                    .catch(() => {});
+
+                return this.mapRegistryDataToDescriptor(
+                    existingSha,
+                    {
+                        ...existingRawHit.data,
+                        ...(effectiveTier ? { accessTier: effectiveTier } : {}),
+                        ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
+                        ...(mergedProjectIds.length > 0 ? { projectIds: mergedProjectIds } : {}),
+                    },
+                    true
+                );
+            }
         }
 
         // 2. Verificar cuasi-duplicado perceptual (`dHash` 64-bit) en OEM/Simbología (<=3) y TENANT_PRIVATE aislado (<=2)
@@ -655,6 +798,7 @@ export class CasStorageService {
                 cacheControl,
                 metadata: {
                     sha256: cleanHash,
+                    rawInputSha256: cleanRawInputHash || '',
                     phashHex: digested.phashHex || '',
                     profile: digested.profile,
                     scope: options.scope,
@@ -686,6 +830,7 @@ export class CasStorageService {
         const registryDocId = buildMediaRegistryDocId(cleanHash, options.scope, options.tenantId);
         const registryDoc: Record<string, any> = {
             sha256: cleanHash,
+            rawInputSha256: cleanRawInputHash || null,
             phashHex: digested.phashHex || null,
             scope: options.scope,
             tenantId: options.scope === 'TENANT_PRIVATE' ? (options.tenantId || '').trim() : null,
@@ -726,6 +871,7 @@ export class CasStorageService {
 
         return {
             sha256: cleanHash,
+            ...(cleanRawInputHash ? { rawInputSha256: cleanRawInputHash } : {}),
             phashHex: digested.phashHex,
             scope: options.scope,
             tenantId: options.tenantId,

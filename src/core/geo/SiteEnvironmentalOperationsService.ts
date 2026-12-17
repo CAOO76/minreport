@@ -41,6 +41,7 @@ import { evaluateSiteGeologicalHazards } from './chileGeologicalCatalog';
  */
 
 const ENV_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutos
+export const ENV_CACHE_SCHEMA_VERSION = 2;
 const SEISMIC_SEARCH_RADIUS_KM = 250;
 const SEISMIC_DEDUP_TIME_MS = 90_000;
 const SEISMIC_DEDUP_DIST_KM = 60;
@@ -165,10 +166,55 @@ function evaluateSingleHaulAccessGate(
     return 'GO';
 }
 
+const SEVERE_ALERT_SEVERITIES = new Set(['SEVERE', 'EXTREME']);
+const SEVERE_STORM_OR_WIND_EVENT_RE =
+    /\b(THUNDERSTORM|SEVERE_THUNDERSTORM|LIGHTNING|BLIZZARD|SEVERE_WIND|HIGH_WIND_WARNING|TORMENTA\s+EL[EÉ]CTRICA|VENTISCA|VIENTO\s+(?:SEVERO|EXTREMO|HURACANADO))\b/i;
+
+/**
+ * Filtra alertas meteorológicas públicas exigiendo:
+ * 1. Vigencia temporal real (`effectiveIso <= nowMs <= expiresIso` cuando existan fechas válidas).
+ * 2. Severidad `SEVERE` o `EXTREME`.
+ * 3. Evento real de tormenta eléctrica, ventisca o viento severo (eliminando match ciego `/WIND/i`).
+ */
+export function filterActiveSevereStormAlerts(
+    publicAlerts?: SitePublicWeatherAlert[],
+    nowMs: number = Date.now()
+): SitePublicWeatherAlert[] {
+    if (!Array.isArray(publicAlerts) || publicAlerts.length === 0) return [];
+    return publicAlerts.filter((a) => {
+        const severity = String(a?.severity || '').trim().toUpperCase();
+        if (!SEVERE_ALERT_SEVERITIES.has(severity)) return false;
+
+        if (a.effectiveIso) {
+            const effMs = Date.parse(a.effectiveIso);
+            if (Number.isFinite(effMs) && nowMs < effMs) return false;
+        }
+        if (a.expiresIso) {
+            const expMs = Date.parse(a.expiresIso);
+            if (Number.isFinite(expMs) && nowMs > expMs) return false;
+        }
+
+        const eventText = `${a.eventType || ''} ${a.title || ''}`;
+        return SEVERE_STORM_OR_WIND_EVENT_RE.test(eventText);
+    });
+}
+
 /**
  * Evalúa las 4 Compuertas Operativas Mineras Chile (`CRANE_LIFT`, `BLASTING`, `FIELD_CREW`, `HAUL_ACCESS`).
+ *
+ * Regla crítica `CRANE_LIFT` en vivo:
+ * - Evalúa el estado inmediato estrictamente con el viento/ráfaga ACTUAL (`currentGustKph ?? currentWindKph`,
+ *   con fallback a `hourlyForecast24h[0]` solo si falta `currentWeather`), JAMÁS con `todayForecast.gustMaxKph`.
+ * - Si la condición actual es nominal (`GO`), pero existen ráfagas >= 45 km/h o tormenta en horas futuras de
+ *   `hourlyForecast24h`, emite `ATTENTION` (no `NO_GO` actual) con cifra y hora explícita.
+ * - Toda compuerta `NO_GO` o `ATTENTION` incluye `summary` y `triggerMetric` concisos y numéricos verificables.
  */
 export function evaluateMiningOperationalGates(params: {
+    currentWindKph?: number | null;
+    currentGustKph?: number | null;
+    currentThunderstormPct?: number | null;
+    currentConditionType?: string | null;
+    currentStormAlert?: boolean;
     windMaxKph: number | null;
     gustMaxKph: number | null;
     windDirectionDeg: number | null;
@@ -183,51 +229,252 @@ export function evaluateMiningOperationalGates(params: {
     aridFlashFloodZone: boolean;
     hourlyForecast24h?: SiteHourlyWeatherPoint[];
     publicAlerts?: SitePublicWeatherAlert[];
+    nowMs?: number;
+    evaluationMode?: 'LIVE' | 'DAILY_HISTORICAL';
 }): OperationalGateEvaluation[] {
-    const effectiveWind = params.gustMaxKph ?? params.windMaxKph;
-    const hasStormAlert = (params.publicAlerts || []).some((a) =>
-        /STORM|THUNDER|WIND|BLIZZARD/i.test(`${a.eventType} ${a.title}`)
-    );
-    const hasStormCondition =
-        hasStormAlert ||
-        /THUNDERSTORM|BLIZZARD|HEAVY_SNOW|HAIL/i.test(params.conditionType || '');
+    const hasExplicitNow = typeof params.nowMs === 'number' && Number.isFinite(params.nowMs);
+    const effectiveNowMs = hasExplicitNow ? params.nowMs! : Date.now();
+    const activeSevereAlerts = filterActiveSevereStormAlerts(params.publicAlerts, effectiveNowMs);
+    const hasActiveSevereAlert = activeSevereAlerts.length > 0;
 
-    const craneStatus = evaluateSingleCraneGate(
-        effectiveWind,
-        params.thunderstormMaxPct,
-        hasStormCondition
+    const hourlyList = Array.isArray(params.hourlyForecast24h) ? params.hourlyForecast24h : [];
+    const firstHour = hourlyList.length > 0 ? hourlyList[0] : null;
+
+    const hasExplicitCurrent =
+        params.evaluationMode === 'LIVE' ||
+        params.currentWindKph !== undefined ||
+        params.currentGustKph !== undefined ||
+        params.currentConditionType !== undefined ||
+        params.currentThunderstormPct !== undefined ||
+        params.currentStormAlert !== undefined;
+    const useCurrentSourceForCrane =
+        hasExplicitCurrent || (params.evaluationMode !== 'DAILY_HISTORICAL' && firstHour !== null);
+
+    let craneWindKph: number | null = null;
+    let craneWindIsGust = false;
+    let craneThunderPct: number | null = null;
+    let craneCondType: string | null = null;
+    let hasCurrentStormCondition = false;
+    let usedFirstHourAsCurrent = false;
+
+    if (useCurrentSourceForCrane) {
+        const hasCurrentWeatherWind =
+            (typeof params.currentGustKph === 'number' && Number.isFinite(params.currentGustKph)) ||
+            (typeof params.currentWindKph === 'number' && Number.isFinite(params.currentWindKph));
+
+        if (hasCurrentWeatherWind) {
+            craneWindIsGust =
+                typeof params.currentGustKph === 'number' && Number.isFinite(params.currentGustKph);
+            craneWindKph = craneWindIsGust ? params.currentGustKph! : params.currentWindKph!;
+        } else if (firstHour) {
+            usedFirstHourAsCurrent = true;
+            craneWindIsGust =
+                typeof firstHour.windGustKph === 'number' && Number.isFinite(firstHour.windGustKph);
+            craneWindKph = craneWindIsGust
+                ? firstHour.windGustKph!
+                : (firstHour.windKph ?? null);
+        }
+
+        craneThunderPct =
+            typeof params.currentThunderstormPct === 'number' &&
+            Number.isFinite(params.currentThunderstormPct)
+                ? params.currentThunderstormPct
+                : usedFirstHourAsCurrent
+                  ? (firstHour?.thunderstormProbPct ?? null)
+                  : null;
+
+        craneCondType =
+            params.currentConditionType ??
+            (usedFirstHourAsCurrent ? (firstHour?.conditionType ?? null) : null);
+
+        hasCurrentStormCondition =
+            hasActiveSevereAlert ||
+            Boolean(params.currentStormAlert) ||
+            /THUNDERSTORM|BLIZZARD|HEAVY_SNOW|HAIL/i.test(craneCondType || '');
+    } else {
+        craneWindIsGust =
+            typeof params.gustMaxKph === 'number' && Number.isFinite(params.gustMaxKph);
+        craneWindKph = craneWindIsGust ? params.gustMaxKph : params.windMaxKph;
+        craneThunderPct = params.thunderstormMaxPct;
+        craneCondType = params.conditionType ?? null;
+        hasCurrentStormCondition =
+            hasActiveSevereAlert ||
+            /THUNDERSTORM|BLIZZARD|HEAVY_SNOW|HAIL/i.test(craneCondType || '');
+    }
+
+    const immediateCraneStatus = evaluateSingleCraneGate(
+        craneWindKph,
+        craneThunderPct,
+        hasCurrentStormCondition
     );
+
+    let craneStatus: OperationalGateStatus = immediateCraneStatus;
+    let craneReasonCode = 'CRANE_NOMINAL';
+    let craneSummary: string | null =
+        craneWindKph !== null ? `Viento actual ${Math.round(craneWindKph)} km/h` : 'Condición nominal';
+    let craneTriggerMetric: string | null =
+        craneWindKph !== null ? `${Math.round(craneWindKph)} km/h` : null;
+    let craneDetail =
+        craneWindKph !== null
+            ? `Viento actual nominal (${Math.round(craneWindKph)} km/h) apto para izaje.`
+            : 'Viento nominal apto para izaje.';
     let nextCraneGo: string | null = null;
-    if (craneStatus !== 'GO' && Array.isArray(params.hourlyForecast24h)) {
-        const goHours = params.hourlyForecast24h.filter((h) => h.craneLiftGate === 'GO');
+
+    if (immediateCraneStatus === 'NO_GO') {
+        const windExceeds = craneWindKph !== null && craneWindKph >= 45;
+        const windLabel = craneWindIsGust ? 'Ráfaga actual' : 'Viento actual';
+        if (windExceeds) {
+            const kph = Math.round(craneWindKph!);
+            const hasStormAlso =
+                hasCurrentStormCondition || (craneThunderPct !== null && craneThunderPct >= 30);
+            craneReasonCode = hasStormAlso ? 'CRANE_STORM_LOCK' : 'CRANE_GUST_GE_45';
+            craneSummary = hasStormAlso
+                ? `${windLabel} ${kph} km/h · Tormenta activa`
+                : `${windLabel} ${kph} km/h`;
+            craneTriggerMetric = `${windLabel} ${kph} km/h`;
+            craneDetail = `Suspender izaje: ${windLabel.toLowerCase()} ${kph} km/h (>= 45 km/h)${
+                hasStormAlso ? ' y tormenta eléctrica activa' : ''
+            }.`;
+        } else if (hasActiveSevereAlert) {
+            const topAlert = activeSevereAlerts[0];
+            const alertText = `${topAlert.eventType} ${topAlert.title}`;
+            const isThunder = /THUNDERSTORM|LIGHTNING|TORMENTA/i.test(alertText);
+            const isBlizzard = /BLIZZARD|VENTISCA/i.test(alertText);
+            craneReasonCode = 'CRANE_STORM_LOCK';
+            craneSummary = isThunder
+                ? 'Tormenta eléctrica activa'
+                : isBlizzard
+                  ? 'Ventisca severa activa'
+                  : 'Alerta severa de viento activa';
+            craneTriggerMetric = `${topAlert.severity}: ${topAlert.title}`.slice(0, 120);
+            craneDetail = `Suspender izaje: ${craneSummary} (${topAlert.title}).`;
+        } else {
+            craneReasonCode = 'CRANE_STORM_LOCK';
+            craneSummary =
+                craneThunderPct !== null && craneThunderPct >= 30
+                    ? `Tormenta eléctrica activa (${Math.round(craneThunderPct)}%)`
+                    : 'Tormenta eléctrica activa';
+            craneTriggerMetric = craneSummary;
+            craneDetail = `Suspender izaje: ${craneSummary}.`;
+        }
+    } else if (immediateCraneStatus === 'ATTENTION') {
+        const kph = Math.round(craneWindKph ?? 0);
+        const windLabel = craneWindIsGust ? 'Ráfaga actual' : 'Viento actual';
+        craneReasonCode = 'CRANE_GUST_30_44';
+        craneSummary = `${windLabel} ${kph} km/h`;
+        craneTriggerMetric = `${windLabel} ${kph} km/h`;
+        craneDetail = `${windLabel} ${kph} km/h (30–44 km/h): verificar tabla de carga ASME B30.5.`;
+    } else if (hourlyList.length > 0) {
+        // Condición actual GO: revisar próximas horas en pronóstico horario para emitir ATTENTION (jamás NO_GO actual)
+        const startIdx = usedFirstHourAsCurrent ? 1 : 0;
+        let upcomingHazard: {
+            hour: SiteHourlyWeatherPoint;
+            gustKph: number | null;
+            isStorm: boolean;
+        } | null = null;
+
+        for (let i = startIdx; i < hourlyList.length; i += 1) {
+            const h = hourlyList[i];
+            if (hasExplicitNow && h.timeIso) {
+                const hMs = Date.parse(h.timeIso);
+                if (Number.isFinite(hMs) && hMs < effectiveNowMs - 30 * 60 * 1000) {
+                    continue;
+                }
+            }
+            const hWind = h.windGustKph ?? h.windKph;
+            const hStrongGust = hWind !== null && hWind >= 45;
+            const hStorm =
+                /THUNDERSTORM|BLIZZARD|HEAVY_SNOW|HAIL/i.test(h.conditionType || '') ||
+                (h.thunderstormProbPct !== null && h.thunderstormProbPct >= 30);
+            if (hStrongGust || hStorm || h.craneLiftGate === 'NO_GO') {
+                upcomingHazard = {
+                    hour: h,
+                    gustKph: hStrongGust ? hWind : null,
+                    isStorm: hStorm,
+                };
+                break;
+            }
+        }
+
+        if (upcomingHazard) {
+            const hourLabel = upcomingHazard.hour.localHourLabel || '--:--';
+            const nowWindText =
+                craneWindKph !== null ? `${Math.round(craneWindKph)} km/h` : 'nominal';
+            craneStatus = 'ATTENTION';
+            if (upcomingHazard.gustKph !== null) {
+                const peakKph = Math.round(upcomingHazard.gustKph);
+                craneReasonCode = 'CRANE_FORECAST_GUST_GE_45';
+                craneSummary = `Ráfagas previstas ${peakKph} km/h · ${hourLabel}`;
+                craneTriggerMetric = `Ráfaga ${peakKph} km/h · ${hourLabel}`;
+                craneDetail = `Viento actual nominal (${nowWindText}). Ráfagas previstas ${peakKph} km/h · ${hourLabel}.`;
+            } else {
+                const pct = upcomingHazard.hour.thunderstormProbPct;
+                craneReasonCode = 'CRANE_FORECAST_STORM';
+                craneSummary =
+                    pct !== null && pct >= 30
+                        ? `Tormenta prevista (${Math.round(pct)}%) · ${hourLabel}`
+                        : `Tormenta prevista · ${hourLabel}`;
+                craneTriggerMetric = craneSummary;
+                craneDetail = `Condición actual nominal (${nowWindText}). ${craneSummary}.`;
+            }
+        }
+    }
+
+    if (immediateCraneStatus !== 'GO' && hourlyList.length > 0) {
+        const goHours = hourlyList.filter((h) => h.craneLiftGate === 'GO');
         if (goHours.length > 0) {
-            const firstHour = goHours[0].localHourLabel;
-            let lastHour = firstHour;
-            for (let i = 1; i < params.hourlyForecast24h.length; i += 1) {
-                const startIdx = params.hourlyForecast24h.indexOf(goHours[0]);
-                const candidate = params.hourlyForecast24h[startIdx + i];
+            const firstGoIdx = hourlyList.indexOf(goHours[0]);
+            const firstHourLabel = goHours[0].localHourLabel;
+            let lastHourLabel = firstHourLabel;
+            for (let i = 1; i < hourlyList.length; i += 1) {
+                const candidate = hourlyList[firstGoIdx + i];
                 if (candidate && candidate.craneLiftGate === 'GO') {
-                    lastHour = candidate.localHourLabel;
+                    lastHourLabel = candidate.localHourLabel;
                 } else {
                     break;
                 }
             }
-            nextCraneGo = firstHour === lastHour ? firstHour : `${firstHour}-${lastHour}`;
+            nextCraneGo =
+                firstHourLabel === lastHourLabel
+                    ? firstHourLabel
+                    : `${firstHourLabel}-${lastHourLabel}`;
         }
     }
 
+    const effectiveDailyWind = params.gustMaxKph ?? params.windMaxKph;
+    const hasDailyStormCondition =
+        hasActiveSevereAlert ||
+        /THUNDERSTORM|BLIZZARD|HEAVY_SNOW|HAIL/i.test(params.conditionType || '');
+
     const blastStatus = evaluateSingleBlastingGate(
-        effectiveWind,
+        effectiveDailyWind,
         params.thunderstormMaxPct,
         params.snowCm,
         params.rainMm,
-        hasStormCondition
+        hasDailyStormCondition
     );
     let nextBlastGo: string | null = null;
-    if (blastStatus !== 'GO' && Array.isArray(params.hourlyForecast24h)) {
-        const firstGo = params.hourlyForecast24h.find((h) => h.blastingGate === 'GO');
+    if (blastStatus !== 'GO' && hourlyList.length > 0) {
+        const firstGo = hourlyList.find((h) => h.blastingGate === 'GO');
         if (firstGo) nextBlastGo = firstGo.localHourLabel;
     }
+
+    const blastSummary =
+        blastStatus === 'NO_GO'
+            ? hasDailyStormCondition || (params.thunderstormMaxPct ?? 0) >= 30
+                ? (params.thunderstormMaxPct ?? 0) >= 30
+                    ? `Tormenta eléctrica (${Math.round(params.thunderstormMaxPct!)}%)`
+                    : 'Tormenta eléctrica activa'
+                : (effectiveDailyWind ?? 0) >= 100
+                  ? `Viento extremo ${Math.round(effectiveDailyWind!)} km/h`
+                  : `Nieve activa ${params.snowCm ?? 0} cm`
+            : blastStatus === 'ATTENTION'
+              ? (effectiveDailyWind ?? 0) >= 60
+                  ? `Viento ${Math.round(effectiveDailyWind!)} km/h`
+                  : `Lluvia ${params.rainMm ?? 0} mm`
+              : 'Condición DS 132 nominal';
+    const blastTriggerMetric =
+        blastStatus === 'GO' ? null : blastSummary;
 
     const crewStatus = evaluateSingleFieldCrewGate(
         params.uvMax,
@@ -235,6 +482,31 @@ export function evaluateMiningOperationalGates(params: {
         params.tempMaxC,
         params.elevationM
     );
+    const crewMetricParts: string[] = [];
+    if (params.uvMax !== null && params.uvMax >= 8) crewMetricParts.push(`UV ${params.uvMax}`);
+    if (params.elevationM !== null && params.elevationM >= 3000) {
+        crewMetricParts.push(`Altitud ${params.elevationM} m`);
+    }
+    if (params.tempMinC !== null && params.tempMinC <= 0) {
+        crewMetricParts.push(`Mín ${params.tempMinC}°C`);
+    }
+    if (params.tempMaxC !== null && params.tempMaxC >= 34) {
+        crewMetricParts.push(`Máx ${params.tempMaxC}°C`);
+    }
+    const crewSummary =
+        crewStatus === 'NO_GO'
+            ? (params.uvMax ?? 0) >= 11
+                ? `UV extremo ${params.uvMax}`
+                : `Frío extremo ${params.tempMinC}°C`
+            : crewStatus === 'ATTENTION'
+              ? crewMetricParts.join(' · ') || 'Precaución térmica/UV'
+              : 'Condición térmica y UV nominal';
+    const crewTriggerMetric =
+        crewStatus === 'GO'
+            ? params.uvMax !== null
+                ? `UV ${params.uvMax}`
+                : null
+            : crewMetricParts[0] || crewSummary;
 
     const haulStatus = evaluateSingleHaulAccessGate(
         params.rainMm,
@@ -242,6 +514,19 @@ export function evaluateMiningOperationalGates(params: {
         params.tempMinC,
         params.aridFlashFloodZone
     );
+    const haulSummary =
+        haulStatus === 'NO_GO'
+            ? (params.snowCm ?? 0) >= 5
+                ? `Nieve ${params.snowCm} cm`
+                : `Lluvia ${params.rainMm ?? 0} mm`
+            : haulStatus === 'ATTENTION'
+              ? (params.snowCm ?? 0) > 0
+                  ? `Nieve ${params.snowCm} cm`
+                  : (params.rainMm ?? 0) > 0 && (params.tempMinC ?? 99) <= 0
+                    ? `Escarcha ${params.tempMinC}°C · ${params.rainMm} mm`
+                    : `Lluvia ${params.rainMm ?? 0} mm`
+              : 'Rutas y rampas secas';
+    const haulTriggerMetric = haulStatus === 'GO' ? null : haulSummary;
 
     const dirSuffix =
         typeof params.windDirectionDeg === 'number'
@@ -252,20 +537,10 @@ export function evaluateMiningOperationalGates(params: {
         OperationalGateEvaluationSchema.parse({
             code: 'CRANE_LIFT',
             status: craneStatus,
-            reasonCode:
-                craneStatus === 'NO_GO'
-                    ? hasStormCondition || (params.thunderstormMaxPct ?? 0) >= 30
-                        ? 'CRANE_STORM_LOCK'
-                        : 'CRANE_GUST_GE_45'
-                    : craneStatus === 'ATTENTION'
-                      ? 'CRANE_GUST_30_44'
-                      : 'CRANE_NOMINAL',
-            detail:
-                craneStatus === 'NO_GO'
-                    ? `Suspender izaje: ráfaga ${Math.round(effectiveWind ?? 0)} km/h o tormenta eléctrica.`
-                    : craneStatus === 'ATTENTION'
-                      ? `Ráfagas ${Math.round(effectiveWind ?? 0)} km/h: verificar tabla de carga ASME.`
-                      : `Viento nominal (${Math.round(effectiveWind ?? 0)} km/h) apto para izaje.`,
+            reasonCode: craneReasonCode,
+            summary: craneSummary,
+            triggerMetric: craneTriggerMetric,
+            detail: craneDetail,
             nextGoWindowLocal: nextCraneGo,
         }),
         OperationalGateEvaluationSchema.parse({
@@ -277,11 +552,13 @@ export function evaluateMiningOperationalGates(params: {
                     : blastStatus === 'ATTENTION'
                       ? 'DS132_BLAST_CAUTION'
                       : 'DS132_BLAST_NOMINAL',
+            summary: blastSummary,
+            triggerMetric: blastTriggerMetric,
             detail:
                 blastStatus === 'NO_GO'
-                    ? 'DS 132: detener carguío/tronadura por tormenta, ventisca o viento extremo.'
+                    ? `DS 132: detener carguío/tronadura (${blastSummary}).`
                     : blastStatus === 'ATTENTION'
-                      ? `Precaución pluma de disparo${dirSuffix}: viento >= 60 km/h o lluvia.`
+                      ? `Precaución pluma de disparo${dirSuffix}: ${blastSummary}.`
                       : `Condición DS 132 apta para disparo${dirSuffix}.`,
             nextGoWindowLocal: nextBlastGo,
         }),
@@ -296,6 +573,8 @@ export function evaluateMiningOperationalGates(params: {
                       : (params.tempMinC ?? 99) <= 0
                         ? 'DS594_FREEZE'
                         : 'CREW_NOMINAL',
+            summary: crewSummary,
+            triggerMetric: crewTriggerMetric,
             detail:
                 crewStatus === 'NO_GO'
                     ? `Alerta extrema: UV ${params.uvMax ?? '--'} / Temp mín ${params.tempMinC ?? '--'}°C.`
@@ -316,13 +595,15 @@ export function evaluateMiningOperationalGates(params: {
                     : haulStatus === 'ATTENTION'
                       ? 'RAMP_FROST_OR_WET'
                       : 'ACCESS_DRY',
+            summary: haulSummary,
+            triggerMetric: haulTriggerMetric,
             detail:
                 haulStatus === 'NO_GO'
                     ? params.aridFlashFloodZone
                         ? `Riesgo activación de quebradas (${params.rainMm ?? 0} mm) / nieve ${params.snowCm ?? 0} cm.`
                         : `Restricción de acceso por nieve (${params.snowCm ?? 0} cm) o lluvia intensa.`
                     : haulStatus === 'ATTENTION'
-                      ? 'Posible escarcha en rampas o humedad de huella; verificar motoniveladora.'
+                      ? `Posible escarcha o humedad en rampas (${haulSummary}); verificar motoniveladora.`
                       : 'Rutas y rampas secas, sin riesgo de corte por precipitación.',
         }),
     ];
@@ -1059,21 +1340,24 @@ export class SiteEnvironmentalOperationsService {
     ): Promise<SiteEnvironmentalOperationsSnapshot> {
         const nowMs = Date.now();
         const todayIso = getLocalDateIso(new Date(nowMs), 'America/Santiago');
-        const utm = wgs84ToUtm(input.lat, input.lng);
+        // Normalizar coordenadas a 6 decimales ANTES de proyectar UTM para coincidencia exacta al centímetro
+        const normLat = Number(input.lat.toFixed(6));
+        const normLng = Number(input.lng.toFixed(6));
+        const utm = wgs84ToUtm(normLat, normLng);
         const elevationM =
             typeof input.elevationM === 'number' && Number.isFinite(input.elevationM)
                 ? Math.round(input.elevationM)
                 : null;
         const geologicalHazards: SiteGeologicalHazardProfile = evaluateSiteGeologicalHazards({
-            lat: input.lat,
-            lng: input.lng,
+            lat: normLat,
+            lng: normLng,
             elevationM,
             region: input.region,
             commune: input.commune,
         });
         const solarWindow: SiteSolarWindow = computeSiteSolarWindow(
-            input.lat,
-            input.lng,
+            normLat,
+            normLng,
             todayIso,
             'America/Santiago'
         );
@@ -1089,13 +1373,14 @@ export class SiteEnvironmentalOperationsService {
                 if (cachedSnap.exists) {
                     const data = cachedSnap.data() as any;
                     if (
+                        data?.cacheVersion === ENV_CACHE_SCHEMA_VERSION &&
                         typeof data?.computedAtMs === 'number' &&
                         nowMs - data.computedAtMs < ENV_CACHE_TTL_MS &&
                         haversineDistanceKm(
                             Number(data?.coordinates?.lat ?? 0),
                             Number(data?.coordinates?.lng ?? 0),
-                            input.lat,
-                            input.lng
+                            normLat,
+                            normLng
                         ) <= 0.1
                     ) {
                         const parsed = SiteEnvironmentalOperationsSnapshotSchema.safeParse(data);
@@ -1155,6 +1440,12 @@ export class SiteEnvironmentalOperationsService {
             dailyForecast7d.find((d) => d.dateIso === todayIso) || dailyForecast7d[0] || null;
 
         const operationalGates = evaluateMiningOperationalGates({
+            evaluationMode: 'LIVE',
+            nowMs,
+            currentWindKph: currentWeather?.windKph ?? null,
+            currentGustKph: currentWeather?.windGustKph ?? null,
+            currentConditionType: currentWeather?.conditionType ?? null,
+            currentStormAlert: currentWeather?.stormAlert ?? false,
             windMaxKph: todayForecast?.windMaxKph ?? currentWeather?.windKph ?? null,
             gustMaxKph: todayForecast?.gustMaxKph ?? currentWeather?.windGustKph ?? null,
             windDirectionDeg: todayForecast?.windDirectionDeg ?? null,
@@ -1175,8 +1466,8 @@ export class SiteEnvironmentalOperationsService {
             projectId: input.projectId,
             tenantId: input.tenantId,
             coordinates: {
-                lat: Number(input.lat.toFixed(6)),
-                lng: Number(input.lng.toFixed(6)),
+                lat: normLat,
+                lng: normLng,
             },
             elevationM,
             utmFormatted: utm.formatted,
@@ -1244,7 +1535,7 @@ export class SiteEnvironmentalOperationsService {
                     .doc(input.projectId)
                     .collection(this.GEO_INTEL_SUBCOLLECTION)
                     .doc(this.CURRENT_DOC_ID)
-                    .set(snapshot, { merge: false })
+                    .set({ ...snapshot, cacheVersion: ENV_CACHE_SCHEMA_VERSION }, { merge: false })
                     .catch(() => null),
                 this.persistDailyAuditRecord(input.projectId, dailyRecord, seismicEvents),
             ]);
@@ -1371,6 +1662,7 @@ export class SiteEnvironmentalOperationsService {
               ]);
 
         const operationalGates = evaluateMiningOperationalGates({
+            evaluationMode: 'DAILY_HISTORICAL',
             windMaxKph: era5?.windMaxKph ?? null,
             gustMaxKph: era5?.gustMaxKph ?? null,
             windDirectionDeg: era5?.windDirectionDeg ?? null,

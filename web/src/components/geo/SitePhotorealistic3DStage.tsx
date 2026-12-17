@@ -38,7 +38,7 @@ export interface SitePhotorealistic3DStageProps {
 }
 
 const FLAT_ICON_BTN_CLASS =
-    'bg-transparent border-0 outline-none p-1.5 text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors cursor-pointer rounded-none shadow-none inline-flex items-center justify-center';
+    'min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors cursor-pointer rounded-none shadow-none inline-flex items-center justify-center';
 
 function isEmergencyPoiCategory(category: string): boolean {
     return (
@@ -593,7 +593,7 @@ export const SitePhotorealistic3DStage: React.FC<SitePhotorealistic3DStageProps>
 
     return (
         <div
-            className={`relative w-full border border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#07090D] rounded-none shadow-none select-none overflow-hidden ${className}`}
+            className={`relative w-full border-0 bg-[#F8FAFC] dark:bg-[#07090D] rounded-none shadow-none select-none overflow-hidden ${className}`}
             style={{ height: `${heightPx}px` }}
         >
             {/* Progreso lineal M3 superior mientras se negocian teselas 3D */}
@@ -612,49 +612,46 @@ export const SitePhotorealistic3DStage: React.FC<SitePhotorealistic3DStageProps>
             {/* Lienzo Three.js */}
             <div ref={mountRef} className="w-full h-full" />
 
-            {/* Indicador técnico neutro de modo 3D (esquina superior izquierda) */}
-            <div className="absolute top-2 left-2 z-10 pointer-events-none">
-                <span className="inline-block px-fib-8 py-1 bg-[#FFFFFF]/90 dark:bg-[#000000]/90 border border-[#E2E8F0] dark:border-[#12151C] text-[10px] font-mono font-bold uppercase tracking-wider text-[#475569] dark:text-[#8A93A6] rounded-none shadow-none">
-                    {tilesStatus.mode === 'GOOGLE_3D_TILES'
-                        ? t(
-                              'b2b_location.mode_google_3d',
-                              'GOOGLE PHOTOREALISTIC 3D TILES'
-                          )
-                        : t(
-                              'b2b_location.mode_sovereign_3d',
-                              '[3D TILES: MODO SOBERANO LOCAL]'
-                          )}
-                </span>
-            </div>
-
-            {/* Controles planos de cámara 3D (esquina superior derecha, sin cajas ni texto redundante) */}
-            <div className="absolute top-2 right-2 z-10 flex items-center gap-1 bg-[#FFFFFF]/85 dark:bg-[#000000]/85 border border-[#E2E8F0] dark:border-[#12151C] px-1 py-0.5 rounded-none shadow-none">
+            {/* Controles planos Icon-First de cámara 3D (transparentes, sin cajas con borde ni badges decorativos) */}
+            <div className="absolute top-2 right-2 z-10 flex items-center bg-transparent border-0 rounded-none shadow-none">
                 <button
                     type="button"
                     onClick={handleRecenter}
                     title={t('b2b_location.recenter_3d_aria', 'Recentrar cámara 3D')}
                     aria-label={t('b2b_location.recenter_3d_aria', 'Recentrar cámara 3D')}
-                    className={FLAT_ICON_BTN_CLASS}
+                    className={`${FLAT_ICON_BTN_CLASS} ${
+                        tilesStatus.mode === 'GOOGLE_3D_TILES'
+                            ? 'text-[#F3F4F6] hover:text-[#C68346]'
+                            : ''
+                    }`}
                 >
-                    <span className="material-symbols-outlined text-[18px]">my_location</span>
+                    <span className="material-symbols-outlined text-[22px]">my_location</span>
                 </button>
                 <button
                     type="button"
                     onClick={handleZoomIn}
                     title={t('b2b_location.zoom_in_3d_aria', 'Acercar cámara 3D')}
                     aria-label={t('b2b_location.zoom_in_3d_aria', 'Acercar cámara 3D')}
-                    className={FLAT_ICON_BTN_CLASS}
+                    className={`${FLAT_ICON_BTN_CLASS} ${
+                        tilesStatus.mode === 'GOOGLE_3D_TILES'
+                            ? 'text-[#F3F4F6] hover:text-[#C68346]'
+                            : ''
+                    }`}
                 >
-                    <span className="material-symbols-outlined text-[18px]">zoom_in</span>
+                    <span className="material-symbols-outlined text-[22px]">zoom_in</span>
                 </button>
                 <button
                     type="button"
                     onClick={handleZoomOut}
                     title={t('b2b_location.zoom_out_3d_aria', 'Alejar cámara 3D')}
                     aria-label={t('b2b_location.zoom_out_3d_aria', 'Alejar cámara 3D')}
-                    className={FLAT_ICON_BTN_CLASS}
+                    className={`${FLAT_ICON_BTN_CLASS} ${
+                        tilesStatus.mode === 'GOOGLE_3D_TILES'
+                            ? 'text-[#F3F4F6] hover:text-[#C68346]'
+                            : ''
+                    }`}
                 >
-                    <span className="material-symbols-outlined text-[18px]">zoom_out</span>
+                    <span className="material-symbols-outlined text-[22px]">zoom_out</span>
                 </button>
                 <button
                     type="button"
@@ -667,16 +664,22 @@ export const SitePhotorealistic3DStage: React.FC<SitePhotorealistic3DStageProps>
                         'b2b_location.toggle_angle_3d_aria',
                         'Alternar vista oblicua o cenital'
                     )}
-                    className={`${FLAT_ICON_BTN_CLASS} ${isZenithal ? 'text-[#00AEEF]' : ''}`}
+                    className={`${FLAT_ICON_BTN_CLASS} ${
+                        isZenithal
+                            ? 'text-[#C68346]'
+                            : tilesStatus.mode === 'GOOGLE_3D_TILES'
+                              ? 'text-[#F3F4F6] hover:text-[#C68346]'
+                              : ''
+                    }`}
                 >
-                    <span className="material-symbols-outlined text-[18px]">view_in_ar</span>
+                    <span className="material-symbols-outlined text-[22px]">view_in_ar</span>
                 </button>
             </div>
 
             {/* Atribución de copyright exigida por Google Photorealistic 3D Tiles */}
             {tilesStatus.mode === 'GOOGLE_3D_TILES' && tilesStatus.copyrights.length > 0 && (
                 <div className="absolute bottom-2 right-2 z-10 pointer-events-none max-w-[75%]">
-                    <span className="inline-block px-fib-8 py-0.5 bg-[#FFFFFF]/90 dark:bg-[#000000]/90 border border-[#E2E8F0] dark:border-[#12151C] text-[9px] font-mono text-[#475569] dark:text-[#8A93A6] truncate rounded-none shadow-none">
+                    <span className="inline-block px-fib-8 py-0.5 bg-[#FFFFFF]/85 dark:bg-[#000000]/85 border-0 text-[13px] font-mono text-[#475569] dark:text-[#8A93A6] truncate rounded-none shadow-none">
                         {tilesStatus.copyrights.join(' · ')}
                     </span>
                 </div>

@@ -72,9 +72,9 @@ export const ReportBlockEditable: React.FC<ReportBlockEditableProps> = ({
                                 onClick={onToggleEdit}
                                 aria-label={resolvedLabel}
                                 title={resolvedLabel}
-                                className="min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-1 text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors cursor-pointer rounded-none flex items-center justify-center"
+                                className="min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#CBD5E1] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors cursor-pointer rounded-none shadow-none flex items-center justify-center"
                             >
-                                <span className="material-symbols-outlined text-[18px]">
+                                <span className="material-symbols-outlined text-[20px]">
                                     {isEditing ? 'close' : 'edit'}
                                 </span>
                             </button>
@@ -120,9 +120,9 @@ export const ReportBlockEditable: React.FC<ReportBlockEditableProps> = ({
                             onClick={onToggleEdit}
                             aria-label={resolvedLabel}
                             title={resolvedLabel}
-                            className="bg-transparent border-0 outline-none p-1 text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors cursor-pointer rounded-none"
+                            className="min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#CBD5E1] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors cursor-pointer rounded-none shadow-none flex items-center justify-center"
                         >
-                            <span className="material-symbols-outlined text-[18px]">
+                            <span className="material-symbols-outlined text-[20px]">
                                 {isEditing ? 'close' : 'edit'}
                             </span>
                         </button>
@@ -166,17 +166,17 @@ export const ReportFieldRow: React.FC<ReportFieldRowProps> = ({
                 className
             )}
         >
-            <span className="text-microcopy font-mono uppercase tracking-wider text-[#475569] dark:text-[#8A93A6] shrink-0">
+            <span className="text-[13px] leading-[1.35] font-mono font-semibold uppercase tracking-wider text-[#334155] dark:text-[#CBD5E1] shrink-0">
                 {label}
             </span>
             <div className="flex items-center gap-fib-8 min-w-0 sm:justify-end">
                 <span
                     className={cn(
-                        'text-data-dense tabular-nums break-words',
+                        'text-[15px] leading-[1.45] tabular-nums break-words',
                         mono && 'font-mono',
                         hasValue
-                            ? 'text-[#0F172A] dark:text-[#F3F4F6] select-text'
-                            : 'text-[#94A3B8] dark:text-[#5A6072] select-none'
+                            ? 'text-[#0F172A] dark:text-[#F3F4F6] font-medium select-text'
+                            : 'text-[#475569] dark:text-[#94A3B8] select-none'
                     )}
                 >
                     {hasValue ? rawStr : resolvedFallback}

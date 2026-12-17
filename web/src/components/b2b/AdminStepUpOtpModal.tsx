@@ -31,6 +31,10 @@ export interface AdminStepUpOtpModalProps {
     comparisonDiff?: HitlComparisonDiffItem[];
     granularSelection?: boolean;
     loading?: boolean;
+    /** Validación cliente previa a consumir el OTP; si devuelve un mensaje de error, detiene el envío sin quemar el código. */
+    beforeVerify?: () => string | null;
+    /** Contenido contextual opcional dentro del flujo de confirmación. */
+    extraContent?: React.ReactNode;
     onConfirmed: (result: AdminStepUpOtpConfirmResult) => void | Promise<void>;
     onCancel: () => void;
 }
@@ -52,6 +56,8 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
     comparisonDiff,
     granularSelection = false,
     loading = false,
+    beforeVerify,
+    extraContent,
     onConfirmed,
     onCancel,
 }) => {
@@ -59,6 +65,7 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
     const baseId = useId();
 
     const [challengeId, setChallengeId] = useState<string>('');
+    const [maskedEmail, setMaskedEmail] = useState<string>('');
     const [payloadHash, setPayloadHash] = useState<string>('');
     const [remainingSec, setRemainingSec] = useState<number>(0);
     const [otpCode, setOtpCode] = useState<string>('');
@@ -121,6 +128,7 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
                 );
             if (!isOpenRef.current) return;
             setChallengeId(challenge.challengeId);
+            setMaskedEmail(String(challenge.maskedEmail || '').trim());
             setPayloadHash(computedHash);
             const ttl =
                 typeof challenge.expiresInSeconds === 'number' && challenge.expiresInSeconds > 0
@@ -161,6 +169,7 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
         if (!wasOpenRef.current) {
             wasOpenRef.current = true;
             setChallengeId('');
+            setMaskedEmail('');
             setPayloadHash('');
             setRemainingSec(0);
             setOtpCode('');
@@ -231,6 +240,13 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
         e.preventDefault();
         if (!canConfirm) return;
         setErrorMsg(null);
+        if (beforeVerify) {
+            const preCheckError = beforeVerify();
+            if (preCheckError) {
+                setErrorMsg(preCheckError);
+                return;
+            }
+        }
         setVerifyingOtp(true);
         let verifyCompleted = false;
         try {
@@ -299,6 +315,12 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
         (Boolean(challengeId) && remainingSec <= 0) ||
         (!challengeId && !sendingOtp && sendFailed);
 
+    const primaryTitle = (title && title.trim()) || t('b2b_stepup.title_default');
+    const secondaryDescription =
+        description && description.trim() && description.trim() !== primaryTitle
+            ? description.trim()
+            : null;
+
     return (
         <div
             className="fixed inset-0 z-[200] flex items-center justify-center p-fib-21 bg-black/75 select-none overflow-y-auto"
@@ -312,20 +334,27 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
                     isGranular ? 'max-w-xl' : 'max-w-sm'
                 )}
             >
-                <header className="flex items-center justify-between px-fib-21 h-[55px] bg-[#FFFFFF] dark:bg-[#000000] border-b border-[#E2E8F0] dark:border-[#12151C] gap-fib-8">
-                    <h3
-                        id={`${baseId}-title`}
-                        className="min-w-0 font-mono text-microcopy font-bold uppercase tracking-[0.05em] text-[#0F172A] dark:text-[#F3F4F6] truncate"
-                    >
-                        {description || title || t('b2b_stepup.title_default')}
-                    </h3>
+                <header className="flex items-start justify-between px-fib-21 py-fib-13 min-h-[55px] bg-[#FFFFFF] dark:bg-[#000000] border-b border-[#E2E8F0] dark:border-[#12151C] gap-fib-13">
+                    <div className="min-w-0 flex-1 space-y-[4px]">
+                        <h3
+                            id={`${baseId}-title`}
+                            className="font-sans text-h1-header font-semibold text-[#0F172A] dark:text-[#F3F4F6] break-words"
+                        >
+                            {primaryTitle}
+                        </h3>
+                        {secondaryDescription && (
+                            <p className="font-sans text-data-dense text-[#475569] dark:text-[#8A93A6] break-words">
+                                {secondaryDescription}
+                            </p>
+                        )}
+                    </div>
                     <button
                         type="button"
                         onClick={onCancel}
                         disabled={isBusy}
                         aria-label={t('b2b_stepup.close_aria')}
                         title={t('b2b_stepup.close_aria')}
-                        className="min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] cursor-pointer rounded-none shadow-none disabled:opacity-40 flex items-center justify-center shrink-0"
+                        className="min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] cursor-pointer rounded-none shadow-none disabled:opacity-40 flex items-center justify-center shrink-0 transition-colors"
                     >
                         <span className="material-symbols-outlined text-[20px]">close</span>
                     </button>
@@ -344,10 +373,10 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
                     spellCheck={false}
                     className="p-fib-21 space-y-fib-21"
                 >
-                    {isGranular && comparisonDiff && (
+                    {hasDiff && comparisonDiff && (
                         <HitlDiffList
                             items={comparisonDiff}
-                            granularSelection={true}
+                            granularSelection={isGranular}
                             approvedMap={approvedMap}
                             onToggleKey={toggleItem}
                             onSetAll={setAllItems}
@@ -358,6 +387,19 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
                             })}
                             maxHeightClass="max-h-[32vh]"
                         />
+                    )}
+
+                    {extraContent}
+
+                    {challengeId && maskedEmail && (
+                        <div className="flex flex-wrap items-baseline justify-between gap-fib-8 pb-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C]">
+                            <span className="font-sans text-data-dense uppercase text-[#475569] dark:text-[#8A93A6]">
+                                {t('b2b_stepup.sent_to')}
+                            </span>
+                            <span className="font-mono text-body-main font-semibold text-[#0F172A] dark:text-[#F3F4F6] select-text break-all">
+                                {maskedEmail}
+                            </span>
+                        </div>
                     )}
 
                     {/* Fila 1: Código dinámico de 6 dígitos + MM:SS / reenvío */}
@@ -396,10 +438,10 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
                             aria-label={t('b2b_stepup.otp_label')}
                             autoComplete="off"
                             spellCheck={false}
-                            className="text-center font-mono text-h2-section tabular-nums tracking-[0.35em] bg-transparent border-0 outline-none flex-1 min-h-[48px] text-[#0F172A] dark:text-[#F3F4F6] select-text placeholder:text-[#94A3B8] dark:placeholder:text-[#5A6072] disabled:opacity-40"
+                            className="text-center font-mono text-h2-section tabular-nums tracking-[0.35em] bg-transparent border-0 outline-none flex-1 min-h-[48px] text-[#0F172A] dark:text-[#F3F4F6] select-text placeholder:text-[#94A3B8] dark:placeholder:text-[#5A6072] disabled:opacity-40 rounded-none shadow-none"
                         />
                         {challengeId && remainingSec > 0 ? (
-                            <span className="shrink-0 font-mono text-microcopy tabular-nums text-[#475569] dark:text-[#8A93A6] pr-fib-8">
+                            <span className="shrink-0 font-mono text-data-dense tabular-nums text-[#475569] dark:text-[#8A93A6] pr-fib-8">
                                 {formatSecondsCountdown(remainingSec)}
                             </span>
                         ) : showRefreshButton ? (
@@ -409,7 +451,7 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
                                 disabled={isBusy}
                                 aria-label={t('b2b_stepup.resend_aria')}
                                 title={t('b2b_stepup.resend_aria')}
-                                className="min-w-[48px] min-h-[48px] flex items-center justify-center shrink-0 bg-transparent border-0 outline-none p-1 text-[#C68346] hover:opacity-80 cursor-pointer disabled:opacity-40 rounded-none shadow-none transition-opacity"
+                                className="min-w-[48px] min-h-[48px] flex items-center justify-center shrink-0 bg-transparent border-0 outline-none p-fib-8 text-[#0F172A] dark:text-[#F3F4F6] hover:text-[#475569] dark:hover:text-[#8A93A6] cursor-pointer disabled:opacity-40 rounded-none shadow-none transition-colors"
                             >
                                 <span className="material-symbols-outlined text-[20px]">
                                     refresh
@@ -433,14 +475,14 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
                             aria-label={t('b2b_stepup.keyword_label')}
                             autoComplete="off"
                             spellCheck={false}
-                            className="w-full min-h-[48px] bg-transparent border-0 outline-none font-mono text-body-main uppercase tracking-widest text-center text-[#0F172A] dark:text-[#F3F4F6] select-text placeholder:text-[#94A3B8] dark:placeholder:text-[#5A6072] disabled:opacity-40"
+                            className="w-full min-h-[48px] bg-transparent border-0 outline-none font-mono text-body-main uppercase tracking-widest text-center text-[#0F172A] dark:text-[#F3F4F6] select-text placeholder:text-[#94A3B8] dark:placeholder:text-[#5A6072] disabled:opacity-40 rounded-none shadow-none"
                         />
                     </div>
 
                     {errorMsg && (
                         <div
                             role="alert"
-                            className="pl-fib-13 py-fib-8 border-l-[3px] border-l-[#C68346] font-mono text-data-dense text-[#C68346]"
+                            className="pl-fib-13 py-fib-8 border-l-[3px] border-l-[#C68346] font-sans text-data-dense text-[#0F172A] dark:text-[#F3F4F6]"
                         >
                             {errorMsg}
                         </div>
@@ -452,7 +494,7 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
                             disabled={!canConfirm}
                             aria-label={t('b2b_stepup.confirm_btn_aria')}
                             className={cn(
-                                'min-h-[48px] px-fib-21 font-mono text-microcopy font-bold uppercase tracking-wider rounded-none shadow-none transition-colors',
+                                'min-h-[48px] px-fib-21 font-mono text-data-dense font-bold uppercase tracking-wider rounded-none shadow-none transition-colors',
                                 canConfirm
                                     ? 'bg-[#C68346] border border-[#C68346] text-[#000000] cursor-pointer hover:opacity-90'
                                     : 'bg-transparent border border-[#E2E8F0] dark:border-[#12151C] text-[#94A3B8] dark:text-[#5A6072] cursor-not-allowed'

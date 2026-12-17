@@ -35,7 +35,27 @@ const METRIC_STEPS = [
     500000,
 ];
 const ICON_BTN_CLASS =
-    'bg-transparent border-0 outline-none p-1 text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer rounded-none shadow-none inline-flex items-center justify-center';
+    'min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors cursor-pointer rounded-none shadow-none inline-flex items-center justify-center';
+
+function isGoogleSatelliteBasemap(basemapId: string): boolean {
+    return basemapId === 'google-hybrid' || basemapId === 'google-satellite';
+}
+
+function buildTileEndpoint(
+    basemapId: string,
+    z: number,
+    tx: number,
+    ty: number,
+    theme: 'light' | 'dark'
+): string {
+    if (basemapId === 'google-satellite') {
+        return `/api/geo/maptiles/tile/${z}/${tx}/${ty}?layer=satellite&theme=${theme}`;
+    }
+    if (basemapId === 'google-hybrid') {
+        return `/api/geo/maptiles/tile/${z}/${tx}/${ty}?layer=hybrid&theme=${theme}`;
+    }
+    return `/api/geo/pmtiles/${encodeURIComponent(basemapId)}/tile/${z}/${tx}/${ty}?theme=${theme}`;
+}
 
 export interface SovereignGeoMapPoi {
     id: string;
@@ -63,6 +83,7 @@ export interface SovereignGeoMapProps {
     selectedPoiId?: string | null;
     onSelectPoi?: (poiId: string) => void;
     autoFitBounds?: boolean;
+    embedBare?: boolean;
     className?: string;
     heightPx?: number;
 }
@@ -180,7 +201,7 @@ export const SovereignGeoMap: React.FC<SovereignGeoMapProps> = ({
     fix,
     interactive = false,
     label,
-    basemapId = 'minreport-basemap-cl',
+    basemapId = 'google-hybrid',
     onSelectCoordinates,
     onCaptureCurrent,
     kmzGeoJson = null,
@@ -189,6 +210,7 @@ export const SovereignGeoMap: React.FC<SovereignGeoMapProps> = ({
     selectedPoiId = null,
     onSelectPoi,
     autoFitBounds = false,
+    embedBare = false,
     className = '',
     heightPx = 300,
 }) => {
@@ -219,6 +241,36 @@ export const SovereignGeoMap: React.FC<SovereignGeoMapProps> = ({
         height: heightPx,
     });
     const [tileTick, setTileTick] = useState(0);
+    const [tilesUnavailable, setTilesUnavailable] = useState(false);
+    const tilesUnavailableRef = useRef(false);
+
+    const tileTheme: 'light' | 'dark' = isDarkTheme ? 'dark' : 'light';
+    const tileCacheScope = isGoogleSatelliteBasemap(basemapId)
+        ? basemapId
+        : `${basemapId}:${tileTheme}`;
+
+    useEffect(() => {
+        failedTilesRef.current.clear();
+        if (tilesUnavailableRef.current) {
+            tilesUnavailableRef.current = false;
+            setTilesUnavailable(false);
+        }
+        setTileTick((tick) => tick + 1);
+    }, [basemapId, tileTheme]);
+
+    useEffect(() => {
+        if (typeof window === 'undefined') return;
+        const handleOnline = () => {
+            failedTilesRef.current.clear();
+            if (tilesUnavailableRef.current) {
+                tilesUnavailableRef.current = false;
+                setTilesUnavailable(false);
+            }
+            setTileTick((tick) => tick + 1);
+        };
+        window.addEventListener('online', handleOnline);
+        return () => window.removeEventListener('online', handleOnline);
+    }, []);
 
     const dragStateRef = useRef<{
         active: boolean;
@@ -389,7 +441,7 @@ export const SovereignGeoMap: React.FC<SovereignGeoMapProps> = ({
 
     const ensureTileLoaded = useCallback(
         async (z: number, tx: number, ty: number, signal: AbortSignal) => {
-            const key = `${basemapId}:${z}:${tx}:${ty}`;
+            const key = `${tileCacheScope}:${z}:${tx}:${ty}`;
             if (
                 tileCacheRef.current.has(key) ||
                 pendingTilesRef.current.has(key) ||
@@ -400,7 +452,7 @@ export const SovereignGeoMap: React.FC<SovereignGeoMapProps> = ({
 
             pendingTilesRef.current.add(key);
             try {
-                let bytes = await getOfflineTile(basemapId, z, tx, ty);
+                let bytes = await getOfflineTile(tileCacheScope, z, tx, ty);
 
                 if (
                     !bytes &&
@@ -409,23 +461,30 @@ export const SovereignGeoMap: React.FC<SovereignGeoMapProps> = ({
                 ) {
                     try {
                         const res = await coreAuthFetch(
-                            `/api/geo/pmtiles/${encodeURIComponent(basemapId)}/tile/${z}/${tx}/${ty}`,
+                            buildTileEndpoint(basemapId, z, tx, ty, tileTheme),
                             { signal }
                         );
                         if (res.ok) {
                             const buf = await res.arrayBuffer();
                             bytes = new Uint8Array(buf);
-                            await putOfflineTile(basemapId, z, tx, ty, bytes).catch(() => {});
+                            await putOfflineTile(tileCacheScope, z, tx, ty, bytes).catch(() => {});
                         } else {
                             failedTilesRef.current.add(key);
+                            if (!signal.aborted) {
+                                setTileTick((tick) => tick + 1);
+                            }
                         }
                     } catch {
                         if (!signal.aborted) {
                             failedTilesRef.current.add(key);
+                            setTileTick((tick) => tick + 1);
                         }
                     }
                 } else if (!bytes) {
                     failedTilesRef.current.add(key);
+                    if (!signal.aborted) {
+                        setTileTick((tick) => tick + 1);
+                    }
                 }
 
                 if (bytes && !signal.aborted) {
@@ -449,8 +508,52 @@ export const SovereignGeoMap: React.FC<SovereignGeoMapProps> = ({
                 pendingTilesRef.current.delete(key);
             }
         },
-        [basemapId]
+        [basemapId, tileCacheScope, tileTheme]
     );
+
+    // Evaluar disponibilidad de teselas fuera de requestAnimationFrame (solo mutar si cambia)
+    useEffect(() => {
+        const isGoogleSat = isGoogleSatelliteBasemap(basemapId);
+        if (!isGoogleSat) {
+            if (tilesUnavailableRef.current) {
+                tilesUnavailableRef.current = false;
+                setTilesUnavailable(false);
+            }
+            return;
+        }
+        const intZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(zoom)));
+        const centerWorld = latLngToWorldPx(viewCenter.lat, viewCenter.lng, intZoom);
+        const topLeftWorldX = centerWorld.x - viewportSize.width / 2;
+        const topLeftWorldY = centerWorld.y - viewportSize.height / 2;
+        const maxTileIdx = Math.pow(2, intZoom);
+
+        const minTx = Math.floor(topLeftWorldX / TILE_SIZE);
+        const maxTx = Math.floor((topLeftWorldX + viewportSize.width) / TILE_SIZE);
+        const minTy = Math.max(0, Math.floor(topLeftWorldY / TILE_SIZE));
+        const maxTy = Math.min(
+            maxTileIdx - 1,
+            Math.floor((topLeftWorldY + viewportSize.height) / TILE_SIZE)
+        );
+
+        let renderedCount = 0;
+        let failedCount = 0;
+        for (let tx = minTx; tx <= maxTx; tx++) {
+            const wrappedTx = ((tx % maxTileIdx) + maxTileIdx) % maxTileIdx;
+            for (let ty = minTy; ty <= maxTy; ty++) {
+                const key = `${tileCacheScope}:${intZoom}:${wrappedTx}:${ty}`;
+                if (tileCacheRef.current.has(key)) {
+                    renderedCount++;
+                } else if (failedTilesRef.current.has(key)) {
+                    failedCount++;
+                }
+            }
+        }
+        const nextUnavailable = renderedCount === 0 && failedCount > 0;
+        if (tilesUnavailableRef.current !== nextUnavailable) {
+            tilesUnavailableRef.current = nextUnavailable;
+            setTilesUnavailable(nextUnavailable);
+        }
+    }, [basemapId, tileCacheScope, tileTick, viewCenter.lat, viewCenter.lng, viewportSize.height, viewportSize.width, zoom]);
 
     // Renderizado principal en Canvas 2D
     useEffect(() => {
@@ -484,12 +587,13 @@ export const SovereignGeoMap: React.FC<SovereignGeoMapProps> = ({
             const gridStroke = isDarkTheme ? '#12151C' : '#E2E8F0';
             const subText = isDarkTheme ? '#8A93A6' : '#475569';
             const primaryText = isDarkTheme ? '#F3F4F6' : '#0F172A';
+            const isGoogleSat = isGoogleSatelliteBasemap(basemapId);
 
             // 1. Fondo industrial plano
             ctx.fillStyle = bg;
             ctx.fillRect(0, 0, cssW, cssH);
 
-            // 2. Teselas PMTiles (cacheadas offline o bajo demanda)
+            // 2. Teselas Satelitales / Híbridas o PMTiles (cacheadas offline en IndexedDB/OPFS o bajo demanda)
             const intZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(zoom)));
             const centerWorld = latLngToWorldPx(viewCenter.lat, viewCenter.lng, intZoom);
             const topLeftWorldX = centerWorld.x - cssW / 2;
@@ -501,26 +605,31 @@ export const SovereignGeoMap: React.FC<SovereignGeoMapProps> = ({
             const minTy = Math.max(0, Math.floor(topLeftWorldY / TILE_SIZE));
             const maxTy = Math.min(maxTileIdx - 1, Math.floor((topLeftWorldY + cssH) / TILE_SIZE));
 
+            let renderedTilesCount = 0;
+
             for (let tx = minTx; tx <= maxTx; tx++) {
                 const wrappedTx = ((tx % maxTileIdx) + maxTileIdx) % maxTileIdx;
                 for (let ty = minTy; ty <= maxTy; ty++) {
-                    const key = `${basemapId}:${intZoom}:${wrappedTx}:${ty}`;
+                    const key = `${tileCacheScope}:${intZoom}:${wrappedTx}:${ty}`;
                     const cachedAsset = tileCacheRef.current.get(key);
                     const drawX = Math.round(tx * TILE_SIZE - topLeftWorldX);
                     const drawY = Math.round(ty * TILE_SIZE - topLeftWorldY);
 
                     if (cachedAsset) {
+                        renderedTilesCount++;
                         ctx.save();
-                        ctx.globalAlpha = isDarkTheme ? 0.36 : 0.45;
+                        ctx.globalAlpha = isGoogleSat ? 1.0 : isDarkTheme ? 0.36 : 0.45;
                         ctx.drawImage(cachedAsset, drawX, drawY, TILE_SIZE, TILE_SIZE);
                         ctx.restore();
-                    } else {
+                    } else if (!failedTilesRef.current.has(key)) {
                         void ensureTileLoaded(intZoom, wrappedTx, ty, controller.signal);
                     }
                 }
             }
 
-            // 3. Grilla métrica UTM exacta
+            const hasSatelliteImagery = isGoogleSat && renderedTilesCount > 0;
+
+            // 3. Grilla métrica UTM exacta (sutil sobre imagen satelital)
             const metersPerPx =
                 (156543.03392 * Math.cos((viewCenter.lat * Math.PI) / 180)) /
                 Math.pow(2, zoom);
@@ -550,35 +659,56 @@ export const SovereignGeoMap: React.FC<SovereignGeoMapProps> = ({
                 Math.ceil((centerUtmN + (cssH / 2) * metersPerPx) / metricStep) * metricStep;
 
             ctx.lineWidth = 1;
-            ctx.font = '10px "Atkinson Hyperlegible Mono", monospace';
+            ctx.font = '12px "Atkinson Hyperlegible Mono", monospace';
+            const activeGridStroke = hasSatelliteImagery
+                ? 'rgba(255, 255, 255, 0.24)'
+                : gridStroke;
 
             for (let eTick = firstEastingTick; eTick <= lastEastingTick; eTick += metricStep) {
                 const px = Math.round(cssW / 2 + (eTick - centerUtmE) / metersPerPx) + 0.5;
                 if (px < 0 || px > cssW) continue;
-                ctx.strokeStyle = gridStroke;
+                ctx.strokeStyle = activeGridStroke;
                 ctx.beginPath();
                 ctx.moveTo(px, 0);
                 ctx.lineTo(px, cssH);
                 ctx.stroke();
 
-                if (stepPx >= 48) {
-                    ctx.fillStyle = subText;
-                    ctx.fillText(`${Math.round(eTick)}E`, px + 4, 14);
+                if (stepPx >= 64) {
+                    const labelStr = `${Math.round(eTick)}E`;
+                    if (hasSatelliteImagery) {
+                        const tw = ctx.measureText(labelStr).width;
+                        ctx.fillStyle = 'rgba(0, 0, 0, 0.65)';
+                        ctx.fillRect(px + 3, 4, tw + 6, 15);
+                        ctx.fillStyle = '#F3F4F6';
+                        ctx.fillText(labelStr, px + 6, 16);
+                    } else {
+                        ctx.fillStyle = subText;
+                        ctx.fillText(labelStr, px + 4, 15);
+                    }
                 }
             }
 
             for (let nTick = firstNorthingTick; nTick <= lastNorthingTick; nTick += metricStep) {
                 const py = Math.round(cssH / 2 - (nTick - centerUtmN) / metersPerPx) + 0.5;
                 if (py < 0 || py > cssH) continue;
-                ctx.strokeStyle = gridStroke;
+                ctx.strokeStyle = activeGridStroke;
                 ctx.beginPath();
                 ctx.moveTo(0, py);
                 ctx.lineTo(cssW, py);
                 ctx.stroke();
 
-                if (stepPx >= 48) {
-                    ctx.fillStyle = subText;
-                    ctx.fillText(`${Math.round(nTick)}N`, 8, py - 4);
+                if (stepPx >= 64) {
+                    const labelStr = `${Math.round(nTick)}N`;
+                    if (hasSatelliteImagery) {
+                        const tw = ctx.measureText(labelStr).width;
+                        ctx.fillStyle = 'rgba(0, 0, 0, 0.65)';
+                        ctx.fillRect(4, py - 17, tw + 6, 15);
+                        ctx.fillStyle = '#F3F4F6';
+                        ctx.fillText(labelStr, 7, py - 5);
+                    } else {
+                        ctx.fillStyle = subText;
+                        ctx.fillText(labelStr, 8, py - 4);
+                    }
                 }
             }
 
@@ -695,17 +825,17 @@ export const SovereignGeoMap: React.FC<SovereignGeoMapProps> = ({
 
                     if (isSelected && poi.name) {
                         const tag = poi.name.trim().slice(0, 32).toUpperCase();
-                        ctx.font = '700 10px "Atkinson Hyperlegible Mono", monospace';
+                        ctx.font = '700 12px "Atkinson Hyperlegible Mono", monospace';
                         const tw = ctx.measureText(tag).width;
                         const bx = Math.min(cssW - tw - 18, Math.max(8, s.x + 12));
                         const by = Math.max(24, Math.min(cssH - 42, s.y - 10));
                         ctx.fillStyle = isDarkTheme ? '#000000' : '#FFFFFF';
-                        ctx.fillRect(bx, by, tw + 10, 17);
+                        ctx.fillRect(bx, by, tw + 12, 20);
                         ctx.strokeStyle = markerColor;
                         ctx.lineWidth = 1;
-                        ctx.strokeRect(bx + 0.5, by + 0.5, tw + 9, 16);
+                        ctx.strokeRect(bx + 0.5, by + 0.5, tw + 11, 19);
                         ctx.fillStyle = primaryText;
-                        ctx.fillText(tag, bx + 5, by + 12);
+                        ctx.fillText(tag, bx + 6, by + 14);
                     }
 
                     nextHitboxes.push({ id: poi.id, x: s.x, y: s.y, r: 14 });
@@ -754,17 +884,17 @@ export const SovereignGeoMap: React.FC<SovereignGeoMapProps> = ({
                 const cleanLabel = (label || '').trim();
                 if (cleanLabel) {
                     const tagText = cleanLabel.slice(0, 36).toUpperCase();
-                    ctx.font = '700 10px "Atkinson Hyperlegible Mono", monospace';
+                    ctx.font = '700 12px "Atkinson Hyperlegible Mono", monospace';
                     const textW = ctx.measureText(tagText).width;
                     const boxX = Math.min(cssW - textW - 22, Math.max(8, mx + 12));
-                    const boxY = Math.max(24, my - 22);
+                    const boxY = Math.max(24, my - 24);
                     ctx.fillStyle = isDarkTheme ? '#000000' : '#FFFFFF';
-                    ctx.fillRect(boxX, boxY, textW + 12, 18);
+                    ctx.fillRect(boxX, boxY, textW + 12, 20);
                     ctx.strokeStyle = '#C68346';
                     ctx.lineWidth = 1;
-                    ctx.strokeRect(boxX + 0.5, boxY + 0.5, textW + 11, 17);
+                    ctx.strokeRect(boxX + 0.5, boxY + 0.5, textW + 11, 19);
                     ctx.fillStyle = primaryText;
-                    ctx.fillText(tagText, boxX + 6, boxY + 12);
+                    ctx.fillText(tagText, boxX + 6, boxY + 14);
                 }
             }
 
@@ -773,6 +903,10 @@ export const SovereignGeoMap: React.FC<SovereignGeoMapProps> = ({
             const compassY = 34;
             ctx.save();
             ctx.translate(compassX, compassY);
+            if (hasSatelliteImagery) {
+                ctx.fillStyle = 'rgba(0, 0, 0, 0.65)';
+                ctx.fillRect(-14, -18, 28, 38);
+            }
             ctx.fillStyle = '#00AEEF';
             ctx.beginPath();
             ctx.moveTo(0, -13);
@@ -789,10 +923,10 @@ export const SovereignGeoMap: React.FC<SovereignGeoMapProps> = ({
             ctx.closePath();
             ctx.fill();
 
-            ctx.font = '700 10px "Atkinson Hyperlegible Mono", monospace';
-            ctx.fillStyle = primaryText;
+            ctx.font = '700 12px "Atkinson Hyperlegible Mono", monospace';
+            ctx.fillStyle = hasSatelliteImagery ? '#F3F4F6' : primaryText;
             ctx.textAlign = 'center';
-            ctx.fillText('N', 0, 16);
+            ctx.fillText('N', 0, 17);
             ctx.restore();
 
             // 7. Barra de escala métrica exacta (esquina inferior izquierda)
@@ -803,6 +937,14 @@ export const SovereignGeoMap: React.FC<SovereignGeoMapProps> = ({
             );
             const scaleX = 14;
             const scaleY = cssH - 18;
+            const scaleSummary = `${scaleLabelText} · ${utmZoneLabel} · Z${zoom.toFixed(0)}`;
+
+            ctx.font = '700 12px "Atkinson Hyperlegible Mono", monospace';
+            if (hasSatelliteImagery) {
+                const sw = Math.max(scaleBarWidth + 8, ctx.measureText(scaleSummary).width + 10);
+                ctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
+                ctx.fillRect(scaleX - 5, scaleY - 22, sw, 28);
+            }
 
             ctx.strokeStyle = '#00AEEF';
             ctx.lineWidth = 2;
@@ -815,14 +957,9 @@ export const SovereignGeoMap: React.FC<SovereignGeoMapProps> = ({
             ctx.lineTo(scaleX + scaleBarWidth, scaleY + 3);
             ctx.stroke();
 
-            ctx.font = '700 10px "Atkinson Hyperlegible Mono", monospace';
-            ctx.fillStyle = primaryText;
+            ctx.fillStyle = hasSatelliteImagery ? '#F3F4F6' : primaryText;
             ctx.textAlign = 'left';
-            ctx.fillText(
-                `${scaleLabelText} · ${utmZoneLabel} · Z${zoom.toFixed(0)}`,
-                scaleX,
-                scaleY - 8
-            );
+            ctx.fillText(scaleSummary, scaleX, scaleY - 8);
         });
     }, [
         activeRoutePolyline,
@@ -834,6 +971,7 @@ export const SovereignGeoMap: React.FC<SovereignGeoMapProps> = ({
         kmzGeoJson,
         label,
         selectedPoiId,
+        tileCacheScope,
         tileTick,
         viewCenter,
         viewportSize,
@@ -963,64 +1101,70 @@ export const SovereignGeoMap: React.FC<SovereignGeoMapProps> = ({
     return (
         <div
             ref={containerRef}
-            className={`w-full border border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000] rounded-none shadow-none select-none font-sans ${className}`}
+            className={`w-full ${
+                embedBare
+                    ? 'border-0'
+                    : 'border border-[#E2E8F0] dark:border-[#12151C]'
+            } bg-[#FFFFFF] dark:bg-[#000000] rounded-none shadow-none select-none font-sans ${className}`}
         >
-            {/* Cabecera Técnica de Visor Geoespacial */}
-            <div className="px-fib-13 py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#07090D] flex items-center justify-between gap-fib-8">
-                <div className="flex items-center gap-fib-8 min-w-0">
-                    <span className="text-microcopy font-mono uppercase text-[#C68346] truncate">
-                        {fix
-                            ? `${fix.srid} · ${fix.utm.epsg} · ${fix.source}`
-                            : t('core_geo.header_title')}
-                    </span>
-                </div>
+            {/* Cabecera Técnica de Visor Geoespacial (omitida en embedBare para evitar duplicación) */}
+            {!embedBare && (
+                <div className="px-fib-13 py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#07090D] flex items-center justify-between gap-fib-8">
+                    <div className="flex items-center gap-fib-8 min-w-0">
+                        <span className="text-[13px] font-mono font-bold uppercase text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                            {fix
+                                ? `HUSO ${String(fix.utm.zone).padStart(2, '0')}${fix.utm.band}`
+                                : t('core_geo.header_title', 'VISOR CARTOGRÁFICO')}
+                        </span>
+                    </div>
 
-                {/* Controles Planos de Icono Exclusivo (Material Symbols Outlined, sin texto adosado) */}
-                <div className="flex items-center gap-fib-8 shrink-0">
-                    <button
-                        type="button"
-                        onClick={handleZoomIn}
-                        title={t('core_geo.zoom_in')}
-                        aria-label={t('core_geo.zoom_in')}
-                        className={ICON_BTN_CLASS}
-                    >
-                        <span className="material-symbols-outlined text-[18px]">add</span>
-                    </button>
-                    <button
-                        type="button"
-                        onClick={handleZoomOut}
-                        title={t('core_geo.zoom_out')}
-                        aria-label={t('core_geo.zoom_out')}
-                        className={ICON_BTN_CLASS}
-                    >
-                        <span className="material-symbols-outlined text-[18px]">remove</span>
-                    </button>
-                    {onCaptureCurrent && (
+                    {/* Controles Planos de Icono Exclusivo (Material Symbols Outlined, min 48x48) */}
+                    <div className="flex items-center shrink-0">
                         <button
                             type="button"
-                            onClick={onCaptureCurrent}
-                            title={t('core_geo.capture_gnss')}
-                            aria-label={t('core_geo.capture_gnss')}
+                            onClick={handleZoomIn}
+                            title={t('core_geo.zoom_in', 'Acercar mapa')}
+                            aria-label={t('core_geo.zoom_in', 'Acercar mapa')}
                             className={ICON_BTN_CLASS}
                         >
-                            <span className="material-symbols-outlined text-[18px] text-[#00AEEF]">
-                                my_location
+                            <span className="material-symbols-outlined text-[22px]">add</span>
+                        </button>
+                        <button
+                            type="button"
+                            onClick={handleZoomOut}
+                            title={t('core_geo.zoom_out', 'Alejar mapa')}
+                            aria-label={t('core_geo.zoom_out', 'Alejar mapa')}
+                            className={ICON_BTN_CLASS}
+                        >
+                            <span className="material-symbols-outlined text-[22px]">remove</span>
+                        </button>
+                        {onCaptureCurrent && (
+                            <button
+                                type="button"
+                                onClick={onCaptureCurrent}
+                                title={t('core_geo.capture_gnss', 'Capturar posición actual')}
+                                aria-label={t('core_geo.capture_gnss', 'Capturar posición actual')}
+                                className={ICON_BTN_CLASS}
+                            >
+                                <span className="material-symbols-outlined text-[22px] text-[#00AEEF]">
+                                    my_location
+                                </span>
+                            </button>
+                        )}
+                        <button
+                            type="button"
+                            onClick={handleRecenter}
+                            title={t('core_geo.recenter', 'Centrar mapa')}
+                            aria-label={t('core_geo.recenter', 'Centrar mapa')}
+                            className={ICON_BTN_CLASS}
+                        >
+                            <span className="material-symbols-outlined text-[22px]">
+                                filter_center_focus
                             </span>
                         </button>
-                    )}
-                    <button
-                        type="button"
-                        onClick={handleRecenter}
-                        title={t('core_geo.recenter')}
-                        aria-label={t('core_geo.recenter')}
-                        className={ICON_BTN_CLASS}
-                    >
-                        <span className="material-symbols-outlined text-[18px]">
-                            filter_center_focus
-                        </span>
-                    </button>
+                    </div>
                 </div>
-            </div>
+            )}
 
             {/* Lienzo Cartográfico Soberano */}
             <div className="relative w-full overflow-hidden bg-[#F8FAFC] dark:bg-[#07090D]">
@@ -1031,56 +1175,117 @@ export const SovereignGeoMap: React.FC<SovereignGeoMapProps> = ({
                     onPointerUp={handlePointerUp}
                     style={{ width: '100%', height: `${heightPx}px`, display: 'block' }}
                     className={interactive ? 'cursor-crosshair touch-none' : 'cursor-default'}
-                    aria-label={t('core_geo.canvas_aria')}
+                    aria-label={t('core_geo.canvas_aria', 'Mapa satelital de ubicación')}
                 />
 
-                {!fix && (
+                {/* Controles flotantes planos Icon-First (48x48) en modo embedBare */}
+                {embedBare && (
+                    <div className="absolute bottom-2 right-2 z-10 flex items-center bg-[#FFFFFF]/85 dark:bg-[#000000]/85 border-0 rounded-none shadow-none">
+                        <button
+                            type="button"
+                            onClick={handleZoomIn}
+                            title={t('core_geo.zoom_in', 'Acercar mapa')}
+                            aria-label={t('core_geo.zoom_in', 'Acercar mapa')}
+                            className={ICON_BTN_CLASS}
+                        >
+                            <span className="material-symbols-outlined text-[22px]">add</span>
+                        </button>
+                        <button
+                            type="button"
+                            onClick={handleZoomOut}
+                            title={t('core_geo.zoom_out', 'Alejar mapa')}
+                            aria-label={t('core_geo.zoom_out', 'Alejar mapa')}
+                            className={ICON_BTN_CLASS}
+                        >
+                            <span className="material-symbols-outlined text-[22px]">remove</span>
+                        </button>
+                        {onCaptureCurrent && (
+                            <button
+                                type="button"
+                                onClick={onCaptureCurrent}
+                                title={t('core_geo.capture_gnss', 'Capturar posición actual')}
+                                aria-label={t('core_geo.capture_gnss', 'Capturar posición actual')}
+                                className={ICON_BTN_CLASS}
+                            >
+                                <span className="material-symbols-outlined text-[22px] text-[#00AEEF]">
+                                    my_location
+                                </span>
+                            </button>
+                        )}
+                        <button
+                            type="button"
+                            onClick={handleRecenter}
+                            title={t('core_geo.recenter', 'Centrar mapa')}
+                            aria-label={t('core_geo.recenter', 'Centrar mapa')}
+                            className={ICON_BTN_CLASS}
+                        >
+                            <span className="material-symbols-outlined text-[22px]">
+                                filter_center_focus
+                            </span>
+                        </button>
+                    </div>
+                )}
+
+                {tilesUnavailable && (
+                    <div className="absolute top-3 left-3 z-10 pointer-events-none max-w-[85%]">
+                        <span className="inline-block px-fib-13 py-fib-8 bg-[#FFFFFF]/95 dark:bg-[#000000]/95 border-l-[3px] border-l-[#C68346] text-[13px] font-mono font-semibold text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none">
+                            {t(
+                                'core_geo.maptiles_unavailable',
+                                'IMAGEN SATELITAL NO DISPONIBLE · GRILLA UTM ACTIVA'
+                            )}
+                        </span>
+                    </div>
+                )}
+
+                {!fix && !embedBare && (
                     <div className="absolute inset-0 pointer-events-none flex items-center justify-center p-fib-21">
-                        <span className="px-fib-13 py-fib-8 bg-[#FFFFFF]/90 dark:bg-[#000000]/90 border border-[#E2E8F0] dark:border-[#12151C] text-data-dense font-mono text-[#94A3B8] dark:text-[#5A6072] rounded-none shadow-none">
+                        <span className="px-fib-13 py-fib-8 bg-[#FFFFFF]/95 dark:bg-[#000000]/95 border border-[#E2E8F0] dark:border-[#12151C] text-[14px] font-mono text-[#475569] dark:text-[#8A93A6] rounded-none shadow-none">
                             {undeclaredText}
                         </span>
                     </div>
                 )}
             </div>
 
-            {/* Telemetría Coordenadas WGS84 / UTM con Copia Determinista */}
-            <div className="px-fib-13 py-fib-8 border-t border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000] grid grid-cols-1 md:grid-cols-2 gap-fib-8">
-                <div className="flex items-center justify-between gap-fib-8">
-                    <span className="text-microcopy font-mono uppercase text-[#475569] dark:text-[#8A93A6]">
-                        WGS84 (EPSG:4326)
-                    </span>
-                    {fix ? (
-                        <div className="inline-flex items-center gap-fib-8">
-                            <span className="text-data-dense font-mono tabular-nums text-[#0F172A] dark:text-[#F3F4F6] select-text">
-                                {wgsText}
-                            </span>
-                            <CopyButton value={wgsText} title={t('core_geo.copy_wgs84')} />
-                        </div>
-                    ) : (
-                        <span className="text-data-dense font-mono text-[#94A3B8] dark:text-[#5A6072]">
-                            {undeclaredText}
+            {/* Telemetría Coordenadas WGS84 / UTM con Copia Determinista (omitida en embedBare) */}
+            {!embedBare && (
+                <div className="px-fib-13 py-fib-13 border-t border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000] grid grid-cols-1 md:grid-cols-2 gap-fib-13">
+                    <div className="flex items-center justify-between gap-fib-8">
+                        <span className="text-[13px] font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6]">
+                            LAT / LON
                         </span>
-                    )}
-                </div>
+                        {fix ? (
+                            <div className="inline-flex items-center gap-fib-8">
+                                <span className="text-[15px] font-mono tabular-nums text-[#0F172A] dark:text-[#F3F4F6] select-text">
+                                    {wgsText}
+                                </span>
+                                <CopyButton value={wgsText} title={t('core_geo.copy_wgs84')} />
+                            </div>
+                        ) : (
+                            <span className="text-[15px] font-mono text-[#475569] dark:text-[#8A93A6]">
+                                {undeclaredText}
+                            </span>
+                        )}
+                    </div>
 
-                <div className="flex items-center justify-between gap-fib-8">
-                    <span className="text-microcopy font-mono uppercase text-[#475569] dark:text-[#8A93A6]">
-                        UTM {fix ? `(${fix.utm.epsg})` : ''}
-                    </span>
-                    {fix ? (
-                        <div className="inline-flex items-center gap-fib-8">
-                            <span className="text-data-dense font-mono tabular-nums text-[#0F172A] dark:text-[#F3F4F6] select-text">
-                                {utmText}
-                            </span>
-                            <CopyButton value={utmText} title={t('core_geo.copy_utm')} />
-                        </div>
-                    ) : (
-                        <span className="text-data-dense font-mono text-[#94A3B8] dark:text-[#5A6072]">
-                            {undeclaredText}
+                    <div className="flex items-center justify-between gap-fib-8">
+                        <span className="text-[13px] font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6]">
+                            UTM {fix ? `(HUSO ${fix.utm.zone}${fix.utm.hemisphere})` : ''}
                         </span>
-                    )}
+                        {fix ? (
+                            <div className="inline-flex items-center gap-fib-8">
+                                <span className="text-[15px] font-mono tabular-nums text-[#0F172A] dark:text-[#F3F4F6] select-text">
+                                    {utmText}
+                                </span>
+                                <CopyButton value={utmText} title={t('core_geo.copy_utm')} />
+                            </div>
+                        ) : (
+                            <span className="text-[15px] font-mono text-[#475569] dark:text-[#8A93A6]">
+                                {undeclaredText}
+                            </span>
+                        )}
+                    </div>
                 </div>
-            </div>
+            )}
         </div>
     );
 };

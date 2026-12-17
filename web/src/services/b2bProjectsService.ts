@@ -11,6 +11,7 @@ import {
     CommitHitlDocumentPayloadSchema,
     ComplianceAlertSchema,
     CorporateKycLevel1Schema,
+    CreateDraftProjectPayloadSchema,
     CreateMiningProjectPayloadSchema,
     DynamicContractDigestSchema,
     EnamiReadinessReportSchema,
@@ -24,7 +25,9 @@ import {
     OnboardingAuditPayloadSchema,
     OperationalTopologySchema,
     OwnershipMatchResultSchema,
+    PillarExtractionRecordSchema,
     ProjectOnboardingCommitPayloadSchema,
+    ReprocessCasResponseSchema,
     SiteDailyAuditRecordSchema,
     SiteEnvironmentalOperationsSnapshotSchema,
     SiteFuelPriceHistoryRecordSchema,
@@ -43,24 +46,35 @@ import {
     type CommitHitlDocumentPayload,
     type ComplianceAlert,
     type CorporateKycLevel1,
+    type CreateDraftProjectPayload,
     type CreateMiningProjectPayload,
+    type DocumentSlotHint,
     type DynamicContractDigest,
+    type DynamicContractFact,
+    type EnamiPadronDocumentCategory,
+    type EnamiPadronStatus,
     type EnamiReadinessReport,
     type ExtractDocumentPreviewPayload,
     type ExtractedProjectMedia,
     type ExtractProjectDocumentPayload,
+    type FieldProvenanceEntry,
+    type GeoCandidate,
     type InstrumentDigest,
     type KmzGeometrySummary,
     type MiningDocumentCategory,
     type MiningProjectProfile,
     type MiningTenure,
+    type OfftakeSummary,
     type OnboardingAuditPayload,
     type OperationalEligibility,
     type OperationalTopology,
     type OwnershipMatchResult,
+    type PillarExtractionRecord,
     type ProjectAlertsSummary,
     type ProjectOnboardingCommitPayload,
     type RemediationTab,
+    type ReprocessCasDocumentOutcome,
+    type ReprocessCasResponse,
     type SiteDailyAuditRecord,
     type SiteEnvironmentalOperationsSnapshot,
     type SiteFuelPriceHistoryRecord,
@@ -78,7 +92,16 @@ import {
     type UpsertMiningTenurePayload,
 } from '../contracts/mining-projects.contracts';
 
-export type { ClarificationDocument, ClarificationResolutionStatus, OnboardingAuditPayload };
+export type {
+    ClarificationDocument,
+    ClarificationResolutionStatus,
+    CreateDraftProjectPayload,
+    DocumentSlotHint,
+    OnboardingAuditPayload,
+    PillarExtractionRecord,
+    ReprocessCasDocumentOutcome,
+    ReprocessCasResponse,
+};
 
 export const INTERNAL_FIELD_EMAIL_DOMAIN = 'internal.minreport.local';
 
@@ -295,18 +318,33 @@ export interface UpdateAccountProfileResponse {
     stepUpChallengeId?: string;
 }
 
+export interface PrivateLegalRecord {
+    recordId: string;
+    documentCategory?: MiningDocumentCategory | string;
+    buyerEntityName?: string;
+    casSha256?: string;
+    privateEconomicFacts?: DynamicContractFact[];
+    executiveSummary?: string | null;
+    stepUpChallengeId?: string;
+    createdAt?: string | number;
+    updatedAt?: string | number;
+}
+
 export interface MiningProjectDetailResponse {
     project: MiningProjectProfile;
     tenures: MiningTenure[];
     digests: DynamicContractDigest[];
     legalDocuments?: Array<{
         docId?: string;
+        documentId?: string;
         documentCategory: MiningDocumentCategory | 'ACLARACION_DOCUMENTAL';
         casSha256: string;
+        downloadUrl?: string;
         originalFilename?: string;
         originalBytes: number;
         optimizedBytes: number;
         savingsPct: number;
+        pageCount?: number;
         accessTier?: MediaAccessTier;
         linkedAlertCode?: string;
         linkedAlertId?: string;
@@ -317,7 +355,9 @@ export interface MiningProjectDetailResponse {
         verifiedGrantorOrHolderName?: string | null;
         createdAt?: string | number;
     }>;
+    privateLegalRecords?: PrivateLegalRecord[];
     alerts?: ComplianceAlert[];
+    pillarExtractions?: PillarExtractionRecord[];
     managerHistory?: Array<{
         assignmentId?: string;
         primaryManagerUid: string;
@@ -327,6 +367,62 @@ export interface MiningProjectDetailResponse {
         assignedByUid?: string;
         createdAt?: string | number;
     }>;
+}
+
+export type CommitHitlDocumentExtendedPayload = CommitHitlDocumentPayload & {
+    slotHint?: DocumentSlotHint | null;
+    locationHints?: DocumentExtractionResponse['locationHints'] | Record<string, unknown> | null;
+    extractedMedia?: ExtractedProjectMedia[];
+    activateDraft?: boolean;
+    privateEconomicFacts?: DynamicContractFact[];
+    executiveSummary?: string | null;
+};
+
+export interface CommitHitlDocumentResponse {
+    success: boolean;
+    documentId?: string;
+    digestId?: string | null;
+    registeredAlertIds?: string[];
+    alertsSummary?: ProjectAlertsSummary | null;
+    offtakeSummary?: OfftakeSummary | null;
+    operationalEligibility?: OperationalEligibility | null;
+    project?: MiningProjectProfile;
+    tenure?: MiningTenure | null;
+    fieldProvenance?: Record<string, FieldProvenanceEntry>;
+    geoFix?: unknown;
+    stepUpChallengeId?: string;
+}
+
+export interface ReconcileProjectResponse {
+    success: boolean;
+    project: MiningProjectProfile;
+    tenures: MiningTenure[];
+    complianceAlerts: ComplianceAlert[];
+    pillarExtractions?: PillarExtractionRecord[];
+    fieldProvenance?: Record<string, FieldProvenanceEntry>;
+    effectiveLegalExpiryDate?: string | null;
+    locationPrecision?: MiningProjectProfile['locationPrecision'];
+    hasExactLocation?: boolean;
+    consolidatedAt?: string;
+}
+
+export interface ReprocessProjectCasResult extends ReprocessCasResponse {
+    success: boolean;
+    project: MiningProjectProfile;
+    tenures: MiningTenure[];
+    complianceAlerts: ComplianceAlert[];
+    pillarExtractions?: PillarExtractionRecord[];
+    fieldProvenance?: Record<string, FieldProvenanceEntry>;
+}
+
+export interface DeleteProjectDocumentResponse {
+    success: boolean;
+    deletedDocumentId: string;
+    project: MiningProjectProfile;
+    tenures: MiningTenure[];
+    legalDocuments?: MiningProjectDetailResponse['legalDocuments'];
+    complianceAlerts: ComplianceAlert[];
+    pillarExtractions?: PillarExtractionRecord[];
 }
 
 export interface TgrPatentStructuredProposal {
@@ -387,14 +483,19 @@ export interface DocumentExtractionResponse {
     cdvFreshnessStatus?: CdvFreshnessStatus;
     locationHints?: {
         utmCoordinate?: string;
+        gpsCoordinate?: string;
         utmZone?: number;
         eastingM?: number;
         northingM?: number;
         lat?: number;
         lng?: number;
+        datum?: string;
         address?: string;
         commune?: string;
         region?: string;
+        elevationM?: number | null;
+        siteSector?: string | null;
+        utmVertices?: GeoCandidate[];
     };
     extractedMedia?: ExtractedProjectMedia[];
     instrumentDigest?: InstrumentDigest;
@@ -428,6 +529,8 @@ export interface DocumentExtractionResponse {
         tenure?: Record<string, any>;
         sernageomin?: Record<string, any>;
         tgrPatent?: TgrPatentStructuredProposal;
+        enamiPadron?: Partial<EnamiPadronStatus>;
+        thirdPartyContract?: Record<string, any>;
         [key: string]: unknown;
     };
     extractedDeadlines?: DynamicContractDigest['extractedDeadlines'];
@@ -640,6 +743,47 @@ function parseArrayItemsWithSchema<T>(
         out.push(parsed.success && parsed.data !== undefined ? parsed.data : (item as T));
     }
     return out;
+}
+
+function createDraftProjectImpl(
+    accountId: string | undefined,
+    payload: CreateDraftProjectPayload
+): Promise<{ success: boolean; project: MiningProjectProfile }>;
+function createDraftProjectImpl(
+    payload: CreateDraftProjectPayload,
+    accountId?: string
+): Promise<{ success: boolean; project: MiningProjectProfile }>;
+async function createDraftProjectImpl(
+    arg1: string | undefined | CreateDraftProjectPayload,
+    arg2?: CreateDraftProjectPayload | string
+): Promise<{ success: boolean; project: MiningProjectProfile }> {
+    const firstIsPayload =
+        arg1 !== null && typeof arg1 === 'object' && 'projectName' in arg1;
+    const rawPayload = firstIsPayload ? arg1 : arg2;
+    const accountId = firstIsPayload
+        ? typeof arg2 === 'string'
+            ? arg2
+            : undefined
+        : typeof arg1 === 'string'
+          ? arg1
+          : undefined;
+    const validated = parseOutboundPayload(CreateDraftProjectPayloadSchema, rawPayload);
+    const res = await requestJson<{ success: boolean; project: MiningProjectProfile }>(
+        '/api/b2b/projects/draft',
+        {
+            method: 'POST',
+            accountId,
+            body: validated,
+        }
+    );
+    if (!res?.project) {
+        throw createCodedError('b2b_errors.invalid_response', 'INVALID_RESPONSE');
+    }
+    const parsedProject = MiningProjectProfileSchema.safeParse(res.project);
+    return {
+        ...res,
+        project: parsedProject.success ? parsedProject.data : res.project,
+    };
 }
 
 export const b2bProjectsService = {
@@ -939,6 +1083,123 @@ export const b2bProjectsService = {
         };
     },
 
+    createDraftProject: createDraftProjectImpl,
+
+    async reconcileProject(
+        projectId: string,
+        accountId?: string
+    ): Promise<ReconcileProjectResponse> {
+        const raw = await requestJson<any>(
+            `/api/b2b/projects/${encodeURIComponent(projectId)}/reconcile`,
+            {
+                method: 'POST',
+                accountId,
+            }
+        );
+        if (!raw?.project) {
+            throw createCodedError('b2b_errors.invalid_response', 'INVALID_RESPONSE');
+        }
+        const parsedProject = MiningProjectProfileSchema.safeParse(raw.project);
+        return {
+            success: Boolean(raw.success ?? true),
+            project: parsedProject.success ? parsedProject.data : raw.project,
+            tenures: parseArrayItemsWithSchema(raw.tenures, MiningTenureSchema),
+            complianceAlerts: parseArrayItemsWithSchema(
+                raw.complianceAlerts ?? raw.alerts ?? [],
+                ComplianceAlertSchema
+            ),
+            pillarExtractions: parseArrayItemsWithSchema(
+                raw.pillarExtractions,
+                PillarExtractionRecordSchema
+            ),
+            fieldProvenance: raw.fieldProvenance,
+            effectiveLegalExpiryDate: raw.effectiveLegalExpiryDate ?? null,
+            locationPrecision: raw.locationPrecision,
+            hasExactLocation: raw.hasExactLocation,
+            consolidatedAt: raw.consolidatedAt,
+        };
+    },
+
+    async reprocessProjectCas(
+        projectId: string,
+        accountId?: string
+    ): Promise<ReprocessProjectCasResult> {
+        const raw = await requestJson<any>(
+            `/api/b2b/projects/${encodeURIComponent(projectId)}/reprocess-cas`,
+            {
+                method: 'POST',
+                accountId,
+            }
+        );
+        if (!raw?.project) {
+            throw createCodedError('b2b_errors.invalid_response', 'INVALID_RESPONSE');
+        }
+        const parsedResp = ReprocessCasResponseSchema.safeParse(raw);
+        const parsedProject = MiningProjectProfileSchema.safeParse(raw.project);
+        const base = parsedResp.success
+            ? parsedResp.data
+            : {
+                  ok: Boolean(raw.ok ?? raw.success ?? true),
+                  projectId: String(raw.projectId || projectId),
+                  tenantId: String(raw.tenantId || accountId || ''),
+                  processedCount: Number(raw.processedCount || 0),
+                  skippedCount: Number(raw.skippedCount || 0),
+                  errorCount: Number(raw.errorCount || 0),
+                  outcomes: Array.isArray(raw.outcomes) ? raw.outcomes : [],
+                  consolidatedAt: String(raw.consolidatedAt || new Date().toISOString()),
+                  alertsSummary: raw.alertsSummary ?? null,
+                  effectiveLegalExpiryDate: raw.effectiveLegalExpiryDate ?? null,
+              };
+        return {
+            ...base,
+            success: Boolean(raw.success ?? base.ok),
+            project: parsedProject.success ? parsedProject.data : raw.project,
+            tenures: parseArrayItemsWithSchema(raw.tenures, MiningTenureSchema),
+            complianceAlerts: parseArrayItemsWithSchema(
+                raw.complianceAlerts ?? raw.alerts ?? [],
+                ComplianceAlertSchema
+            ),
+            pillarExtractions: parseArrayItemsWithSchema(
+                raw.pillarExtractions,
+                PillarExtractionRecordSchema
+            ),
+            fieldProvenance: raw.fieldProvenance,
+        };
+    },
+
+    async deleteProjectDocument(
+        projectId: string,
+        documentId: string,
+        accountId?: string
+    ): Promise<DeleteProjectDocumentResponse> {
+        const raw = await requestJson<any>(
+            `/api/b2b/projects/${encodeURIComponent(projectId)}/documents/${encodeURIComponent(documentId)}`,
+            {
+                method: 'DELETE',
+                accountId,
+            }
+        );
+        if (!raw?.project) {
+            throw createCodedError('b2b_errors.invalid_response', 'INVALID_RESPONSE');
+        }
+        const parsedProject = MiningProjectProfileSchema.safeParse(raw.project);
+        return {
+            success: Boolean(raw.success ?? true),
+            deletedDocumentId: String(raw.deletedDocumentId || documentId),
+            project: parsedProject.success ? parsedProject.data : raw.project,
+            tenures: parseArrayItemsWithSchema(raw.tenures, MiningTenureSchema),
+            legalDocuments: Array.isArray(raw.legalDocuments) ? raw.legalDocuments : [],
+            complianceAlerts: parseArrayItemsWithSchema(
+                raw.complianceAlerts ?? raw.alerts ?? [],
+                ComplianceAlertSchema
+            ),
+            pillarExtractions: parseArrayItemsWithSchema(
+                raw.pillarExtractions,
+                PillarExtractionRecordSchema
+            ),
+        };
+    },
+
     async createProject(
         payload: CreateMiningProjectPayload,
         accountId?: string
@@ -992,7 +1253,14 @@ export const b2bProjectsService = {
             tenures: parseArrayItemsWithSchema(raw.tenures, MiningTenureSchema),
             digests: parseArrayItemsWithSchema(rawDigests, DynamicContractDigestSchema),
             legalDocuments: Array.isArray(raw.legalDocuments) ? raw.legalDocuments : [],
+            privateLegalRecords: Array.isArray(raw.privateLegalRecords)
+                ? (raw.privateLegalRecords as PrivateLegalRecord[])
+                : [],
             alerts: parseArrayItemsWithSchema(rawAlerts, ComplianceAlertSchema),
+            pillarExtractions: parseArrayItemsWithSchema(
+                raw.pillarExtractions,
+                PillarExtractionRecordSchema
+            ),
             managerHistory: Array.isArray(raw.managerAssignments)
                 ? raw.managerAssignments
                 : Array.isArray(raw.managerHistory)
@@ -1060,12 +1328,16 @@ export const b2bProjectsService = {
         accountId?: string
     ): Promise<DocumentExtractionResponse> {
         const validated = parseOutboundPayload(ExtractProjectDocumentPayloadSchema, payload);
+        const outboundBody: ExtractProjectDocumentPayload = {
+            ...validated,
+            ...(payload.slotHint !== undefined ? { slotHint: payload.slotHint } : {}),
+        };
         const res = await requestJson<{ extraction?: DocumentExtractionResponse } & DocumentExtractionResponse>(
             `/api/b2b/projects/${encodeURIComponent(projectId)}/documents/extract`,
             {
                 method: 'POST',
                 accountId,
-                body: validated,
+                body: outboundBody,
             }
         );
         const extraction = (res?.extraction || res) as DocumentExtractionResponse;
@@ -1080,12 +1352,16 @@ export const b2bProjectsService = {
         accountId?: string
     ): Promise<DocumentExtractionPreviewResponse> {
         const validated = parseOutboundPayload(ExtractDocumentPreviewPayloadSchema, payload);
+        const outboundBody: ExtractDocumentPreviewPayload = {
+            ...validated,
+            ...(payload.slotHint !== undefined ? { slotHint: payload.slotHint } : {}),
+        };
         const res = await requestJson<DocumentExtractionPreviewResponse>(
             '/api/b2b/projects/documents/extract-preview',
             {
                 method: 'POST',
                 accountId,
-                body: validated,
+                body: outboundBody,
             }
         );
         if (!res?.extraction || typeof res.extraction !== 'object') {
@@ -1183,29 +1459,161 @@ export const b2bProjectsService = {
         };
     },
 
-    async commitDocumentHitl(
+    async uploadEnamiPdf(
         projectId: string,
-        payload: CommitHitlDocumentPayload,
+        file: File,
+        category: EnamiPadronDocumentCategory,
         accountId?: string
     ): Promise<{
-        success: boolean;
-        documentId?: string;
-        digestId?: string | null;
-        registeredAlertIds?: string[];
-        alertsSummary?: ProjectAlertsSummary | null;
-        project?: MiningProjectProfile;
-        tenure?: MiningTenure | null;
-        stepUpChallengeId?: string;
+        uploaded: LegalPdfCasUploadResult;
+        extraction: DocumentExtractionResponse;
     }> {
+        const uploaded = await this.digestAndUploadLegalPdf(file, {
+            accountId,
+            projectId,
+            accessTier: 'CONTRACTUAL_PRIVATE',
+        });
+        const extraction = await this.extractProjectDocument(
+            projectId,
+            {
+                casSha256: uploaded.sha256,
+                originalFilename: uploaded.filename,
+                originalBytes: uploaded.originalBytes,
+                optimizedBytes: uploaded.optimizedBytes,
+                savingsPct: uploaded.savingsPct,
+                hintCategory: category,
+                accessTier: 'CONTRACTUAL_PRIVATE',
+            },
+            accountId
+        );
+        return { uploaded, extraction };
+    },
+
+    async uploadOfftakePdf(
+        projectId: string,
+        file: File,
+        category: 'PRIVATE_BUYER_CONTRACT' | 'MAQUILA_AGREEMENT',
+        accountId?: string
+    ): Promise<{
+        uploaded: LegalPdfCasUploadResult;
+        extraction: DocumentExtractionResponse;
+    }> {
+        const uploaded = await this.digestAndUploadLegalPdf(file, {
+            accountId,
+            projectId,
+            accessTier: 'CONTRACTUAL_PRIVATE',
+        });
+        const extraction = await this.extractProjectDocument(
+            projectId,
+            {
+                casSha256: uploaded.sha256,
+                originalFilename: uploaded.filename,
+                originalBytes: uploaded.originalBytes,
+                optimizedBytes: uploaded.optimizedBytes,
+                savingsPct: uploaded.savingsPct,
+                hintCategory: category,
+                accessTier: 'CONTRACTUAL_PRIVATE',
+            },
+            accountId
+        );
+        return { uploaded, extraction };
+    },
+
+    async commitHitlDocument(
+        projectId: string,
+        payload: CommitHitlDocumentExtendedPayload,
+        accountId?: string
+    ): Promise<CommitHitlDocumentResponse> {
         const validated = validateStepUpOutboundPayload(CommitHitlDocumentPayloadSchema, payload);
-        return requestJson(
+        const outboundBody: CommitHitlDocumentExtendedPayload = {
+            ...validated,
+            ...(payload.slotHint !== undefined ? { slotHint: payload.slotHint } : {}),
+            ...(payload.locationHints !== undefined ? { locationHints: payload.locationHints } : {}),
+            ...(payload.extractedMedia !== undefined
+                ? { extractedMedia: payload.extractedMedia }
+                : {}),
+            ...(payload.activateDraft !== undefined ? { activateDraft: payload.activateDraft } : {}),
+            ...(payload.privateEconomicFacts !== undefined
+                ? { privateEconomicFacts: payload.privateEconomicFacts }
+                : {}),
+            ...(payload.executiveSummary !== undefined
+                ? { executiveSummary: payload.executiveSummary }
+                : {}),
+        };
+        const res = await requestJson<CommitHitlDocumentResponse>(
             `/api/b2b/projects/${encodeURIComponent(projectId)}/documents/commit-hitl`,
             {
                 method: 'POST',
                 accountId,
-                body: validated,
+                body: outboundBody,
             }
         );
+        const parsedProject = res?.project
+            ? MiningProjectProfileSchema.safeParse(res.project)
+            : null;
+        const parsedTenure = res?.tenure ? MiningTenureSchema.safeParse(res.tenure) : null;
+        return {
+            ...res,
+            ...(parsedProject
+                ? { project: parsedProject.success ? parsedProject.data : res.project }
+                : {}),
+            ...(parsedTenure
+                ? { tenure: parsedTenure.success ? parsedTenure.data : res.tenure }
+                : {}),
+        };
+    },
+
+    async commitDocumentHitl(
+        projectId: string,
+        payload: CommitHitlDocumentExtendedPayload,
+        accountId?: string
+    ): Promise<CommitHitlDocumentResponse> {
+        return this.commitHitlDocument(projectId, payload, accountId);
+    },
+
+    async commitHitl(
+        projectId: string,
+        payload: CommitHitlDocumentExtendedPayload,
+        accountId?: string
+    ): Promise<CommitHitlDocumentResponse> {
+        return this.commitHitlDocument(projectId, payload, accountId);
+    },
+
+    async updateProjectLocation(
+        projectId: string,
+        payload: {
+            mode: 'UTM' | 'WGS84';
+            eastingM?: number;
+            northingM?: number;
+            zone?: number;
+            hemisphere?: 'S' | 'N';
+            datum?: 'WGS84' | 'SIRGAS_CHILE' | 'PSAD56' | 'SAD69';
+            lat?: number;
+            lng?: number;
+            altitudeM?: number | null;
+            confirmationKeyword: 'ACTUALIZAR';
+            stepUpProof: string;
+        },
+        accountId?: string
+    ): Promise<{ success: boolean; geoFix: any; intelligence: SiteGeoIntelligence }> {
+        const res = await requestJson<{
+            success: boolean;
+            geoFix: any;
+            intelligence: SiteGeoIntelligence;
+        }>(`/api/b2b/projects/${encodeURIComponent(projectId)}/location`, {
+            method: 'PATCH',
+            accountId,
+            body: payload,
+        });
+        if (!res?.intelligence) {
+            throw createCodedError('b2b_errors.invalid_response', 'INVALID_RESPONSE');
+        }
+        const parsedIntel = SiteGeoIntelligenceSchema.safeParse(res.intelligence);
+        return {
+            success: Boolean(res.success ?? true),
+            geoFix: res.geoFix ?? null,
+            intelligence: parsedIntel.success ? parsedIntel.data : res.intelligence,
+        };
     },
 
     async getLocationIntelligence(
@@ -1462,7 +1870,14 @@ export const b2bProjectsService = {
             { method: 'GET', headers }
         );
         if (!res.ok) {
-            throw createCodedError('b2b_errors.http_error', `HTTP_${res.status}`, {
+            const errJson = await res.json().catch(() => ({}));
+            if (errJson?.error) {
+                const err = new Error(String(errJson.error)) as B2BServiceCodedError;
+                err.code = errJson?.code || `HTTP_${res.status}`;
+                err.status = res.status;
+                throw err;
+            }
+            throw createCodedError('b2b_errors.http_error', errJson?.code || `HTTP_${res.status}`, {
                 status: res.status,
             });
         }
@@ -1522,7 +1937,14 @@ export const b2bProjectsService = {
             { method: 'GET', headers }
         );
         if (!res.ok) {
-            throw createCodedError('b2b_errors.http_error', `HTTP_${res.status}`, {
+            const errJson = await res.json().catch(() => ({}));
+            if (errJson?.error) {
+                const err = new Error(String(errJson.error)) as B2BServiceCodedError;
+                err.code = errJson?.code || `HTTP_${res.status}`;
+                err.status = res.status;
+                throw err;
+            }
+            throw createCodedError('b2b_errors.http_error', errJson?.code || `HTTP_${res.status}`, {
                 status: res.status,
             });
         }

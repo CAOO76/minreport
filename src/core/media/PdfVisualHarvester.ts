@@ -10,7 +10,7 @@ import {
 import { importEsm } from '../esm-loader';
 import { ResilientAIClient, type InlineMediaPart } from '../resilient-ai-client';
 import { CasStorageService } from './CasStorageService';
-import { withMupdfSemaphore } from './MediaDigestorServer';
+import { MediaDigestorServer, withMupdfSemaphore } from './MediaDigestorServer';
 import { renderPdfPageToPng, type RenderedPdfPagePng } from './PdfPageExtractor';
 
 /**
@@ -33,6 +33,9 @@ export interface CandidateVisualPage {
     pageNumber: number; // 1-based
     hasEmbeddedImage: boolean;
     imageBlockCount: number;
+    vectorDrawOps?: number;
+    textBlockCount?: number;
+    isLandscapeSheet?: boolean;
     charCount: number;
     keywordHits: number;
     score: number;
@@ -59,7 +62,18 @@ export interface HarvestPdfVisualsResult {
 }
 
 const VISUAL_KEYWORDS_REGEX =
-    /\b(plano|planos|ubicaci[oó]n|planta|perfil|secci[oó]n|corte|fotograf[ií]a|foto|imagen|figura|mapa|cierre|diagrama|l[aá]mina|croquis|botadero|rajo|galer[ií]a|escala|utm|pol[ií]gono|pertenencia|acceso)\b/gi;
+    /(?:\b(?:plano|planos|ubicaci[oó]n|planta|perfil|perfiles|secci[oó]n|secciones|corte|cortes|fotograf[ií]a|fotograf[ií]as|foto|fotos|imagen|im[aá]genes|figura|figuras|gr[aá]fico|gr[aá]ficos|cuadro|cuadros|mapa|mapas|cierre|diagrama|diagramas|l[aá]mina|l[aá]minas|croquis|botadero|botaderos|escoria|escorial|rajo|labor|labores|portal|portales|galer[ií][a-záéíóúñ]*|ventilaci[oó]n[a-z]*|tronadura[a-z]*|rampa|rampas|pique|piques|mensura|mensuras|lindero|linderos|v[eé]rtice|v[eé]rtices|coordenada|coordenadas|escala|utm|pol[ií]gono|pertenencia|pertenencias|acceso|accesos)\b|\bfig\.)/gi;
+
+const DEFAULT_MAX_PAGES_TO_INSPECT = 200;
+const CAP_MAX_PAGES_TO_INSPECT = 300;
+const DEFAULT_MAX_CANDIDATE_PAGES = 40;
+const CAP_MAX_CANDIDATE_PAGES = 80;
+const DEFAULT_MAX_ASSETS = 48;
+const CAP_MAX_ASSETS = 96;
+const DEFAULT_RENDER_DPI = 240;
+const VECTOR_DRAW_OPS_CAD_THRESHOLD = 25;
+const PURE_LEGAL_TEXT_CHAR_THRESHOLD = 1500;
+const PHASH_DEDUP_MAX_HAMMING = 4;
 
 const DetectedBoxSchema = z.object({
     batch_page_index: z.number().int().min(1).max(20),
@@ -74,7 +88,7 @@ const DetectedBoxSchema = z.object({
 });
 
 const VisualDetectionResponseSchema = z.object({
-    visuals: z.array(DetectedBoxSchema).max(24).default([]),
+    visuals: z.array(DetectedBoxSchema).max(48).default([]),
 });
 
 /**
@@ -124,18 +138,24 @@ export async function cropBox2dFromImage(
 
 /**
  * Inspecciona determinísticamente qué páginas del PDF contienen imágenes embebidas,
- * planos o láminas técnicas (`mupdf` WASM bajo `withMupdfSemaphore`), liberando
- * toda memoria lineal WASM en bloques `finally`.
+ * planos vectoriales CAD (`fillPath`/`strokePath`) o láminas técnicas (`mupdf` WASM
+ * bajo `withMupdfSemaphore`), liberando toda memoria lineal WASM en bloques `finally`.
  */
 export async function inspectPdfCandidateVisualPages(
     pdfBuffer: Buffer,
-    maxPagesToInspect: number = 40
+    maxPagesToInspect: number = DEFAULT_MAX_PAGES_TO_INSPECT
 ): Promise<{ totalPages: number; candidates: CandidateVisualPage[] }> {
     if (!Buffer.isBuffer(pdfBuffer) || pdfBuffer.length === 0) {
         return { totalPages: 0, candidates: [] };
     }
 
-    const safeMaxPages = Math.max(1, Math.min(120, Math.floor(maxPagesToInspect || 40)));
+    const safeMaxPages = Math.max(
+        1,
+        Math.min(
+            CAP_MAX_PAGES_TO_INSPECT,
+            Math.floor(maxPagesToInspect || DEFAULT_MAX_PAGES_TO_INSPECT)
+        )
+    );
 
     return withMupdfSemaphore(async () => {
         const mupdfMod = await importEsm<any>('mupdf');
@@ -155,14 +175,34 @@ export async function inspectPdfCandidateVisualPages(
                 try {
                     page = doc.loadPage(i);
                     let imageBlockCount = 0;
+                    let textBlockCount = 0;
+                    let sTextVectorOps = 0;
                     let text = '';
                     try {
                         sText = page.toStructuredText('preserve-images,preserve-whitespace');
                         text = String(sText.asText?.() || '');
                         if (typeof sText.walk === 'function') {
                             sText.walk({
-                                onImageBlock() {
-                                    imageBlockCount += 1;
+                                onImageBlock(bbox: number[], _transform: any, image: any) {
+                                    try {
+                                        const bw = Array.isArray(bbox) ? Math.abs((bbox[2] || 0) - (bbox[0] || 0)) : 0;
+                                        const bh = Array.isArray(bbox) ? Math.abs((bbox[3] || 0) - (bbox[1] || 0)) : 0;
+                                        if (bw >= 8 && bh >= 8) {
+                                            imageBlockCount += 1;
+                                        }
+                                    } finally {
+                                        try {
+                                            image?.destroy?.();
+                                        } catch {
+                                            // noop
+                                        }
+                                    }
+                                },
+                                beginTextBlock() {
+                                    textBlockCount += 1;
+                                },
+                                onVector() {
+                                    sTextVectorOps += 1;
                                 },
                             });
                         }
@@ -172,25 +212,136 @@ export async function inspectPdfCandidateVisualPages(
                         text = String(sText?.asText?.() || '');
                     }
 
+                    // Detección real de trazos/rutas vectoriales CAD (AutoCAD/Civil3D) vía mupdf.Device
+                    let deviceVectorOps = 0;
+                    let deviceImageOps = 0;
+                    if (typeof mupdf.Device === 'function' && typeof page.run === 'function') {
+                        let device: any = null;
+                        try {
+                            device = new mupdf.Device({
+                                fillPath(path: any, _evenOdd: boolean, _ctm: any, colorspace: any) {
+                                    deviceVectorOps += 1;
+                                    try {
+                                        path?.destroy?.();
+                                    } catch {
+                                        // noop
+                                    }
+                                    try {
+                                        colorspace?.destroy?.();
+                                    } catch {
+                                        // noop
+                                    }
+                                },
+                                strokePath(path: any, stroke: any, _ctm: any, colorspace: any) {
+                                    deviceVectorOps += 1;
+                                    try {
+                                        path?.destroy?.();
+                                    } catch {
+                                        // noop
+                                    }
+                                    try {
+                                        stroke?.destroy?.();
+                                    } catch {
+                                        // noop
+                                    }
+                                    try {
+                                        colorspace?.destroy?.();
+                                    } catch {
+                                        // noop
+                                    }
+                                },
+                                fillImage(image: any) {
+                                    deviceImageOps += 1;
+                                    try {
+                                        image?.destroy?.();
+                                    } catch {
+                                        // noop
+                                    }
+                                },
+                                fillImageMask(image: any, _ctm: any, colorspace: any) {
+                                    deviceImageOps += 1;
+                                    try {
+                                        image?.destroy?.();
+                                    } catch {
+                                        // noop
+                                    }
+                                    try {
+                                        colorspace?.destroy?.();
+                                    } catch {
+                                        // noop
+                                    }
+                                },
+                            });
+                            page.run(device, mupdf.Matrix.identity);
+                        } catch {
+                            // No abortar inspección si una página tiene operadores gráficos atípicos
+                        } finally {
+                            try {
+                                device?.close?.();
+                            } catch {
+                                // noop
+                            }
+                            try {
+                                device?.destroy?.();
+                            } catch {
+                                // noop
+                            }
+                        }
+                    }
+
                     const bounds = page.getBounds?.();
                     const pageW = Array.isArray(bounds) ? Math.abs((bounds[2] || 0) - (bounds[0] || 0)) : 0;
                     const pageH = Array.isArray(bounds) ? Math.abs((bounds[3] || 0) - (bounds[1] || 0)) : 0;
                     const isLandscapeSheet = pageW > pageH * 1.15;
 
+                    const effectiveImageCount = Math.max(imageBlockCount, deviceImageOps);
+                    const vectorDrawOps = Math.max(deviceVectorOps, sTextVectorOps);
                     const trimmedLen = text.trim().length;
                     const keywordMatches = text.match(VISUAL_KEYWORDS_REGEX);
                     const keywordHits = keywordMatches ? keywordMatches.length : 0;
-                    const hasEmbeddedImage = imageBlockCount > 0;
+                    const hasEmbeddedImage = effectiveImageCount > 0;
+                    const hasVectorDrawing = vectorDrawOps >= VECTOR_DRAW_OPS_CAD_THRESHOLD;
+
+                    // Penalización fuerte: texto legal continuo puro no debe consumir slots
+                    const isPureLegalText =
+                        trimmedLen > PURE_LEGAL_TEXT_CHAR_THRESHOLD &&
+                        effectiveImageCount === 0 &&
+                        !isLandscapeSheet &&
+                        vectorDrawOps < VECTOR_DRAW_OPS_CAD_THRESHOLD;
+
+                    if (isPureLegalText) {
+                        continue;
+                    }
 
                     let score = 0;
-                    if (hasEmbeddedImage) score += 5 + Math.min(4, imageBlockCount);
+                    if (hasEmbeddedImage) score += 5 + Math.min(4, effectiveImageCount);
+                    if (hasVectorDrawing) {
+                        score += 5 + (vectorDrawOps >= 100 ? 3 : vectorDrawOps >= 50 ? 2 : 0);
+                    }
                     if (keywordHits > 0) score += Math.min(5, keywordHits * 1.5);
                     if (isLandscapeSheet) score += 4; // Láminas de planos mineros suelen ser horizontales
-                    if (trimmedLen > 0 && trimmedLen < 350 && (hasEmbeddedImage || keywordHits > 0 || isLandscapeSheet)) {
+                    if ((hasEmbeddedImage || hasVectorDrawing) && trimmedLen > 0 && keywordHits > 0) {
+                        score += 1.5; // Páginas mixtas (ej. plano/foto con leyenda técnica)
+                    }
+                    if (
+                        textBlockCount >= 8 &&
+                        trimmedLen / textBlockCount < 60 &&
+                        (hasVectorDrawing || isLandscapeSheet || keywordHits > 0)
+                    ) {
+                        score += 1.5; // Etiquetas dispersas típicas de planos CAD (cotas, vértices, cajetín)
+                    }
+                    if (
+                        trimmedLen > 0 &&
+                        trimmedLen < 350 &&
+                        (hasEmbeddedImage || hasVectorDrawing || keywordHits > 0 || isLandscapeSheet)
+                    ) {
                         score += 2;
                     }
-                    // Página escaneada o puramente gráfica sin texto
-                    if (trimmedLen < 80) {
+                    // Página escaneada gráfica sin capa OCR (evita priorizar timbres sueltos sobre planos CAD)
+                    if (
+                        trimmedLen < 80 &&
+                        (hasVectorDrawing || isLandscapeSheet || keywordHits > 0 || effectiveImageCount >= 2)
+                    ) {
                         score += 2;
                     }
 
@@ -199,7 +350,10 @@ export async function inspectPdfCandidateVisualPages(
                             pageIndex: i,
                             pageNumber: i + 1,
                             hasEmbeddedImage,
-                            imageBlockCount,
+                            imageBlockCount: effectiveImageCount,
+                            vectorDrawOps,
+                            textBlockCount,
+                            isLandscapeSheet,
                             charCount: trimmedLen,
                             keywordHits,
                             score,
@@ -260,10 +414,19 @@ export class PdfVisualHarvester {
             return { media: [], inspectedPages: 0, candidatePages: [], renderedPages: [] };
         }
 
-        const maxPagesToInspect = Math.max(1, Math.min(120, input.maxPagesToInspect ?? 40));
-        const maxCandidatePages = Math.max(1, Math.min(12, input.maxCandidatePages ?? 6));
-        const maxAssets = Math.max(1, Math.min(16, input.maxAssets ?? 8));
-        const renderDpi = Math.max(140, Math.min(280, input.renderDpi ?? 220));
+        const maxPagesToInspect = Math.max(
+            1,
+            Math.min(CAP_MAX_PAGES_TO_INSPECT, input.maxPagesToInspect ?? DEFAULT_MAX_PAGES_TO_INSPECT)
+        );
+        const maxCandidatePages = Math.max(
+            1,
+            Math.min(CAP_MAX_CANDIDATE_PAGES, input.maxCandidatePages ?? DEFAULT_MAX_CANDIDATE_PAGES)
+        );
+        const maxAssets = Math.max(
+            1,
+            Math.min(CAP_MAX_ASSETS, input.maxAssets ?? DEFAULT_MAX_ASSETS)
+        );
+        const renderDpi = Math.max(140, Math.min(300, input.renderDpi ?? DEFAULT_RENDER_DPI));
         const accessTier: MediaAccessTier = input.accessTier || 'PROJECT_SCOPED';
 
         const inspection = await inspectPdfCandidateVisualPages(input.pdfBuffer, maxPagesToInspect);
@@ -277,38 +440,32 @@ export class PdfVisualHarvester {
             };
         }
 
-        // Renderizar páginas candidatas a PNG (con semáforo `mupdf` WASM interno)
-        const renderedPages: Array<{ pageNumber: number; render: RenderedPdfPagePng }> = [];
-        for (const cand of selectedCandidates) {
-            const rendered = await renderPdfPageToPng(input.pdfBuffer, cand.pageIndex, renderDpi);
-            if (rendered && rendered.pngBuffer.length > 0) {
-                renderedPages.push({ pageNumber: cand.pageNumber, render: rendered });
-            }
-        }
-
-        if (renderedPages.length === 0) {
-            return {
-                media: [],
-                inspectedPages: Math.min(inspection.totalPages, maxPagesToInspect),
-                candidatePages: selectedCandidates.map((c) => c.pageNumber),
-                renderedPages: [],
-            };
-        }
-
         const harvestedMedia: ExtractedProjectMedia[] = [];
+        const renderedPageNumbers: number[] = [];
         const seenSha256 = new Set<string>();
+        const seenPhashes: string[] = [];
         const baseFilename = String(input.originalFilename || 'instrumento_minero')
             .replace(/\.[^.]+$/, '')
             .replace(/[^a-zA-Z0-9_-]/g, '_')
             .slice(0, 80);
 
-        // Procesar páginas en lotes acotados para mantener baja latencia y precisión en `box_2d`
+        // Renderizar y procesar páginas en lotes acotados (240 DPI) para nitidez CAD y bajo pico de RAM
         for (
             let start = 0;
-            start < renderedPages.length && harvestedMedia.length < maxAssets;
+            start < selectedCandidates.length && harvestedMedia.length < maxAssets;
             start += this.MAX_BATCH_PAGES
         ) {
-            const batch = renderedPages.slice(start, start + this.MAX_BATCH_PAGES);
+            const candidateBatch = selectedCandidates.slice(start, start + this.MAX_BATCH_PAGES);
+            const batch: Array<{ pageNumber: number; render: RenderedPdfPagePng }> = [];
+            for (const cand of candidateBatch) {
+                const rendered = await renderPdfPageToPng(input.pdfBuffer, cand.pageIndex, renderDpi);
+                if (rendered && rendered.pngBuffer.length > 0) {
+                    batch.push({ pageNumber: cand.pageNumber, render: rendered });
+                    renderedPageNumbers.push(cand.pageNumber);
+                }
+            }
+            if (batch.length === 0) continue;
+
             const mediaParts: InlineMediaPart[] = batch.map((item) => ({
                 mimeType: 'image/png',
                 dataBase64: item.render.pngBuffer.toString('base64'),
@@ -321,16 +478,16 @@ export class PdfVisualHarvester {
             const prompt = [
                 'Actúa como Ingeniero de Minas y Especialista en Topografía/Planos SERNAGEOMIN (Chile).',
                 `Analiza las ${batch.length} imágenes adjuntas (${batchMapDescription}) de un documento técnico minero (PEC / Declaración Minera).`,
-                'OBJETIVO: Detectar y delimitar mediante `box_2d` `[ymin, xmin, ymax, xmax]` (coordenadas enteras normalizadas 0..1000) ÚNICAMENTE activos visuales útiles para producción y operación de faena:',
-                '- `PLAN_LAYOUT`: Plano de planta general de faena, rajo, labores subterráneas, botaderos o instalaciones.',
-                '- `LOCATION_MAP`: Mapa de ubicación regional/comunal, plano de pertenencias mineras o accesos viales.',
-                '- `CROSS_SECTION`: Perfil transversal/longitudinal, corte geológico o esquema de método de explotación (bancos/taludes/galerías).',
-                '- `SITE_PHOTO`: Fotografía real de terreno, boca mina, rajo, frente de extracción, acopio o infraestructura.',
-                '- `PROCESS_DIAGRAM`: Diagrama de flujo de proceso minero/metalúrgico o ventilación.',
+                'OBJETIVO: Detectar y delimitar mediante `box_2d` `[ymin, xmin, ymax, xmax]` (coordenadas enteras normalizadas 0..1000) ÚNICAMENTE activos visuales útiles para producción y operación de faena (incluyendo planos vectoriales CAD con cotas, grillas, leyendas y cajetines):',
+                '- `PLAN_LAYOUT`: Plano de planta general de faena, rajo, labores subterráneas, rampas, piques, botaderos o instalaciones.',
+                '- `LOCATION_MAP`: Mapa de ubicación regional/comunal, plano de mensura, pertenencias mineras, linderos, vértices o accesos viales.',
+                '- `CROSS_SECTION`: Perfil transversal/longitudinal, corte geológico, sección de galería o esquema de método de explotación (bancos/taludes/galerías).',
+                '- `SITE_PHOTO`: Fotografía real de terreno, boca mina, portal, rajo, frente de extracción, acopio o infraestructura.',
+                '- `PROCESS_DIAGRAM`: Diagrama de flujo de proceso minero/metalúrgico, circuito de ventilación, tronadura o gráfico técnico.',
                 '- `CLOSURE_PLAN`: Plano de medidas de Plan de Cierre (bermas, cierres de accesos, señalética, estabilidad).',
                 'PROHIBICIONES ESTRICTAS:',
-                '1. NO incluyas logotipos, timbres notariales, firmas manuscritas, códigos QR ni tablas de texto puro.',
-                '2. Si una página solo contiene texto legal sin planos ni fotografías, NO devuelvas entradas para esa página.',
+                '1. NO incluyas logotipos, timbres notariales, firmas manuscritas, códigos QR ni tablas de texto puro sin gráficos.',
+                '2. Si una página solo contiene texto legal sin planos, diagramas ni fotografías, NO devuelvas entradas para esa página.',
                 '3. `caption` debe ser técnico, conciso, en español (máx. 140 chars), reflejando solo lo visible en la imagen (cero alucinación).',
                 '4. Devuelve ÚNICAMENTE JSON válido con la forma: {"visuals":[{"batch_page_index":1,"kind":"PLAN_LAYOUT","caption":"Plano general de labores e instalaciones","box_2d":[120,80,820,920]}]}',
             ].join('\n');
@@ -390,7 +547,24 @@ export class PdfVisualHarvester {
                     );
 
                     if (seenSha256.has(descriptor.sha256)) continue;
+                    const candidatePhash =
+                        typeof descriptor.phashHex === 'string'
+                            ? descriptor.phashHex.trim().toLowerCase()
+                            : '';
+                    if (
+                        candidatePhash.length === 16 &&
+                        seenPhashes.some(
+                            (prev) =>
+                                MediaDigestorServer.hammingDistanceHex64(prev, candidatePhash) <=
+                                PHASH_DEDUP_MAX_HAMMING
+                        )
+                    ) {
+                        continue;
+                    }
                     seenSha256.add(descriptor.sha256);
+                    if (candidatePhash.length === 16) {
+                        seenPhashes.push(candidatePhash);
+                    }
 
                     const computedSavingsPct =
                         typeof descriptor.savingsPct === 'number'
@@ -431,7 +605,7 @@ export class PdfVisualHarvester {
             media: harvestedMedia,
             inspectedPages: Math.min(inspection.totalPages, maxPagesToInspect),
             candidatePages: selectedCandidates.map((c) => c.pageNumber),
-            renderedPages: renderedPages.map((r) => r.pageNumber),
+            renderedPages: renderedPageNumbers,
         };
     }
 }

@@ -115,7 +115,7 @@ app.use(
             ? {
                   directives: {
                       defaultSrc: ["'self'"],
-                      scriptSrc: ["'self'"],
+                      scriptSrc: ["'self'", "'wasm-unsafe-eval'"],
                       workerSrc: ["'self'", 'blob:'],
                       styleSrc: ["'self'", "'unsafe-inline'"],
                       fontSrc: ["'self'", 'data:'],

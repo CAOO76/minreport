@@ -107,7 +107,8 @@ function drawVectorMiniMap(
     h: number,
     data: SiteGeoIntelligence,
     monoBold: PDFFont,
-    monoRegular: PDFFont
+    monoRegular: PDFFont,
+    isCommuneCentroid: boolean
 ): void {
     // Marco plano 0px
     page.drawRectangle({
@@ -157,47 +158,64 @@ function drawVectorMiniMap(
         color: COLOR_MUTED,
     });
 
-    // Proyectar POIs relativos al centro de la faena
-    const pois = data.criticalPois || [];
-    let maxDelta = 0.02;
-    for (const poi of pois) {
-        const dLat = Math.abs(poi.lat - data.coordinates.lat);
-        const dLng = Math.abs(poi.lng - data.coordinates.lng);
-        maxDelta = Math.max(maxDelta, dLat, dLng);
-    }
-    const scaleX = (w * 0.38) / maxDelta;
-    const scaleY = (h * 0.36) / maxDelta;
-
-    for (const poi of pois.slice(0, 10)) {
-        const px = Math.max(
-            x + 8,
-            Math.min(x + w - 8, cx + (poi.lng - data.coordinates.lng) * scaleX)
-        );
-        const py = Math.max(
-            y + 8,
-            Math.min(y + h - 14, cy + (poi.lat - data.coordinates.lat) * scaleY)
-        );
-        const isEmergency =
-            poi.category === 'HEALTH_URGENCY' ||
-            poi.category === 'FIRE_RESCUE' ||
-            poi.category === 'POLICE' ||
-            poi.category === 'SERNAGEOMIN';
-        const dotColor = isEmergency ? COLOR_COPPER : COLOR_CYAN;
-
-        page.drawLine({
-            start: { x: cx, y: cy },
-            end: { x: px, y: py },
-            thickness: 0.6,
-            color: dotColor,
-            opacity: 0.55,
+    // Proyectar POIs relativos al centro de la faena (solo cuando la ubicación es exacta)
+    if (isCommuneCentroid) {
+        page.drawText('REFERENCIAL COMUNAL', {
+            x: x + 10,
+            y: y + 18,
+            size: 7.5,
+            font: monoBold,
+            color: COLOR_COPPER,
         });
-        page.drawRectangle({
-            x: px - 2.2,
-            y: py - 2.2,
-            width: 4.4,
-            height: 4.4,
-            color: dotColor,
+        page.drawText('PENDIENTE UTM / KMZ', {
+            x: x + 10,
+            y: y + 8,
+            size: 7,
+            font: monoRegular,
+            color: COLOR_MUTED,
         });
+    } else {
+        const pois = data.criticalPois || [];
+        let maxDelta = 0.02;
+        for (const poi of pois) {
+            const dLat = Math.abs(poi.lat - data.coordinates.lat);
+            const dLng = Math.abs(poi.lng - data.coordinates.lng);
+            maxDelta = Math.max(maxDelta, dLat, dLng);
+        }
+        const scaleX = (w * 0.38) / maxDelta;
+        const scaleY = (h * 0.36) / maxDelta;
+
+        for (const poi of pois.slice(0, 10)) {
+            const px = Math.max(
+                x + 8,
+                Math.min(x + w - 8, cx + (poi.lng - data.coordinates.lng) * scaleX)
+            );
+            const py = Math.max(
+                y + 8,
+                Math.min(y + h - 14, cy + (poi.lat - data.coordinates.lat) * scaleY)
+            );
+            const isEmergency =
+                poi.category === 'HEALTH_URGENCY' ||
+                poi.category === 'FIRE_RESCUE' ||
+                poi.category === 'POLICE' ||
+                poi.category === 'SERNAGEOMIN';
+            const dotColor = isEmergency ? COLOR_COPPER : COLOR_CYAN;
+
+            page.drawLine({
+                start: { x: cx, y: cy },
+                end: { x: px, y: py },
+                thickness: 0.6,
+                color: dotColor,
+                opacity: 0.55,
+            });
+            page.drawRectangle({
+                x: px - 2.2,
+                y: py - 2.2,
+                width: 4.4,
+                height: 4.4,
+                color: dotColor,
+            });
+        }
     }
 
     // Mira central de la faena en Cobre #C68346
@@ -350,6 +368,8 @@ export async function buildDs132EmergencyCardPdfBytes(
         true
     );
 
+    const isCommuneCentroid = !data.coordinates || data.precision === 'COMMUNE_CENTROID';
+
     drawVectorMiniMap(
         page,
         MARGIN + leftW + 8,
@@ -358,10 +378,55 @@ export async function buildDs132EmergencyCardPdfBytes(
         blockH,
         data,
         monoBold,
-        monoRegular
+        monoRegular,
+        isCommuneCentroid
     );
 
     cursorY -= blockH + 10;
+
+    // 2b. Bloqueo honesto cuando la ubicación es solo referencial comunal
+    if (isCommuneCentroid) {
+        const warnH = 34;
+        page.drawRectangle({
+            x: MARGIN,
+            y: cursorY - warnH,
+            width: contentWidth,
+            height: warnH,
+            color: COLOR_LIGHT_BG,
+            borderColor: COLOR_COPPER,
+            borderWidth: 1,
+        });
+        page.drawRectangle({
+            x: MARGIN,
+            y: cursorY - warnH,
+            width: 4,
+            height: warnH,
+            color: COLOR_COPPER,
+        });
+        page.drawText(
+            toWinAnsiSafe('UBICACIÓN COMUNAL REFERENCIAL · DISTANCIAS DE RESCATE OCULTAS'),
+            {
+                x: MARGIN + 12,
+                y: cursorY - 13,
+                size: 8.5,
+                font: monoBold,
+                color: COLOR_COPPER,
+            }
+        );
+        page.drawText(
+            toWinAnsiSafe(
+                'INGRESE COORDENADAS UTM O ARCHIVO KMZ DE LA FAENA PARA CALCULAR DISTANCIAS REALES DE RESCATE.'
+            ),
+            {
+                x: MARGIN + 12,
+                y: cursorY - 26,
+                size: 7.5,
+                font: sansBold,
+                color: COLOR_BLACK,
+            }
+        );
+        cursorY -= warnH + 10;
+    }
 
     // 3. Alerta DS 594 Hipobaria (>= 3.000 m.s.n.m.)
     const hipobariaActive =
@@ -508,7 +573,7 @@ export async function buildDs132EmergencyCardPdfBytes(
 
             const catText = CATEGORY_LABELS[poi.category] || poi.category;
             const nameText = toWinAnsiSafe(poi.name);
-            const metricsText = formatPoiMetrics(poi);
+            const metricsText = isCommuneCentroid ? 'PENDIENTE UTM/KMZ' : formatPoiMetrics(poi);
             const addrText = toWinAnsiSafe(poi.address || '--');
             const phoneText = toWinAnsiSafe(
                 poi.phone || poi.emergencyNumber || '--'
@@ -553,9 +618,10 @@ export async function buildDs132EmergencyCardPdfBytes(
                 y: rowTop - 12,
                 size: 7.5,
                 font: monoBold,
-                color: exception ? COLOR_COPPER : COLOR_BLACK,
+                color: isCommuneCentroid || exception ? COLOR_COPPER : COLOR_BLACK,
             });
             if (
+                !isCommuneCentroid &&
                 typeof poi.heavyVehicleDurationMin === 'number' &&
                 Number.isFinite(poi.heavyVehicleDurationMin)
             ) {

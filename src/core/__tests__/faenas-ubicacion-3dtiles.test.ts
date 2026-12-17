@@ -1167,7 +1167,8 @@ function testStaticHmiAnd3DGpuHygiene(): void {
         'SitePhotorealistic3DStageLazy.tsx debe usar <M3LinearProgress> como fallback de Suspense.'
     );
 
-    // 5.3 Pestañas estrictas en `FaenasPage.tsx` y `OperacionFaenasPage.tsx` (5 base + UBICACION condicional, sin ENAMI ni MANAGER)
+    // 5.3 Pestañas estrictas v4 en `FaenaWorkspaceShell.tsx`, `FaenaCommercialTab.tsx`, `FaenasPage.tsx` y `OperacionFaenasPage.tsx`
+    // (Arquitectura 7 pestañas: OVERVIEW/RESUMEN, DOMINIO, PATENTE, TIPO_USO/USO, INSTRUMENTO, COMERCIAL [sub-tabs ENAMI/COMPRADORES], UBICACION)
     const faenasPageSrc = fs.readFileSync(
         path.join(repoRoot, 'web/src/pages/b2b/FaenasPage.tsx'),
         'utf8'
@@ -1176,43 +1177,110 @@ function testStaticHmiAnd3DGpuHygiene(): void {
         path.join(repoRoot, 'web/src/pages/b2b/OperacionFaenasPage.tsx'),
         'utf8'
     );
+    const workspaceShellSrc = fs.readFileSync(
+        path.join(repoRoot, 'web/src/components/b2b/faenas/FaenaWorkspaceShell.tsx'),
+        'utf8'
+    );
+    const commercialTabSrc = fs.readFileSync(
+        path.join(repoRoot, 'web/src/components/b2b/faenas/FaenaCommercialTab.tsx'),
+        'utf8'
+    );
     const faenasTypesSrc = fs.readFileSync(
         path.join(repoRoot, 'web/src/components/b2b/faenas/faenasFormTypes.ts'),
         'utf8'
     );
 
-    // Verificar unión estricta `FaenaTab`
+    // Verificar unión estricta `FaenaTab` (7 pestañas raíz + alias legacy de navegación ENAMI/PODERES_COMPRA)
     const tabUnionMatch = faenasTypesSrc.match(/export\s+type\s+FaenaTab\s*=\s*([^;]+);/);
     assert.ok(tabUnionMatch, 'faenasFormTypes.ts debe exportar type FaenaTab.');
     const declaredTabs = Array.from(tabUnionMatch[1].matchAll(/'([A-Z_]+)'/g)).map((m) => m[1]);
+    const expectedFaenaTabUnion = [
+        'OVERVIEW',
+        'DOMINIO',
+        'PATENTE',
+        'TIPO_USO',
+        'INSTRUMENTO',
+        'COMERCIAL',
+        'UBICACION',
+        'ENAMI',
+        'PODERES_COMPRA',
+    ];
     assert.deepEqual(
         declaredTabs,
-        ['OVERVIEW', 'DOMINIO', 'PATENTE', 'TIPO_USO', 'INSTRUMENTO', 'UBICACION'],
-        'FaenaTab debe contener estrictamente OVERVIEW, DOMINIO, PATENTE, TIPO_USO, INSTRUMENTO y UBICACION.'
+        expectedFaenaTabUnion,
+        'FaenaTab debe contener OVERVIEW, DOMINIO, PATENTE, TIPO_USO, INSTRUMENTO, COMERCIAL, UBICACION y alias ENAMI/PODERES_COMPRA.'
     );
 
-    // Verificar declaración de 5 pestañas base + UBICACION condicional en FaenasPage.tsx y OperacionFaenasPage.tsx
-    const requiredBaseTabs = ['OVERVIEW', 'DOMINIO', 'PATENTE', 'TIPO_USO', 'INSTRUMENTO'];
+    // Verificar arquitectura estricta de 7 pestañas en FaenaWorkspaceShell.tsx
+    const expectedShellTabs = [
+        'OVERVIEW',
+        'DOMINIO',
+        'PATENTE',
+        'TIPO_USO',
+        'INSTRUMENTO',
+        'COMERCIAL',
+        'UBICACION',
+    ] as const;
+    const shellTabUnionMatch = workspaceShellSrc.match(/type\s+ShellTab\s*=\s*([^;]+);/);
+    assert.ok(shellTabUnionMatch, 'FaenaWorkspaceShell.tsx debe definir type ShellTab.');
+    const declaredShellTabs = Array.from(shellTabUnionMatch[1].matchAll(/'([A-Z_]+)'/g)).map(
+        (m) => m[1]
+    );
+    assert.deepEqual(
+        declaredShellTabs,
+        [...expectedShellTabs],
+        'ShellTab debe contener estrictamente las 7 pestañas v4 (OVERVIEW, DOMINIO, PATENTE, TIPO_USO, INSTRUMENTO, COMERCIAL, UBICACION).'
+    );
+    for (const requiredTab of expectedShellTabs) {
+        assert.ok(
+            new RegExp(`id:\\s*'${requiredTab}'`).test(workspaceShellSrc),
+            `FaenaWorkspaceShell.tsx debe renderizar la pestaña '${requiredTab}'.`
+        );
+    }
+    assert.equal(
+        /showLocationTab/.test(workspaceShellSrc),
+        false,
+        'FaenaWorkspaceShell.tsx debe mantener UBICACION siempre visible sin ocultarla tras showLocationTab.'
+    );
+    assert.ok(
+        workspaceShellSrc.includes('FaenaCommercialTab') &&
+            workspaceShellSrc.includes('FaenaDraftCreateDialog'),
+        'FaenaWorkspaceShell.tsx debe integrar FaenaCommercialTab y FaenaDraftCreateDialog.'
+    );
+    assert.equal(
+        /id:\s*'MANAGER'|FaenaManagerTab|tab_manager/.test(workspaceShellSrc),
+        false,
+        'FaenaWorkspaceShell.tsx NO debe contener pestaña legacy MANAGER.'
+    );
+
+    // Verificar sub-tabs ENAMI / COMPRADORES en FaenaCommercialTab.tsx
+    assert.ok(
+        /id:\s*'ENAMI'/.test(commercialTabSrc) && /id:\s*'COMPRADORES'/.test(commercialTabSrc),
+        'FaenaCommercialTab.tsx debe incluir los sub-tabs ENAMI y COMPRADORES.'
+    );
+    assert.ok(
+        commercialTabSrc.includes('FaenaEnamiTab') &&
+            commercialTabSrc.includes('FaenaPoderesCompraTab'),
+        'FaenaCommercialTab.tsx debe integrar FaenaEnamiTab y FaenaPoderesCompraTab.'
+    );
+
+    // Verificar wrappers delgados FaenasPage.tsx (ADMIN) y OperacionFaenasPage.tsx (OPERACIONES)
+    assert.ok(
+        /FaenaWorkspaceShell\s+mode="ADMIN"/.test(faenasPageSrc),
+        'FaenasPage.tsx debe delegar a <FaenaWorkspaceShell mode="ADMIN" />.'
+    );
+    assert.ok(
+        /FaenaWorkspaceShell\s+mode="OPERACIONES"/.test(operacionFaenasPageSrc),
+        'OperacionFaenasPage.tsx debe delegar a <FaenaWorkspaceShell mode="OPERACIONES" />.'
+    );
     for (const [pageName, pageSrc] of [
         ['FaenasPage.tsx', faenasPageSrc],
         ['OperacionFaenasPage.tsx', operacionFaenasPageSrc],
     ] as const) {
-        for (const requiredTab of requiredBaseTabs) {
-            assert.ok(
-                new RegExp(`id:\\s*'${requiredTab}'`).test(pageSrc),
-                `${pageName} debe incluir la pestaña base '${requiredTab}'.`
-            );
-        }
-        assert.ok(
-            /if\s*\(\s*showLocationTab\s*\)\s*\{[\s\S]*?id:\s*'UBICACION'/.test(pageSrc),
-            `${pageName} debe agregar la 6ª pestaña UBICACION condicionalmente bajo showLocationTab.`
-        );
         assert.equal(
-            /id:\s*'(?:ENAMI|MANAGER)'|FaenaEnamiTab|FaenaManagerTab|tab_enami|tab_manager/.test(
-                pageSrc
-            ),
+            /id:\s*'MANAGER'|FaenaManagerTab|tab_manager|FaenaRegistrationModal/.test(pageSrc),
             false,
-            `${pageName} NO debe contener pestañas legacy ENAMI ni MANAGER.`
+            `${pageName} NO debe contener pestaña legacy MANAGER ni FaenaRegistrationModal.`
         );
     }
 
@@ -1882,15 +1950,35 @@ function testPdfExtractionResilienceAndUiCleanAudit(): void {
         `Menciones prohibidas de procesos IA/CAS/HITL en UI/Locales de Faenas:\n${uiViolations.join('\n')}`
     );
 
-    const regModalSrc = fs.readFileSync(
-        path.join(repoRoot, 'web/src/components/b2b/faenas/FaenaRegistrationModal.tsx'),
+    assert.equal(
+        fs.existsSync(
+            path.join(repoRoot, 'web/src/components/b2b/faenas/FaenaRegistrationModal.tsx')
+        ),
+        false,
+        'FaenaRegistrationModal.tsx legacy debe estar eliminado en v4.'
+    );
+    const draftDialogSrc = fs.readFileSync(
+        path.join(repoRoot, 'web/src/components/b2b/faenas/FaenaDraftCreateDialog.tsx'),
         'utf8'
     );
-    assert.equal(
-        /\{busyPhase\s*!==\s*'IDLE'\s*&&/.test(regModalSrc),
-        false,
-        'FaenaRegistrationModal.tsx no debe renderizar bloques {busyPhase !== "IDLE" && ...} con texto de estado.'
+    const workspaceShellSrc = fs.readFileSync(
+        path.join(repoRoot, 'web/src/components/b2b/faenas/FaenaWorkspaceShell.tsx'),
+        'utf8'
     );
+    for (const [label, src] of [
+        ['FaenaDraftCreateDialog.tsx', draftDialogSrc],
+        ['FaenaWorkspaceShell.tsx', workspaceShellSrc],
+    ] as const) {
+        assert.equal(
+            /\{busyPhase\s*!==\s*'IDLE'\s*&&/.test(src),
+            false,
+            `${label} no debe renderizar bloques {busyPhase !== "IDLE" && ...} con texto de estado.`
+        );
+        assert.ok(
+            /<M3LinearProgress\b/.test(src),
+            `${label} debe usar <M3LinearProgress> silencioso para estados asíncronos.`
+        );
+    }
 
     // 10.5 Verificar regla permanente y punto 16 en GEMINI.md
     const geminiSrc = fs.readFileSync(path.join(repoRoot, 'GEMINI.md'), 'utf8');
@@ -2617,14 +2705,18 @@ async function testTgrDualDocumentsAndGlobalSetReconciliation(): Promise<void> {
         'Comprobante 2026 + rolNacionalMinero y surfaceHa en el set NO debe disparar TGR_CERTIFICADO_MISSING.'
     );
 
-    // 12.5 Auditoría estática HMI & Cero Placeholders en FaenaPatenteTab y FaenaRegistrationModal
+    // 12.5 Auditoría estática HMI & Cero Placeholders en FaenaPatenteTab, FaenaDraftCreateDialog y FaenaWorkspaceShell
     const repoRoot = path.resolve(__dirname, '../../..');
     const patenteTabSrc = fs.readFileSync(
         path.join(repoRoot, 'web/src/components/b2b/faenas/FaenaPatenteTab.tsx'),
         'utf8'
     );
-    const regModalSrc = fs.readFileSync(
-        path.join(repoRoot, 'web/src/components/b2b/faenas/FaenaRegistrationModal.tsx'),
+    const draftDialogSrc = fs.readFileSync(
+        path.join(repoRoot, 'web/src/components/b2b/faenas/FaenaDraftCreateDialog.tsx'),
+        'utf8'
+    );
+    const workspaceShellSrc = fs.readFileSync(
+        path.join(repoRoot, 'web/src/components/b2b/faenas/FaenaWorkspaceShell.tsx'),
         'utf8'
     );
     const stripComments = (src: string): string =>
@@ -2635,7 +2727,8 @@ async function testTgrDualDocumentsAndGlobalSetReconciliation(): Promise<void> {
 
     for (const [label, src] of [
         ['FaenaPatenteTab.tsx', patenteTabSrc],
-        ['FaenaRegistrationModal.tsx', regModalSrc],
+        ['FaenaDraftCreateDialog.tsx', draftDialogSrc],
+        ['FaenaWorkspaceShell.tsx', workspaceShellSrc],
     ] as const) {
         const clean = stripComments(src);
         assert.equal(
@@ -2657,8 +2750,9 @@ async function testTgrDualDocumentsAndGlobalSetReconciliation(): Promise<void> {
         );
     }
     assert.ok(
-        /\bevaluateGlobalRegistrationGaps\s*\(/.test(regModalSrc),
-        'FaenaRegistrationModal.tsx debe invocar evaluateGlobalRegistrationGaps al cierre.'
+        /\bslotHint\b/.test(workspaceShellSrc) &&
+            /\breprocessProjectCas\s*\(/.test(workspaceShellSrc),
+        'FaenaWorkspaceShell.tsx debe propagar slotHint en PATENTE_TGR y exponer reprocessProjectCas server-side.'
     );
 
     console.log(
@@ -2984,49 +3078,62 @@ async function testGlobalOnboardingAuditAndClarificationRetention(): Promise<voi
         'OnboardingAuditPayloadSchema debe rechazar authorizedMonthlyTpm negativo.'
     );
 
-    // 13.5 Auditoría estática HMI e Ingesta Pura (`FaenaRegistrationModal.tsx` y pestañas)
-    const regModalPath = path.join(repoRoot, 'web/src/components/b2b/faenas/FaenaRegistrationModal.tsx');
-    const regModalSrc = fs.readFileSync(regModalPath, 'utf8');
-    const paso2Marker = regModalSrc.indexOf('{/* PASO 2:');
-    const paso6Marker = regModalSrc.indexOf('{/* PASO 6:');
-    assert.ok(
-        paso2Marker !== -1 && paso6Marker > paso2Marker,
-        'FaenaRegistrationModal.tsx debe definir bloque Pasos 2–5 seguido de PASO 6.'
+    // 13.5 Auditoría estática HMI e Ingesta Pura v4 (`FaenaDraftCreateDialog.tsx`, `FaenaWorkspaceShell.tsx` y pestañas)
+    const legacyRegModalPath = path.join(
+        repoRoot,
+        'web/src/components/b2b/faenas/FaenaRegistrationModal.tsx'
     );
-    const steps2To5Src = regModalSrc.slice(paso2Marker, paso6Marker);
+    assert.equal(
+        fs.existsSync(legacyRegModalPath),
+        false,
+        'FaenaRegistrationModal.tsx debe permanecer eliminado tras la migración Draft-First v4.'
+    );
 
-    assert.equal(
-        regModalSrc.includes('thirdPreview.preliminaryAlerts'),
-        false,
-        'FaenaRegistrationModal.tsx no debe incluir thirdPreview.preliminaryAlerts en Paso 4.'
+    const draftDialogSrc = fs.readFileSync(
+        path.join(repoRoot, 'web/src/components/b2b/faenas/FaenaDraftCreateDialog.tsx'),
+        'utf8'
+    );
+    const workspaceShellSrc = fs.readFileSync(
+        path.join(repoRoot, 'web/src/components/b2b/faenas/FaenaWorkspaceShell.tsx'),
+        'utf8'
+    );
+
+    assert.ok(
+        draftDialogSrc.includes('createDraftProject') &&
+            draftDialogSrc.includes('autoComplete="off"') &&
+            draftDialogSrc.includes('spellCheck={false}'),
+        'FaenaDraftCreateDialog.tsx debe crear faenas en modo Draft-First con autoComplete="off" y spellCheck={false}.'
     );
     assert.equal(
-        steps2To5Src.includes('cdvIsObsolete'),
+        draftDialogSrc.includes('AdminStepUpOtpModal'),
         false,
-        'Pasos 2–5 no deben mostrar banner temprano cdvIsObsolete.'
-    );
-    assert.equal(
-        regModalSrc.includes('patent_overdue_warn'),
-        false,
-        'FaenaRegistrationModal.tsx no debe mostrar banner temprano patent_overdue_warn.'
-    );
-    assert.equal(
-        steps2To5Src.includes('instrument_expired_alert'),
-        false,
-        'Pasos 2–5 no deben mostrar banner temprano instrument_expired_alert.'
+        'FaenaDraftCreateDialog.tsx debe crear borrador sin exigir OTP.'
     );
     assert.ok(
-        regModalSrc.includes('step === 6') && regModalSrc.includes('auditProjectOnboarding'),
-        'FaenaRegistrationModal.tsx debe incluir step === 6 invocando auditProjectOnboarding.'
-    );
-    assert.ok(
-        regModalSrc.includes('{isBusy && ('),
-        'FaenaRegistrationModal.tsx debe preservar {isBusy && ( (regla [10/13]).'
+        workspaceShellSrc.includes('<FaenaDraftCreateDialog') &&
+            workspaceShellSrc.includes('reprocessProjectCas') &&
+            workspaceShellSrc.includes('<M3LinearProgress'),
+        'FaenaWorkspaceShell.tsx debe integrar FaenaDraftCreateDialog, reprocessProjectCas y M3LinearProgress.'
     );
     assert.equal(
-        /<ReportFieldRow[\s\S]{0,220}\|\|\s*null\b/.test(steps2To5Src),
+        workspaceShellSrc.includes('max-w-7xl'),
         false,
-        'Pasos 2–5 no deben renderizar <ReportFieldRow con fallback || null.'
+        'FaenaWorkspaceShell.tsx debe ser full-bleed sin contenedor max-w-7xl.'
+    );
+    assert.equal(
+        workspaceShellSrc.includes('PRIVADO ADMIN'),
+        false,
+        'FaenaWorkspaceShell.tsx no debe inyectar prefijo PRIVADO ADMIN en hechos.'
+    );
+    assert.equal(
+        workspaceShellSrc.includes('thirdPreview.preliminaryAlerts'),
+        false,
+        'FaenaWorkspaceShell.tsx no debe renderizar thirdPreview.preliminaryAlerts.'
+    );
+    assert.equal(
+        /<ReportFieldRow[\s\S]{0,220}\|\|\s*null\b/.test(workspaceShellSrc),
+        false,
+        'FaenaWorkspaceShell.tsx no debe renderizar <ReportFieldRow con fallback || null.'
     );
 
     const stripComments = (src: string): string =>
@@ -3036,7 +3143,8 @@ async function testGlobalOnboardingAuditAndClarificationRetention(): Promise<voi
             .replace(/^\s*\/\/.*$/gm, '');
 
     const hmiFiles = [
-        'web/src/components/b2b/faenas/FaenaRegistrationModal.tsx',
+        'web/src/components/b2b/faenas/FaenaDraftCreateDialog.tsx',
+        'web/src/components/b2b/faenas/FaenaWorkspaceShell.tsx',
         'web/src/components/b2b/faenas/FaenaTipoUsoTab.tsx',
         'web/src/components/b2b/faenas/FaenaDominioTab.tsx',
         'web/src/components/b2b/faenas/FaenaPatenteTab.tsx',
@@ -3069,7 +3177,7 @@ async function testGlobalOnboardingAuditAndClarificationRetention(): Promise<voi
         );
     }
 
-    // 13.6 Auditoría estática HMI de AdminStepUpOtpModal y cierre minimalista en FaenaRegistrationModal
+    // 13.6 Auditoría estática HMI de AdminStepUpOtpModal y cierre minimalista en FaenaWorkspaceShell
     const stepUpModalSrc = fs.readFileSync(
         path.join(repoRoot, 'web/src/components/b2b/AdminStepUpOtpModal.tsx'),
         'utf8'
@@ -3117,10 +3225,14 @@ async function testGlobalOnboardingAuditAndClarificationRetention(): Promise<voi
         ),
         'AdminStepUpOtpModal.tsx debe auto-enviar el OTP al abrir (transición open false -> true).'
     );
+    assert.ok(
+        stepUpClean.includes('maskedEmail') && stepUpClean.includes('beforeVerify'),
+        'AdminStepUpOtpModal.tsx debe mostrar maskedEmail sobre el OTP y soportar beforeVerify.'
+    );
     assert.equal(
-        regModalSrc.includes('comparisonDiff={finalDiffSummary}'),
+        workspaceShellSrc.includes('comparisonDiff={finalDiffSummary}'),
         false,
-        'FaenaRegistrationModal.tsx no debe pasar comparisonDiff={finalDiffSummary} al Step-Up.'
+        'FaenaWorkspaceShell.tsx no debe pasar comparisonDiff={finalDiffSummary} al Step-Up.'
     );
 
     console.log(

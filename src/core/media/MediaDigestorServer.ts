@@ -24,6 +24,7 @@ export type ExtendedMediaDigestionProfile = MediaDigestionProfile | 'PDF_LEGAL_M
 export interface DigestedBinaryOutput {
     buffer: Buffer;
     sha256: string;
+    rawInputSha256?: string;
     phashHex?: string;
     mimeType: string;
     extension: string;
@@ -76,6 +77,46 @@ export async function withMupdfSemaphore<T>(task: () => Promise<T>): Promise<T> 
 export class MediaDigestorServer {
     public static computeSha256Hex(data: Buffer | Uint8Array | string): string {
         return createHash('sha256').update(data).digest('hex');
+    }
+
+    /**
+     * Fija metadatos y generador de sufijos 100% deterministas en `pdf-lib` antes de `save()`
+     * para garantizar que un mismo PDF de entrada produzca siempre los mismos bytes y el mismo SHA-256 CAS.
+     */
+    private static applyDeterministicPdfMetadata(doc: PDFDocument, isLegalMining: boolean): void {
+        const epochZero = new Date(0);
+        doc.setAuthor('');
+        doc.setCreator('MINREPORT MediaDigestor v4.0');
+        doc.setProducer('MINREPORT Industrial Core');
+        doc.setSubject('');
+        doc.setKeywords([]);
+        doc.setCreationDate(epochZero);
+        doc.setModificationDate(epochZero);
+        if (isLegalMining) {
+            doc.setTitle('');
+        }
+        try {
+            doc.catalog.delete(PDFName.of('Metadata'));
+        } catch {
+            // Continuar si el catálogo no contiene stream XMP /Metadata
+        }
+        try {
+            if (doc.context?.trailerInfo) {
+                (doc.context.trailerInfo as any).ID = undefined;
+            }
+        } catch {
+            // noop
+        }
+        try {
+            let suffixSeq = 0;
+            (doc.context as any).addRandomSuffix = (prefix: string, suffixLength: number = 4): string => {
+                suffixSeq += 1;
+                const width = Math.max(4, Math.min(10, Number(suffixLength) || 4));
+                return `${prefix}-${String(suffixSeq).padStart(width, '0')}`;
+            };
+        } catch {
+            // noop
+        }
     }
 
     /**
@@ -132,6 +173,9 @@ export class MediaDigestorServer {
      */
     public static async digestSvg(svgInput: Buffer | string): Promise<DigestedBinaryOutput> {
         const rawStr = Buffer.isBuffer(svgInput) ? svgInput.toString('utf8') : String(svgInput);
+        const rawInputSha256 = this.computeSha256Hex(
+            Buffer.isBuffer(svgInput) ? svgInput : Buffer.from(rawStr, 'utf8')
+        );
         const originalBytes = Buffer.byteLength(rawStr, 'utf8');
 
         // Purga defensiva anti-XSS antes de optimización AST
@@ -169,6 +213,7 @@ export class MediaDigestorServer {
         return {
             buffer: outBuffer,
             sha256,
+            rawInputSha256,
             mimeType: 'image/svg+xml',
             extension: 'svg',
             profile: 'VECTOR_SVG_CLEAN',
@@ -186,6 +231,7 @@ export class MediaDigestorServer {
      */
     public static async digestXmlDte(xmlInput: Buffer | string): Promise<DigestedBinaryOutput> {
         const rawBuffer = Buffer.isBuffer(xmlInput) ? xmlInput : Buffer.from(String(xmlInput || ''), 'utf8');
+        const rawInputSha256 = this.computeSha256Hex(rawBuffer);
         const originalBytes = rawBuffer.length;
 
         let start = 0;
@@ -231,6 +277,7 @@ export class MediaDigestorServer {
         return {
             buffer: outBuffer,
             sha256,
+            rawInputSha256,
             mimeType: 'application/xml',
             extension: 'xml',
             profile: 'XML_DTE_DOCUMENT',
@@ -252,6 +299,7 @@ export class MediaDigestorServer {
             | 'IMAGE_THUMBNAIL'
             | 'IMAGE_ISO_SYMBOL' = 'IMAGE_FIELD_EVIDENCE'
     ): Promise<DigestedBinaryOutput> {
+        const rawInputSha256 = this.computeSha256Hex(inputBuffer);
         const originalBytes = inputBuffer.length;
         const spec = IMAGE_PROFILE_SPECS[profile] || IMAGE_PROFILE_SPECS.IMAGE_FIELD_EVIDENCE;
 
@@ -302,6 +350,7 @@ export class MediaDigestorServer {
         return {
             buffer: webpBuffer,
             sha256,
+            rawInputSha256,
             phashHex,
             mimeType: 'image/webp',
             extension: 'webp',
@@ -329,6 +378,7 @@ export class MediaDigestorServer {
             profile?: 'PDF_HYBRID_OEM' | 'PDF_LEGAL_MINING';
         } = {}
     ): Promise<DigestedBinaryOutput> {
+        const rawInputSha256 = this.computeSha256Hex(pdfBuffer);
         const originalBytes = pdfBuffer.length;
         const resolvedProfile: 'PDF_HYBRID_OEM' | 'PDF_LEGAL_MINING' =
             options.profile === 'PDF_LEGAL_MINING' ? 'PDF_LEGAL_MINING' : 'PDF_HYBRID_OEM';
@@ -399,20 +449,8 @@ export class MediaDigestorServer {
         let pageCount = 0;
         let bestBuffer: Buffer;
         try {
-            // Purgar metadatos privados de autoría, XMP y productor (Zero-Trust Privacy Ley N° 21.719)
-            srcDoc.setAuthor('');
-            srcDoc.setCreator('MINREPORT MediaDigestor v4.0');
-            srcDoc.setProducer('MINREPORT Industrial Core');
-            srcDoc.setSubject('');
-            srcDoc.setKeywords([]);
-            if (isLegalMining) {
-                srcDoc.setTitle('');
-            }
-            try {
-                srcDoc.catalog.delete(PDFName.of('Metadata'));
-            } catch {
-                // Continuar si el catálogo no contiene stream XMP /Metadata
-            }
+            // Purgar metadatos privados de autoría, XMP y productor + fijar fechas epoch 0 deterministas (Ley N° 21.719)
+            this.applyDeterministicPdfMetadata(srcDoc, isLegalMining);
 
             pageCount = srcDoc.getPageCount();
             const phase1Bytes = await srcDoc.save({
@@ -447,14 +485,7 @@ export class MediaDigestorServer {
                     try {
                         muDoc = mupdf.Document.openDocument(bestBuffer, 'application/pdf');
                         const hybridDoc = await PDFDocument.create();
-                        hybridDoc.setAuthor('');
-                        hybridDoc.setCreator('MINREPORT MediaDigestor v4.0');
-                        hybridDoc.setProducer('MINREPORT Industrial Core');
-                        hybridDoc.setSubject('');
-                        hybridDoc.setKeywords([]);
-                        if (isLegalMining) {
-                            hybridDoc.setTitle('');
-                        }
+                        this.applyDeterministicPdfMetadata(hybridDoc, isLegalMining);
 
                         const scale = targetDpi / 72;
                         const scaleMatrix = mupdf.Matrix.scale(scale, scale);
@@ -507,6 +538,8 @@ export class MediaDigestorServer {
                         }
 
                         if (candidateResampled > 0) {
+                            hybridDoc.setCreationDate(new Date(0));
+                            hybridDoc.setModificationDate(new Date(0));
                             const phase2Uint8 = await hybridDoc.save({
                                 useObjectStreams: true,
                                 addDefaultPage: false,
@@ -542,6 +575,7 @@ export class MediaDigestorServer {
         return {
             buffer: bestBuffer,
             sha256,
+            rawInputSha256,
             mimeType: 'application/pdf',
             extension: 'pdf',
             profile: resolvedProfile,
@@ -577,9 +611,11 @@ export class MediaDigestorServer {
                     'Binario MESH_3D_GLB invalido: cabecera magic glTF 2.0 (0x46546c67 v2) ausente o corrupta.'
                 );
             }
+            const glbSha256 = this.computeSha256Hex(inputBuffer);
             return {
                 buffer: inputBuffer,
-                sha256: this.computeSha256Hex(inputBuffer),
+                sha256: glbSha256,
+                rawInputSha256: glbSha256,
                 mimeType: 'model/gltf-binary',
                 extension: 'glb',
                 profile: 'MESH_3D_GLB',
@@ -601,9 +637,11 @@ export class MediaDigestorServer {
                 : lowerMime.includes('json')
                 ? 'json'
                 : 'bin';
+            const bundleSha256 = this.computeSha256Hex(inputBuffer);
             return {
                 buffer: inputBuffer,
-                sha256: this.computeSha256Hex(inputBuffer),
+                sha256: bundleSha256,
+                rawInputSha256: bundleSha256,
                 mimeType: lowerMime || 'application/json',
                 extension: ext,
                 profile: 'SPATIAL_SESSION_BUNDLE',
@@ -664,6 +702,7 @@ export class MediaDigestorServer {
         return {
             buffer: inputBuffer,
             sha256,
+            rawInputSha256: sha256,
             mimeType: lowerMime || 'application/octet-stream',
             extension: ext,
             profile: requestedProfile || 'VIDEO_FIELD_COMPACT',

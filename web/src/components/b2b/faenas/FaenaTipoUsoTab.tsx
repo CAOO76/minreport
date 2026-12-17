@@ -2,7 +2,7 @@ import React, { useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '../../../utils/cn';
 import M3LinearProgress from '../../common/M3LinearProgress';
-import { ReportFieldRow } from '../../common/ReportBlockEditable';
+import M3Switch from '../../common/M3Switch';
 import {
     buildTenantCasPdfUrl,
     openPrivateCasDocument,
@@ -13,16 +13,31 @@ import type {
     DynamicExtractedDeadline,
     MiningProjectProfile,
     MiningTenure,
+    ThirdPartyContractType,
 } from '../../../contracts/mining-projects.contracts';
 import type { MiningProjectDetailResponse } from '../../../services/b2bProjectsService';
 import {
     collectClarificationDocsForTab,
     computeDaysUntilIso,
-    FAENAS_FLAT_ICON_BTN,
-    formatCasTelemetry,
+    FAENAS_PRIMARY_BTN,
+    formatIsoToChileanDate,
     isIsoDateExpired,
     isPrivateEconomicFact,
 } from './faenasFormTypes';
+import { FaenaEmptyPillarState, FaenaSpecRow } from './FaenaSpecRow';
+
+export interface ThirdPartyManualDraft {
+    contractType: ThirdPartyContractType;
+    grantorName: string;
+    grantorTaxId: string;
+    startDate: string;
+    endDate: string;
+    isIndefinite: boolean;
+    hipotecasInscribed: boolean;
+    hasCommercialFacultyEnami: boolean;
+    notaryOrRegistryRef: string;
+    repertorioNumber: string;
+}
 
 export interface FaenaTipoUsoTabProps {
     project: MiningProjectProfile;
@@ -35,7 +50,60 @@ export interface FaenaTipoUsoTabProps {
     readOnly?: boolean;
     hidePrivateEconomicTerms?: boolean;
     uploading?: boolean;
+    reprocessing?: boolean;
+    savingManual?: boolean;
     onUploadThirdPartyPdf?: (file: File, targetTenure?: MiningTenure | null) => Promise<void> | void;
+    onSaveThirdPartyManual?: (
+        draft: ThirdPartyManualDraft,
+        targetTenure?: MiningTenure | null
+    ) => Promise<void> | void;
+    onReprocess?: () => Promise<void> | void;
+}
+
+const FLAT_ICON_BTN =
+    'min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors cursor-pointer rounded-none shadow-none inline-flex items-center justify-center disabled:opacity-40 disabled:cursor-not-allowed shrink-0';
+
+const EDIT_LABEL_CLS =
+    'block font-mono text-data-dense uppercase tracking-wider text-[#475569] dark:text-[#94A3B8] mb-fib-8';
+
+const EDIT_INPUT_CLS =
+    'w-full min-h-[48px] bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] px-fib-13 py-fib-8 text-body-main font-mono text-[#0F172A] dark:text-[#F3F4F6] focus:outline-none focus:border-[#C68346] rounded-none shadow-none transition-colors disabled:opacity-50 select-text';
+
+const THIRD_PARTY_CONTRACT_TYPES: ThirdPartyContractType[] = [
+    'LEASE',
+    'SUBLEASE',
+    'EXPLOITATION_CONTRACT',
+    'PURCHASE_OPTION_ART169',
+    'UNILATERAL_PURCHASE_OPTION',
+    'CESSION',
+    'PROMISE_OF_SALE',
+    'PURCHASE_SALE',
+    'USUFRUCT',
+    'COMODATO',
+    'SPECIAL_MANDATE',
+    'MANDATE_OR_CESSION',
+    'OTHER_NOTARIZED_TITLE',
+];
+
+function buildInitialDraft(tenure: MiningTenure | null): ThirdPartyManualDraft {
+    const tp = tenure?.thirdPartyContract;
+    const rawType = tp?.contractType || tenure?.exploitationTitleType;
+    const safeType: ThirdPartyContractType =
+        rawType && rawType !== 'OWNED'
+            ? (rawType as ThirdPartyContractType)
+            : 'LEASE';
+    return {
+        contractType: safeType,
+        grantorName: tp?.grantorName || '',
+        grantorTaxId: tp?.grantorTaxId || '',
+        startDate: tp?.startDate ? tp.startDate.slice(0, 10) : '',
+        endDate: tp?.endDate ? tp.endDate.slice(0, 10) : '',
+        isIndefinite: Boolean(tp?.isIndefinite),
+        hipotecasInscribed: Boolean(tp?.hipotecasInscribed),
+        hasCommercialFacultyEnami: tp?.hasCommercialFacultyEnami === true,
+        notaryOrRegistryRef: tp?.notaryOrRegistryRef || '',
+        repertorioNumber: tp?.repertorioNumber || '',
+    };
 }
 
 export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
@@ -49,11 +117,19 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
     readOnly = false,
     hidePrivateEconomicTerms = false,
     uploading = false,
+    reprocessing = false,
+    savingManual = false,
     onUploadThirdPartyPdf,
+    onSaveThirdPartyManual,
+    onReprocess,
 }) => {
     const { t } = useTranslation();
     const fileInputRef = useRef<HTMLInputElement>(null);
     const [pdfError, setPdfError] = useState<string | null>(null);
+    const [editingManual, setEditingManual] = useState(false);
+    const [manualDraft, setManualDraft] = useState<ThirdPartyManualDraft>(() =>
+        buildInitialDraft(tenures[0] || null)
+    );
 
     const primaryTenure = tenures[0] || null;
     const thirdParty = primaryTenure?.thirdPartyContract || null;
@@ -63,9 +139,9 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
         legalDocuments.find((d) => d.documentCategory === 'CONTRATO_TERCERO') || null;
 
     const isOwn =
-        Boolean(project.ownershipSummary?.isOwn) ||
-        (!thirdParty &&
-            (!primaryTenure || primaryTenure.exploitationTitleType === 'OWNED'));
+        Boolean(project.ownershipSummary?.isOwn) &&
+        !thirdParty &&
+        (!primaryTenure || primaryTenure.exploitationTitleType === 'OWNED');
 
     const contractSha =
         thirdParty?.contractCasSha256 ||
@@ -82,16 +158,9 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
         thirdPartyDigest?.originalFilename ||
         thirdPartyLegalDoc?.originalFilename ||
         (contractSha ? `TITULO_${contractSha.slice(0, 8)}.pdf` : null);
-    const contractCasTrace = formatCasTelemetry(
-        thirdParty?.originalBytes ??
-            thirdPartyDigest?.originalBytes ??
-            thirdPartyLegalDoc?.originalBytes,
-        thirdParty?.optimizedBytes ??
-            thirdPartyDigest?.optimizedBytes ??
-            thirdPartyLegalDoc?.optimizedBytes,
-        thirdParty?.savingsPct ??
-            thirdPartyDigest?.savingsPct ??
-            thirdPartyLegalDoc?.savingsPct
+
+    const hasThirdPartyRecord = Boolean(
+        thirdParty || contractSha || thirdPartyDigest
     );
 
     const rawFacts: DynamicContractFact[] = useMemo(() => {
@@ -128,6 +197,23 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
         [project, legalDocuments]
     );
 
+    const isBusy = uploading || reprocessing || savingManual;
+    const canEditManual = !readOnly && Boolean(onSaveThirdPartyManual);
+
+    const handleToggleManualEdit = () => {
+        if (!editingManual) {
+            setManualDraft(buildInitialDraft(primaryTenure));
+        }
+        setEditingManual((prev) => !prev);
+    };
+
+    const handleSubmitManual = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!onSaveThirdPartyManual) return;
+        await onSaveThirdPartyManual(manualDraft, primaryTenure);
+        setEditingManual(false);
+    };
+
     const handleOpenClarificationPdf = async (casSha256: string) => {
         if (!casSha256) return;
         setPdfError(null);
@@ -137,73 +223,6 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
         } catch {
             setPdfError(t('b2b_faenas.err_open_pdf'));
         }
-    };
-
-    const renderClarificationSection = () => {
-        if (clarificationItems.length === 0) return null;
-        return (
-            <section className="space-y-fib-8">
-                <h3 className="font-mono text-microcopy uppercase tracking-wider text-[#475569] dark:text-[#8A93A6] py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C]">
-                    {t('b2b_faenas.sec_clarification_docs')}
-                </h3>
-                <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C]">
-                    {clarificationItems.map((item) => {
-                        const isResolved = item.resolutionStatus === 'RESOLVED_BY_DOC';
-                        const weightTrace = formatCasTelemetry(
-                            item.originalBytes,
-                            item.optimizedBytes,
-                            item.savingsPct
-                        );
-                        return (
-                            <div
-                                key={item.key}
-                                className={cn(
-                                    'pl-fib-13 py-fib-8 border-l-[3px] flex flex-wrap items-center justify-between gap-fib-8',
-                                    isResolved ? 'border-l-[#00AEEF]' : 'border-l-[#C68346]'
-                                )}
-                            >
-                                <div className="min-w-0 space-y-[2px]">
-                                    <div className="flex flex-wrap items-center gap-fib-8 font-mono text-data-dense">
-                                        <span className="text-[#0F172A] dark:text-[#F3F4F6] truncate max-w-[300px]">
-                                            {item.title}
-                                        </span>
-                                        <span
-                                            className={cn(
-                                                'text-microcopy font-bold uppercase',
-                                                isResolved ? 'text-[#00AEEF]' : 'text-[#C68346]'
-                                            )}
-                                        >
-                                            {isResolved
-                                                ? t('b2b_faenas.clarification_status_resolved_short')
-                                                : t('b2b_faenas.clarification_status_pending_short')}
-                                        </span>
-                                    </div>
-                                    <div className="flex flex-wrap items-center gap-fib-8 font-mono text-microcopy text-[#475569] dark:text-[#8A93A6] tabular-nums">
-                                        <span>{item.linkedAlertCode}</span>
-                                        {weightTrace && <span>{weightTrace}</span>}
-                                    </div>
-                                </div>
-                                {item.casSha256 && (
-                                    <button
-                                        type="button"
-                                        onClick={() =>
-                                            void handleOpenClarificationPdf(item.casSha256)
-                                        }
-                                        title={t('b2b_faenas.btn_open_pdf')}
-                                        aria-label={t('b2b_faenas.btn_open_pdf')}
-                                        className={cn(FAENAS_FLAT_ICON_BTN, 'text-[#00AEEF] shrink-0')}
-                                    >
-                                        <span className="material-symbols-outlined text-[20px]">
-                                            picture_as_pdf
-                                        </span>
-                                    </button>
-                                )}
-                            </div>
-                        );
-                    })}
-                </div>
-            </section>
-        );
     };
 
     const handleOpenPdf = async () => {
@@ -228,6 +247,58 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
         void onUploadThirdPartyPdf(file, primaryTenure);
     };
 
+    const renderClarificationsAside = () => {
+        if (clarificationItems.length === 0) return null;
+        return (
+            <section className="space-y-fib-8">
+                <h3 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8] py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C]">
+                    {t('b2b_faenas.sec_clarification_docs')}
+                </h3>
+                <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
+                    {clarificationItems.map((item) => {
+                        const isResolved = item.resolutionStatus === 'RESOLVED_BY_DOC';
+                        return (
+                            <div
+                                key={item.key}
+                                className={cn(
+                                    'pl-fib-13 py-fib-13 border-l-[3px] flex items-center justify-between gap-fib-8',
+                                    isResolved ? 'border-l-transparent' : 'border-l-[#C68346]'
+                                )}
+                            >
+                                <div className="min-w-0 space-y-[4px]">
+                                    <div className="font-mono text-body-main text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                                        {item.title}
+                                    </div>
+                                    <div className="font-mono text-data-dense uppercase text-[#475569] dark:text-[#94A3B8]">
+                                        {isResolved
+                                            ? t('b2b_faenas.clarification_status_resolved_short')
+                                            : t('b2b_faenas.clarification_status_pending_short')}
+                                    </div>
+                                </div>
+                                {item.casSha256 && (
+                                    <button
+                                        type="button"
+                                        onClick={() =>
+                                            void handleOpenClarificationPdf(item.casSha256)
+                                        }
+                                        title={t('b2b_faenas.btn_open_pdf')}
+                                        aria-label={t('b2b_faenas.btn_open_pdf')}
+                                        className={cn(FLAT_ICON_BTN, 'text-[#00AEEF]')}
+                                    >
+                                        <span className="material-symbols-outlined text-[22px]">
+                                            picture_as_pdf
+                                        </span>
+                                    </button>
+                                )}
+                            </div>
+                        );
+                    })}
+                </div>
+            </section>
+        );
+    };
+
+    // ── Modo Propio (61.8% / 38.2%) ──────────────────────────────────────────────
     if (isOwn) {
         const ownerName =
             primaryTenure?.registeredOwnerName ||
@@ -237,93 +308,90 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
         const ownerRut = primaryTenure?.registeredOwnerTaxId || accountTaxId || null;
 
         return (
-            <div className="space-y-fib-21 rounded-none shadow-none">
-                <header className="py-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-13">
-                    <div className="pl-fib-13 border-l-[3px] border-l-[#00AEEF] flex items-center gap-fib-13 min-w-0">
-                        <span className="material-symbols-outlined text-[20px] text-[#00AEEF] shrink-0">
-                            verified
-                        </span>
-                        <div className="min-w-0">
-                            <div className="font-mono text-microcopy font-bold uppercase tracking-wider text-[#00AEEF]">
-                                {t('b2b_faenas.owned_verified_title')}
-                            </div>
-                            <div className="font-mono text-microcopy text-[#475569] dark:text-[#8A93A6] truncate">
-                                {t('b2b_faenas.owned_absorbed_meta')}
-                            </div>
-                        </div>
-                    </div>
+            <div className="flex flex-col lg:flex-row min-h-full w-full bg-[#FFFFFF] dark:bg-[#000000] text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none">
+                {!readOnly && onUploadThirdPartyPdf && (
+                    <input
+                        ref={fileInputRef}
+                        type="file"
+                        accept="application/pdf,.pdf"
+                        onChange={handleFileChange}
+                        className="hidden"
+                    />
+                )}
 
-                    {!readOnly && onUploadThirdPartyPdf && (
-                        <>
-                            <input
-                                ref={fileInputRef}
-                                type="file"
-                                accept="application/pdf,.pdf"
-                                onChange={handleFileChange}
-                                className="hidden"
-                            />
-                            <button
-                                type="button"
-                                disabled={uploading}
-                                onClick={() => fileInputRef.current?.click()}
-                                title={t('b2b_faenas.btn_switch_third_party')}
-                                aria-label={t('b2b_faenas.btn_switch_third_party')}
-                                className={FAENAS_FLAT_ICON_BTN}
+                <section className="w-full lg:w-[61.8%] min-w-0 bg-[#FFFFFF] dark:bg-[#000000] px-fib-13 sm:px-fib-21 py-fib-21 space-y-fib-21">
+                    {pdfError && (
+                        <div className="pl-fib-13 py-fib-13 border-l-[3px] border-l-[#C68346] flex items-center gap-fib-8 font-mono text-body-main text-[#0F172A] dark:text-[#F3F4F6]">
+                            <span
+                                aria-hidden="true"
+                                className="material-symbols-outlined text-[20px] text-[#C68346] shrink-0"
                             >
-                                <span className="material-symbols-outlined text-[20px]">
-                                    upload_file
-                                </span>
-                            </button>
-                        </>
+                                warning
+                            </span>
+                            <span>{pdfError}</span>
+                        </div>
                     )}
-                </header>
 
-                {uploading && (
-                    <M3LinearProgress indeterminate ariaLabel={t('b2b_faenas.reg_digesting')} />
-                )}
-
-                {pdfError && (
-                    <div className="pl-fib-13 py-fib-8 border-l-[3px] border-l-[#C68346] font-mono text-data-dense text-[#C68346]">
-                        {pdfError}
-                    </div>
-                )}
-
-                <div>
-                    <ReportFieldRow
-                        label={t('b2b_faenas.field_title_type')}
-                        value={t('b2b_faenas.title_OWNED')}
-                    />
-                    <ReportFieldRow
-                        label={t('b2b_faenas.tenure_owner_name')}
-                        value={ownerName}
-                        mono={false}
-                    />
-                    <ReportFieldRow
-                        label={t('b2b_faenas.tenure_owner_rut')}
-                        value={ownerRut}
-                        copyable={Boolean(ownerRut)}
-                    />
-                    {primaryTenure?.concessionName && (
-                        <ReportFieldRow
-                            label={t('b2b_faenas.tenure_name')}
-                            value={primaryTenure.concessionName}
+                    <div>
+                        <FaenaSpecRow
+                            label={t('b2b_faenas.field_title_type')}
+                            value={t('b2b_faenas.title_OWNED')}
+                            exception="verified"
+                        />
+                        <FaenaSpecRow
+                            label={t('b2b_faenas.tenure_owner_name')}
+                            value={ownerName}
                             mono={false}
                         />
-                    )}
-                    {primaryTenure?.rolNacionalMinero && (
-                        <ReportFieldRow
-                            label={t('b2b_faenas.tenure_rol')}
-                            value={primaryTenure.rolNacionalMinero}
-                            copyable
+                        <FaenaSpecRow
+                            label={t('b2b_faenas.tenure_owner_rut')}
+                            value={ownerRut}
+                            copyable={Boolean(ownerRut)}
                         />
-                    )}
-                </div>
+                    </div>
+                </section>
 
-                {renderClarificationSection()}
+                <aside className="w-full lg:w-[38.2%] min-w-0 lg:border-l border-t lg:border-t-0 border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#07090D] px-fib-13 sm:px-fib-21 py-fib-21 space-y-fib-21">
+                    <section className="space-y-fib-13">
+                        <header className="min-h-[48px] py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
+                            <h2 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                                {t('b2b_faenas.third_party_title')}
+                            </h2>
+                            {!readOnly && onUploadThirdPartyPdf && (
+                                <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => fileInputRef.current?.click()}
+                                    title={t('b2b_faenas.btn_switch_third_party')}
+                                    aria-label={t('b2b_faenas.btn_switch_third_party')}
+                                    className={cn(FLAT_ICON_BTN, 'text-[#C68346]')}
+                                >
+                                    <span className="material-symbols-outlined text-[22px]">
+                                        upload_file
+                                    </span>
+                                </button>
+                            )}
+                        </header>
+
+                        {isBusy && (
+                            <M3LinearProgress
+                                indeterminate
+                                ariaLabel={t('b2b_faenas.tab_tipo_uso')}
+                            />
+                        )}
+
+                        <div className="font-mono text-body-main text-[#475569] dark:text-[#94A3B8]">
+                            {t('b2b_faenas.owned_verified_title')}
+                        </div>
+                    </section>
+
+                    {renderClarificationsAside()}
+                </aside>
             </div>
         );
     }
 
+    // ── Modo Tercero (61.8% / 38.2%) ─────────────────────────────────────────────
     const contractExpired = isIsoDateExpired(thirdParty?.endDate);
     const titleTypeKey =
         thirdParty?.contractType || primaryTenure?.exploitationTitleType || 'OTHER_NOTARIZED_TITLE';
@@ -331,246 +399,591 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
         thirdParty?.customTitleLabel ||
         t(`b2b_faenas.title_${titleTypeKey}`, titleTypeKey);
 
-    const validityDisplay = thirdParty?.isIndefinite
-        ? `${thirdParty.startDate ? `${thirdParty.startDate.slice(0, 10)} ➔ ` : ''}${t('b2b_faenas.field_indefinite')}`
-        : [
-              thirdParty?.startDate ? thirdParty.startDate.slice(0, 10) : null,
-              thirdParty?.endDate ? thirdParty.endDate.slice(0, 10) : null,
-          ]
-              .filter(Boolean)
-              .join(' ➔ ') || null;
+    const startCl =
+        formatIsoToChileanDate(thirdParty?.startDate) || thirdParty?.startDate?.slice(0, 10) || null;
+    const endCl =
+        formatIsoToChileanDate(thirdParty?.endDate) || thirdParty?.endDate?.slice(0, 10) || null;
 
+    const validityDisplay = thirdParty?.isIndefinite
+        ? `${startCl ? `${startCl} ➔ ` : ''}${t('b2b_faenas.field_indefinite')}`
+        : [startCl, endCl].filter(Boolean).join(' ➔ ') || null;
+
+    const notaryDateCl =
+        formatIsoToChileanDate(thirdParty?.notarizationDate) ||
+        thirdParty?.notarizationDate?.slice(0, 10) ||
+        null;
     const notaryDisplay = [
         thirdParty?.notaryOrRegistryRef || null,
         thirdParty?.repertorioNumber ? `Rep. ${thirdParty.repertorioNumber}` : null,
-        thirdParty?.notarizationDate ? thirdParty.notarizationDate.slice(0, 10) : null,
+        notaryDateCl,
     ]
         .filter(Boolean)
         .join(' · ');
 
+    const operatorName =
+        (thirdParty as { operatorName?: string | null } | null)?.operatorName?.trim() ||
+        accountName ||
+        null;
+
+    const enamiFacultyDisplay =
+        thirdParty?.hasCommercialFacultyEnami === true
+            ? t('b2b_faenas.yes_label')
+            : thirdParty?.hasCommercialFacultyEnami === false
+              ? t('b2b_faenas.no_label')
+              : null;
+
+    const patentPayerDisplay = thirdParty?.patentPayerParty
+        ? t(`b2b_faenas.patent_payer_${thirdParty.patentPayerParty}`, thirdParty.patentPayerParty)
+        : null;
+
+    const art169MissingInscription =
+        titleTypeKey === 'PURCHASE_OPTION_ART169' &&
+        thirdParty &&
+        thirdParty.hipotecasInscribed !== true;
+
+    const executiveSummaryText = thirdParty?.executiveSummary?.trim() || null;
+
+    const editLabel = editingManual
+        ? t('core_common.report_close_edit', {
+              title: t('b2b_faenas.third_party_title'),
+              defaultValue: 'Cerrar edición',
+          })
+        : t('core_common.report_edit_block', {
+              title: t('b2b_faenas.third_party_title'),
+              defaultValue: 'Editar contrato de tercero',
+          });
+
     return (
-        <div className="space-y-fib-21 rounded-none shadow-none">
-            {/* Barra Única de Documento Tercero + Acciones Icon-First */}
-            <header className="py-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] flex flex-wrap items-center justify-between gap-fib-13">
-                <div className="min-w-0 space-y-[4px]">
-                    <div className="font-mono text-microcopy uppercase tracking-wider text-[#475569] dark:text-[#8A93A6]">
-                        {t('b2b_faenas.third_party_title')} · {titleLabel}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-fib-8 font-mono text-data-dense tabular-nums">
-                        <span className="text-[#0F172A] dark:text-[#F3F4F6] truncate max-w-[320px]">
-                            {contractFileName || t('b2b_faenas.tenure_empty')}
+        <div className="flex flex-col lg:flex-row min-h-full w-full bg-[#FFFFFF] dark:bg-[#000000] text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none">
+            {!readOnly && onUploadThirdPartyPdf && (
+                <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="application/pdf,.pdf"
+                    onChange={handleFileChange}
+                    className="hidden"
+                />
+            )}
+
+            {/* 61.8% Área Mayor: Ficha Contrato Tercero + Edición Quirúrgica + Síntesis + Hechos */}
+            <section className="w-full lg:w-[61.8%] min-w-0 bg-[#FFFFFF] dark:bg-[#000000] px-fib-13 sm:px-fib-21 py-fib-21 space-y-fib-34">
+                {pdfError && (
+                    <div className="pl-fib-13 py-fib-13 border-l-[3px] border-l-[#C68346] flex items-center gap-fib-8 font-mono text-body-main text-[#0F172A] dark:text-[#F3F4F6]">
+                        <span
+                            aria-hidden="true"
+                            className="material-symbols-outlined text-[20px] text-[#C68346] shrink-0"
+                        >
+                            warning
                         </span>
-                        {contractCasTrace && (
-                            <span className="text-microcopy text-[#475569] dark:text-[#8A93A6] shrink-0">
-                                {contractCasTrace}
+                        <span>{pdfError}</span>
+                    </div>
+                )}
+
+                {!hasThirdPartyRecord && !editingManual ? (
+                    <FaenaEmptyPillarState
+                        uploadLabel={t('b2b_faenas.btn_upload_third_party')}
+                        uploading={isBusy}
+                        readOnly={readOnly}
+                        onUpload={
+                            !readOnly && onUploadThirdPartyPdf
+                                ? () => fileInputRef.current?.click()
+                                : undefined
+                        }
+                        extraAction={
+                            canEditManual ? (
+                                <button
+                                    type="button"
+                                    onClick={handleToggleManualEdit}
+                                    title={editLabel}
+                                    aria-label={editLabel}
+                                    className={FLAT_ICON_BTN}
+                                >
+                                    <span className="material-symbols-outlined text-[22px]">
+                                        edit
+                                    </span>
+                                </button>
+                            ) : undefined
+                        }
+                    />
+                ) : (
+                    <>
+                        <section className="space-y-fib-13">
+                            <header className="min-h-[48px] py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
+                                <h2 className="text-body-main font-semibold uppercase tracking-wide text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                                    {t('b2b_faenas.third_party_title')}
+                                </h2>
+                                {canEditManual && (
+                                    <button
+                                        type="button"
+                                        onClick={handleToggleManualEdit}
+                                        title={editLabel}
+                                        aria-label={editLabel}
+                                        className={cn(
+                                            FLAT_ICON_BTN,
+                                            editingManual && 'text-[#C68346]'
+                                        )}
+                                    >
+                                        <span className="material-symbols-outlined text-[20px]">
+                                            {editingManual ? 'close' : 'edit'}
+                                        </span>
+                                    </button>
+                                )}
+                            </header>
+
+                            {editingManual && canEditManual ? (
+                                <form
+                                    onSubmit={(e) => void handleSubmitManual(e)}
+                                    autoComplete="off"
+                                    spellCheck={false}
+                                    className="space-y-fib-13 pt-fib-8"
+                                >
+                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-fib-13">
+                                        <div>
+                                            <label
+                                                htmlFor="tp_contract_type"
+                                                className={EDIT_LABEL_CLS}
+                                            >
+                                                {t('b2b_faenas.field_title_type')}
+                                            </label>
+                                            <select
+                                                id="tp_contract_type"
+                                                value={manualDraft.contractType}
+                                                onChange={(e) =>
+                                                    setManualDraft((p) => ({
+                                                        ...p,
+                                                        contractType: e.target
+                                                            .value as ThirdPartyContractType,
+                                                    }))
+                                                }
+                                                className={EDIT_INPUT_CLS}
+                                            >
+                                                {THIRD_PARTY_CONTRACT_TYPES.map((ct) => (
+                                                    <option key={ct} value={ct}>
+                                                        {t(`b2b_faenas.title_${ct}`, ct)}
+                                                    </option>
+                                                ))}
+                                            </select>
+                                        </div>
+
+                                        <div>
+                                            <label
+                                                htmlFor="tp_grantor_name"
+                                                className={EDIT_LABEL_CLS}
+                                            >
+                                                {t('b2b_faenas.field_grantor')}
+                                            </label>
+                                            <input
+                                                id="tp_grantor_name"
+                                                type="text"
+                                                required
+                                                value={manualDraft.grantorName}
+                                                onChange={(e) =>
+                                                    setManualDraft((p) => ({
+                                                        ...p,
+                                                        grantorName: e.target.value,
+                                                    }))
+                                                }
+                                                autoComplete="off"
+                                                spellCheck={false}
+                                                className={EDIT_INPUT_CLS}
+                                            />
+                                        </div>
+
+                                        <div>
+                                            <label
+                                                htmlFor="tp_grantor_rut"
+                                                className={EDIT_LABEL_CLS}
+                                            >
+                                                {t('b2b_faenas.field_grantor_rut')}
+                                            </label>
+                                            <input
+                                                id="tp_grantor_rut"
+                                                type="text"
+                                                value={manualDraft.grantorTaxId}
+                                                onChange={(e) =>
+                                                    setManualDraft((p) => ({
+                                                        ...p,
+                                                        grantorTaxId: e.target.value,
+                                                    }))
+                                                }
+                                                autoComplete="off"
+                                                spellCheck={false}
+                                                className={EDIT_INPUT_CLS}
+                                            />
+                                        </div>
+
+                                        <div>
+                                            <label
+                                                htmlFor="tp_notary_ref"
+                                                className={EDIT_LABEL_CLS}
+                                            >
+                                                {t('b2b_faenas.field_notary_ref')}
+                                            </label>
+                                            <input
+                                                id="tp_notary_ref"
+                                                type="text"
+                                                value={manualDraft.notaryOrRegistryRef}
+                                                onChange={(e) =>
+                                                    setManualDraft((p) => ({
+                                                        ...p,
+                                                        notaryOrRegistryRef: e.target.value,
+                                                    }))
+                                                }
+                                                autoComplete="off"
+                                                spellCheck={false}
+                                                className={EDIT_INPUT_CLS}
+                                            />
+                                        </div>
+
+                                        <div>
+                                            <label
+                                                htmlFor="tp_start_date"
+                                                className={EDIT_LABEL_CLS}
+                                            >
+                                                {t('b2b_faenas.field_contract_start', 'Inicio Vigencia')}
+                                            </label>
+                                            <input
+                                                id="tp_start_date"
+                                                type="date"
+                                                value={manualDraft.startDate}
+                                                onChange={(e) =>
+                                                    setManualDraft((p) => ({
+                                                        ...p,
+                                                        startDate: e.target.value,
+                                                    }))
+                                                }
+                                                autoComplete="off"
+                                                spellCheck={false}
+                                                className={EDIT_INPUT_CLS}
+                                            />
+                                        </div>
+
+                                        <div>
+                                            <label
+                                                htmlFor="tp_end_date"
+                                                className={EDIT_LABEL_CLS}
+                                            >
+                                                {t('b2b_faenas.field_contract_end', 'Término Vigencia')}
+                                            </label>
+                                            <input
+                                                id="tp_end_date"
+                                                type="date"
+                                                disabled={manualDraft.isIndefinite}
+                                                value={
+                                                    manualDraft.isIndefinite
+                                                        ? ''
+                                                        : manualDraft.endDate
+                                                }
+                                                onChange={(e) =>
+                                                    setManualDraft((p) => ({
+                                                        ...p,
+                                                        endDate: e.target.value,
+                                                    }))
+                                                }
+                                                autoComplete="off"
+                                                spellCheck={false}
+                                                className={EDIT_INPUT_CLS}
+                                            />
+                                        </div>
+                                    </div>
+
+                                    <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-y border-[#E2E8F0] dark:border-[#12151C]">
+                                        <div className="py-fib-13 flex items-center justify-between gap-fib-13">
+                                            <span className="font-mono text-data-dense uppercase text-[#0F172A] dark:text-[#F3F4F6]">
+                                                {t('b2b_faenas.field_indefinite')}
+                                            </span>
+                                            <M3Switch
+                                                checked={manualDraft.isIndefinite}
+                                                onChange={(checked) =>
+                                                    setManualDraft((p) => ({
+                                                        ...p,
+                                                        isIndefinite: checked,
+                                                    }))
+                                                }
+                                                aria-label={t('b2b_faenas.field_indefinite')}
+                                            />
+                                        </div>
+
+                                        <div className="py-fib-13 flex items-center justify-between gap-fib-13">
+                                            <span className="font-mono text-data-dense uppercase text-[#0F172A] dark:text-[#F3F4F6]">
+                                                {t('b2b_faenas.field_hipotecas')} (Art. 169)
+                                            </span>
+                                            <M3Switch
+                                                checked={manualDraft.hipotecasInscribed}
+                                                onChange={(checked) =>
+                                                    setManualDraft((p) => ({
+                                                        ...p,
+                                                        hipotecasInscribed: checked,
+                                                    }))
+                                                }
+                                                aria-label={t('b2b_faenas.field_hipotecas')}
+                                            />
+                                        </div>
+
+                                        <div className="py-fib-13 flex items-center justify-between gap-fib-13">
+                                            <span className="font-mono text-data-dense uppercase text-[#0F172A] dark:text-[#F3F4F6]">
+                                                {t('b2b_faenas.field_enami_faculty')}
+                                            </span>
+                                            <M3Switch
+                                                checked={manualDraft.hasCommercialFacultyEnami}
+                                                onChange={(checked) =>
+                                                    setManualDraft((p) => ({
+                                                        ...p,
+                                                        hasCommercialFacultyEnami: checked,
+                                                    }))
+                                                }
+                                                aria-label={t('b2b_faenas.field_enami_faculty')}
+                                            />
+                                        </div>
+                                    </div>
+
+                                    <div className="flex justify-end pt-fib-8">
+                                        <button
+                                            type="submit"
+                                            disabled={savingManual}
+                                            className={FAENAS_PRIMARY_BTN}
+                                        >
+                                            {t('b2b_faenas.btn_save_site')}
+                                        </button>
+                                    </div>
+                                </form>
+                            ) : (
+                                <div>
+                                    <FaenaSpecRow
+                                        label={t('b2b_faenas.field_title_type')}
+                                        value={titleLabel}
+                                    />
+                                    <FaenaSpecRow
+                                        label={t('b2b_faenas.field_grantor')}
+                                        value={thirdParty?.grantorName || null}
+                                        mono={false}
+                                    />
+                                    <FaenaSpecRow
+                                        label={t('b2b_faenas.field_grantor_rut')}
+                                        value={thirdParty?.grantorTaxId || null}
+                                        copyable={Boolean(thirdParty?.grantorTaxId)}
+                                    />
+                                    <FaenaSpecRow
+                                        label={t('b2b_faenas.field_operator_tenant')}
+                                        value={operatorName}
+                                        mono={false}
+                                    />
+                                    <FaenaSpecRow
+                                        label={t('b2b_faenas.field_notary_ref')}
+                                        value={notaryDisplay || null}
+                                        mono={false}
+                                    />
+                                    <FaenaSpecRow
+                                        label={t('b2b_faenas.field_contract_validity')}
+                                        value={validityDisplay}
+                                        exception={contractExpired ? 'critical' : null}
+                                    />
+                                    <FaenaSpecRow
+                                        label={t('b2b_faenas.field_hipotecas')}
+                                        value={
+                                            thirdParty
+                                                ? thirdParty.hipotecasInscribed
+                                                    ? t('b2b_faenas.yes_label')
+                                                    : t('b2b_faenas.no_label')
+                                                : null
+                                        }
+                                        exception={art169MissingInscription ? 'critical' : null}
+                                    />
+                                    <FaenaSpecRow
+                                        label={t('b2b_faenas.field_enami_faculty')}
+                                        value={enamiFacultyDisplay}
+                                    />
+                                    {patentPayerDisplay && (
+                                        <FaenaSpecRow
+                                            label={t('b2b_faenas.field_patent_payer_party')}
+                                            value={patentPayerDisplay}
+                                        />
+                                    )}
+                                </div>
+                            )}
+                        </section>
+
+                        {/* Bloque dedicado para Síntesis Operativa (executiveSummary) */}
+                        {executiveSummaryText && !editingManual && (
+                            <section className="space-y-fib-8">
+                                <h3 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8] py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C]">
+                                    {t('b2b_faenas.field_executive_summary')}
+                                </h3>
+                                <p className="py-fib-8 text-body-main font-sans leading-relaxed text-[#0F172A] dark:text-[#F3F4F6] border-b border-[#E2E8F0] dark:border-[#12151C] select-text">
+                                    {executiveSummaryText}
+                                </p>
+                            </section>
+                        )}
+
+                        {/* Nota discreta con icono lock si existen cláusulas económicas segregadas */}
+                        {hidePrivateEconomicTerms && hiddenEconomicCount > 0 && (
+                            <div className="py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center gap-fib-8 font-mono text-data-dense text-[#475569] dark:text-[#94A3B8]">
+                                <span
+                                    aria-hidden="true"
+                                    className="material-symbols-outlined text-[18px] text-[#475569] dark:text-[#94A3B8] shrink-0"
+                                >
+                                    lock
+                                </span>
+                                <span>{t('b2b_faenas.private_economic_hidden')}</span>
+                            </div>
+                        )}
+
+                        {/* Cláusulas y Hechos Extraídos */}
+                        {visibleFacts.length > 0 && (
+                            <section>
+                                <h3 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8] py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C]">
+                                    {t('b2b_faenas.sec_dynamic_facts')}
+                                </h3>
+                                <div>
+                                    {visibleFacts.map((fact, idx) => (
+                                        <FaenaSpecRow
+                                            key={fact.factId || `${fact.section}_${fact.label}_${idx}`}
+                                            label={`${fact.section} · ${fact.label}`}
+                                            value={`${fact.editedValue || fact.value}${fact.unit ? ` ${fact.unit}` : ''}`}
+                                            exception={
+                                                fact.severity === 'CRITICAL'
+                                                    ? 'critical'
+                                                    : fact.severity === 'ATTENTION'
+                                                      ? 'attention'
+                                                      : null
+                                            }
+                                            action={
+                                                <span className="font-mono text-data-dense tabular-nums text-[#475569] dark:text-[#94A3B8]">
+                                                    P.{fact.sourcePage}
+                                                </span>
+                                            }
+                                        />
+                                    ))}
+                                </div>
+                            </section>
+                        )}
+                    </>
+                )}
+            </section>
+
+            {/* 38.2% Panel Derecho: PDF Contrato + Cronograma de Hitos + Aclaraciones */}
+            <aside className="w-full lg:w-[38.2%] min-w-0 lg:border-l border-t lg:border-t-0 border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#07090D] px-fib-13 sm:px-fib-21 py-fib-21 space-y-fib-21">
+                <section className="space-y-fib-13">
+                    <header className="min-h-[48px] py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
+                        <h2 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                            {t('b2b_faenas.sec_instrument_pdf', 'DOCUMENTO FUENTE')}
+                        </h2>
+                        <div className="flex items-center gap-[4px] shrink-0">
+                            {contractUrl && (
+                                <button
+                                    type="button"
+                                    onClick={() => void handleOpenPdf()}
+                                    title={t('b2b_faenas.btn_open_pdf')}
+                                    aria-label={t('b2b_faenas.btn_open_pdf')}
+                                    className={cn(FLAT_ICON_BTN, 'text-[#00AEEF]')}
+                                >
+                                    <span className="material-symbols-outlined text-[22px]">
+                                        picture_as_pdf
+                                    </span>
+                                </button>
+                            )}
+                            {!readOnly && onUploadThirdPartyPdf && (
+                                <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => fileInputRef.current?.click()}
+                                    title={t('b2b_faenas.btn_upload_third_party')}
+                                    aria-label={t('b2b_faenas.btn_upload_third_party')}
+                                    className={cn(FLAT_ICON_BTN, 'text-[#C68346]')}
+                                >
+                                    <span className="material-symbols-outlined text-[22px]">
+                                        upload_file
+                                    </span>
+                                </button>
+                            )}
+                            {!readOnly && onReprocess && contractSha && (
+                                <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => void onReprocess()}
+                                    title={t('b2b_faenas.reprocess_cas_title', 'Re-procesar documento')}
+                                    aria-label={t('b2b_faenas.reprocess_cas_title', 'Re-procesar documento')}
+                                    className={FLAT_ICON_BTN}
+                                >
+                                    <span className="material-symbols-outlined text-[22px]">
+                                        refresh
+                                    </span>
+                                </button>
+                            )}
+                        </div>
+                    </header>
+
+                    {isBusy && (
+                        <M3LinearProgress
+                            indeterminate
+                            ariaLabel={t('b2b_faenas.tab_tipo_uso')}
+                        />
+                    )}
+
+                    <div className="font-mono text-body-main tabular-nums text-[#0F172A] dark:text-[#F3F4F6] break-words">
+                        {contractFileName || (
+                            <span className="text-[#64748B] dark:text-[#5A6072]">
+                                {t('core_common.pending_record', '[Pendiente de registro]')}
                             </span>
                         )}
                     </div>
-                </div>
+                </section>
 
-                <div className="flex items-center gap-fib-8 shrink-0">
-                    {contractUrl && (
-                        <button
-                            type="button"
-                            onClick={() => void handleOpenPdf()}
-                            title={t('b2b_faenas.btn_open_pdf')}
-                            aria-label={t('b2b_faenas.btn_open_pdf')}
-                            className={cn(FAENAS_FLAT_ICON_BTN, 'text-[#00AEEF]')}
-                        >
-                            <span className="material-symbols-outlined text-[20px]">
-                                picture_as_pdf
-                            </span>
-                        </button>
-                    )}
-
-                    {!readOnly && onUploadThirdPartyPdf && (
-                        <>
-                            <input
-                                ref={fileInputRef}
-                                type="file"
-                                accept="application/pdf,.pdf"
-                                onChange={handleFileChange}
-                                className="hidden"
-                            />
-                            <button
-                                type="button"
-                                disabled={uploading}
-                                onClick={() => fileInputRef.current?.click()}
-                                title={t('b2b_faenas.btn_upload_third_party')}
-                                aria-label={t('b2b_faenas.btn_upload_third_party')}
-                                className={cn(FAENAS_FLAT_ICON_BTN, 'text-[#C68346]')}
-                            >
-                                <span className="material-symbols-outlined text-[20px]">
-                                    upload_file
-                                </span>
-                            </button>
-                        </>
-                    )}
-                </div>
-            </header>
-
-            {uploading && (
-                <M3LinearProgress indeterminate ariaLabel={t('b2b_faenas.reg_digesting')} />
-            )}
-
-            {pdfError && (
-                <div className="pl-fib-13 py-fib-8 border-l-[3px] border-l-[#C68346] font-mono text-data-dense text-[#C68346]">
-                    {pdfError}
-                </div>
-            )}
-
-            {contractExpired && (
-                <div className="pl-fib-13 py-fib-8 border-l-[3px] border-l-[#C68346] flex items-center gap-fib-8 font-mono text-data-dense text-[#C68346]">
-                    <span className="material-symbols-outlined text-[18px]">warning</span>
-                    <span>
-                        {t('b2b_faenas.status_TITLE_EXPIRED')} ·{' '}
-                        {thirdParty?.endDate?.slice(0, 10)}
-                    </span>
-                </div>
-            )}
-
-            {/* Ficha Jurídica Base */}
-            <div>
-                <ReportFieldRow
-                    label={t('b2b_faenas.field_title_type')}
-                    value={titleLabel}
-                />
-                <ReportFieldRow
-                    label={t('b2b_faenas.field_grantor')}
-                    value={thirdParty?.grantorName || null}
-                    mono={false}
-                />
-                <ReportFieldRow
-                    label={t('b2b_faenas.field_grantor_rut')}
-                    value={thirdParty?.grantorTaxId || null}
-                    copyable={Boolean(thirdParty?.grantorTaxId)}
-                />
-                <ReportFieldRow
-                    label={t('b2b_faenas.field_notary_ref')}
-                    value={notaryDisplay || null}
-                    mono={false}
-                />
-                <ReportFieldRow
-                    label={t('b2b_faenas.field_contract_validity')}
-                    value={validityDisplay}
-                />
-                <ReportFieldRow
-                    label={t('b2b_faenas.field_effective_expiry')}
-                    value={
-                        project.effectiveLegalExpiryDate
-                            ? project.effectiveLegalExpiryDate.slice(0, 10)
-                            : null
-                    }
-                />
-                <ReportFieldRow
-                    label={t('b2b_faenas.field_hipotecas')}
-                    value={
-                        thirdParty
-                            ? thirdParty.hipotecasInscribed
-                                ? t('b2b_faenas.yes_label')
-                                : t('b2b_faenas.no_label')
-                            : null
-                    }
-                />
-                {thirdParty?.executiveSummary && (
-                    <ReportFieldRow
-                        label={t('b2b_faenas.field_executive_summary')}
-                        value={thirdParty.executiveSummary}
-                        mono={false}
-                    />
-                )}
-            </div>
-
-            {/* Nota de segregación operacional para cláusulas económicas privadas */}
-            {hidePrivateEconomicTerms && hiddenEconomicCount > 0 && (
-                <div className="py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] font-mono text-microcopy text-[#94A3B8] dark:text-[#5A6072]">
-                    {t('b2b_faenas.private_economic_hidden')}
-                </div>
-            )}
-
-            {/* Cláusulas y Hechos Extraídos */}
-            {visibleFacts.length > 0 && (
-                <div className="space-y-fib-8">
-                    <h3 className="font-mono text-microcopy uppercase tracking-wider text-[#475569] dark:text-[#8A93A6] py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C]">
-                        {t('b2b_faenas.sec_dynamic_facts')}
-                    </h3>
-                    <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C]">
-                        {visibleFacts.map((fact, idx) => (
-                            <div
-                                key={fact.factId || `${fact.section}_${fact.label}_${idx}`}
-                                className={cn(
-                                    'pl-fib-13 py-fib-13 border-l-[3px] flex flex-col sm:flex-row sm:items-center justify-between gap-fib-8',
-                                    fact.severity === 'CRITICAL'
-                                        ? 'border-l-[#C68346]'
-                                        : fact.severity === 'ATTENTION'
-                                          ? 'border-l-[#00AEEF]'
-                                          : 'border-l-transparent'
-                                )}
-                            >
-                                <div className="min-w-0">
-                                    <span className="block font-mono text-microcopy uppercase text-[#475569] dark:text-[#8A93A6]">
-                                        {fact.section} · {fact.label}
-                                    </span>
-                                </div>
-                                <div className="flex items-center gap-fib-8 font-mono text-data-dense tabular-nums shrink-0">
-                                    <span className="text-[#0F172A] dark:text-[#F3F4F6] select-text">
-                                        {fact.editedValue || fact.value}
-                                        {fact.unit ? ` ${fact.unit}` : ''}
-                                    </span>
-                                    <span className="text-microcopy text-[#94A3B8] dark:text-[#5A6072]">
-                                        P.{fact.sourcePage}
-                                    </span>
-                                </div>
-                            </div>
-                        ))}
-                    </div>
-                </div>
-            )}
-
-            {/* Hitos y Vencimientos del Contrato */}
-            {deadlines.length > 0 && (
-                <div className="space-y-fib-8">
-                    <h3 className="font-mono text-microcopy uppercase tracking-wider text-[#475569] dark:text-[#8A93A6] py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C]">
-                        {t('b2b_faenas.sec_deadlines')}
-                    </h3>
-                    <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C]">
-                        {deadlines.map((dl, idx) => {
-                            const days = computeDaysUntilIso(dl.dueDate);
-                            const expired = days !== null && days < 0;
-                            return (
-                                <div
-                                    key={dl.deadlineId || `${dl.label}_${idx}`}
-                                    className={cn(
-                                        'pl-fib-13 py-fib-13 border-l-[3px] flex flex-col sm:flex-row sm:items-center justify-between gap-fib-8',
-                                        expired ? 'border-l-[#C68346]' : 'border-l-transparent'
-                                    )}
-                                >
-                                    <div className="min-w-0">
-                                        <div className="text-data-dense font-sans text-[#0F172A] dark:text-[#F3F4F6]">
-                                            {dl.label}
-                                        </div>
-                                        <div className="font-mono text-microcopy text-[#475569] dark:text-[#8A93A6]">
-                                            {dl.consequence} · P.{dl.sourcePage}
-                                        </div>
-                                    </div>
-                                    <span
+                {/* Cronograma de Hitos y Vencimientos */}
+                {deadlines.length > 0 && (
+                    <section className="space-y-fib-8">
+                        <h3 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8] py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C]">
+                            {t('b2b_faenas.sec_deadlines')}
+                        </h3>
+                        <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
+                            {deadlines.map((dl, idx) => {
+                                const days = computeDaysUntilIso(dl.dueDate);
+                                const expired = days !== null && days < 0;
+                                const dlDateCl =
+                                    formatIsoToChileanDate(dl.dueDate) || dl.dueDate.slice(0, 10);
+                                return (
+                                    <div
+                                        key={dl.deadlineId || `${dl.label}_${idx}`}
                                         className={cn(
-                                            'font-mono text-data-dense tabular-nums shrink-0',
-                                            expired
-                                                ? 'text-[#C68346] font-bold'
-                                                : 'text-[#0F172A] dark:text-[#F3F4F6]'
+                                            'pl-fib-13 py-fib-13 border-l-[3px] flex items-start justify-between gap-fib-8',
+                                            expired ? 'border-l-[#C68346]' : 'border-l-transparent'
                                         )}
                                     >
-                                        {dl.dueDate.slice(0, 10)}
-                                    </span>
-                                </div>
-                            );
-                        })}
-                    </div>
-                </div>
-            )}
+                                        <div className="min-w-0 space-y-[4px]">
+                                            <div className="flex items-start gap-fib-8">
+                                                {expired && (
+                                                    <span
+                                                        aria-hidden="true"
+                                                        className="material-symbols-outlined text-[18px] text-[#C68346] shrink-0 mt-[2px]"
+                                                    >
+                                                        warning
+                                                    </span>
+                                                )}
+                                                <span className="text-body-main font-sans text-[#0F172A] dark:text-[#F3F4F6] break-words">
+                                                    {dl.label}
+                                                </span>
+                                            </div>
+                                            <div className="font-mono text-data-dense text-[#475569] dark:text-[#94A3B8]">
+                                                {dl.consequence} · P.{dl.sourcePage}
+                                            </div>
+                                        </div>
+                                        <span
+                                            className={cn(
+                                                'font-mono text-body-main tabular-nums shrink-0 text-[#0F172A] dark:text-[#F3F4F6]',
+                                                expired && 'font-bold'
+                                            )}
+                                        >
+                                            {dlDateCl}
+                                        </span>
+                                    </div>
+                                );
+                            })}
+                        </div>
+                    </section>
+                )}
 
-            {renderClarificationSection()}
+                {renderClarificationsAside()}
+            </aside>
         </div>
     );
 };

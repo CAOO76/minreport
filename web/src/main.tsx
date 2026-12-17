@@ -28,7 +28,28 @@ if (typeof document !== 'undefined' && 'fonts' in document) {
     markMaterialSymbolsReady();
 }
 
-if (window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1') {
+if (import.meta.env.DEV && typeof window !== 'undefined') {
+    if ('serviceWorker' in navigator) {
+        navigator.serviceWorker
+            .getRegistrations()
+            .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+            .catch(() => undefined);
+    }
+    if ('caches' in window) {
+        window.caches
+            .keys()
+            .then((keys) =>
+                Promise.all(
+                    keys
+                        .filter((k) => /workbox|api-cache|media-cache|vite-pwa/i.test(k))
+                        .map((k) => window.caches.delete(k))
+                )
+            )
+            .catch(() => undefined);
+    }
+}
+
+if (!import.meta.env.DEV && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1') {
     registerSW({
         immediate: true,
         onRegistered(r) {

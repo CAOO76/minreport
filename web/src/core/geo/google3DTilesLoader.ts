@@ -267,6 +267,14 @@ function transformPointMat4F64(m: number[], x: number, y: number, z: number): Ec
     };
 }
 
+function transformVectorMat4F64(m: number[], x: number, y: number, z: number): EcefPoint {
+    return {
+        x: m[0] * x + m[4] * y + m[8] * z,
+        y: m[1] * x + m[5] * y + m[9] * z,
+        z: m[2] * x + m[6] * y + m[10] * z,
+    };
+}
+
 function upAxisRotationToZUpF64(axis: 'X' | 'Y' | 'Z'): number[] {
     if (axis === 'Z') return identityMat4F64();
     if (axis === 'X') {
@@ -632,7 +640,7 @@ export function buildSovereignTerrainGroup(options: {
 
 // ── 5. Motor de Carga Google Photorealistic 3D Tiles vía Proxy Autenticado ───
 
-function computeBoundingSphereEcef(
+export function computeBoundingSphereEcef(
     bv: TilesetBoundingVolume | undefined,
     accumulatedTransform: number[]
 ): { center: EcefPoint; radius: number } | null {
@@ -666,10 +674,22 @@ function computeBoundingSphereEcef(
     if (Array.isArray(bv.box) && bv.box.length >= 12) {
         const b = bv.box;
         const center = transformPointMat4F64(accumulatedTransform, b[0], b[1], b[2]);
-        const hx = Math.hypot(b[3], b[4], b[5]);
-        const hy = Math.hypot(b[6], b[7], b[8]);
-        const hz = Math.hypot(b[9], b[10], b[11]);
-        const radius = Math.hypot(hx, hy, hz);
+        // Transformar los 3 vectores semiejes por la parte lineal 3x3 de accumulatedTransform (sin traslación)
+        const ax = transformVectorMat4F64(accumulatedTransform, b[3], b[4], b[5]);
+        const ay = transformVectorMat4F64(accumulatedTransform, b[6], b[7], b[8]);
+        const az = transformVectorMat4F64(accumulatedTransform, b[9], b[10], b[11]);
+        // Radio de esfera circunscrita exacto (soporta escala no uniforme, rotación y cizalla)
+        let maxCornerSq = 0;
+        for (const sy of [-1, 1]) {
+            for (const sz of [-1, 1]) {
+                const dx = ax.x + sy * ay.x + sz * az.x;
+                const dy = ax.y + sy * ay.y + sz * az.y;
+                const dz = ax.z + sy * ay.z + sz * az.z;
+                const sq = dx * dx + dy * dy + dz * dz;
+                if (sq > maxCornerSq) maxCornerSq = sq;
+            }
+        }
+        const radius = Math.sqrt(maxCornerSq);
         return { center, radius };
     }
 
@@ -1049,7 +1069,7 @@ export class Google3DTilesController {
                 if (candidate.isSubTileset) {
                     await this.fetchSubTileset(candidate, depth + 1);
                 } else {
-                    await this.fetchAndMountTileBinary(candidate);
+                    await this.fetchAndMountTileBinary(candidate, depth);
                 }
             }
         };
@@ -1156,7 +1176,10 @@ export class Google3DTilesController {
         }
     }
 
-    private async fetchAndMountTileBinary(candidate: PendingTileCandidate): Promise<void> {
+    private async fetchAndMountTileBinary(
+        candidate: PendingTileCandidate,
+        depth: number
+    ): Promise<void> {
         if (this.disposed || this.abortController.signal.aborted) return;
         try {
             const res = await coreAuthFetch(resolveProxyTileEndpoint(candidate.uri), {
@@ -1167,11 +1190,14 @@ export class Google3DTilesController {
             const ct = (res.headers.get('content-type') || '').toLowerCase();
             if (ct.includes('json')) {
                 const subDoc = (await res.json()) as TilesetDocument;
+                if (subDoc.asset?.copyright) {
+                    this.collectCopyright(subDoc.asset.copyright);
+                }
                 await this.traverseAndLoadTileset(
                     subDoc,
                     candidate.accumulatedTransform,
                     candidate.gltfUpAxis,
-                    1
+                    depth + 1
                 );
                 return;
             }

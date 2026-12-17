@@ -36,9 +36,9 @@ export const CopyButton: React.FC<CopyButtonProps> = ({
             onClick={handleCopy}
             title={copied ? copiedTitle : baseTitle}
             aria-label={copied ? copiedTitle : baseTitle}
-            className={`bg-transparent border-0 outline-none p-1 text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer inline-flex items-center justify-center rounded-none shadow-none ${className}`}
+            className={`min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#CBD5E1] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors cursor-pointer inline-flex items-center justify-center rounded-none shadow-none shrink-0 ${className}`}
         >
-            <span className={`material-symbols-outlined text-[16px] select-none ${copied ? 'text-[#00AEEF]' : ''}`}>
+            <span className={`material-symbols-outlined text-[18px] select-none ${copied ? 'text-[#00AEEF]' : ''}`}>
                 {copied ? 'check' : 'content_copy'}
             </span>
         </button>

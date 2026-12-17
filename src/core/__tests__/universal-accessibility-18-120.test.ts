@@ -2,7 +2,7 @@
  * Suite Sandbox-Safe — Ergonomía Industrial y Minimalismo Absoluto MINREPORT
  * - Pilar 1: Tokens tipográficos exactos GEMINI.md §3.2 (escala base 100%, cero controles de zoom arbitrarios, cero text-[<=12px]).
  * - Pilar 2 & 5: PilotWisdomExtractorService (Ley N° 21.719 PII pre/post, zero audio CAS persistence, auth guard),
- *              SovereignVoiceInput en campo, MiningAICopilot sin JSON crudo.
+ *              SovereignVoiceInput en campo y ausencia total de MiningAICopilot.
  * - Pilar 3: Minimalismo Absoluto en navegación lateral y cabeceras (cero ContextOrientationBar, cero callouts flotantes, cero ReadAloudButton).
  * - Pilar 4: Passkey primario en AccessPage sin exposición pública de /dev, /dev OTP TTL 600s, HITL 'ACTUALIZAR' manual case-insensitive.
  * - Pilar 5 Campo: MobileScanner cero `animate-spin`, guía IMU sonora/háptica, parseSpokenStockpileSpecs (ES/EN/PT).
@@ -528,10 +528,10 @@ async function testPillar3OrientationAndPillar4AccessHitl(): Promise<void> {
     assert.equal(hitlModal.includes('ReadAloudButton'), false, 'HitlConfirmModal no debe incluir ReadAloudButton');
     assert.equal(hitlModal.includes('SovereignVoiceInput'), false, 'HitlConfirmModal no debe incluir dictado automático');
 
-    const copilot = fs.readFileSync(path.join(WEB_SRC, 'components/ai/MiningAICopilot.tsx'), 'utf8');
-    assert.equal(copilot.includes('JSON.stringify(raw.currentValues)'), false, 'MiningAICopilot no debe exponer JSON crudo');
-    assert.equal(copilot.includes('core_ai.tier_label'), false, 'MiningAICopilot no debe exponer jerga TIER en burbujas');
-    assert.ok(copilot.includes(".trim().toUpperCase() !== 'ACTUALIZAR'"), 'MiningAICopilot debe tolerar ACTUALIZAR en minúsculas');
+    assert.equal(fs.existsSync(path.join(WEB_SRC, 'components/ai/MiningAICopilot.tsx')), false,
+        'MiningAICopilot debe permanecer eliminado de la interfaz');
+    assert.equal(clientLayout.includes('MiningAICopilot'), false,
+        'ClientLayout no debe importar ni renderizar MiningAICopilot');
 
     const kvDashboard = fs.readFileSync(path.join(WEB_SRC, 'modules/opermaq/components/KnowledgeVaultDashboard.tsx'), 'utf8');
     assert.ok(kvDashboard.includes(".trim().toUpperCase() !== 'ACTUALIZAR'"), 'KnowledgeVaultDashboard debe tolerar ACTUALIZAR en aprobación masiva');

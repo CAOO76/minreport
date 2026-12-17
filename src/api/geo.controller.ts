@@ -1256,24 +1256,36 @@ function escapeXmlTileText(raw: string): string {
         .replace(/'/g, '&#39;');
 }
 
-function buildTacticalSvgTile(basemapId: string, z: number, x: number, y: number, tileId: number): string {
+function buildTacticalSvgTile(
+    basemapId: string,
+    z: number,
+    x: number,
+    y: number,
+    tileId: number,
+    theme: 'light' | 'dark' = 'dark'
+): string {
     const safeBasemap = escapeXmlTileText(basemapId);
+    const isLight = theme === 'light';
+    const bgFill = isLight ? '#FFFFFF' : '#07090D';
+    const gridStroke = isLight ? '#E2E8F0' : '#12151C';
+    const primaryTextFill = isLight ? '#475569' : '#8A93A6';
+    const secondaryTextFill = isLight ? '#94A3B8' : '#5A6072';
     return [
         `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">`,
-        `<rect x="0" y="0" width="256" height="256" fill="#07090D"/>`,
-        `<rect x="0.5" y="0.5" width="255" height="255" fill="none" stroke="#12151C" stroke-width="1"/>`,
-        `<line x1="64" y1="0" x2="64" y2="256" stroke="#12151C" stroke-width="1"/>`,
-        `<line x1="128" y1="0" x2="128" y2="256" stroke="#12151C" stroke-width="1"/>`,
-        `<line x1="192" y1="0" x2="192" y2="256" stroke="#12151C" stroke-width="1"/>`,
-        `<line x1="0" y1="64" x2="256" y2="64" stroke="#12151C" stroke-width="1"/>`,
-        `<line x1="0" y1="128" x2="256" y2="128" stroke="#12151C" stroke-width="1"/>`,
-        `<line x1="0" y1="192" x2="256" y2="192" stroke="#12151C" stroke-width="1"/>`,
+        `<rect x="0" y="0" width="256" height="256" fill="${bgFill}"/>`,
+        `<rect x="0.5" y="0.5" width="255" height="255" fill="none" stroke="${gridStroke}" stroke-width="1"/>`,
+        `<line x1="64" y1="0" x2="64" y2="256" stroke="${gridStroke}" stroke-width="1"/>`,
+        `<line x1="128" y1="0" x2="128" y2="256" stroke="${gridStroke}" stroke-width="1"/>`,
+        `<line x1="192" y1="0" x2="192" y2="256" stroke="${gridStroke}" stroke-width="1"/>`,
+        `<line x1="0" y1="64" x2="256" y2="64" stroke="${gridStroke}" stroke-width="1"/>`,
+        `<line x1="0" y1="128" x2="256" y2="128" stroke="${gridStroke}" stroke-width="1"/>`,
+        `<line x1="0" y1="192" x2="256" y2="192" stroke="${gridStroke}" stroke-width="1"/>`,
         `<line x1="120" y1="128" x2="136" y2="128" stroke="#C68346" stroke-width="1"/>`,
         `<line x1="128" y1="120" x2="128" y2="136" stroke="#C68346" stroke-width="1"/>`,
         `<rect x="2" y="2" width="6" height="1" fill="#00AEEF"/>`,
         `<rect x="2" y="2" width="1" height="6" fill="#00AEEF"/>`,
-        `<text x="10" y="20" fill="#8A93A6" font-family="monospace" font-size="10">${safeBasemap}</text>`,
-        `<text x="10" y="34" fill="#5A6072" font-family="monospace" font-size="9">z${z}/${x}/${y} #${tileId}</text>`,
+        `<text x="10" y="20" fill="${primaryTextFill}" font-family="monospace" font-size="10">${safeBasemap}</text>`,
+        `<text x="10" y="34" fill="${secondaryTextFill}" font-family="monospace" font-size="9">z${z}/${x}/${y} #${tileId}</text>`,
         `</svg>`,
     ].join('');
 }
@@ -1400,7 +1412,9 @@ export async function getPmtilesTileHandler(req: Request, res: Response) {
         console.warn(`[GEO-PMTILES] Fallback tesela táctica SVG para ${basemapId}/${z}/${x}/${y}:`, err);
     }
 
-    const svgTile = buildTacticalSvgTile(basemapId, z, x, y, tileId);
+    const rawTheme = String(req.query?.theme || '').trim().toLowerCase();
+    const theme: 'light' | 'dark' = rawTheme === 'light' ? 'light' : 'dark';
+    const svgTile = buildTacticalSvgTile(basemapId, z, x, y, tileId, theme);
     res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
     return res.status(200).send(svgTile);
 }
@@ -1541,12 +1555,14 @@ export async function get3DTilesStatusHandler(_req: Request, res: Response) {
             configured: Boolean(apiKey),
             provider: 'GOOGLE_PHOTOREALISTIC_3D_TILES',
             fallbackMode: 'SOVEREIGN_TERRAIN_3D',
+            dracoPath: '/draco/',
         });
     } catch {
         return res.status(200).json({
             configured: false,
             provider: 'GOOGLE_PHOTOREALISTIC_3D_TILES',
             fallbackMode: 'SOVEREIGN_TERRAIN_3D',
+            dracoPath: '/draco/',
         });
     }
 }
@@ -1665,10 +1681,227 @@ export async function get3DTilesTileHandler(req: Request, res: Response) {
     }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════════
+// PROXY SERVER-SIDE GOOGLE MAP TILES 2D (`/api/geo/maptiles/tile/:z/:x/:y`)
+// Cero API Keys en cliente · Gestión de sesión TTL en memoria · Sin grilla SVG falsa
+// ═══════════════════════════════════════════════════════════════════════════════
+
+const GOOGLE_2DTILES_SESSION_TTL_FALLBACK_MS = 12 * 60 * 60 * 1000; // 12 horas
+const GOOGLE_2DTILES_SESSION_MIN_BUFFER_MS = 60 * 1000; // 60s de holgura antes de expiración
+
+type GoogleMapTileLayer = 'satellite' | 'hybrid';
+
+interface CachedMapTilesSession {
+    sessionToken: string;
+    expiresAtMs: number;
+    keyFingerprint: string;
+}
+
+const googleMapTilesSessionCache = new Map<GoogleMapTileLayer, CachedMapTilesSession>();
+const googleMapTilesSessionInFlight = new Map<GoogleMapTileLayer, Promise<string | null>>();
+
+export function invalidateGoogleMapTilesSessionCache(layer?: GoogleMapTileLayer): void {
+    if (layer) {
+        googleMapTilesSessionCache.delete(layer);
+        googleMapTilesSessionInFlight.delete(layer);
+        return;
+    }
+    googleMapTilesSessionCache.clear();
+    googleMapTilesSessionInFlight.clear();
+}
+
+async function getOrCreateGoogleMapTilesSession(
+    apiKey: string,
+    layer: GoogleMapTileLayer,
+    forceRefresh = false
+): Promise<string | null> {
+    const keyFingerprint = sha256Hex(apiKey).slice(0, 16);
+    const nowMs = Date.now();
+
+    if (!forceRefresh) {
+        const cached = googleMapTilesSessionCache.get(layer);
+        if (cached && cached.keyFingerprint === keyFingerprint && cached.expiresAtMs > nowMs) {
+            return cached.sessionToken;
+        }
+    } else {
+        googleMapTilesSessionCache.delete(layer);
+    }
+
+    const existingPromise = !forceRefresh ? googleMapTilesSessionInFlight.get(layer) : undefined;
+    if (existingPromise) {
+        return existingPromise;
+    }
+
+    const createPromise = (async (): Promise<string | null> => {
+        try {
+            const sessionUrl = new URL('/v1/createSession', GOOGLE_3DTILES_ORIGIN);
+            sessionUrl.searchParams.set('key', apiKey);
+
+            const bodyPayload: Record<string, unknown> = {
+                mapType: 'satellite',
+                language: 'es-CL',
+                region: 'CL',
+                ...(layer === 'hybrid' ? { layerTypes: ['layerRoadmap'] } : {}),
+            };
+
+            const sessionRes = await fetch(sessionUrl.toString(), {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json',
+                },
+                body: JSON.stringify(bodyPayload),
+                signal: AbortSignal.timeout(8000),
+            });
+
+            if (!sessionRes.ok) {
+                return null;
+            }
+
+            const json = (await sessionRes.json()) as {
+                session?: unknown;
+                expiry?: unknown;
+            };
+            const sessionToken =
+                typeof json.session === 'string' && json.session.trim().length > 0
+                    ? json.session.trim()
+                    : null;
+            if (!sessionToken) {
+                return null;
+            }
+
+            let expiresAtMs = Date.now() + GOOGLE_2DTILES_SESSION_TTL_FALLBACK_MS;
+            if (json.expiry !== undefined && json.expiry !== null) {
+                const parsedExpiry = Number(json.expiry);
+                if (Number.isFinite(parsedExpiry) && parsedExpiry > 0) {
+                    const epochMs = parsedExpiry < 1e12 ? parsedExpiry * 1000 : parsedExpiry;
+                    if (epochMs > Date.now() + GOOGLE_2DTILES_SESSION_MIN_BUFFER_MS) {
+                        expiresAtMs = epochMs - GOOGLE_2DTILES_SESSION_MIN_BUFFER_MS;
+                    }
+                }
+            }
+
+            googleMapTilesSessionCache.set(layer, {
+                sessionToken,
+                expiresAtMs,
+                keyFingerprint,
+            });
+
+            return sessionToken;
+        } catch {
+            return null;
+        } finally {
+            googleMapTilesSessionInFlight.delete(layer);
+        }
+    })();
+
+    googleMapTilesSessionInFlight.set(layer, createPromise);
+    return createPromise;
+}
+
+/**
+ * GET /api/geo/maptiles/tile/:z/:x/:y?layer=satellite|hybrid
+ * Proxy server-side de Google Map Tiles 2D sin exponer API keys ni tokens de sesión.
+ * Si no existe API key o falla upstream, responde 503 `{ error: 'MAP_TILES_UNAVAILABLE' }`.
+ */
+export async function getGoogleMapTileHandler(req: Request, res: Response) {
+    const zRaw = String(req.params.z || '').trim();
+    const xRaw = String(req.params.x || '').trim();
+    const yRaw = String(req.params.y || '').trim();
+
+    if (!/^\d{1,2}$/.test(zRaw) || !/^\d{1,9}$/.test(xRaw) || !/^\d{1,9}$/.test(yRaw)) {
+        return res.status(400).json({ error: 'Coordenadas z/x/y inválidas.' });
+    }
+
+    const z = Number(zRaw);
+    const x = Number(xRaw);
+    const y = Number(yRaw);
+    const maxCoord = Math.pow(2, z);
+    if (
+        !Number.isInteger(z) ||
+        z < 0 ||
+        z > PMTILES_MAX_ZOOM ||
+        x < 0 ||
+        y < 0 ||
+        x >= maxCoord ||
+        y >= maxCoord
+    ) {
+        return res.status(400).json({ error: 'Coordenadas z/x/y fuera de rango.' });
+    }
+
+    const rawLayer = String(req.query?.layer || 'satellite').trim().toLowerCase();
+    if (rawLayer !== 'satellite' && rawLayer !== 'hybrid') {
+        return res.status(400).json({ error: 'Parámetro layer inválido (satellite | hybrid).' });
+    }
+    const layer: GoogleMapTileLayer = rawLayer;
+
+    try {
+        const apiKey = await resolveGoogleMapsApiKey();
+        if (!apiKey) {
+            return res.status(503).json({ error: 'MAP_TILES_UNAVAILABLE' });
+        }
+
+        let sessionToken = await getOrCreateGoogleMapTilesSession(apiKey, layer, false);
+        if (!sessionToken) {
+            return res.status(503).json({ error: 'MAP_TILES_UNAVAILABLE' });
+        }
+
+        const fetchTileUpstream = async (token: string) => {
+            const tileUrl = new URL(`/v1/2dtiles/${z}/${x}/${y}`, GOOGLE_3DTILES_ORIGIN);
+            tileUrl.searchParams.set('session', token);
+            tileUrl.searchParams.set('key', apiKey);
+            return fetch(tileUrl.toString(), {
+                method: 'GET',
+                signal: AbortSignal.timeout(8000),
+            });
+        };
+
+        let upstreamRes = await fetchTileUpstream(sessionToken);
+
+        // Si la sesión expiró o fue rechazada (401/403), invalidar caché en memoria y reintentar una vez
+        if (upstreamRes.status === 401 || upstreamRes.status === 403) {
+            invalidateGoogleMapTilesSessionCache(layer);
+            sessionToken = await getOrCreateGoogleMapTilesSession(apiKey, layer, true);
+            if (!sessionToken) {
+                return res.status(503).json({ error: 'MAP_TILES_UNAVAILABLE' });
+            }
+            upstreamRes = await fetchTileUpstream(sessionToken);
+        }
+
+        if (!upstreamRes.ok) {
+            return res.status(503).json({ error: 'MAP_TILES_UNAVAILABLE' });
+        }
+
+        const arrayBuf = await upstreamRes.arrayBuffer();
+        const tileBuffer = Buffer.from(arrayBuf);
+        if (tileBuffer.length === 0) {
+            return res.status(503).json({ error: 'MAP_TILES_UNAVAILABLE' });
+        }
+
+        const upstreamContentType = String(upstreamRes.headers.get('content-type') || '').toLowerCase();
+        const contentType = upstreamContentType.includes('image/png')
+            ? 'image/png'
+            : upstreamContentType.includes('image/jpeg') || upstreamContentType.includes('image/jpg')
+              ? 'image/jpeg'
+              : layer === 'hybrid'
+                ? 'image/png'
+                : 'image/jpeg';
+
+        res.setHeader('Content-Type', contentType);
+        res.setHeader('Cache-Control', 'private, max-age=86400');
+        res.setHeader('X-Minreport-Tile-Source', 'GOOGLE_MAP_TILES');
+        res.setHeader('Content-Length', String(tileBuffer.length));
+        return res.status(200).send(tileBuffer);
+    } catch {
+        return res.status(503).json({ error: 'MAP_TILES_UNAVAILABLE' });
+    }
+}
+
 router.post('/resolve', requireAuth, mutationRateLimiter, resolveGeoHandler);
 router.post('/report-stamp', requireAuth, mutationRateLimiter, createGeoReportStampHandler);
 router.get('/pmtiles/:basemapId/metadata', requireAuth, getPmtilesMetadataHandler);
 router.get('/pmtiles/:basemapId/tile/:z/:x/:y', requireAuth, getPmtilesTileHandler);
+router.get('/maptiles/tile/:z/:x/:y', requireAuth, getGoogleMapTileHandler);
 router.get('/3dtiles/status', requireAuth, get3DTilesStatusHandler);
 router.get('/3dtiles/root.json', requireAuth, get3DTilesRootHandler);
 router.get('/3dtiles/tile', requireAuth, get3DTilesTileHandler);

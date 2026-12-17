@@ -45,6 +45,55 @@ const IsoDateStringSchema = z
     .trim()
     .regex(/^\d{4}-\d{2}-\d{2}(T.+)?$/, 'Fecha debe usar formato ISO YYYY-MM-DD.');
 
+export const GeoCandidateKindSchema = z.enum([
+    'BOCA_MINA',
+    'VERTEX',
+    'CAMPAMENTO',
+    'CENTROID',
+    'OTHER',
+]);
+export type GeoCandidateKind = z.infer<typeof GeoCandidateKindSchema>;
+
+export const GeoCandidateSchema = z.object({
+    label: z.string().trim().max(120).optional(),
+    kind: GeoCandidateKindSchema.optional(),
+    eastingM: z.number().finite(),
+    northingM: z.number().finite(),
+    zone: z.string().trim().max(16).optional(),
+    datum: z.string().trim().max(40).optional(),
+    elevationM: z.number().finite().min(-1000).max(12000).nullable().optional(),
+    sourcePage: z.number().int().min(1).max(2000).nullable().optional(),
+});
+export type GeoCandidate = z.infer<typeof GeoCandidateSchema>;
+
+export const FieldProvenanceEntrySchema = z.object({
+    pillar: z.string().trim().min(1).max(64),
+    casSha256: Sha256HexSchema.nullable().optional(),
+    sourcePage: z.number().int().min(1).max(2000).nullable().optional(),
+    verbatimExcerpt: z.string().trim().max(800).nullable().optional(),
+    updatedAt: z.string().trim().max(64).optional(),
+});
+export type FieldProvenanceEntry = z.infer<typeof FieldProvenanceEntrySchema>;
+
+export const DocumentSlotHintSchema = z.union([
+    z.literal('CERTIFICADO_PAGO'),
+    z.literal('COMPROBANTE_TRANSACCION'),
+    z.string().trim().min(1).max(80),
+]);
+export type DocumentSlotHint = z.infer<typeof DocumentSlotHintSchema>;
+
+export const ProjectLifecycleStateSchema = z.enum(['DRAFT', 'ACTIVE']);
+export type ProjectLifecycleState = z.infer<typeof ProjectLifecycleStateSchema>;
+
+export const ProjectLocationPrecisionSchema = z.enum([
+    'EXACT_KMZ',
+    'EXACT_UTM',
+    'EXACT_GPS',
+    'COMMUNE_CENTROID',
+    'NONE',
+]);
+export type ProjectLocationPrecision = z.infer<typeof ProjectLocationPrecisionSchema>;
+
 // ── 2. KYC Nivel 1 Corporativo (Chile — Ley 20.659 RES / CBR / SII / DPA) ───
 
 export const PowerRegistryTypeSchema = z.enum(['RES', 'CBR']);
@@ -162,6 +211,9 @@ export const SernageominMetadataSchema = z.object({
     art21NoticeDate: IsoDateStringSchema.nullable().optional(),
     art21NoticeCasSha256: Sha256HexSchema.nullable().optional(),
     closurePlanResolution: z.string().trim().max(80).optional().default(''),
+    closurePlanResolutionDate: IsoDateStringSchema.nullable().optional(),
+    closurePlanExpiryDate: IsoDateStringSchema.nullable().optional(),
+    closurePlanUsefulLifeYears: z.number().nonnegative().max(200).nullable().optional(),
     closurePlanType: z.enum(['EXEMPT_DM', 'SIMPLIFIED', 'GENERAL', 'PENDING']).default('PENDING'),
     rcaNumber: z.string().trim().max(80).optional().default(''),
     financialGuaranteeExpiryDate: IsoDateStringSchema.nullable().optional(),
@@ -180,6 +232,25 @@ export const EnamiPadronModalitySchema = z.enum([
 ]);
 export type EnamiPadronModality = z.infer<typeof EnamiPadronModalitySchema>;
 
+export const EnamiPadronDocumentCategorySchema = z.enum([
+    'ENAMI_PADRON',
+    'ENAMI_CONTRACT',
+    'ENAMI_CERTIFICATE',
+    'ENAMI_ANEXO',
+]);
+export type EnamiPadronDocumentCategory = z.infer<typeof EnamiPadronDocumentCategorySchema>;
+
+export const EnamiPadronDocumentSchema = z.object({
+    category: EnamiPadronDocumentCategorySchema,
+    casSha256: Sha256HexSchema,
+    fileName: z.string().trim().max(240).optional(),
+    originalBytes: z.number().int().nonnegative().optional(),
+    optimizedBytes: z.number().int().nonnegative().optional(),
+    savingsPct: z.number().min(0).max(100).optional(),
+    uploadedAt: z.union([z.number(), z.string()]).optional(),
+});
+export type EnamiPadronDocument = z.infer<typeof EnamiPadronDocumentSchema>;
+
 export const EnamiPadronStatusSchema = z.object({
     enrolled: z.boolean().default(false),
     padronNumber: z.string().trim().max(80).optional().default(''),
@@ -189,6 +260,13 @@ export const EnamiPadronStatusSchema = z.object({
     enabledPlants: z.array(z.string().trim().min(1).max(120)).max(20).optional().default([]),
     modality: EnamiPadronModalitySchema.default('NONE'),
     padronCasSha256: Sha256HexSchema.nullable().optional(),
+    authorizedMinerals: z.array(z.string().trim().min(1).max(80)).max(20).optional().default([]),
+    corporateGoodStandingDate: IsoDateStringSchema.nullable().optional(),
+    legalRepPowersExpiryDate: IsoDateStringSchema.nullable().optional(),
+    coordsCertPre1983Attached: z.boolean().optional().default(false),
+    authorizedTransporters: z.array(z.string().trim().min(1).max(160)).max(50).optional().default([]),
+    kairosRef: z.string().trim().max(120).optional().default(''),
+    documents: z.array(EnamiPadronDocumentSchema).optional().default([]),
 });
 export type EnamiPadronStatus = z.infer<typeof EnamiPadronStatusSchema>;
 
@@ -374,6 +452,14 @@ export const SiteWeatherSnapshotSchema = z.object({
 });
 export type SiteWeatherSnapshot = z.infer<typeof SiteWeatherSnapshotSchema>;
 
+export const SiteGeoPrecisionSchema = z.enum([
+    'EXACT_KMZ',
+    'EXACT_UTM',
+    'EXACT_GPS',
+    'COMMUNE_CENTROID',
+]);
+export type SiteGeoPrecision = z.infer<typeof SiteGeoPrecisionSchema>;
+
 export const SiteGeoIntelligenceSchema = z.object({
     projectId: z.string().trim().min(1).max(128),
     tenantId: z.string().trim().min(1).max(128),
@@ -381,6 +467,8 @@ export const SiteGeoIntelligenceSchema = z.object({
         lat: z.number().finite().min(-90).max(90),
         lng: z.number().finite().min(-180).max(180),
     }),
+    precision: SiteGeoPrecisionSchema.optional().default('COMMUNE_CENTROID'),
+    hasExactLocation: z.boolean().optional(),
     utmFormatted: z.string().trim().min(1).max(120),
     utmZone: z.number().int().min(1).max(60),
     utmBand: z.string().trim().min(1).max(4),
@@ -417,6 +505,8 @@ export const OperationalGateEvaluationSchema = z.object({
     status: OperationalGateStatusSchema,
     reasonCode: z.string().trim().min(1).max(80),
     detail: z.string().trim().min(1).max(280),
+    summary: z.string().trim().max(160).nullable().optional(),
+    triggerMetric: z.string().trim().max(120).nullable().optional(),
     nextGoWindowLocal: z.string().trim().max(40).nullable().optional(),
 });
 export type OperationalGateEvaluation = z.infer<typeof OperationalGateEvaluationSchema>;
@@ -672,6 +762,21 @@ export const SiteFuelPriceHistoryRecordSchema = z.object({
 });
 export type SiteFuelPriceHistoryRecord = z.infer<typeof SiteFuelPriceHistoryRecordSchema>;
 
+export const EvidenceRefSchema = z.object({
+    sourcePage: z.number().int().min(1).max(2000).optional(),
+    verbatimExcerpt: z.string().trim().max(400).optional(),
+    casSha256: Sha256HexSchema.optional(),
+});
+export type EvidenceRef = z.infer<typeof EvidenceRefSchema>;
+
+export const ExpiryBasisSchema = z.enum([
+    'EXPLICIT_DATE',
+    'COMPUTED_FROM_USEFUL_LIFE',
+    'RELATIVE_FROM_NOTIFICATION',
+    'UNVERIFIED',
+]);
+export type ExpiryBasis = z.infer<typeof ExpiryBasisSchema>;
+
 export const DynamicFactSeveritySchema = z.enum(['NOMINAL', 'ATTENTION', 'CRITICAL']);
 export type DynamicFactSeverity = z.infer<typeof DynamicFactSeveritySchema>;
 
@@ -687,6 +792,7 @@ export const DynamicContractFactSchema = z.object({
     confidence: z.number().min(0).max(1),
     hitlApproved: z.boolean().optional(),
     editedValue: z.string().trim().max(500).optional(),
+    evidenceRef: EvidenceRefSchema.optional(),
 });
 export type DynamicContractFact = z.infer<typeof DynamicContractFactSchema>;
 
@@ -698,11 +804,19 @@ export const DynamicExtractedDeadlineSchema = z.object({
     consequence: z.string().trim().min(2).max(300),
     sourcePage: z.number().int().min(1).max(2000),
     hitlApproved: z.boolean().optional(),
+    evidenceRef: EvidenceRefSchema.optional(),
 });
 export type DynamicExtractedDeadline = z.infer<typeof DynamicExtractedDeadlineSchema>;
 
 export const DynamicContractDeadlineSchema = DynamicExtractedDeadlineSchema;
 export type DynamicContractDeadline = DynamicExtractedDeadline;
+
+export const InstrumentConcessionCoveredSchema = z.object({
+    concessionName: z.string().trim().max(180),
+    rolNacionalMinero: z.string().trim().max(64).optional(),
+    surfaceHa: z.number().nonnegative().nullable().optional(),
+});
+export type InstrumentConcessionCovered = z.infer<typeof InstrumentConcessionCoveredSchema>;
 
 export const InstrumentDigestSchema = z.object({
     instrumentCategory: InstrumentCategorySchema,
@@ -711,8 +825,24 @@ export const InstrumentDigestSchema = z.object({
     resolutionNumber: z.string().trim().max(120).nullable().optional(),
     resolutionDate: IsoDateStringSchema.nullable().optional(),
     expiryDate: IsoDateStringSchema.nullable().optional(),
+    expiryBasis: ExpiryBasisSchema.optional(),
     authorizedMonthlyTpm: z.number().nonnegative().max(10_000_000).nullable().optional(),
     usefulLifeYears: z.number().nonnegative().max(200).nullable().optional(),
+    rolNacionalMinero: z.string().trim().max(64).nullable().optional(),
+    surfaceHa: z.number().nonnegative().max(1_000_000).nullable().optional(),
+    concessionsCovered: z.array(InstrumentConcessionCoveredSchema).default([]),
+    mineralTargets: z.array(z.string().trim().min(1).max(40)).max(12).optional(),
+    projectCode: z.string().trim().max(40).nullable().optional(),
+    closurePlanResolution: z.string().trim().max(80).nullable().optional(),
+    closurePlanResolutionDate: IsoDateStringSchema.nullable().optional(),
+    closurePlanExpiryDate: IsoDateStringSchema.nullable().optional(),
+    closurePlanUsefulLifeYears: z.number().nonnegative().max(200).nullable().optional(),
+    closurePlanType: z.enum(['EXEMPT_DM', 'SIMPLIFIED', 'GENERAL', 'PENDING']).nullable().optional(),
+    concessionVerticesUtm: z.array(GeoCandidateSchema).max(200).optional(),
+    elevationM: z.number().finite().min(-1000).max(12000).nullable().optional(),
+    siteCommuneDeclared: z.string().trim().max(120).nullable().optional(),
+    rcaNumber: z.string().trim().max(80).nullable().optional(),
+    art21NoticeDate: IsoDateStringSchema.nullable().optional(),
     extractionMethod: z.string().trim().max(160).nullable().optional(),
     executiveSummary: z.string().trim().max(4000).nullable().optional(),
     criticalFacts: z.array(DynamicContractFactSchema).max(200).default([]),
@@ -741,6 +871,8 @@ export const RemediationTabSchema = z.enum([
     'TIPO_USO',
     'INSTRUMENTO',
     'UBICACION',
+    'ENAMI',
+    'PODERES_COMPRA',
 ]);
 export type RemediationTab = z.infer<typeof RemediationTabSchema>;
 
@@ -866,6 +998,14 @@ export const ClarificationDocumentSchema = z.object({
 });
 export type ClarificationDocument = z.infer<typeof ClarificationDocumentSchema>;
 
+export const OfftakeSummarySchema = z.object({
+    activeContractCount: z.number().int().nonnegative().default(0),
+    buyers: z.array(z.string().trim().max(160)).max(30).default([]),
+    totalMonthlyTms: z.number().nonnegative().nullable().optional().default(null),
+    earliestExpiryDate: IsoDateStringSchema.nullable().optional().default(null),
+});
+export type OfftakeSummary = z.infer<typeof OfftakeSummarySchema>;
+
 export const MiningProjectProfileSchema = z.object({
     projectId: z.string().min(1).max(128),
     tenantId: z.string().min(1).max(128),
@@ -896,13 +1036,23 @@ export const MiningProjectProfileSchema = z.object({
         padronNumber: '',
         enabledPlants: [],
         modality: 'NONE',
+        authorizedMinerals: [],
+        coordsCertPre1983Attached: false,
+        authorizedTransporters: [],
+        kairosRef: '',
+        documents: [],
     }),
+    offtakeSummary: OfftakeSummarySchema.optional(),
     instrumentDigest: InstrumentDigestSchema.nullable().optional(),
     alertsSummary: ProjectAlertsSummarySchema.nullable().optional(),
     operationalEligibility: OperationalEligibilitySchema.optional(),
     ownershipSummary: ProjectOwnershipSummarySchema.nullable().optional(),
     instrumentSummary: ProjectInstrumentSummarySchema.nullable().optional(),
     hasLocation: z.boolean().optional(),
+    lifecycleState: ProjectLifecycleStateSchema.optional(),
+    hasExactLocation: z.boolean().optional(),
+    locationPrecision: ProjectLocationPrecisionSchema.optional(),
+    fieldProvenance: z.record(z.string(), FieldProvenanceEntrySchema).optional(),
     elevationM: z.number().finite().min(-1000).max(12000).nullable().optional(),
     hipobariaDs594Active: z.boolean().optional(),
     coverMediaUrl: z.string().trim().max(1024).nullable().optional(),
@@ -937,6 +1087,14 @@ export const CreateMiningProjectPayloadSchema = z.object({
     stepUpProof: z.string().trim().min(16).max(256),
 });
 export type CreateMiningProjectPayload = z.infer<typeof CreateMiningProjectPayloadSchema>;
+
+export const CreateDraftProjectPayloadSchema = z.object({
+    projectName: z.string().trim().min(2).max(160),
+    region: z.string().trim().max(100).optional(),
+    commune: z.string().trim().max(100).optional(),
+    regulatoryStage: RegulatoryStageSchema.optional(),
+});
+export type CreateDraftProjectPayload = z.infer<typeof CreateDraftProjectPayloadSchema>;
 
 export const UpdateMiningProjectPayloadSchema = z.object({
     projectName: z.string().trim().min(2).max(180).optional(),
@@ -1298,6 +1456,7 @@ export const ExtractDocumentPreviewPayloadSchema = z.object({
         ])
         .optional(),
     hintCategory: z.string().trim().max(64).optional(),
+    slotHint: DocumentSlotHintSchema.nullable().optional(),
     originalFilename: z.string().trim().max(240).optional(),
     originalBytes: z.number().int().nonnegative().optional(),
     optimizedBytes: z.number().int().nonnegative().optional(),
@@ -1456,6 +1615,8 @@ export const MiningDocumentCategorySchema = z.enum([
     'PATENTE_TGR',
     'ENAMI_PADRON',
     'ENAMI_CONTRACT',
+    'ENAMI_CERTIFICATE',
+    'ENAMI_ANEXO',
     'PRIVATE_BUYER_CONTRACT',
     'MAQUILA_AGREEMENT',
     'OTRO',
@@ -1504,12 +1665,14 @@ export const ExtractProjectDocumentPayloadSchema = z.object({
     optimizedBytes: z.number().int().nonnegative().optional(),
     savingsPct: z.number().min(0).max(100).optional(),
     hintCategory: MiningDocumentCategorySchema.optional(),
+    slotHint: DocumentSlotHintSchema.nullable().optional(),
     accessTier: MediaAccessTierSchema.optional().default('CONTRACTUAL_PRIVATE'),
 });
 export type ExtractProjectDocumentPayload = z.infer<typeof ExtractProjectDocumentPayloadSchema>;
 
 export const CommitHitlDocumentPayloadSchema = z.object({
     documentCategory: MiningDocumentCategorySchema,
+    slotHint: DocumentSlotHintSchema.nullable().optional(),
     accessTier: MediaAccessTierSchema.default('CONTRACTUAL_PRIVATE'),
     casSha256: Sha256HexSchema,
     originalFilename: z.string().trim().max(240).optional(),
@@ -1542,8 +1705,28 @@ export const ComplianceAlertCategorySchema = z.enum([
     'EFFECTIVE_VALIDITY',
     'DS594_HYPOBARIA',
     'LEGAL_DOCUMENT_DEADLINE',
+    'SITE_LOCATION',
+    'CROSS_PILLAR_CONFLICT',
 ]);
 export type ComplianceAlertCategory = z.infer<typeof ComplianceAlertCategorySchema>;
+
+export const KnownComplianceAlertRuleCodeSchema = z.enum([
+    'INSTRUMENT_EXPIRED',
+    'INSTRUMENT_EXPIRING_SOON',
+    'INSTRUMENT_EXPIRY_UNVERIFIED',
+    'CLOSURE_PLAN_EXPIRED',
+    'CDV_OBSOLETE_90D',
+    'THIRD_PARTY_TITLE_MISSING',
+    'THIRD_PARTY_TITLE_EXPIRED',
+    'THIRD_PARTY_GRANTOR_CDV_MISMATCH',
+    'CONCESSION_EXPLORATION_ONLY',
+    'EFFECTIVE_VALIDITY_TRUNCATED',
+    'TGR_PATENT_OVERDUE',
+    'CROSS_PILLAR_COMMUNE_CONFLICT',
+    'CROSS_PILLAR_ROL_CONFLICT',
+    'SITE_EXACT_COORDS_MISSING',
+]);
+export type KnownComplianceAlertRuleCode = z.infer<typeof KnownComplianceAlertRuleCodeSchema>;
 
 export const ComplianceAlertStatusSchema = z.enum([
     'OPEN',
@@ -1666,3 +1849,53 @@ export const EnamiReadinessReportSchema = z.object({
     evaluatedAt: z.string(),
 });
 export type EnamiReadinessReport = z.infer<typeof EnamiReadinessReportSchema>;
+
+// ── 7. Evidencia Inmutable por Pilar (`pillar_extractions`) y Re-Proceso CAS ─
+
+export const PillarExtractionRecordSchema = z.object({
+    extractionId: z.string().trim().min(1).max(160),
+    tenantId: z.string().trim().min(1).max(128),
+    projectId: z.string().trim().min(1).max(128),
+    pillar: z.string().trim().min(1).max(64),
+    documentCategory: z.string().trim().min(1).max(80),
+    slotHint: DocumentSlotHintSchema.nullable().optional(),
+    casSha256: Sha256HexSchema,
+    rawInputSha256: Sha256HexSchema.nullable().optional(),
+    originalFilename: z.string().trim().max(240).nullable().optional(),
+    extractorVersion: z.string().trim().min(1).max(64),
+    extractedAt: z.union([z.number(), z.string()]),
+    structuredProposal: z.record(z.string(), z.unknown()).default({}),
+    locationHints: z.record(z.string(), z.unknown()).nullable().optional(),
+    geoCandidates: z.array(GeoCandidateSchema).max(200).optional(),
+    deadlines: z.array(DynamicExtractedDeadlineSchema).max(100).optional(),
+    criticalFacts: z.array(DynamicContractFactSchema).max(200).optional(),
+    privateEconomicFacts: z.array(DynamicContractFactSchema).max(120).optional(),
+    extractedMedia: z.array(ExtractedProjectMediaSchema).max(40).optional(),
+    executiveSummary: z.string().trim().max(4000).nullable().optional(),
+});
+export type PillarExtractionRecord = z.infer<typeof PillarExtractionRecordSchema>;
+
+export const ReprocessCasDocumentOutcomeSchema = z.object({
+    docId: z.string().trim().min(1).max(160).optional(),
+    pillar: z.string().trim().min(1).max(64),
+    documentCategory: z.string().trim().min(1).max(80),
+    casSha256: Sha256HexSchema,
+    status: z.enum(['REPROCESSED', 'SKIPPED', 'ERROR']),
+    errorMessage: z.string().trim().max(400).optional(),
+});
+export type ReprocessCasDocumentOutcome = z.infer<typeof ReprocessCasDocumentOutcomeSchema>;
+
+export const ReprocessCasResponseSchema = z.object({
+    ok: z.boolean(),
+    projectId: z.string().trim().min(1).max(128),
+    tenantId: z.string().trim().min(1).max(128),
+    processedCount: z.number().int().nonnegative(),
+    skippedCount: z.number().int().nonnegative().optional().default(0),
+    errorCount: z.number().int().nonnegative().optional().default(0),
+    outcomes: z.array(ReprocessCasDocumentOutcomeSchema).default([]),
+    consolidatedAt: z.string().trim().max(64),
+    project: MiningProjectProfileSchema.optional(),
+    alertsSummary: ProjectAlertsSummarySchema.nullable().optional(),
+    effectiveLegalExpiryDate: IsoDateStringSchema.nullable().optional(),
+});
+export type ReprocessCasResponse = z.infer<typeof ReprocessCasResponseSchema>;

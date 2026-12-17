@@ -317,8 +317,8 @@ function testFirebasePerimeterAndBackendHelmet() {
     }
 
     assert.equal(directives.get('default-src'), "'self'");
-    assert.equal(directives.get('script-src'), "'self'");
-    assert.ok(!/unsafe-inline|unsafe-eval|\*/.test(directives.get('script-src') || ''), 'script-src must be strictly self');
+    assert.equal(directives.get('script-src'), "'self' 'wasm-unsafe-eval'");
+    assert.ok(!/unsafe-inline|(?<!wasm-)unsafe-eval|\*/.test(directives.get('script-src') || ''), 'script-src must strictly allow only self and wasm-unsafe-eval');
     assert.equal(directives.get('worker-src'), "'self' blob:");
     assert.equal(directives.get('manifest-src'), "'self'");
     assert.equal(directives.get('object-src'), "'none'");
@@ -564,7 +564,6 @@ function testBalancedJsxFormsI18nPortalsAndGuardrails() {
         'web/src/components/ThemeSwitch.tsx',
         'web/src/components/mobile/MobileAppTopBar.tsx',
         'web/src/components/admin/BrandingManager.tsx',
-        'web/src/components/ai/MiningAICopilot.tsx',
         'web/src/components/common/CoBrandedReportHeader.tsx',
         'web/src/components/common/CopyButton.tsx',
         'web/src/components/common/ErrorBoundary.tsx',

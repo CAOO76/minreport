@@ -1,17 +1,23 @@
 import { db } from '../../config/firebase';
 import { env } from '../../config/env';
 import { resolveGoogleMapsApiKey } from '../../config/secrets';
+import { CanonicalGeoFixSchema } from '../../contracts/geo.contracts';
 import {
     CriticalPoiItemSchema,
     SiteGeoIntelligenceSchema,
-    SiteWeatherSnapshotSchema,
     type CriticalPoiCategory,
     type CriticalPoiItem,
     type KmzGeometrySummary,
     type SiteGeoIntelligence,
-    type SiteWeatherSnapshot,
+    type SiteGeoPrecision,
 } from '../../contracts/mining-projects.contracts';
-import { utmToWgs84, wgs84ToUtm } from './wgs84UtmProjection';
+import {
+    buildCanonicalGeoFix,
+    parseChileanUtmString,
+    utmToWgs84WithDatum,
+    wgs84ToUtm,
+    type ChileanGeodeticDatum,
+} from './wgs84UtmProjection';
 import {
     CHILE_EMERGENCY_NUMBERS,
     findNearestDeisHealthFacilities,
@@ -36,7 +42,8 @@ import {
  */
 
 const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 días
-export const GEO_CACHE_SCHEMA_VERSION = 2;
+const WEATHER_CACHE_MAX_AGE_MS = 60 * 60 * 1000; // 60 minutos (clima vivo reside en SiteEnvironmentalOperationsService)
+export const GEO_CACHE_SCHEMA_VERSION = 4;
 const HEAVY_VEHICLE_TIME_FACTOR = 1.25;
 const UNPAVED_APPROACH_THRESHOLD_KM = 0.8;
 
@@ -341,6 +348,8 @@ export interface ResolveSiteCoordinatesInput {
     lng?: number | null;
     altitudeM?: number | null;
     utmCoordinate?: string | null;
+    datum?: string | null;
+    geoFixSource?: string | null;
     commune?: string | null;
     region?: string | null;
     kmzCentroid?: { lat: number; lng: number } | null;
@@ -384,60 +393,76 @@ function buildGoogleMapsDirectionsUrl(originLat: number, originLng: number, dest
     return `https://www.google.com/maps/dir/?api=1&origin=${originLat.toFixed(6)},${originLng.toFixed(6)}&destination=${destLat.toFixed(6)},${destLng.toFixed(6)}&travelmode=driving`;
 }
 
+function normalizeGeodeticDatum(rawDatum?: string | null): ChileanGeodeticDatum {
+    const clean = String(rawDatum || '').trim();
+    if (!clean) return 'WGS84';
+    if (/\bPSAD[\s_-]*56\b|\bLA\s+CANOA\b|\b2487[89]\b/i.test(clean)) return 'PSAD56';
+    if (/\bSAD[\s_-]*69\b|\b291[89][89]\b/i.test(clean)) return 'SAD69';
+    if (/\bSIRGAS(?:[\s_-]*CHILE)?\b/i.test(clean)) return 'SIRGAS_CHILE';
+    return 'WGS84';
+}
+
 /**
- * Parsea texto de coordenada UTM chilena (ej: `19J 368412.50 mE 6971234.10 mN`,
- * `Huso 19S E: 368412 N: 6971234`, `E 368412 N 6971234 Huso 19`) y la proyecta a WGS84.
+ * Parsea texto de coordenada UTM chilena (ej: `19J 356.789,12 mE 7.383.722,45 mN PSAD56`,
+ * `Huso 19S E: 368412 N: 6971234 SAD69`, `E 368412 N 6971234 Huso 19`)
+ * y la proyecta a WGS84 aplicando transformación geodésica 3D ECEF para PSAD56 / SAD69.
  */
-export function parseUtmStringToWgs84(rawUtm?: string | null): { lat: number; lng: number } | null {
+export function parseUtmStringToWgs84(
+    rawUtm?: string | null,
+    options?: { datum?: string | null; region?: string | null }
+): {
+    lat: number;
+    lng: number;
+    datum: ChileanGeodeticDatum;
+    zone: number;
+    hemisphere: 'N' | 'S';
+    eastingM: number;
+    northingM: number;
+} | null {
     const clean = String(rawUtm || '').trim();
     if (!clean) return null;
 
-    // Formato 1: "19J 368412.00 mE 6971234.00 mN" o "19S 368412 6971234"
-    const canonicalMatch = clean.match(
-        /(?:huso|zone|zona)?\s*(1[789]|20)\s*([C-XNS])?\s*[,;:\s]+\s*(?:E(?:ste)?[:=\s]*)?(\d{6}(?:[.,]\d+)?)\s*(?:m?E)?\s*[,;:\s]+\s*(?:N(?:orte)?[:=\s]*)?(\d{7}(?:[.,]\d+)?)\s*(?:m?N)?/i
-    );
-    if (canonicalMatch) {
-        const zone = Number(canonicalMatch[1]);
-        const bandOrHem = (canonicalMatch[2] || 'S').toUpperCase();
-        const eastingM = Number(canonicalMatch[3].replace(',', '.'));
-        const northingM = Number(canonicalMatch[4].replace(',', '.'));
-        const hemisphere: 'N' | 'S' = bandOrHem === 'N' ? 'N' : 'S';
-        if (Number.isFinite(eastingM) && Number.isFinite(northingM)) {
-            try {
-                const pt = utmToWgs84({ zone, hemisphere, eastingM, northingM });
-                if (pt.lat >= -57 && pt.lat <= -17 && pt.lng >= -76 && pt.lng <= -66) {
-                    return pt;
-                }
-            } catch {
-                // Continuar a siguiente patrón
-            }
-        }
-    }
+    const parsed = parseChileanUtmString(clean, options?.region);
+    if (!parsed) return null;
 
-    // Formato 2: "Norte 6971234 Este 368412 Huso 19"
-    const northFirstMatch = clean.match(
-        /N(?:orte)?[:=\s]+(\d{7}(?:[.,]\d+)?)\D+E(?:ste)?[:=\s]+(\d{6}(?:[.,]\d+)?)(?:\D*(?:huso|zona|zone)?\s*(1[789]|20))?/i
-    );
-    if (northFirstMatch) {
-        const northingM = Number(northFirstMatch[1].replace(',', '.'));
-        const eastingM = Number(northFirstMatch[2].replace(',', '.'));
-        const zone = Number(northFirstMatch[3] || 19);
-        try {
-            const pt = utmToWgs84({ zone, hemisphere: 'S', eastingM, northingM });
-            if (pt.lat >= -57 && pt.lat <= -17 && pt.lng >= -76 && pt.lng <= -66) {
-                return pt;
-            }
-        } catch {
-            return null;
+    const hasExplicitDatum =
+        /\b(?:PSAD[\s-]*56|LA\s+CANOA|SAD[\s-]*69|SIRGAS(?:[\s-]*CHILE)?|WGS[\s-]*84|EPSG[:\s]*(?:2487[89]|291[89][89]|32[67]\d{2}))\b/i.test(
+            clean
+        );
+    const effectiveDatum: ChileanGeodeticDatum = hasExplicitDatum
+        ? parsed.datum
+        : normalizeGeodeticDatum(options?.datum);
+
+    try {
+        const pt = utmToWgs84WithDatum(
+            parsed.eastingM,
+            parsed.northingM,
+            parsed.zone,
+            parsed.hemisphere,
+            effectiveDatum
+        );
+        if (pt.lat >= -57 && pt.lat <= -17 && pt.lng >= -76 && pt.lng <= -66) {
+            return {
+                lat: pt.lat,
+                lng: pt.lng,
+                datum: effectiveDatum,
+                zone: parsed.zone,
+                hemisphere: parsed.hemisphere,
+                eastingM: parsed.eastingM,
+                northingM: parsed.northingM,
+            };
         }
+    } catch {
+        return null;
     }
 
     return null;
 }
 
 /**
- * Resuelve coordenadas WGS84 desde `lat/lng`, `kmzCentroid`, `utmCoordinate`,
- * o geocodificación de `commune`/`region` (Google Geocoding server-side + fallback soberano Chile).
+ * Resuelve coordenadas WGS84 desde `kmzCentroid`, `lat/lng`, `utmCoordinate`,
+ * o geocodificación de `commune`/`region` (Google Geocoding server-side + fallback soberano Chile),
+ * determinando su nivel exacto de `precision` (`EXACT_KMZ | EXACT_UTM | EXACT_GPS | COMMUNE_CENTROID`).
  */
 export async function resolveSiteCoordinates(
     input: ResolveSiteCoordinatesInput,
@@ -449,8 +474,10 @@ export async function resolveSiteCoordinates(
     region?: string | null;
     commune?: string | null;
     source: string;
+    precision: SiteGeoPrecision;
+    sourceDatum?: ChileanGeodeticDatum;
 } | null> {
-    if (
+    const hasValidLatLng =
         typeof input.lat === 'number' &&
         typeof input.lng === 'number' &&
         Number.isFinite(input.lat) &&
@@ -458,33 +485,58 @@ export async function resolveSiteCoordinates(
         input.lat >= -80 &&
         input.lat <= 84 &&
         input.lng >= -180 &&
-        input.lng <= 180
-    ) {
-        return {
-            lat: input.lat,
-            lng: input.lng,
-            region: input.region || null,
-            commune: input.commune || null,
-            source: 'PROJECT_GEOFIX',
-        };
-    }
+        input.lng <= 180;
+
+    const hasValidKmzCentroid =
+        Boolean(input.kmzCentroid) &&
+        Number.isFinite(input.kmzCentroid!.lat) &&
+        Number.isFinite(input.kmzCentroid!.lng) &&
+        input.kmzCentroid!.lat >= -80 &&
+        input.kmzCentroid!.lat <= 84 &&
+        input.kmzCentroid!.lng >= -180 &&
+        input.kmzCentroid!.lng <= 180;
 
     if (
-        input.kmzCentroid &&
-        Number.isFinite(input.kmzCentroid.lat) &&
-        Number.isFinite(input.kmzCentroid.lng)
+        hasValidKmzCentroid &&
+        (!hasValidLatLng ||
+            haversineDistanceKm(
+                input.lat!,
+                input.lng!,
+                input.kmzCentroid!.lat,
+                input.kmzCentroid!.lng
+            ) <= 0.1)
     ) {
         return {
-            lat: input.kmzCentroid.lat,
-            lng: input.kmzCentroid.lng,
+            lat: input.kmzCentroid!.lat,
+            lng: input.kmzCentroid!.lng,
             region: input.region || null,
             commune: input.commune || null,
             source: 'KMZ_CENTROID',
+            precision: 'EXACT_KMZ',
+        };
+    }
+
+    if (hasValidLatLng) {
+        const normalizedGeoFixSource = String(input.geoFixSource || '').trim().toUpperCase();
+        const precision: SiteGeoPrecision =
+            normalizedGeoFixSource === 'EXACT_UTM' || normalizedGeoFixSource === 'UTM_PROJECTION'
+                ? 'EXACT_UTM'
+                : 'EXACT_GPS';
+        return {
+            lat: input.lat!,
+            lng: input.lng!,
+            region: input.region || null,
+            commune: input.commune || null,
+            source: 'PROJECT_GEOFIX',
+            precision,
         };
     }
 
     if (input.utmCoordinate) {
-        const parsedUtm = parseUtmStringToWgs84(input.utmCoordinate);
+        const parsedUtm = parseUtmStringToWgs84(input.utmCoordinate, {
+            datum: input.datum,
+            region: input.region,
+        });
         if (parsedUtm) {
             return {
                 lat: parsedUtm.lat,
@@ -492,6 +544,8 @@ export async function resolveSiteCoordinates(
                 region: input.region || null,
                 commune: input.commune || null,
                 source: 'UTM_PROJECTION',
+                precision: 'EXACT_UTM',
+                sourceDatum: parsedUtm.datum,
             };
         }
     }
@@ -531,6 +585,7 @@ export async function resolveSiteCoordinates(
                         region: region || null,
                         commune: commune || null,
                         source: 'GOOGLE_GEOCODING_COMMUNE',
+                        precision: 'COMMUNE_CENTROID',
                     };
                 }
             }
@@ -554,6 +609,7 @@ export async function resolveSiteCoordinates(
             region: region || match.region,
             commune: commune || match.commune,
             source: 'SOVEREIGN_CHILE_COMMUNE_CENTROID',
+            precision: 'COMMUNE_CENTROID',
         };
     }
 
@@ -589,93 +645,6 @@ async function fetchGoogleElevation(
         const rawElev = json.status === 'OK' ? Number(json.results?.[0]?.elevation) : NaN;
         if (!Number.isFinite(rawElev)) return null;
         return Math.round(rawElev);
-    } catch {
-        return null;
-    }
-}
-
-function toMetricWindKph(speedObj?: { value?: number; unit?: string } | null): number | null {
-    const val = Number(speedObj?.value);
-    if (!Number.isFinite(val) || val < 0) return null;
-    const unit = String(speedObj?.unit || '').toUpperCase();
-    const kph = unit === 'MILES_PER_HOUR' ? val * 1.60934 : val;
-    return Math.round(kph * 10) / 10;
-}
-
-async function fetchGoogleCurrentWeather(
-    lat: number,
-    lng: number,
-    apiKey: string
-): Promise<SiteWeatherSnapshot | null> {
-    if (env.NODE_ENV === 'test' || process.env.NODE_ENV === 'test') {
-        return null;
-    }
-    try {
-        const url = new URL('https://weather.googleapis.com/v1/currentConditions:lookup');
-        url.searchParams.set('location.latitude', lat.toFixed(6));
-        url.searchParams.set('location.longitude', lng.toFixed(6));
-        url.searchParams.set('languageCode', 'es');
-        url.searchParams.set('unitsSystem', 'METRIC');
-        url.searchParams.set('key', apiKey);
-
-        const res = await fetch(url.toString(), {
-            method: 'GET',
-            signal: AbortSignal.timeout(3500),
-        });
-        if (!res.ok) return null;
-
-        const j = (await res.json()) as {
-            currentTime?: string;
-            isDaytime?: boolean;
-            weatherCondition?: { type?: string; description?: { text?: string } };
-            temperature?: { degrees?: number };
-            feelsLikeTemperature?: { degrees?: number };
-            wind?: {
-                speed?: { value?: number; unit?: string };
-                gust?: { value?: number; unit?: string };
-            };
-            relativeHumidity?: number;
-            uvIndex?: number;
-            thunderstormProbability?: number;
-        };
-
-        const tempRaw = Number(j?.temperature?.degrees);
-        const temperatureC = Number.isFinite(tempRaw) ? Math.round(tempRaw * 10) / 10 : null;
-        const feelsRaw = Number(j?.feelsLikeTemperature?.degrees);
-        const feelsLikeC = Number.isFinite(feelsRaw) ? Math.round(feelsRaw * 10) / 10 : null;
-        const windKph = toMetricWindKph(j?.wind?.speed);
-        const windGustKph = toMetricWindKph(j?.wind?.gust);
-        const humRaw = Number(j?.relativeHumidity);
-        const relativeHumidityPct = Number.isFinite(humRaw) ? Math.round(humRaw) : null;
-        const uvRaw = Number(j?.uvIndex);
-        const uvIndex = Number.isFinite(uvRaw) ? Math.round(uvRaw * 10) / 10 : null;
-        const conditionType = j?.weatherCondition?.type ? String(j.weatherCondition.type).trim() : null;
-        const conditionText = j?.weatherCondition?.description?.text
-            ? String(j.weatherCondition.description.text).trim()
-            : null;
-        const thunderstormProb = Number(j?.thunderstormProbability ?? 0);
-
-        const freezingAlert = temperatureC !== null && temperatureC <= 0;
-        const highWindAlert = (windGustKph ?? windKph ?? 0) >= 50;
-        const stormAlert =
-            (Number.isFinite(thunderstormProb) && thunderstormProb >= 40) ||
-            /THUNDERSTORM|BLIZZARD|HEAVY_SNOW|HAIL/i.test(conditionType || '');
-
-        return SiteWeatherSnapshotSchema.parse({
-            temperatureC,
-            feelsLikeC,
-            windKph,
-            windGustKph,
-            relativeHumidityPct,
-            uvIndex,
-            conditionType,
-            conditionText,
-            isDaytime: typeof j?.isDaytime === 'boolean' ? j.isDaytime : null,
-            freezingAlert,
-            highWindAlert,
-            stormAlert,
-            observedAtIso: j?.currentTime ? String(j.currentTime).trim() : null,
-        });
     } catch {
         return null;
     }
@@ -1021,7 +990,26 @@ export class SiteGeoIntelligenceService {
                 return null;
             }
             const parsed = SiteGeoIntelligenceSchema.safeParse(raw);
-            return parsed.success ? parsed.data : null;
+            if (!parsed.success) return null;
+            const data = parsed.data;
+            const isCentroid = data.precision === 'COMMUNE_CENTROID';
+            const weatherStale =
+                !data.computedAtMs || Date.now() - data.computedAtMs > WEATHER_CACHE_MAX_AGE_MS;
+            return {
+                ...data,
+                hasExactLocation: !isCentroid,
+                ...(isCentroid
+                    ? {
+                          elevationM: null,
+                          hipobariaDs594Active: false,
+                          weather: null,
+                          criticalPois: [],
+                          google3DTilesAvailable: false,
+                      }
+                    : weatherStale
+                      ? { weather: null }
+                      : {}),
+            };
         } catch {
             return null;
         }
@@ -1044,6 +1032,8 @@ export class SiteGeoIntelligenceService {
                 lng: input.lng,
                 altitudeM: input.altitudeM,
                 utmCoordinate: input.utmCoordinate,
+                datum: input.datum,
+                geoFixSource: input.geoFixSource,
                 commune: input.commune,
                 region: input.region,
                 kmzCentroid: input.kmzCentroid ?? input.kmzAsset?.centroid ?? null,
@@ -1056,21 +1046,34 @@ export class SiteGeoIntelligenceService {
         }
 
         const nowMs = Date.now();
+        const isCommuneCentroidOnly = resolvedCoords.precision === 'COMMUNE_CENTROID';
+        // Normalizar coordenadas WGS84 a 6 decimales ANTES de proyectar UTM para eliminar deriva de ~8 cm entre backend y cliente
+        const origin = {
+            lat: Number(resolvedCoords.lat.toFixed(6)),
+            lng: Number(resolvedCoords.lng.toFixed(6)),
+        };
 
-        // 1. Verificar caché determinista de 30 días (invalida si cambian coordenadas > 100 m o forceRefresh)
+        // 1. Verificar caché determinista de 30 días (invalida si cambian coordenadas > 100 m, cambia precisión o forceRefresh)
         if (!input.forceRefresh) {
             const cached = await this.getCachedIntelligence(input.projectId);
             if (cached && cached.expiresAtMs > nowMs) {
                 const coordDriftKm = haversineDistanceKm(
                     cached.coordinates.lat,
                     cached.coordinates.lng,
-                    resolvedCoords.lat,
-                    resolvedCoords.lng
+                    origin.lat,
+                    origin.lng
                 );
-                if (coordDriftKm <= 0.1) {
+                if (coordDriftKm <= 0.1 && cached.precision === resolvedCoords.precision) {
+                    const weatherStale =
+                        !cached.computedAtMs || nowMs - cached.computedAtMs > WEATHER_CACHE_MAX_AGE_MS;
                     const updatedCached: SiteGeoIntelligence = {
                         ...cached,
-                        google3DTilesAvailable: Boolean(mapsApiKey),
+                        hasExactLocation: !isCommuneCentroidOnly,
+                        elevationM: isCommuneCentroidOnly ? null : cached.elevationM,
+                        hipobariaDs594Active: isCommuneCentroidOnly ? false : cached.hipobariaDs594Active,
+                        weather: isCommuneCentroidOnly || weatherStale ? null : cached.weather ?? null,
+                        criticalPois: isCommuneCentroidOnly ? [] : cached.criticalPois,
+                        google3DTilesAvailable: !isCommuneCentroidOnly && Boolean(mapsApiKey),
                         ...(input.kmzAsset !== undefined ? { kmzAsset: input.kmzAsset } : {}),
                     };
                     return updatedCached;
@@ -1078,19 +1081,28 @@ export class SiteGeoIntelligenceService {
             }
         }
 
-        const origin = { lat: resolvedCoords.lat, lng: resolvedCoords.lng };
         const utm = wgs84ToUtm(origin.lat, origin.lng);
-        const sourcesUsed = new Set<string>([
-            'DEIS_MINSAL_CATALOG',
-            'SERNAGEOMIN_CATALOG',
-            'ENAMI_CATALOG',
-            resolvedCoords.source,
-        ]);
+        const sourcesUsed = new Set<string>(
+            isCommuneCentroidOnly
+                ? [
+                      resolvedCoords.source,
+                      'COMMUNE_CENTROID_ONLY',
+                      'EMERGENCIES_BLOCKED_NO_EXACT_COORDS',
+                  ]
+                : ['DEIS_MINSAL_CATALOG', 'SERNAGEOMIN_CATALOG', 'ENAMI_CATALOG', resolvedCoords.source]
+        );
+        if (
+            resolvedCoords.sourceDatum === 'PSAD56' ||
+            resolvedCoords.sourceDatum === 'SAD69'
+        ) {
+            sourcesUsed.add(`DATUM_${resolvedCoords.sourceDatum}_TO_WGS84`);
+        }
 
-        // 2. Consultas paralelas anónimas (Elevation + Weather + Reverse Geocode + CNE Diésel + Google Places Pro)
+        // 2. Consultas paralelas anónimas (Elevation + Reverse Geocode + CNE Diésel + Google Places Pro)
+        // Blindaje estricto COMMUNE_CENTROID: PROHIBIDO consultar elevación, clima, reverse geocode urbano o POIs sobre centroides comunales.
+        // Clima vivo reside exclusivamente en SiteEnvironmentalOperationsService (sin almacenamiento stale 30d en geo_intelligence/current).
         const [
             googleElevationM,
-            weatherSnapshot,
             reverseGeo,
             cneStations,
             healthPlaces,
@@ -1099,13 +1111,18 @@ export class SiteGeoIntelligenceService {
             fuelPlaces,
             localityPlaces,
         ] = await Promise.all([
-            effectiveGoogleKey ? fetchGoogleElevation(origin.lat, origin.lng, effectiveGoogleKey) : Promise.resolve(null),
-            effectiveGoogleKey ? fetchGoogleCurrentWeather(origin.lat, origin.lng, effectiveGoogleKey) : Promise.resolve(null),
-            effectiveGoogleKey && (!resolvedCoords.addressFormatted || !resolvedCoords.commune)
+            !isCommuneCentroidOnly && effectiveGoogleKey
+                ? fetchGoogleElevation(origin.lat, origin.lng, effectiveGoogleKey)
+                : Promise.resolve(null),
+            !isCommuneCentroidOnly &&
+            effectiveGoogleKey &&
+            (!resolvedCoords.addressFormatted || !resolvedCoords.commune)
                 ? fetchReverseAddressGoogle(origin.lat, origin.lng, effectiveGoogleKey)
                 : Promise.resolve(null),
-            queryCneDieselStationsAdaptive(origin.lat, origin.lng, 3),
-            effectiveGoogleKey
+            !isCommuneCentroidOnly
+                ? queryCneDieselStationsAdaptive(origin.lat, origin.lng, 3)
+                : Promise.resolve([]),
+            !isCommuneCentroidOnly && effectiveGoogleKey
                 ? searchPlacesNearbyPro({
                       lat: origin.lat,
                       lng: origin.lng,
@@ -1126,7 +1143,7 @@ export class SiteGeoIntelligenceService {
                             })
                   )
                 : Promise.resolve([]),
-            effectiveGoogleKey
+            !isCommuneCentroidOnly && effectiveGoogleKey
                 ? searchPlacesNearbyPro({
                       lat: origin.lat,
                       lng: origin.lng,
@@ -1147,7 +1164,7 @@ export class SiteGeoIntelligenceService {
                             })
                   )
                 : Promise.resolve([]),
-            effectiveGoogleKey
+            !isCommuneCentroidOnly && effectiveGoogleKey
                 ? searchPlacesNearbyPro({
                       lat: origin.lat,
                       lng: origin.lng,
@@ -1168,7 +1185,7 @@ export class SiteGeoIntelligenceService {
                             })
                   )
                 : Promise.resolve([]),
-            effectiveGoogleKey
+            !isCommuneCentroidOnly && effectiveGoogleKey
                 ? searchPlacesNearbyPro({
                       lat: origin.lat,
                       lng: origin.lng,
@@ -1188,323 +1205,327 @@ export class SiteGeoIntelligenceService {
             reverseGeo?.addressFormatted ||
             ([finalCommune, finalRegion, 'Chile'].filter(Boolean).join(', ') || null);
 
-        const elevationM =
-            googleElevationM !== null
-                ? googleElevationM
-                : typeof input.altitudeM === 'number' && Number.isFinite(input.altitudeM)
-                ? Math.round(input.altitudeM)
-                : null;
-        if (googleElevationM !== null) {
+        const elevationM = isCommuneCentroidOnly
+            ? null
+            : googleElevationM !== null
+            ? googleElevationM
+            : typeof input.altitudeM === 'number' && Number.isFinite(input.altitudeM)
+            ? Math.round(input.altitudeM)
+            : null;
+        if (!isCommuneCentroidOnly && googleElevationM !== null) {
             sourcesUsed.add('GOOGLE_ELEVATION_API');
         }
-        if (weatherSnapshot !== null) {
-            sourcesUsed.add('GOOGLE_WEATHER_API');
-        }
-        const hipobariaDs594Active = elevationM !== null && elevationM >= 3000;
+        const hipobariaDs594Active = !isCommuneCentroidOnly && elevationM !== null && elevationM >= 3000;
 
-        // 3. Consolidar candidatos crudos por categoría
-        const candidates: RawPoiCandidate[] = [];
+        let filteredCriticalPois: CriticalPoiItem[] = [];
 
-        const pushGooglePlaceCandidates = (
-            places: GooglePlaceLite[],
-            category: CriticalPoiCategory,
-            maxKeep: number,
-            emergencyNumber?: string,
-            needsPhoneDetail: boolean = false
-        ) => {
-            if (places.length > 0) sourcesUsed.add('GOOGLE_PLACES_NEW');
-            let kept = 0;
-            for (const p of places) {
-                if (kept >= maxKeep) break;
-                const lat = Number(p.location?.latitude);
-                const lng = Number(p.location?.longitude);
-                const name = String(p.displayName?.text || '').trim();
-                if (!name || !Number.isFinite(lat) || !Number.isFinite(lng)) continue;
-                if (!isValidOperationalGooglePlace(name, category)) continue;
-                kept += 1;
-                candidates.push({
-                    id: `${category.toLowerCase()}_${String(p.id || '').slice(0, 40) || `${lat.toFixed(4)}_${lng.toFixed(4)}`}`,
-                    googlePlaceId: p.id,
-                    category,
-                    name,
-                    subCategory: p.primaryType || undefined,
-                    address: p.formattedAddress || undefined,
-                    emergencyNumber,
-                    lat,
-                    lng,
-                    sourceProvider: 'GOOGLE_PLACES',
-                    needsPhoneDetail,
-                });
+        if (!isCommuneCentroidOnly) {
+            // 3. Consolidar candidatos crudos por categoría
+            const candidates: RawPoiCandidate[] = [];
+
+            const pushGooglePlaceCandidates = (
+                places: GooglePlaceLite[],
+                category: CriticalPoiCategory,
+                maxKeep: number,
+                emergencyNumber?: string,
+                needsPhoneDetail: boolean = false
+            ) => {
+                if (places.length > 0) sourcesUsed.add('GOOGLE_PLACES_NEW');
+                let kept = 0;
+                for (const p of places) {
+                    if (kept >= maxKeep) break;
+                    const lat = Number(p.location?.latitude);
+                    const lng = Number(p.location?.longitude);
+                    const name = String(p.displayName?.text || '').trim();
+                    if (!name || !Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+                    if (!isValidOperationalGooglePlace(name, category)) continue;
+                    kept += 1;
+                    candidates.push({
+                        id: `${category.toLowerCase()}_${String(p.id || '').slice(0, 40) || `${lat.toFixed(4)}_${lng.toFixed(4)}`}`,
+                        googlePlaceId: p.id,
+                        category,
+                        name,
+                        subCategory: p.primaryType || undefined,
+                        address: p.formattedAddress || undefined,
+                        emergencyNumber,
+                        lat,
+                        lng,
+                        sourceProvider: 'GOOGLE_PLACES',
+                        needsPhoneDetail,
+                    });
+                }
+            };
+
+            pushGooglePlaceCandidates(healthPlaces, 'HEALTH_URGENCY', 2, CHILE_EMERGENCY_NUMBERS.SAMU, true);
+
+            // Catálogo soberano DEIS / MINSAL Chile: complementar salud pública de urgencia si no está ya a < 0.5 km
+            const nearestDeis = findNearestDeisHealthFacilities(origin.lat, origin.lng, 2);
+            for (const deis of nearestDeis) {
+                const alreadyCovered = candidates.some(
+                    (c) =>
+                        c.category === 'HEALTH_URGENCY' &&
+                        haversineDistanceKm(c.lat, c.lng, deis.lat, deis.lng) < 0.5
+                );
+                if (!alreadyCovered) {
+                    candidates.push({
+                        id: deis.id,
+                        category: 'HEALTH_URGENCY',
+                        name: `${deis.name} [DEIS ${deis.deisCode}]`,
+                        subCategory: deis.subCategory,
+                        address: deis.address,
+                        phone: deis.phone,
+                        emergencyNumber: CHILE_EMERGENCY_NUMBERS.SAMU,
+                        lat: deis.lat,
+                        lng: deis.lng,
+                        sourceProvider: 'DEIS_MINSAL',
+                        open24h: deis.open24h,
+                    });
+                }
             }
-        };
 
-        pushGooglePlaceCandidates(healthPlaces, 'HEALTH_URGENCY', 2, CHILE_EMERGENCY_NUMBERS.SAMU, true);
+            pushGooglePlaceCandidates(firePlaces, 'FIRE_RESCUE', 2, CHILE_EMERGENCY_NUMBERS.FIRE_RESCUE, true);
+            pushGooglePlaceCandidates(policePlaces, 'POLICE', 2, CHILE_EMERGENCY_NUMBERS.POLICE, true);
 
-        // Catálogo soberano DEIS / MINSAL Chile: complementar salud pública de urgencia si no está ya a < 0.5 km
-        const nearestDeis = findNearestDeisHealthFacilities(origin.lat, origin.lng, 2);
-        for (const deis of nearestDeis) {
-            const alreadyCovered = candidates.some(
-                (c) =>
-                    c.category === 'HEALTH_URGENCY' &&
-                    haversineDistanceKm(c.lat, c.lng, deis.lat, deis.lng) < 0.5
-            );
-            if (!alreadyCovered) {
-                candidates.push({
-                    id: deis.id,
-                    category: 'HEALTH_URGENCY',
-                    name: `${deis.name} [DEIS ${deis.deisCode}]`,
-                    subCategory: deis.subCategory,
-                    address: deis.address,
-                    phone: deis.phone,
-                    emergencyNumber: CHILE_EMERGENCY_NUMBERS.SAMU,
-                    lat: deis.lat,
-                    lng: deis.lng,
-                    sourceProvider: 'DEIS_MINSAL',
-                    open24h: deis.open24h,
-                });
-            }
-        }
-
-        pushGooglePlaceCandidates(firePlaces, 'FIRE_RESCUE', 2, CHILE_EMERGENCY_NUMBERS.FIRE_RESCUE, true);
-        pushGooglePlaceCandidates(policePlaces, 'POLICE', 2, CHILE_EMERGENCY_NUMBERS.POLICE, true);
-
-        // SERNAGEOMIN Dirección Regional competente (siempre presente desde catálogo soberano verificado)
-        const sernOffice = resolveCompetentSernageominOffice({
-            lat: origin.lat,
-            lng: origin.lng,
-            region: finalRegion,
-            commune: finalCommune,
-        });
-        candidates.push({
-            id: sernOffice.id,
-            category: 'SERNAGEOMIN',
-            name: sernOffice.name,
-            subCategory: sernOffice.regionCode,
-            address: sernOffice.address,
-            phone: sernOffice.phone,
-            emergencyNumber: CHILE_EMERGENCY_NUMBERS.SERNAGEOMIN_CENTRAL,
-            lat: sernOffice.lat,
-            lng: sernOffice.lng,
-            sourceProvider: 'SERNAGEOMIN_CATALOG',
-        });
-
-        // Combustible Diésel: priorizar CNE `Bencina en Línea` si disponible, si no Google Places `gas_station`
-        if (cneStations.length > 0) {
-            sourcesUsed.add('CNE_BENCINA_EN_LINEA');
-            for (const st of cneStations.slice(0, 3)) {
-                candidates.push({
-                    id: st.id,
-                    category: 'FUEL_DIESEL',
-                    name: st.name,
-                    subCategory: st.brand,
-                    address: st.address,
-                    lat: st.lat,
-                    lng: st.lng,
-                    sourceProvider: 'CNE_BENCINA',
-                    open24h: st.open24h,
-                    dieselPriceClp: st.dieselPriceClp,
-                });
-            }
-        } else {
-            pushGooglePlaceCandidates(fuelPlaces, 'FUEL_DIESEL', 3, undefined, true);
-        }
-
-        // Localidad urbana más cercana (Google Places o centroide comunal soberano Chile)
-        if (localityPlaces.length > 0) {
-            pushGooglePlaceCandidates(localityPlaces, 'NEAREST_LOCALITY', 1, undefined, false);
-        } else {
-            const nearestCommune = [...CHILE_COMMUNE_CENTROIDS]
-                .map((c) => ({ ...c, dist: haversineDistanceKm(origin.lat, origin.lng, c.lat, c.lng) }))
-                .sort((a, b) => a.dist - b.dist)[0];
-            if (nearestCommune) {
-                candidates.push({
-                    id: `locality_${normalizeGeoText(nearestCommune.commune).replace(/\s+/g, '_')}`,
-                    category: 'NEAREST_LOCALITY',
-                    name: nearestCommune.commune,
-                    subCategory: nearestCommune.region,
-                    address: `${nearestCommune.commune}, ${nearestCommune.region}, Chile`,
-                    lat: nearestCommune.lat,
-                    lng: nearestCommune.lng,
-                    sourceProvider: 'GOOGLE_PLACES',
-                });
-            }
-        }
-
-        // Plantas de Beneficio y Poderes de Compra ENAMI más cercanos (top 2 verificados)
-        const nearestEnami = findNearestEnamiFacilities(origin.lat, origin.lng, 2);
-        for (const facility of nearestEnami) {
+            // SERNAGEOMIN Dirección Regional competente (siempre presente desde catálogo soberano verificado)
+            const sernOffice = resolveCompetentSernageominOffice({
+                lat: origin.lat,
+                lng: origin.lng,
+                region: finalRegion,
+                commune: finalCommune,
+            });
             candidates.push({
-                id: facility.id,
-                category: 'ENAMI_BUYER',
-                name: facility.name,
-                subCategory: facility.subCategory,
-                address: facility.address,
-                phone: facility.phone,
-                lat: facility.lat,
-                lng: facility.lng,
-                sourceProvider: 'ENAMI_CATALOG',
+                id: sernOffice.id,
+                category: 'SERNAGEOMIN',
+                name: sernOffice.name,
+                subCategory: sernOffice.regionCode,
+                address: sernOffice.address,
+                phone: sernOffice.phone,
+                emergencyNumber: CHILE_EMERGENCY_NUMBERS.SERNAGEOMIN_CENTRAL,
+                lat: sernOffice.lat,
+                lng: sernOffice.lng,
+                sourceProvider: 'SERNAGEOMIN_CATALOG',
             });
-        }
 
-        // FinOps pre-filtro: ordenar candidatos por categoría y Haversine y descartar outliers geodésicos obvios antes de Places Details / Routes
-        const candidatesByCategory = new Map<CriticalPoiCategory, Array<RawPoiCandidate & { haversineKm: number }>>();
-        for (const cand of candidates) {
-            const haversineKm = haversineDistanceKm(origin.lat, origin.lng, cand.lat, cand.lng);
-            const list = candidatesByCategory.get(cand.category);
-            if (list) {
-                list.push({ ...cand, haversineKm });
+            // Combustible Diésel: priorizar CNE `Bencina en Línea` si disponible, si no Google Places `gas_station`
+            if (cneStations.length > 0) {
+                sourcesUsed.add('CNE_BENCINA_EN_LINEA');
+                for (const st of cneStations.slice(0, 3)) {
+                    candidates.push({
+                        id: st.id,
+                        category: 'FUEL_DIESEL',
+                        name: st.name,
+                        subCategory: st.brand,
+                        address: st.address,
+                        lat: st.lat,
+                        lng: st.lng,
+                        sourceProvider: 'CNE_BENCINA',
+                        open24h: st.open24h,
+                        dieselPriceClp: st.dieselPriceClp,
+                    });
+                }
             } else {
-                candidatesByCategory.set(cand.category, [{ ...cand, haversineKm }]);
+                pushGooglePlaceCandidates(fuelPlaces, 'FUEL_DIESEL', 3, undefined, true);
             }
-        }
-        const activeCandidates: RawPoiCandidate[] = [];
-        const sortedCandidateCategories = Array.from(candidatesByCategory.keys()).sort(
-            (a, b) => (CATEGORY_DISPLAY_ORDER[a] ?? 99) - (CATEGORY_DISPLAY_ORDER[b] ?? 99)
-        );
-        for (const category of sortedCandidateCategories) {
-            const group = [...(candidatesByCategory.get(category) ?? [])].sort(
-                (a, b) => a.haversineKm - b.haversineKm
+
+            // Localidad urbana más cercana (Google Places o centroide comunal soberano Chile)
+            if (localityPlaces.length > 0) {
+                pushGooglePlaceCandidates(localityPlaces, 'NEAREST_LOCALITY', 1, undefined, false);
+            } else {
+                const nearestCommune = [...CHILE_COMMUNE_CENTROIDS]
+                    .map((c) => ({ ...c, dist: haversineDistanceKm(origin.lat, origin.lng, c.lat, c.lng) }))
+                    .sort((a, b) => a.dist - b.dist)[0];
+                if (nearestCommune) {
+                    candidates.push({
+                        id: `locality_${normalizeGeoText(nearestCommune.commune).replace(/\s+/g, '_')}`,
+                        category: 'NEAREST_LOCALITY',
+                        name: nearestCommune.commune,
+                        subCategory: nearestCommune.region,
+                        address: `${nearestCommune.commune}, ${nearestCommune.region}, Chile`,
+                        lat: nearestCommune.lat,
+                        lng: nearestCommune.lng,
+                        sourceProvider: 'GOOGLE_PLACES',
+                    });
+                }
+            }
+
+            // Plantas de Beneficio y Poderes de Compra ENAMI más cercanos (top 2 verificados)
+            const nearestEnami = findNearestEnamiFacilities(origin.lat, origin.lng, 2);
+            for (const facility of nearestEnami) {
+                candidates.push({
+                    id: facility.id,
+                    category: 'ENAMI_BUYER',
+                    name: facility.name,
+                    subCategory: facility.subCategory,
+                    address: facility.address,
+                    phone: facility.phone,
+                    lat: facility.lat,
+                    lng: facility.lng,
+                    sourceProvider: 'ENAMI_CATALOG',
+                });
+            }
+
+            // FinOps pre-filtro: ordenar candidatos por categoría y Haversine y descartar outliers geodésicos obvios antes de Places Details / Routes
+            const candidatesByCategory = new Map<CriticalPoiCategory, Array<RawPoiCandidate & { haversineKm: number }>>();
+            for (const cand of candidates) {
+                const haversineKm = haversineDistanceKm(origin.lat, origin.lng, cand.lat, cand.lng);
+                const list = candidatesByCategory.get(cand.category);
+                if (list) {
+                    list.push({ ...cand, haversineKm });
+                } else {
+                    candidatesByCategory.set(cand.category, [{ ...cand, haversineKm }]);
+                }
+            }
+            const activeCandidates: RawPoiCandidate[] = [];
+            const sortedCandidateCategories = Array.from(candidatesByCategory.keys()).sort(
+                (a, b) => (CATEGORY_DISPLAY_ORDER[a] ?? 99) - (CATEGORY_DISPLAY_ORDER[b] ?? 99)
             );
-            if (group.length === 0) continue;
-            activeCandidates.push(group[0]);
-            if (category === 'SERNAGEOMIN' || category === 'NEAREST_LOCALITY') continue;
-            const h1 = group[0].haversineKm;
-            for (let i = 1; i < group.length; i++) {
-                const cand = group[i];
-                if (category === 'ENAMI_BUYER' && cand.haversineKm > 120) continue;
-                if (category !== 'ENAMI_BUYER' && h1 <= 40 && cand.haversineKm > 120) continue;
-                activeCandidates.push(cand);
+            for (const category of sortedCandidateCategories) {
+                const group = [...(candidatesByCategory.get(category) ?? [])].sort(
+                    (a, b) => a.haversineKm - b.haversineKm
+                );
+                if (group.length === 0) continue;
+                activeCandidates.push(group[0]);
+                if (category === 'SERNAGEOMIN' || category === 'NEAREST_LOCALITY') continue;
+                const h1 = group[0].haversineKm;
+                for (let i = 1; i < group.length; i++) {
+                    const cand = group[i];
+                    if (category === 'ENAMI_BUYER' && cand.haversineKm > 120) continue;
+                    if (category !== 'ENAMI_BUYER' && h1 <= 40 && cand.haversineKm > 120) continue;
+                    activeCandidates.push(cand);
+                }
             }
-        }
 
-        // 4. Enriquecimiento FinOps: teléfono/horario solo en top candidatos de emergencias/combustible
-        if (effectiveGoogleKey) {
-            const detailTargets = activeCandidates.filter((c) => c.needsPhoneDetail && c.googlePlaceId).slice(0, 6);
-            await Promise.all(
-                detailTargets.map(async (target) => {
-                    const detail = await fetchPlacePhoneAndHours(target.googlePlaceId!, effectiveGoogleKey);
-                    if (detail.phone) target.phone = detail.phone;
-                    if (detail.open24h !== undefined && detail.open24h !== null) {
-                        target.open24h = detail.open24h;
-                    }
-                })
-            );
-        }
-
-        // 5. Google Routes API — Compute Route Matrix en lote
-        const routeMatrix = effectiveGoogleKey
-            ? await computeGoogleRouteMatrix(
-                  origin,
-                  activeCandidates.map((c) => ({ lat: c.lat, lng: c.lng })),
-                  effectiveGoogleKey
-              )
-            : new Map<number, RouteMatrixEntry>();
-        if (routeMatrix.size > 0) {
-            sourcesUsed.add('GOOGLE_ROUTES_MATRIX');
-        }
-
-        // 6. Seleccionar top 1 por categoría crítica para calcular polilínea real (`computeRoutes`)
-        const primaryIndexByCategory = new Map<CriticalPoiCategory, number>();
-        activeCandidates.forEach((cand, idx) => {
-            if (!primaryIndexByCategory.has(cand.category)) {
-                primaryIndexByCategory.set(cand.category, idx);
+            // 4. Enriquecimiento FinOps: teléfono/horario solo en top candidatos de emergencias/combustible
+            if (effectiveGoogleKey) {
+                const detailTargets = activeCandidates.filter((c) => c.needsPhoneDetail && c.googlePlaceId).slice(0, 6);
+                await Promise.all(
+                    detailTargets.map(async (target) => {
+                        const detail = await fetchPlacePhoneAndHours(target.googlePlaceId!, effectiveGoogleKey);
+                        if (detail.phone) target.phone = detail.phone;
+                        if (detail.open24h !== undefined && detail.open24h !== null) {
+                            target.open24h = detail.open24h;
+                        }
+                    })
+                );
             }
-        });
 
-        const routeDetailByIndex = new Map<
-            number,
-            {
-                distanceMeters?: number;
-                durationSeconds?: number;
-                encodedPolyline?: string;
-                hasUnpavedApproachWarning?: boolean;
+            // 5. Google Routes API — Compute Route Matrix en lote
+            const routeMatrix = effectiveGoogleKey
+                ? await computeGoogleRouteMatrix(
+                      origin,
+                      activeCandidates.map((c) => ({ lat: c.lat, lng: c.lng })),
+                      effectiveGoogleKey
+                  )
+                : new Map<number, RouteMatrixEntry>();
+            if (routeMatrix.size > 0) {
+                sourcesUsed.add('GOOGLE_ROUTES_MATRIX');
             }
-        >();
 
-        if (effectiveGoogleKey) {
-            const primaryIndices = Array.from(primaryIndexByCategory.values()).slice(0, 7);
-            await Promise.all(
-                primaryIndices.map(async (idx) => {
-                    const cand = activeCandidates[idx];
-                    const route = await computeGoogleRoutePolyline(
-                        origin,
-                        { lat: cand.lat, lng: cand.lng },
-                        effectiveGoogleKey
-                    );
-                    if (route) {
-                        routeDetailByIndex.set(idx, route);
-                    }
-                })
-            );
-            if (routeDetailByIndex.size > 0) {
-                sourcesUsed.add('GOOGLE_ROUTES_DIRECTIONS');
-            }
-        }
-
-        // 7. Construir lista final tipada `CriticalPoiItem[]` con degradación honesta Haversine si falta Routes
-        const criticalPois: CriticalPoiItem[] = activeCandidates.map((cand, idx) => {
-            const matrixEntry = routeMatrix.get(idx);
-            const routeDetail = routeDetailByIndex.get(idx);
-            const distMeters = routeDetail?.distanceMeters ?? matrixEntry?.distanceMeters;
-            const durSeconds = routeDetail?.durationSeconds ?? matrixEntry?.durationSeconds;
-
-            const hasGoogleRoute =
-                typeof distMeters === 'number' &&
-                Number.isFinite(distMeters) &&
-                typeof durSeconds === 'number' &&
-                Number.isFinite(durSeconds);
-
-            const directKm = haversineDistanceKm(origin.lat, origin.lng, cand.lat, cand.lng);
-            const distanceKm = hasGoogleRoute
-                ? Math.round((distMeters! / 1000) * 10) / 10
-                : Math.round(directKm * 10) / 10;
-            const durationMin = hasGoogleRoute
-                ? Math.max(1, Math.round(durSeconds! / 60))
-                : Math.max(1, Math.round(((directKm * 1.35) / 55) * 60));
-            const heavyVehicleDurationMin = Math.max(
-                durationMin,
-                Math.round(durationMin * HEAVY_VEHICLE_TIME_FACTOR)
-            );
-
-            return CriticalPoiItemSchema.parse({
-                id: cand.id,
-                category: cand.category,
-                name: cand.name,
-                ...(cand.subCategory ? { subCategory: cand.subCategory } : {}),
-                ...(cand.address ? { address: cand.address } : {}),
-                ...(cand.phone ? { phone: cand.phone } : {}),
-                ...(cand.emergencyNumber ? { emergencyNumber: cand.emergencyNumber } : {}),
-                lat: cand.lat,
-                lng: cand.lng,
-                distanceKm,
-                durationMin,
-                heavyVehicleDurationMin,
-                distanceSource: hasGoogleRoute ? 'GOOGLE_ROUTES' : 'HAVERSINE_ESTIMATE',
-                routePolyline: routeDetail?.encodedPolyline ?? null,
-                ...(routeDetail?.hasUnpavedApproachWarning !== undefined
-                    ? { hasUnpavedApproachWarning: routeDetail.hasUnpavedApproachWarning }
-                    : {}),
-                sourceProvider: cand.sourceProvider,
-                open24h: cand.open24h ?? null,
-                dieselPriceClp: cand.dieselPriceClp ?? null,
-                googleMapsDirectionsUrl: buildGoogleMapsDirectionsUrl(
-                    origin.lat,
-                    origin.lng,
-                    cand.lat,
-                    cand.lng
-                ),
+            // 6. Seleccionar top 1 por categoría crítica para calcular polilínea real (`computeRoutes`)
+            const primaryIndexByCategory = new Map<CriticalPoiCategory, number>();
+            activeCandidates.forEach((cand, idx) => {
+                if (!primaryIndexByCategory.has(cand.category)) {
+                    primaryIndexByCategory.set(cand.category, idx);
+                }
             });
-        });
 
-        const filteredCriticalPois = filterPoisByOperationalProximity(criticalPois);
+            const routeDetailByIndex = new Map<
+                number,
+                {
+                    distanceMeters?: number;
+                    durationSeconds?: number;
+                    encodedPolyline?: string;
+                    hasUnpavedApproachWarning?: boolean;
+                }
+            >();
+
+            if (effectiveGoogleKey) {
+                const primaryIndices = Array.from(primaryIndexByCategory.values()).slice(0, 7);
+                await Promise.all(
+                    primaryIndices.map(async (idx) => {
+                        const cand = activeCandidates[idx];
+                        const route = await computeGoogleRoutePolyline(
+                            origin,
+                            { lat: cand.lat, lng: cand.lng },
+                            effectiveGoogleKey
+                        );
+                        if (route) {
+                            routeDetailByIndex.set(idx, route);
+                        }
+                    })
+                );
+                if (routeDetailByIndex.size > 0) {
+                    sourcesUsed.add('GOOGLE_ROUTES_DIRECTIONS');
+                }
+            }
+
+            // 7. Construir lista final tipada `CriticalPoiItem[]` con degradación honesta Haversine si falta Routes
+            const criticalPois: CriticalPoiItem[] = activeCandidates.map((cand, idx) => {
+                const matrixEntry = routeMatrix.get(idx);
+                const routeDetail = routeDetailByIndex.get(idx);
+                const distMeters = routeDetail?.distanceMeters ?? matrixEntry?.distanceMeters;
+                const durSeconds = routeDetail?.durationSeconds ?? matrixEntry?.durationSeconds;
+
+                const hasGoogleRoute =
+                    typeof distMeters === 'number' &&
+                    Number.isFinite(distMeters) &&
+                    typeof durSeconds === 'number' &&
+                    Number.isFinite(durSeconds);
+
+                const directKm = haversineDistanceKm(origin.lat, origin.lng, cand.lat, cand.lng);
+                const distanceKm = hasGoogleRoute
+                    ? Math.round((distMeters! / 1000) * 10) / 10
+                    : Math.round(directKm * 10) / 10;
+                const durationMin = hasGoogleRoute
+                    ? Math.max(1, Math.round(durSeconds! / 60))
+                    : Math.max(1, Math.round(((directKm * 1.35) / 55) * 60));
+                const heavyVehicleDurationMin = Math.max(
+                    durationMin,
+                    Math.round(durationMin * HEAVY_VEHICLE_TIME_FACTOR)
+                );
+
+                return CriticalPoiItemSchema.parse({
+                    id: cand.id,
+                    category: cand.category,
+                    name: cand.name,
+                    ...(cand.subCategory ? { subCategory: cand.subCategory } : {}),
+                    ...(cand.address ? { address: cand.address } : {}),
+                    ...(cand.phone ? { phone: cand.phone } : {}),
+                    ...(cand.emergencyNumber ? { emergencyNumber: cand.emergencyNumber } : {}),
+                    lat: cand.lat,
+                    lng: cand.lng,
+                    distanceKm,
+                    durationMin,
+                    heavyVehicleDurationMin,
+                    distanceSource: hasGoogleRoute ? 'GOOGLE_ROUTES' : 'HAVERSINE_ESTIMATE',
+                    routePolyline: routeDetail?.encodedPolyline ?? null,
+                    ...(routeDetail?.hasUnpavedApproachWarning !== undefined
+                        ? { hasUnpavedApproachWarning: routeDetail.hasUnpavedApproachWarning }
+                        : {}),
+                    sourceProvider: cand.sourceProvider,
+                    open24h: cand.open24h ?? null,
+                    dieselPriceClp: cand.dieselPriceClp ?? null,
+                    googleMapsDirectionsUrl: buildGoogleMapsDirectionsUrl(
+                        origin.lat,
+                        origin.lng,
+                        cand.lat,
+                        cand.lng
+                    ),
+                });
+            });
+
+            filteredCriticalPois = filterPoisByOperationalProximity(criticalPois);
+        }
 
         const intelligence = SiteGeoIntelligenceSchema.parse({
             projectId: input.projectId,
             tenantId: input.tenantId,
             coordinates: {
-                lat: Number(origin.lat.toFixed(6)),
-                lng: Number(origin.lng.toFixed(6)),
+                lat: origin.lat,
+                lng: origin.lng,
             },
+            precision: resolvedCoords.precision,
+            hasExactLocation: !isCommuneCentroidOnly,
             utmFormatted: utm.formatted,
             utmZone: utm.zone,
             utmBand: utm.band,
@@ -1512,40 +1533,77 @@ export class SiteGeoIntelligenceService {
             datum: String(input.datum || 'SIRGAS-Chile').trim() || 'SIRGAS-Chile',
             elevationM,
             hipobariaDs594Active,
-            weather: weatherSnapshot,
+            weather: null,
             addressFormatted: finalAddress,
             region: finalRegion,
             commune: finalCommune,
             kmzAsset: input.kmzAsset ?? null,
-            criticalPois: filteredCriticalPois,
-            google3DTilesAvailable: Boolean(mapsApiKey),
+            criticalPois: isCommuneCentroidOnly ? [] : filteredCriticalPois,
+            google3DTilesAvailable: !isCommuneCentroidOnly && Boolean(mapsApiKey),
             sourcesUsed: Array.from(sourcesUsed),
             computedAtMs: nowMs,
             expiresAtMs: nowMs + CACHE_TTL_MS,
         });
 
-        // 8. Persistir caché determinista 30d en Firestore + actualizar resumen ligero en `project_profiles`
+        // 8. Persistir caché determinista 30d en Firestore + actualizar resumen ligero y `geoFix` en `project_profiles`
         if (!isTestMode) {
             try {
                 const projectRef = db.collection('project_profiles').doc(input.projectId);
+                const projectSnap = await projectRef.get().catch(() => null);
+                const existingProjectData = projectSnap?.exists ? projectSnap.data() || {} : null;
+                const shouldBackfillGeoFix =
+                    !isCommuneCentroidOnly &&
+                    Boolean(projectSnap?.exists) &&
+                    (existingProjectData?.geoFix === null || existingProjectData?.geoFix === undefined);
+
+                const projectPatch: Record<string, unknown> = isCommuneCentroidOnly
+                    ? {
+                          hasLocation: false,
+                          hasExactLocation: false,
+                          locationPrecision: 'COMMUNE_CENTROID',
+                          elevationM: null,
+                          hipobariaDs594Active: false,
+                          ...(finalRegion ? { region: finalRegion } : {}),
+                          ...(finalCommune ? { commune: finalCommune } : {}),
+                          updatedAt: new Date(nowMs).toISOString(),
+                      }
+                    : {
+                          hasLocation: true,
+                          hasExactLocation: true,
+                          locationPrecision: resolvedCoords.precision,
+                          elevationM,
+                          hipobariaDs594Active,
+                          ...(finalRegion ? { region: finalRegion } : {}),
+                          ...(finalCommune ? { commune: finalCommune } : {}),
+                          updatedAt: new Date(nowMs).toISOString(),
+                      };
+
+                if (shouldBackfillGeoFix) {
+                    const resolvedGeoFix = CanonicalGeoFixSchema.parse(
+                        buildCanonicalGeoFix({
+                            lat: intelligence.coordinates.lat,
+                            lng: intelligence.coordinates.lng,
+                            altitudeM: intelligence.elevationM,
+                            capturedAt: new Date(nowMs).toISOString(),
+                            source:
+                                resolvedCoords.precision === 'EXACT_UTM' ||
+                                resolvedCoords.precision === 'EXACT_KMZ'
+                                    ? 'MANUAL_INPUT'
+                                    : 'BACKEND_GEOCODER',
+                            forcedZone: intelligence.utmZone,
+                        })
+                    );
+                    projectPatch.geoFix = resolvedGeoFix;
+                    projectPatch.utmFormatted = intelligence.utmFormatted;
+                }
+
                 const batch = db.batch();
                 batch.set(
                     projectRef.collection(this.GEO_INTEL_SUBCOLLECTION).doc(this.GEO_INTEL_DOC_ID),
                     { ...intelligence, cacheVersion: GEO_CACHE_SCHEMA_VERSION },
                     { merge: false }
                 );
-                batch.set(
-                    projectRef,
-                    {
-                        hasLocation: true,
-                        elevationM,
-                        hipobariaDs594Active,
-                        ...(finalRegion ? { region: finalRegion } : {}),
-                        ...(finalCommune ? { commune: finalCommune } : {}),
-                        updatedAt: new Date(nowMs).toISOString(),
-                    },
-                    { merge: true }
-                );
+                batch.set(projectRef, projectPatch, { merge: true });
                 await batch.commit();
             } catch (persistErr) {
                 console.warn('[SITE-GEO-INTEL] Advertencia persistiendo caché 30d geo_intelligence:', persistErr);

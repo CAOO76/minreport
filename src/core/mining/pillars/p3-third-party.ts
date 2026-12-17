@@ -1,0 +1,331 @@
+import {
+    computeEffectiveLegalExpiryDate,
+    type DynamicContractFact,
+    type DynamicCrossCheckFlag,
+    type DynamicExtractedDeadline,
+    type ExtractedProjectMedia,
+} from '../../../contracts/mining-projects.contracts';
+import { validateTaxId } from '../../../utils/taxIdValidator';
+import { type ExtractedPdfPageText } from '../../media/PdfPageExtractor';
+import { type EphemeralLegalTokenizer } from '../../privacy/ConfidentialityAirlockService';
+import { type InlineMediaPart } from '../../resilient-ai-client';
+import {
+    HybridThirdPartyAiSchema,
+    type LegalDeterministicValidationReport,
+    type LegalProposedField,
+    type MiningDocumentExtractionContext,
+    type MiningDocumentExtractionResult,
+} from './schemas';
+import {
+    deriveEndDateFromRelativeRule,
+    enrichDeadlinesWithEvidenceRef,
+    enrichFactsWithEvidenceRef,
+    extractRolAndSurfaceFromFacts,
+    normalizeIsoDateOrNull,
+    rehydrateAndSanitizeLocationHints,
+    runSegmentedOrSingleStructuredExtraction,
+    stripAccentsUpper,
+    type PdfPageTextLike,
+} from './shared';
+
+const THIRD_PARTY_PRIVATE_ECONOMIC_PATTERN =
+    /\b(canon|renta\s+mensual|arriendo\s+mensual|regal[ií]a|nsr|venta\s+bruta|%\s*(?:de\s+la\s+)?venta|precio\s+de\s+(?:opci[oó]n|compraventa|compra)|anticipo|multa\s+pecuniaria|garant[ií]a\s+bancaria|clp|usd|uf\s*\/?\s*mes|d[oó]lares)\b/i;
+
+function segregateThirdPartyEconomicFacts(
+    critical: DynamicContractFact[],
+    privateEcon: DynamicContractFact[]
+): { criticalFacts: DynamicContractFact[]; privateEconomicFacts: DynamicContractFact[] } {
+    const cleanCritical: DynamicContractFact[] = [];
+    const combinedPrivate: DynamicContractFact[] = [...privateEcon];
+    const seenPrivate = new Set<string>(
+        combinedPrivate.map((f) => `${stripAccentsUpper(f.label)}|${stripAccentsUpper(f.value)}`)
+    );
+
+    for (const f of critical) {
+        const probe = `${f.section} ${f.label} ${f.value}`;
+        const isPurePatentPayer =
+            /\bpatente\b/i.test(f.label) && !/\b(canon|renta|regal[ií]a|venta|precio|usd|clp)\b/i.test(probe);
+        if (THIRD_PARTY_PRIVATE_ECONOMIC_PATTERN.test(probe) && !isPurePatentPayer) {
+            const sig = `${stripAccentsUpper(f.label)}|${stripAccentsUpper(f.value)}`;
+            if (!seenPrivate.has(sig)) {
+                seenPrivate.add(sig);
+                combinedPrivate.push(f);
+            }
+            continue;
+        }
+        cleanCritical.push(f);
+    }
+
+    return { criticalFacts: cleanCritical, privateEconomicFacts: combinedPrivate };
+}
+
+function cleanGrantorPlaceholder(raw?: string | null): string | undefined {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return undefined;
+    const norm = stripAccentsUpper(trimmed);
+    if (
+        norm === 'NO DECLARADO EN CONTRATO' ||
+        norm === 'NO DECLARADO' ||
+        norm === 'PENDIENTE' ||
+        norm === 'N/A'
+    ) {
+        return undefined;
+    }
+    return trimmed;
+}
+
+export async function runP3ThirdPartyExtractor(params: {
+    pdfBuffer: Buffer;
+    pages: PdfPageTextLike[];
+    singlePassMedia: InlineMediaPart[];
+    rawNativeCombined: string;
+    tokenizer: EphemeralLegalTokenizer;
+    ctx: MiningDocumentExtractionContext;
+    classification: { confidence: number; engineUsed: string };
+    casMetadata: MiningDocumentExtractionResult['casMetadata'];
+    pageStats: MiningDocumentExtractionResult['pageStats'];
+}): Promise<MiningDocumentExtractionResult> {
+    const {
+        pdfBuffer,
+        pages,
+        singlePassMedia,
+        rawNativeCombined,
+        tokenizer,
+        ctx,
+        classification,
+        casMetadata,
+        pageStats,
+    } = params;
+
+    const { data: rawThirdParty } = await runSegmentedOrSingleStructuredExtraction({
+        tenantId: ctx.tenantId,
+        pages,
+        pdfBuffer,
+        tokenizer,
+        singlePassMedia,
+        singlePassRawNativeText: rawNativeCombined,
+        zodSchema: HybridThirdPartyAiSchema,
+        buildPrompt: ({ windowHeader, tokenizedNativeText, isPdfMultimodal }) =>
+            [
+                'Actúa como Abogado Especialista en Derecho Minero Chileno (Código de Minería Ley 18.248 Art. 169/171, DS 132 Art. 596, Reglamento ENAMI). Pilar P3: CONTRATO_TERCERO.',
+                'Analiza el 100% de las páginas de esta escritura/título habilitante de terceros (del folio 1 hasta notaría/repertorio/inscripción/cierre y anexos).',
+                'REGLAS INVIOLABLES DE AISLAMIENTO P3:',
+                '1. TOLERANCIA CERO A ALUCINACIONES Y AISLAMIENTO ABSOLUTO: extrae ÚNICAMENTE hechos reales verificables presentes en este PDF. JAMÁS uses fallback ni copies `grantorName` / `grantorTaxId` desde el CDV ni inventes el literal "NO DECLARADO EN CONTRATO".',
+                '2. Conserva EXACTAMENTE los marcadores de tokenización (`<<RUT_1>>`, `<<TEL_1>>`, `<<EMAIL_1>>`, `<<UTM_1>>`, `<<GPS_1>>`, `<<CONTRACT_1>>`).',
+                '3. Clasifica `contractType` entre: LEASE, SUBLEASE, CESSION, PURCHASE_SALE, PROMISE_OF_SALE, PURCHASE_OPTION_ART169, UNILATERAL_PURCHASE_OPTION, EXPLOITATION_CONTRACT, USUFRUCT, COMODATO, SPECIAL_MANDATE, MANDATE_OR_CESSION, OTHER_NOTARIZED_TITLE. Si es atípico o específico (ej. "Autorización y Ratificación Contrato de Arriendo"), pon el título exacto en `customTitleLabel`.',
+                '4. Extrae explícitamente las partes REALES firmantes/otorgantes/ratificantes del documento: `grantorName`, `grantorTaxId` (personas naturales o jurídicas que otorgan, arriendan, ceden o ratifican exactamente como figuran en comparecencia/firmas), `operatorName`, `operatorTaxId` (arrendatario/operador/cesionario/optante).',
+                '5. Extrae vigencia y solemnidades: `startDate`, `endDate`, `isIndefinite`, `relativeTermRule` (ej. "4 años renovables tácitamente" o "3 años contados desde la firma"), `notaryOrRegistryRef` (notaría, notario y/o Conservador de Minas), `repertorioNumber`, `notarizationDate`, `hipotecasInscribed` (true solo si consta inscripción en Registro de Hipotecas y Gravámenes), `hasCommercialFacultyEnami`, `patentPayerParty` ("GRANTOR"|"OPERATOR"|"SHARED"|"UNSPECIFIED").',
+                '6. Redacta `executiveSummary` técnico y aséptico (máx. 5 líneas, cero marketing) resumiendo objeto, partes firmantes, vigencia y alcance operacional.',
+                '7. Separa ESTRICTAMENTE los hechos dinámicos en:',
+                '   - `criticalFacts[]`: hechos legales/operativos visibles para operación (concesiones cubiertas, ROL Nacional Minero, notaría/repertorio, facultades de explotar/vender ENAMI, responsable patente minera, restricciones técnicas, inscripción Hipotecas y Gravámenes, prórrogas, aviso de término), cada uno con `sourcePage` y `verbatimExcerpt`.',
+                '   - `privateEconomicFacts[]`: AISLA ESTRICTAMENTE aquí toda cláusula económica confidencial reservada para ADMIN B2B (canon, renta mensual, regalía NSR, % sobre venta bruta, precios de opción/compraventa, anticipos, multas pecuniarias, garantías bancarias), cada uno con `sourcePage` y `verbatimExcerpt`.',
+                '8. Extrae en `extractedDeadlines[]` todo plazo, término de contrato, fecha de aviso de no renovación, ejercicio de opción o hito con fecha ISO `YYYY-MM-DD`, `leadAlertDays`, `consequence` y `sourcePage`.',
+                '9. Si el contrato indica explícitamente plazo indefinido o compraventa definitiva sin fecha término, marca `isIndefinite: true` y `endDate: null`.',
+                '10. Si aparecen coordenadas UTM/GPS o ubicación de pertenencias en la escritura, inclúyelas en `locationHints`.',
+                windowHeader,
+                tokenizedNativeText
+                    ? `\nTEXTO NATIVO DEL DOCUMENTO:\n"""\n${tokenizedNativeText}\n"""`
+                    : isPdfMultimodal
+                    ? '\nDOCUMENTO PDF ADJUNTO: analiza íntegramente todas las páginas de esta ventana (partes, cláusulas, anexos, notaría y timbre de inscripción).'
+                    : '\nDOCUMENTO ESCANEADO: analiza las imágenes PNG adjuntas página por página.',
+                '\nDevuelve ÚNICAMENTE un único objeto JSON plano raíz {...} (NUNCA envuelto en un array [...], omite claves sin datos en vez de usar null):',
+                '{"summaryTitle":"...","executiveSummary":"...","contractType":"LEASE","customTitleLabel":"","grantorName":"...","grantorTaxId":"","operatorName":"...","operatorTaxId":"","startDate":"YYYY-MM-DD","endDate":"YYYY-MM-DD","isIndefinite":false,"relativeTermRule":"","notaryOrRegistryRef":"","repertorioNumber":"","notarizationDate":"YYYY-MM-DD","hipotecasInscribed":false,"hasCommercialFacultyEnami":true,"patentPayerParty":"OPERATOR","criticalFacts":[],"privateEconomicFacts":[],"extractedDeadlines":[],"locationHints":{}}',
+            ].join('\n'),
+    });
+
+    const hydrated = tokenizer.rehydrateValue(rawThirdParty);
+    const cleanGrantorName = cleanGrantorPlaceholder(hydrated.grantorName);
+    const cleanGrantorTaxId = hydrated.grantorTaxId?.trim() || undefined;
+
+    const taxIdChecks: LegalDeterministicValidationReport['taxIdChecks'] = [];
+    if (cleanGrantorTaxId) {
+        const chk = validateTaxId(cleanGrantorTaxId, 'CL');
+        taxIdChecks.push({
+            field: 'thirdPartyContract.grantorTaxId',
+            value: cleanGrantorTaxId,
+            valid: chk.valid,
+            normalized: chk.normalized,
+        });
+    }
+    if (hydrated.operatorTaxId?.trim()) {
+        const chk = validateTaxId(hydrated.operatorTaxId, 'CL');
+        taxIdChecks.push({
+            field: 'thirdPartyContract.operatorTaxId',
+            value: hydrated.operatorTaxId,
+            valid: chk.valid,
+            normalized: chk.normalized,
+        });
+    }
+
+    const rawCriticalFacts: DynamicContractFact[] = enrichFactsWithEvidenceRef(
+        hydrated.criticalFacts || [],
+        'tp_fact'
+    );
+    const rawPrivateEconomicFacts: DynamicContractFact[] = enrichFactsWithEvidenceRef(
+        hydrated.privateEconomicFacts || [],
+        'tp_econ'
+    );
+    const { criticalFacts, privateEconomicFacts } = segregateThirdPartyEconomicFacts(
+        rawCriticalFacts,
+        rawPrivateEconomicFacts
+    );
+    const extractedDeadlines: DynamicExtractedDeadline[] = enrichDeadlinesWithEvidenceRef(
+        hydrated.extractedDeadlines || [],
+        'tp_dl'
+    );
+
+    const cleanStartDate = normalizeIsoDateOrNull(hydrated.startDate);
+    const cleanNotarizationDate = normalizeIsoDateOrNull(hydrated.notarizationDate);
+    let cleanEndDate = hydrated.isIndefinite
+        ? null
+        : normalizeIsoDateOrNull(hydrated.endDate) ??
+          deriveEndDateFromRelativeRule(cleanStartDate || cleanNotarizationDate, hydrated.relativeTermRule);
+
+    if (hydrated.isIndefinite) {
+        cleanEndDate = null;
+    }
+
+    const effectiveLegalExpiryDate = computeEffectiveLegalExpiryDate(
+        ctx.project?.sernageomin?.expiryDate ?? null,
+        cleanEndDate
+    );
+
+    const crossCheckFlags: DynamicCrossCheckFlag[] = [];
+    if (cleanEndDate) {
+        const endMs = Date.parse(`${cleanEndDate}T23:59:59.999Z`);
+        if (Number.isFinite(endMs) && Date.now() > endMs) {
+            crossCheckFlags.push({
+                flagCode: 'THIRD_PARTY_TITLE_EXPIRED',
+                severity: 'CRITICAL',
+                message: `El título habilitante de tercero venció el ${cleanEndDate}.`,
+                relatedEntity: ctx.projectId,
+            });
+        }
+    }
+    if (hydrated.hasCommercialFacultyEnami === false) {
+        crossCheckFlags.push({
+            flagCode: 'MISSING_ENAMI_COMMERCIAL_FACULTY',
+            severity: 'ATTENTION',
+            message:
+                'El título habilitante no acredita facultad expresa de comercialización en ENAMI / poderes de compra.',
+            relatedEntity: ctx.projectId,
+        });
+    }
+    if (hydrated.patentPayerParty === 'UNSPECIFIED') {
+        crossCheckFlags.push({
+            flagCode: 'MISSING_PATENT_PAYER_CLAUSE',
+            severity: 'ATTENTION',
+            message:
+                'El contrato no estipula expresamente quién paga la Patente Minera (requisito ENAMI).',
+            relatedEntity: ctx.projectId,
+        });
+    }
+    if (hydrated.contractType === 'PURCHASE_OPTION_ART169' && !hydrated.hipotecasInscribed) {
+        crossCheckFlags.push({
+            flagCode: 'ART169_NOT_INSCRIBED',
+            severity: 'CRITICAL',
+            message:
+                'Opción de compra Art. 169 C. Minería requiere inscripción en Registro de Hipotecas y Gravámenes.',
+            relatedEntity: ctx.projectId,
+        });
+    }
+    for (const chk of taxIdChecks) {
+        if (!chk.valid) {
+            crossCheckFlags.push({
+                flagCode: 'INVALID_CHILEAN_RUT_MOD11',
+                severity: 'ATTENTION',
+                message: `RUT detectado en ${chk.field} (${chk.value}) no supera validación Módulo-11; requiere revisión manual HITL.`,
+            });
+        }
+    }
+
+    const proposedFields: LegalProposedField[] = criticalFacts.map((f) => ({
+        fieldPath: `thirdPartyContract.criticalFacts.${f.factId}`,
+        section: f.section,
+        label: f.label,
+        value: f.value,
+        unit: f.unit,
+        sourcePage: f.sourcePage,
+        verbatimExcerpt: f.verbatimExcerpt,
+        confidence: f.confidence,
+    }));
+
+    const rehydratedLocationHints = rehydrateAndSanitizeLocationHints(
+        hydrated.locationHints,
+        hydrated.locationHints?.region
+    );
+    const thirdPartyRolSurface = extractRolAndSurfaceFromFacts(criticalFacts);
+
+    // Poblar `structuredProposal.thirdPartyContract` directamente + compatibilidad `tenure` SIN fallback a CDV
+    const thirdPartyContractStructured = {
+        contractType: hydrated.contractType,
+        ...(hydrated.customTitleLabel ? { customTitleLabel: hydrated.customTitleLabel } : {}),
+        ...(cleanGrantorName ? { grantorName: cleanGrantorName } : {}),
+        ...(cleanGrantorTaxId ? { grantorTaxId: cleanGrantorTaxId } : {}),
+        ...(hydrated.operatorName ? { operatorName: hydrated.operatorName } : {}),
+        ...(hydrated.operatorTaxId ? { operatorTaxId: hydrated.operatorTaxId } : {}),
+        startDate: cleanStartDate,
+        endDate: cleanEndDate,
+        isIndefinite: Boolean(hydrated.isIndefinite),
+        ...(hydrated.relativeTermRule ? { relativeTermRule: hydrated.relativeTermRule } : {}),
+        ...(hydrated.notaryOrRegistryRef ? { notaryOrRegistryRef: hydrated.notaryOrRegistryRef } : {}),
+        ...(hydrated.repertorioNumber ? { repertorioNumber: hydrated.repertorioNumber } : {}),
+        notarizationDate: cleanNotarizationDate,
+        hipotecasInscribed: Boolean(hydrated.hipotecasInscribed),
+        hasCommercialFacultyEnami: hydrated.hasCommercialFacultyEnami ?? undefined,
+        patentPayerParty: hydrated.patentPayerParty,
+        ...(hydrated.executiveSummary ? { executiveSummary: hydrated.executiveSummary } : {}),
+        criticalFacts,
+        privateEconomicFacts,
+        extractedDeadlines,
+    };
+
+    const legacyCompatibleTenure = {
+        exploitationTitleType: hydrated.contractType,
+        ...(hydrated.customTitleLabel ? { customTitleLabel: hydrated.customTitleLabel } : {}),
+        ...(cleanGrantorName ? { thirdPartyGrantorName: cleanGrantorName } : {}),
+        ...(cleanGrantorTaxId ? { thirdPartyGrantorTaxId: cleanGrantorTaxId } : {}),
+        ...(cleanStartDate ? { thirdPartyStartDate: cleanStartDate } : {}),
+        thirdPartyEndDate: cleanEndDate,
+        isIndefinite: Boolean(hydrated.isIndefinite),
+        ...(hydrated.notaryOrRegistryRef ? { notaryOrRegistryRef: hydrated.notaryOrRegistryRef } : {}),
+        ...(hydrated.repertorioNumber ? { repertorioNumber: hydrated.repertorioNumber } : {}),
+        ...(cleanNotarizationDate ? { notarizationDate: cleanNotarizationDate } : {}),
+        hipotecasInscribed: Boolean(hydrated.hipotecasInscribed),
+        hasCommercialFacultyEnami: hydrated.hasCommercialFacultyEnami ?? undefined,
+        patentPayerParty: hydrated.patentPayerParty,
+        ...(rehydratedLocationHints?.commune ? { commune: rehydratedLocationHints.commune } : {}),
+        ...(rehydratedLocationHints?.region ? { region: rehydratedLocationHints.region } : {}),
+        ...thirdPartyRolSurface,
+    };
+
+    return {
+        mode: 'HYBRID_THIRD_PARTY_CONTRACT',
+        documentCategory: 'CONTRATO_TERCERO',
+        classificationConfidence: classification.confidence,
+        classificationEngine: classification.engineUsed,
+        summaryTitle:
+            hydrated.summaryTitle ||
+            hydrated.customTitleLabel ||
+            `Título Tercero (${hydrated.contractType})`,
+        executiveSummary: hydrated.executiveSummary || undefined,
+        proposedFields,
+        criticalFacts,
+        privateEconomicFacts,
+        locationHints: rehydratedLocationHints,
+        structuredProposal: {
+            thirdPartyContract: thirdPartyContractStructured,
+            tenure: legacyCompatibleTenure,
+        },
+        deterministicValidations: {
+            tenureFlags: [],
+            crossCheckFlags,
+            effectiveLegalExpiryDate,
+            taxIdChecks,
+        },
+        extractedDeadlines,
+        crossCheckFlags,
+        casMetadata,
+        pageStats,
+    };
+}

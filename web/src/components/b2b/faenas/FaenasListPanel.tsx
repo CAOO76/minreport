@@ -10,6 +10,8 @@ import type {
     OperationalEligibility,
 } from '../../../contracts/mining-projects.contracts';
 import {
+    deriveInstrumentExpiryLocal,
+    formatIsoToChileanDate,
     isIsoDateExpired,
     resolveInstrumentCategory,
     type FaenaListFilter,
@@ -32,6 +34,7 @@ interface ComputedRowAlerts {
     cdvObsolete: boolean;
     eligibility: OperationalEligibility;
     isBlockedLegal: boolean;
+    isDraft: boolean;
 }
 
 function resolveProjectAlerts(
@@ -40,40 +43,88 @@ function resolveProjectAlerts(
 ): ComputedRowAlerts {
     const summary = proj.alertsSummary;
     const ownership = proj.ownershipSummary;
+    const isDraft = proj.lifecycleState === 'DRAFT';
 
     const projAlerts = allAlerts.filter(
         (a) => a.projectId === proj.projectId && a.status !== 'RESOLVED'
     );
+    const summaryTopAlerts = Array.isArray(summary?.topAlerts) ? summary.topAlerts : [];
 
     const criticalFromList = projAlerts.filter((a) => a.severity === 'CRITICAL').length;
     const attentionFromList = projAlerts.filter((a) => a.severity === 'ATTENTION').length;
 
+    const derivedInstrumentExpiry = deriveInstrumentExpiryLocal({
+        explicitExpiryDate:
+            proj.instrumentSummary?.expiryDate ||
+            proj.instrumentDigest?.expiryDate ||
+            proj.sernageomin?.expiryDate ||
+            null,
+        resolutionDate:
+            proj.instrumentDigest?.resolutionDate ||
+            proj.sernageomin?.resolutionDate ||
+            null,
+        notificationDate:
+            proj.instrumentDigest?.art21NoticeDate ||
+            proj.sernageomin?.art21NoticeDate ||
+            null,
+        usefulLifeYears: proj.instrumentDigest?.usefulLifeYears ?? null,
+    }).expiryDate;
+
+    const isClosurePlanExpired =
+        isIsoDateExpired(proj.instrumentDigest?.closurePlanExpiryDate) ||
+        isIsoDateExpired(proj.sernageomin?.closurePlanExpiryDate);
+
+    const isInstrumentExpired =
+        Boolean(proj.instrumentSummary?.isExpired) ||
+        isIsoDateExpired(proj.instrumentSummary?.expiryDate) ||
+        isIsoDateExpired(proj.instrumentDigest?.expiryDate) ||
+        isIsoDateExpired(proj.sernageomin?.expiryDate) ||
+        isIsoDateExpired(derivedInstrumentExpiry) ||
+        isClosurePlanExpired;
+
+    const isLegalExpired = isIsoDateExpired(
+        proj.effectiveLegalExpiryDate || derivedInstrumentExpiry
+    );
+
+    const hasBlockingRuleAlert =
+        projAlerts.some(
+            (a) =>
+                a.blocking === true ||
+                a.ruleCode === 'INSTRUMENT_EXPIRED' ||
+                a.ruleCode === 'INSTRUMENT_EXPIRY_UNVERIFIED' ||
+                a.ruleCode === 'CLOSURE_PLAN_EXPIRED'
+        ) ||
+        summaryTopAlerts.some(
+            (a) =>
+                a.blocking === true ||
+                a.ruleCode === 'INSTRUMENT_EXPIRED' ||
+                a.ruleCode === 'INSTRUMENT_EXPIRY_UNVERIFIED' ||
+                a.ruleCode === 'CLOSURE_PLAN_EXPIRED'
+        );
+
     const explicitEligibility =
         proj.operationalEligibility || summary?.operationalEligibility;
     const hasBlockingFlag =
-        explicitEligibility === 'BLOCKED_LEGAL' ||
-        (summary?.blockingCount ?? 0) > 0 ||
-        projAlerts.some((a) => a.blocking === true) ||
-        proj.operationalStatus === 'TITLE_EXPIRED' ||
-        isIsoDateExpired(proj.effectiveLegalExpiryDate) ||
-        Boolean(proj.instrumentSummary?.isExpired);
-    const eligibility: OperationalEligibility = explicitEligibility
-        ? explicitEligibility
-        : proj.regulatoryStage === 'DESIGN_NO_EXPLOITATION'
+        !isDraft &&
+        (isLegalExpired ||
+            isInstrumentExpired ||
+            hasBlockingRuleAlert ||
+            (summary?.blockingCount ?? 0) > 0 ||
+            proj.operationalStatus === 'TITLE_EXPIRED' ||
+            explicitEligibility === 'BLOCKED_LEGAL');
+
+    const eligibility: OperationalEligibility = hasBlockingFlag
+        ? 'BLOCKED_LEGAL'
+        : proj.regulatoryStage === 'DESIGN_NO_EXPLOITATION' ||
+            explicitEligibility === 'DESIGN_ONLY'
           ? 'DESIGN_ONLY'
-          : hasBlockingFlag
-            ? 'BLOCKED_LEGAL'
-            : 'ELIGIBLE';
+          : 'ELIGIBLE';
     const isBlockedLegal = eligibility === 'BLOCKED_LEGAL';
 
     const criticalCount = Math.max(
         summary?.criticalCount ?? 0,
         criticalFromList,
-        proj.operationalStatus === 'TITLE_EXPIRED' ||
-            isIsoDateExpired(proj.effectiveLegalExpiryDate) ||
-            proj.instrumentSummary?.isExpired
-            ? 1
-            : 0
+        hasBlockingFlag ? 1 : 0
     );
     const attentionCount = Math.max(summary?.attentionCount ?? 0, attentionFromList);
     const openCount = Math.max(
@@ -90,6 +141,7 @@ function resolveProjectAlerts(
         cdvObsolete,
         eligibility,
         isBlockedLegal,
+        isDraft,
     };
 }
 
@@ -174,6 +226,9 @@ export const FaenasListPanel: React.FC<FaenasListPanelProps> = ({
                 return haystack.includes(needle);
             })
             .sort((a, b) => {
+                if (a.alertMeta.isDraft !== b.alertMeta.isDraft) {
+                    return a.alertMeta.isDraft ? -1 : 1;
+                }
                 if (a.alertMeta.isBlockedLegal !== b.alertMeta.isBlockedLegal) {
                     return a.alertMeta.isBlockedLegal ? -1 : 1;
                 }
@@ -201,17 +256,22 @@ export const FaenasListPanel: React.FC<FaenasListPanelProps> = ({
         { id: 'PROYECTO', label: t('b2b_faenas.filter_project') },
     ];
 
+    const isFilteredSearch = Boolean(searchTerm.trim()) || activeFilter !== 'ALL';
+
     return (
-        <div className="flex flex-col bg-[#FFFFFF] dark:bg-[#000000] text-[#0F172A] dark:text-[#F3F4F6] font-sans select-none rounded-none shadow-none">
-            {/* Cabecera Única h-12 estilo AssetList.tsx (Cero Kicker, Cero Badge Topología) */}
-            <header className="h-12 border-b border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000] flex items-center justify-between gap-[13px] sm:gap-[21px] shrink-0">
-                <h1 className="text-[0.8125rem] font-mono font-bold uppercase tracking-[0.05em] text-[#0F172A] dark:text-[#F3F4F6] shrink-0">
+        <div className="flex flex-col h-full w-full bg-[#FFFFFF] dark:bg-[#000000] text-[#0F172A] dark:text-[#F3F4F6] font-sans select-none rounded-none shadow-none">
+            {/* Cabecera Única Full-Bleed 56px estilo AssetList.tsx */}
+            <header className="h-14 px-fib-13 sm:px-fib-21 border-b border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000] flex items-center justify-between gap-fib-13 sm:gap-fib-21 shrink-0">
+                <h1 className="text-h1-header font-semibold text-[#0F172A] dark:text-[#F3F4F6] truncate">
                     {title || t('b2b_faenas.title')}
                 </h1>
 
-                <div className="flex items-center justify-end gap-[13px] flex-1 max-w-md">
+                <div className="flex items-center justify-end gap-fib-13 flex-1 max-w-md">
                     <div className="relative flex-1 flex items-center border-b border-[#E2E8F0] dark:border-[#12151C] focus-within:border-[#C68346] rounded-none">
-                        <span className="material-symbols-outlined text-[16px] text-[#94A3B8] dark:text-[#5A6072]">
+                        <span
+                            aria-hidden="true"
+                            className="material-symbols-outlined text-[18px] text-[#475569] dark:text-[#94A3B8]"
+                        >
                             search
                         </span>
                         <input
@@ -219,9 +279,10 @@ export const FaenasListPanel: React.FC<FaenasListPanelProps> = ({
                             value={searchTerm}
                             onChange={(e) => setSearchTerm(e.target.value)}
                             placeholder={t('b2b_faenas.search_placeholder')}
+                            aria-label={t('b2b_faenas.search_placeholder')}
                             autoComplete="off"
                             spellCheck={false}
-                            className="w-full h-8 px-[8px] bg-transparent text-[13px] font-sans text-[#0F172A] dark:text-[#F3F4F6] placeholder-[#94A3B8] dark:placeholder-[#5A6072] outline-none rounded-none select-text"
+                            className="w-full min-h-[48px] px-fib-8 bg-transparent text-body-main font-sans text-[#0F172A] dark:text-[#F3F4F6] placeholder-[#64748B] dark:placeholder-[#5A6072] outline-none rounded-none select-text"
                         />
                         {searchTerm && (
                             <button
@@ -229,9 +290,9 @@ export const FaenasListPanel: React.FC<FaenasListPanelProps> = ({
                                 onClick={() => setSearchTerm('')}
                                 title={t('b2b_faenas.clear_search')}
                                 aria-label={t('b2b_faenas.clear_search')}
-                                className="bg-transparent border-0 outline-none p-1 text-[#94A3B8] dark:text-[#5A6072] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors cursor-pointer rounded-none shadow-none inline-flex items-center justify-center"
+                                className="min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors cursor-pointer rounded-none shadow-none inline-flex items-center justify-center shrink-0"
                             >
-                                <span className="material-symbols-outlined text-[15px]">close</span>
+                                <span className="material-symbols-outlined text-[18px]">close</span>
                             </button>
                         )}
                     </div>
@@ -243,9 +304,9 @@ export const FaenasListPanel: React.FC<FaenasListPanelProps> = ({
                             onClick={onRequestNewSite}
                             title={t('b2b_faenas.btn_new_site')}
                             aria-label={t('b2b_faenas.btn_new_site')}
-                            className="min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-1 text-[#C68346] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors cursor-pointer rounded-none shadow-none flex items-center justify-center shrink-0"
+                            className="min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-fib-8 text-[#C68346] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors cursor-pointer rounded-none shadow-none flex items-center justify-center shrink-0"
                         >
-                            <span className="material-symbols-outlined text-[22px]">add</span>
+                            <span className="material-symbols-outlined text-[24px]">add</span>
                         </button>
                     )}
                 </div>
@@ -255,7 +316,7 @@ export const FaenasListPanel: React.FC<FaenasListPanelProps> = ({
             {projects.length > 1 && (
                 <nav
                     aria-label={t('b2b_faenas.title')}
-                    className="flex items-center gap-[8px] overflow-x-auto border-b border-[#E2E8F0] dark:border-[#12151C]"
+                    className="px-fib-13 sm:px-fib-21 flex items-center gap-fib-8 overflow-x-auto border-b border-[#E2E8F0] dark:border-[#12151C] shrink-0"
                 >
                     {filterItems.map((flt) => {
                         const isActive = activeFilter === flt.id;
@@ -267,174 +328,168 @@ export const FaenasListPanel: React.FC<FaenasListPanelProps> = ({
                                 type="button"
                                 onClick={() => setActiveFilter(flt.id)}
                                 className={cn(
-                                    'min-h-[40px] px-[13px] font-mono text-microcopy uppercase tracking-[0.05em] tabular-nums whitespace-nowrap bg-transparent border-0 border-b-2 transition-colors cursor-pointer rounded-none shadow-none',
+                                    'min-h-[48px] px-fib-13 font-mono text-data-dense uppercase tracking-[0.04em] tabular-nums whitespace-nowrap bg-transparent border-0 border-b-2 transition-colors cursor-pointer rounded-none shadow-none inline-flex items-center gap-fib-8',
                                     isActive
                                         ? 'border-[#C68346] text-[#0F172A] dark:text-[#F3F4F6] font-bold'
-                                        : isAlertsWithCrit
-                                          ? 'border-transparent text-[#C68346] hover:opacity-80'
-                                          : 'border-transparent text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
+                                        : 'border-transparent text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
                                 )}
                             >
-                                {flt.label}
+                                {isAlertsWithCrit && (
+                                    <span
+                                        aria-hidden="true"
+                                        className="material-symbols-outlined text-[16px] text-[#C68346]"
+                                    >
+                                        warning
+                                    </span>
+                                )}
+                                <span>{flt.label}</span>
                             </button>
                         );
                     })}
                 </nav>
             )}
 
-            {/* Lista plana divide-y sin tarjeta externa */}
-            {loading ? (
-                <div className="py-fib-34">
-                    <M3LinearProgress indeterminate ariaLabel={t('b2b_faenas.title')} />
-                </div>
-            ) : visibleProjects.length === 0 ? (
-                <div className="py-fib-55 text-center font-mono text-data-dense text-[#94A3B8] dark:text-[#5A6072]">
-                    {t('b2b_faenas.sites_empty')}
-                </div>
-            ) : (
-                <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
-                    {visibleProjects.map(
-                        ({ proj, alertMeta, instrumentCat, ownership, coverMediaUrl }) => {
-                            const hasCritical =
-                                alertMeta.isBlockedLegal ||
-                                alertMeta.criticalCount > 0 ||
-                                alertMeta.cdvObsolete;
-                            const hasAttention = !hasCritical && alertMeta.attentionCount > 0;
+            {/* Lista plana full-bleed divide-y sin tarjeta externa */}
+            <div className="flex-1 overflow-y-auto">
+                {loading ? (
+                    <div className="px-fib-13 sm:px-fib-21 py-fib-34">
+                        <M3LinearProgress indeterminate ariaLabel={t('b2b_faenas.title')} />
+                    </div>
+                ) : visibleProjects.length === 0 ? (
+                    <div className="px-fib-13 sm:px-fib-21 py-fib-55 text-center font-mono text-body-main text-[#64748B] dark:text-[#5A6072]">
+                        {isFilteredSearch && projects.length > 0
+                            ? t(
+                                  'b2b_faenas.search_no_results',
+                                  'Sin faenas coincidentes con el filtro actual.'
+                              )
+                            : t('b2b_faenas.sites_empty')}
+                    </div>
+                ) : (
+                    <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
+                        {visibleProjects.map(
+                            ({ proj, alertMeta, instrumentCat, ownership, coverMediaUrl }) => {
+                                const hasExceptionBar =
+                                    alertMeta.isDraft ||
+                                    alertMeta.isBlockedLegal ||
+                                    alertMeta.criticalCount > 0 ||
+                                    alertMeta.cdvObsolete;
 
-                            const ownershipText = ownership?.label
-                                ? ownership.label
-                                : ownership?.titleType
-                                  ? t(`b2b_faenas.title_${ownership.titleType}`, ownership.titleType)
-                                  : null;
+                                const instrumentLabel = t(
+                                    `b2b_faenas.tab_instrumento_${instrumentCat}`
+                                );
+                                const rolOrCode =
+                                    ownership?.rolNacionalMinero || proj.projectCode || null;
+                                const formattedExpiry = formatIsoToChileanDate(
+                                    proj.effectiveLegalExpiryDate
+                                );
 
-                            const instrumentLabel = t(
-                                `b2b_faenas.tab_instrumento_${instrumentCat}`
-                            );
-                            const locationParts = [proj.commune, proj.region]
-                                .map((s) => (s || '').trim())
-                                .filter(Boolean)
-                                .join(', ');
-                            const rolOrCode =
-                                ownership?.rolNacionalMinero || proj.projectCode || null;
+                                // Línea 2: máximo 3 datos (Comuna · Instrumento · Vencimiento DD-MM-AAAA)
+                                const metaSegments = [
+                                    proj.commune?.trim() || proj.region?.trim() || null,
+                                    instrumentLabel,
+                                    formattedExpiry || null,
+                                ]
+                                    .filter((seg): seg is string => Boolean(seg))
+                                    .slice(0, 3);
 
-                            const metaSegments = [
-                                'CL',
-                                locationParts || null,
-                                ownershipText,
-                                instrumentLabel,
-                                proj.effectiveLegalExpiryDate
-                                    ? `${t('b2b_faenas.legal_expiry_prefix')} ${proj.effectiveLegalExpiryDate.slice(0, 10)}`
-                                    : null,
-                            ].filter(Boolean);
-
-                            return (
-                                <div
-                                    key={proj.projectId}
-                                    role="button"
-                                    tabIndex={0}
-                                    onClick={() => onSelectProject(proj.projectId)}
-                                    onKeyDown={(e) => {
-                                        if (e.key === 'Enter' || e.key === ' ') {
-                                            e.preventDefault();
-                                            onSelectProject(proj.projectId);
+                                // Derecha: máximo 1 indicador por excepción (silencioso en nominal)
+                                const rightIndicator = alertMeta.isDraft
+                                    ? {
+                                          icon: 'edit_note',
+                                          label: t('b2b_faenas.draft_badge', 'BORRADOR'),
+                                      }
+                                    : alertMeta.isBlockedLegal
+                                      ? {
+                                            icon: 'warning',
+                                            label: t(
+                                                'b2b_faenas.eligibility_blocked_short',
+                                                'BLOQUEADA'
+                                            ),
                                         }
-                                    }}
-                                    className={cn(
-                                        'w-full min-h-[60px] py-[13px] px-[13px] flex items-center justify-between gap-[13px] border-l-[3px] bg-transparent hover:bg-[#F8FAFC] dark:hover:bg-[#07090D] transition-colors cursor-pointer rounded-none shadow-none',
-                                        hasCritical
-                                            ? 'border-l-[#C68346]'
-                                            : hasAttention
-                                              ? 'border-l-[#00AEEF]'
-                                              : 'border-l-transparent'
-                                    )}
-                                >
-                                    <div className="flex items-center gap-[13px] min-w-0 flex-1">
-                                        {coverMediaUrl && (
-                                            <SecureCasThumbnail
-                                                src={coverMediaUrl}
-                                                alt={proj.projectName}
-                                                tenantId={proj.tenantId}
-                                                fallbackIcon="image"
-                                                className="w-10 h-10"
-                                            />
+                                      : alertMeta.criticalCount > 0 || alertMeta.cdvObsolete
+                                        ? {
+                                              icon: 'warning',
+                                              label:
+                                                  alertMeta.criticalCount > 0
+                                                      ? t('b2b_faenas.alerts_critical_short', {
+                                                            count: alertMeta.criticalCount,
+                                                        })
+                                                      : t('b2b_faenas.cdv_obsolete_short'),
+                                          }
+                                        : null;
+
+                                return (
+                                    <div
+                                        key={proj.projectId}
+                                        className={cn(
+                                            'w-full min-h-[64px] flex items-center justify-between gap-fib-8 border-l-[3px] bg-transparent hover:bg-[#F8FAFC] dark:hover:bg-[#07090D] transition-colors rounded-none shadow-none',
+                                            hasExceptionBar
+                                                ? 'border-l-[#C68346]'
+                                                : 'border-l-transparent'
                                         )}
-                                        <div className="min-w-0 flex-1 space-y-[4px]">
-                                            <div className="flex items-center gap-[8px] min-w-0">
-                                                <span className="font-semibold text-body-main text-[#0F172A] dark:text-[#F3F4F6] truncate">
-                                                    {proj.projectName}
-                                                </span>
-                                                {rolOrCode && (
-                                                    <span className="inline-flex items-center gap-[4px] font-mono text-microcopy tabular-nums text-[#475569] dark:text-[#8A93A6] shrink-0 select-text">
-                                                        <span>{rolOrCode}</span>
-                                                        <CopyButton value={rolOrCode} />
+                                    >
+                                        <button
+                                            type="button"
+                                            onClick={() => onSelectProject(proj.projectId)}
+                                            className="flex-1 min-w-0 min-h-[64px] py-fib-13 pl-fib-13 sm:pl-fib-21 pr-fib-8 text-left bg-transparent border-0 outline-none cursor-pointer flex items-center gap-fib-13 rounded-none shadow-none"
+                                        >
+                                            {coverMediaUrl && (
+                                                <SecureCasThumbnail
+                                                    src={coverMediaUrl}
+                                                    alt={proj.projectName}
+                                                    tenantId={proj.tenantId}
+                                                    fallbackIcon="image"
+                                                    className="w-12 h-12 shrink-0"
+                                                />
+                                            )}
+
+                                            <div className="min-w-0 flex-1 space-y-[4px]">
+                                                <div className="flex flex-wrap items-baseline gap-x-fib-13 gap-y-[2px] min-w-0">
+                                                    <span className="font-semibold text-[16px] leading-[1.35] text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                                                        {proj.projectName}
                                                     </span>
+                                                    {rolOrCode && (
+                                                        <span className="font-mono text-data-dense tabular-nums text-[#475569] dark:text-[#94A3B8] shrink-0 select-text">
+                                                            {rolOrCode}
+                                                        </span>
+                                                    )}
+                                                </div>
+
+                                                {metaSegments.length > 0 && (
+                                                    <div className="font-mono text-data-dense tabular-nums text-[#475569] dark:text-[#94A3B8] truncate">
+                                                        {metaSegments.join(' · ')}
+                                                    </div>
                                                 )}
                                             </div>
-                                            <div className="font-mono text-microcopy tabular-nums text-[#475569] dark:text-[#8A93A6] truncate">
-                                                {metaSegments.join(' · ')}
-                                            </div>
+                                        </button>
+
+                                        {/* Controles hermanos fuera del botón de fila (sin botones anidados) */}
+                                        <div className="flex items-center gap-fib-8 pr-fib-13 sm:pr-fib-21 shrink-0">
+                                            {rolOrCode && <CopyButton value={rolOrCode} />}
+
+                                            {rightIndicator && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => onSelectProject(proj.projectId)}
+                                                    className="min-h-[48px] bg-transparent border-0 outline-none inline-flex items-center gap-[6px] font-mono text-data-dense font-bold tabular-nums uppercase text-[#0F172A] dark:text-[#F3F4F6] cursor-pointer rounded-none shadow-none"
+                                                >
+                                                    <span
+                                                        aria-hidden="true"
+                                                        className="material-symbols-outlined text-[18px] text-[#C68346]"
+                                                    >
+                                                        {rightIndicator.icon}
+                                                    </span>
+                                                    <span>{rightIndicator.label}</span>
+                                                </button>
+                                            )}
                                         </div>
                                     </div>
-
-                                    <div className="flex items-center gap-[13px] shrink-0">
-                                        {alertMeta.isBlockedLegal ? (
-                                            <span className="inline-flex items-center gap-[4px] font-mono text-microcopy font-bold tabular-nums uppercase text-[#C68346]">
-                                                <span className="material-symbols-outlined text-[16px]">
-                                                    warning
-                                                </span>
-                                                <span>{t('b2b_faenas.eligibility_blocked')}</span>
-                                            </span>
-                                        ) : (
-                                            <>
-                                                {alertMeta.eligibility === 'ELIGIBLE' && (
-                                                    <span className="inline-flex items-center gap-[4px] font-mono text-microcopy font-bold tabular-nums uppercase text-[#00AEEF]">
-                                                        <span className="material-symbols-outlined text-[16px]">
-                                                            verified
-                                                        </span>
-                                                        <span>
-                                                            {t('b2b_faenas.eligibility_eligible_short')}
-                                                        </span>
-                                                    </span>
-                                                )}
-                                                {(alertMeta.criticalCount > 0 ||
-                                                    alertMeta.cdvObsolete) && (
-                                                    <span className="inline-flex items-center gap-[4px] font-mono text-microcopy font-bold tabular-nums uppercase text-[#C68346]">
-                                                        <span className="material-symbols-outlined text-[16px]">
-                                                            warning
-                                                        </span>
-                                                        <span>
-                                                            {alertMeta.criticalCount > 0
-                                                                ? t(
-                                                                      'b2b_faenas.alerts_critical_short',
-                                                                      {
-                                                                          count: alertMeta.criticalCount,
-                                                                      }
-                                                                  )
-                                                                : t('b2b_faenas.cdv_obsolete_short')}
-                                                        </span>
-                                                    </span>
-                                                )}
-                                            </>
-                                        )}
-                                        {hasAttention && (
-                                            <span className="inline-flex items-center gap-[4px] font-mono text-microcopy font-bold tabular-nums uppercase text-[#00AEEF]">
-                                                <span>
-                                                    {t('b2b_faenas.alerts_attention_short', {
-                                                        count: alertMeta.attentionCount,
-                                                    })}
-                                                </span>
-                                            </span>
-                                        )}
-                                        <span className="material-symbols-outlined text-[18px] text-[#94A3B8] dark:text-[#5A6072]">
-                                            chevron_right
-                                        </span>
-                                    </div>
-                                </div>
-                            );
-                        }
-                    )}
-                </div>
-            )}
+                                );
+                            }
+                        )}
+                    </div>
+                )}
+            </div>
         </div>
     );
 };
