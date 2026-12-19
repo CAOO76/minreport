@@ -472,9 +472,11 @@ export interface GeoStampHashInput {
     moduleId: GeoReportStampModule | string;
     entityType: string;
     entityId: string;
-    fix: CanonicalGeoFix;
+    fix: Pick<CanonicalGeoFix, 'lat' | 'lng' | 'source' | 'capturedAt' | 'utm'>;
     label?: string;
 }
+
+export type DeterministicGeoStampHashInput = GeoStampHashInput;
 
 /**
  * Calcula huella determinista SHA-256 de un sello georreferenciado.
@@ -510,9 +512,12 @@ function escapeXmlStrict(raw: string): string {
 export interface GeoStampSvgOptions {
     label?: string;
     stampId?: string;
+    scaleLabel?: string;
     width?: number;
     height?: number;
 }
+
+export type GeoStampVectorSvgOptions = GeoStampSvgOptions;
 
 /**
  * Genera el SVG vectorial de recorte cartográfico industrial oscuro para informes técnicos.
@@ -540,7 +545,11 @@ export function buildGeoStampVectorSvg(fix: CanonicalGeoFix, options: GeoStampSv
 
     // Escala métrica dinámica
     const scaleMeters = acc <= 15 ? 25 : acc <= 50 ? 50 : acc <= 200 ? 250 : acc <= 1000 ? 1000 : 5000;
-    const scaleLabel = scaleMeters >= 1000 ? `${scaleMeters / 1000} km` : `${scaleMeters} m`;
+    const scaleLabel = options.scaleLabel
+        ? escapeXmlStrict(String(options.scaleLabel).slice(0, 24))
+        : scaleMeters >= 1000
+          ? `${scaleMeters / 1000} km`
+          : `${scaleMeters} m`;
 
     const gridLines: string[] = [];
     for (let x = 42; x < width; x += 42) {

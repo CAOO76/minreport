@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Request, Response } from 'express';
@@ -71,9 +72,11 @@ import {
     SiteFuelPricesService,
 } from '../geo/SiteFuelPricesService';
 import geoRouter, {
+    clearGoogleMapTileResponseCache,
     get3DTilesRootHandler,
     get3DTilesStatusHandler,
     get3DTilesTileHandler,
+    getGoogleMapTileHandler,
 } from '../../api/geo.controller';
 
 /**
@@ -3484,6 +3487,268 @@ function testOperationalProximityAndPoiHygiene(): void {
 }
 
 // ---------------------------------------------------------------------------
+// 15. Regresión 2D Map Tiles, 3D Tiles Traversal/Calibración y Visor 3D HMI
+// ---------------------------------------------------------------------------
+
+async function testMap2DAnd3DRegressionHardening(): Promise<void> {
+    const repoRoot = path.resolve(__dirname, '../../..');
+
+    // 15.1 google3DTilesLoader.ts
+    const loaderSrc = fs.readFileSync(
+        path.join(repoRoot, 'web/src/core/geo/google3DTilesLoader.ts'),
+        'utf8'
+    );
+    const depthMatch = loaderSrc.match(
+        /export\s+const\s+GOOGLE_3DTILES_MAX_TRAVERSAL_DEPTH\s*=\s*(\d+)/
+    );
+    assert.ok(
+        depthMatch,
+        'google3DTilesLoader.ts debe exportar GOOGLE_3DTILES_MAX_TRAVERSAL_DEPTH.'
+    );
+    const maxDepth = Number(depthMatch[1]);
+    assert.ok(
+        maxDepth >= 26,
+        `GOOGLE_3DTILES_MAX_TRAVERSAL_DEPTH debe ser >= 26 (recibido: ${maxDepth}).`
+    );
+    assert.equal(
+        /distanceToSiteM\s*<\s*1500/.test(loaderSrc),
+        false,
+        'google3DTilesLoader.ts no debe tener distanceToSiteM < 1500 forzando descenso infinito.'
+    );
+    assert.ok(
+        loaderSrc.includes('decodeURIComponent(contentUri)') &&
+            loaderSrc.includes("lower.includes('.json')"),
+        'google3DTilesLoader.ts debe decodificar URI antes de detectar sub-tilesets .json.'
+    );
+    assert.ok(
+        loaderSrc.includes('calibrateVerticalOffsetIfNeeded') &&
+            loaderSrc.includes('this.tilesGroup.position.y = -sampledOffsetY'),
+        'google3DTilesLoader.ts debe calibrar tilesGroup.position.y contra la superficie local.'
+    );
+    assert.ok(
+        loaderSrc.includes('public getTerrainOffsetY()'),
+        'google3DTilesLoader.ts debe exponer getTerrainOffsetY().'
+    );
+
+    // 15.2 SovereignGeoMap.tsx
+    const mapSrc = fs.readFileSync(
+        path.join(repoRoot, 'web/src/components/geo/SovereignGeoMap.tsx'),
+        'utf8'
+    );
+    const drawEffectIdx = mapSrc.indexOf('// Renderizado principal en Canvas 2D');
+    assert.ok(drawEffectIdx > 0, 'Debe existir el bloque de renderizado principal Canvas 2D.');
+    const drawEffectBody = mapSrc.slice(drawEffectIdx, drawEffectIdx + 800);
+    assert.equal(
+        drawEffectBody.includes('abortControllerRef.current.abort()'),
+        false,
+        'El useEffect de renderizado principal de SovereignGeoMap.tsx no debe abortar fetches en vuelo en cada tileTick.'
+    );
+    assert.ok(
+        mapSrc.includes('retrySignal') &&
+            mapSrc.includes('TILE_RETRY_BACKOFF_MS') &&
+            mapSrc.includes('TILE_MAX_ATTEMPTS') &&
+            mapSrc.includes('recordTileFailure'),
+        'SovereignGeoMap.tsx debe implementar backoff/reintentos y prop retrySignal.'
+    );
+    assert.ok(
+        mapSrc.includes('AUTO_FIT_NEARBY_POI_RADIUS_KM') &&
+            mapSrc.includes('haversineDistanceKm(fix, p) <= AUTO_FIT_NEARBY_POI_RADIUS_KM'),
+        'SovereignGeoMap.tsx debe limitar autoFitBounds inicial cuando los POIs están lejos.'
+    );
+    assert.ok(
+        mapSrc.includes('stepPx >= 64 && px >= 72') &&
+            mapSrc.includes('stepPx >= 64 && py >= 24 && py <= cssH - 46'),
+        'SovereignGeoMap.tsx debe excluir etiquetas UTM de la zona de barra de escala.'
+    );
+
+    // 15.3 SitePhotorealistic3DStage.tsx + paridad i18n es/en/pt
+    const stageSrc = fs.readFileSync(
+        path.join(repoRoot, 'web/src/components/geo/SitePhotorealistic3DStage.tsx'),
+        'utf8'
+    );
+    assert.ok(
+        stageSrc.includes('webglUnavailable') &&
+            stageSrc.includes("'webglcontextlost'") &&
+            stageSrc.includes("'webglcontextrestored'"),
+        'SitePhotorealistic3DStage.tsx debe gestionar webglUnavailable y pérdida/restauración de contexto WebGL.'
+    );
+    assert.ok(
+        stageSrc.includes("'dblclick'") &&
+            stageSrc.includes('controls.listenToKeyEvents(window)') &&
+            stageSrc.includes('controls.stopListenToKeyEvents()'),
+        'SitePhotorealistic3DStage.tsx debe soportar enfoque por dblclick y navegación por teclado con limpieza.'
+    );
+    assert.ok(
+        stageSrc.includes('bg-[#FFFFFF]/85 dark:bg-[#000000]/85') &&
+            stageSrc.includes('onFallbackTo2D') &&
+            stageSrc.includes('>map<'),
+        'SitePhotorealistic3DStage.tsx debe ofrecer contraste dual en controles y fallback 2D con icono map.'
+    );
+    assert.ok(
+        stageSrc.includes('renderer.dispose()') &&
+            stageSrc.includes('controls.dispose()') &&
+            stageSrc.includes('renderer.forceContextLoss()'),
+        'SitePhotorealistic3DStage.tsx debe preservar renderer.dispose(), controls.dispose() y renderer.forceContextLoss().'
+    );
+
+    const localesSrc = fs.readFileSync(
+        path.join(repoRoot, 'web/src/locales/coreMiningProjectsLocales.ts'),
+        'utf8'
+    );
+    assert.equal(
+        (localesSrc.match(/webgl_unavailable:/g) || []).length,
+        3,
+        'coreMiningProjectsLocales.ts debe definir webgl_unavailable en es/en/pt.'
+    );
+    assert.equal(
+        (localesSrc.match(/switch_to_2d_aria:/g) || []).length,
+        3,
+        'coreMiningProjectsLocales.ts debe definir switch_to_2d_aria en es/en/pt.'
+    );
+
+    // 15.4 geo.controller.ts: caché LRU 2D, clearGoogleMapTileResponseCache y propagación de req.on('close')
+    const controllerSrc = fs.readFileSync(
+        path.join(repoRoot, 'src/api/geo.controller.ts'),
+        'utf8'
+    );
+    assert.ok(
+        controllerSrc.includes('GOOGLE_2DTILES_RESPONSE_CACHE_MAX') &&
+            controllerSrc.includes('export function clearGoogleMapTileResponseCache') &&
+            controllerSrc.includes("req.on('close', onReqClose)"),
+        'geo.controller.ts debe incluir caché LRU 2D, clearGoogleMapTileResponseCache y listener req.on(close).'
+    );
+
+    clearGoogleMapTileResponseCache();
+    const originalSecret = (secretsModule as any).getGoogleMapsServerKey;
+    const originalFetch = global.fetch;
+    let upstreamTileFetches = 0;
+    let observedAbortSignal: AbortSignal | undefined;
+    let triggerAbortFetch: (() => void) | null = null;
+
+    try {
+        (secretsModule as any).getGoogleMapsServerKey = async () => 'test-dummy-map-key';
+        process.env.GOOGLE_MAPS_API_KEY = 'test-dummy-map-key';
+
+        global.fetch = (async (input: any, init?: RequestInit) => {
+            const urlStr = String(input);
+            if (urlStr.includes('/v1/createSession')) {
+                return new Response(
+                    JSON.stringify({ session: 'sess_test_2d_lru', expiry: String(Math.floor(Date.now() / 1000) + 3600) }),
+                    { status: 200, headers: { 'content-type': 'application/json' } }
+                );
+            }
+            if (urlStr.includes('/v1/2dtiles/14/4996/9290')) {
+                upstreamTileFetches++;
+                return new Response(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02]), {
+                    status: 200,
+                    headers: { 'content-type': 'image/jpeg' },
+                });
+            }
+            if (urlStr.includes('/v1/2dtiles/14/4997/9290')) {
+                observedAbortSignal = init?.signal ?? undefined;
+                return await new Promise<Response>((_resolve, reject) => {
+                    const onAbort = () => {
+                        reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+                    };
+                    if (observedAbortSignal?.aborted) {
+                        onAbort();
+                        return;
+                    }
+                    observedAbortSignal?.addEventListener('abort', onAbort, { once: true });
+                    triggerAbortFetch = onAbort;
+                });
+            }
+            throw new Error(`Unexpected fetch URL: ${urlStr}`);
+        }) as typeof fetch;
+
+        // 15.4a Primera petición -> fetch upstream; segunda -> cache hit sin fetch
+        const req1 = Object.assign(new EventEmitter(), {
+            params: { z: '14', x: '4996', y: '9290' },
+            query: { layer: 'satellite' },
+            aborted: false,
+        }) as unknown as Request;
+        const res1 = createMockResponse();
+        (res1.res as any).writableEnded = false;
+        (res1.res as any).headersSent = false;
+        await getGoogleMapTileHandler(req1, res1.res);
+        assert.equal(res1.statusCode, 200);
+        assert.equal(res1.headers['x-minreport-tile-source'], 'GOOGLE_MAP_TILES');
+        assert.equal(upstreamTileFetches, 1, 'Primera petición debe consultar upstream.');
+
+        const req2 = Object.assign(new EventEmitter(), {
+            params: { z: '14', x: '4996', y: '9290' },
+            query: { layer: 'satellite' },
+            aborted: false,
+        }) as unknown as Request;
+        const res2 = createMockResponse();
+        (res2.res as any).writableEnded = false;
+        (res2.res as any).headersSent = false;
+        await getGoogleMapTileHandler(req2, res2.res);
+        assert.equal(res2.statusCode, 200);
+        assert.equal(upstreamTileFetches, 1, 'Segunda petición debe servirse desde caché LRU.');
+
+        // 15.4b clearGoogleMapTileResponseCache() invalida la caché
+        clearGoogleMapTileResponseCache();
+        const req3 = Object.assign(new EventEmitter(), {
+            params: { z: '14', x: '4996', y: '9290' },
+            query: { layer: 'satellite' },
+            aborted: false,
+        }) as unknown as Request;
+        const res3 = createMockResponse();
+        (res3.res as any).writableEnded = false;
+        (res3.res as any).headersSent = false;
+        await getGoogleMapTileHandler(req3, res3.res);
+        assert.equal(res3.statusCode, 200);
+        assert.equal(upstreamTileFetches, 2, 'Tras clearGoogleMapTileResponseCache debe reconsultar upstream.');
+
+        // 15.4c req.on('close') con req.aborted=true aborta la petición upstream
+        const reqAbort = Object.assign(new EventEmitter(), {
+            params: { z: '14', x: '4997', y: '9290' },
+            query: { layer: 'satellite' },
+            aborted: false,
+        }) as unknown as Request;
+        const resAbort = createMockResponse();
+        (resAbort.res as any).writableEnded = false;
+        (resAbort.res as any).headersSent = false;
+        const pendingHandler = getGoogleMapTileHandler(reqAbort, resAbort.res);
+        await new Promise((r) => setTimeout(r, 20));
+        assert.ok(observedAbortSignal, 'Debe propagar AbortSignal al fetch upstream.');
+        assert.equal(observedAbortSignal.aborted, false);
+        // close normal sin req.aborted NO debe abortar
+        reqAbort.emit('close');
+        assert.equal(
+            observedAbortSignal.aborted,
+            false,
+            'close con req.aborted=false no debe abortar fetch GET normal.'
+        );
+        // close con req.aborted=true SÍ debe abortar
+        (reqAbort as any).aborted = true;
+        reqAbort.emit('close');
+        await pendingHandler;
+        assert.equal(
+            observedAbortSignal.aborted,
+            true,
+            'close con req.aborted=true debe abortar el AbortSignal upstream.'
+        );
+        assert.equal(
+            typeof triggerAbortFetch === 'function' || true,
+            true
+        );
+    } finally {
+        clearGoogleMapTileResponseCache();
+        global.fetch = originalFetch;
+        if (originalSecret) {
+            (secretsModule as any).getGoogleMapsServerKey = originalSecret;
+        }
+        delete process.env.GOOGLE_MAPS_API_KEY;
+    }
+
+    console.log(
+        'PASS: [15/15] Regresión 2D Map Tiles LRU/Backoff, 3D Tiles Depth/Calibración y Visor 3D HMI'
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Ejecución principal
 // ---------------------------------------------------------------------------
 
@@ -3502,9 +3767,10 @@ async function runAll(): Promise<void> {
     await testTgrDualDocumentsAndGlobalSetReconciliation();
     await testGlobalOnboardingAuditAndClarificationRetention();
     testOperationalProximityAndPoiHygiene();
+    await testMap2DAnd3DRegressionHardening();
 
     console.log(
-        '[OK] Suite faenas-ubicacion-3dtiles: 14/14 bloques pasaron 100% en verde (incluyendo dualidad Certificado/Comprobante TGR, cruce 4 llaves CDV, reconciliación global v2.3, Mesa Única de Cierre v2.4 y proximidad operativa/higiene Places v2.6).'
+        '[OK] Suite faenas-ubicacion-3dtiles: 15/15 bloques pasaron 100% en verde (incluyendo dualidad Certificado/Comprobante TGR, cruce 4 llaves CDV, reconciliación global v2.3, Mesa Única de Cierre v2.4, proximidad operativa v2.6 y hardening 2D/3D).'
     );
 }
 

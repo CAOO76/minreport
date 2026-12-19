@@ -1779,6 +1779,7 @@ export const StepUpActionTypeSchema = z.enum([
     'DOCUMENT_COMMIT_HITL',
     'MANAGER_ASSIGN',
     'STAFF_MUTATION',
+    'GIS_FEATURE_CRITICAL',
     'OTHER',
 ]);
 export type StepUpActionType = z.infer<typeof StepUpActionTypeSchema>;
@@ -1899,3 +1900,171 @@ export const ReprocessCasResponseSchema = z.object({
     effectiveLegalExpiryDate: IsoDateStringSchema.nullable().optional(),
 });
 export type ReprocessCasResponse = z.infer<typeof ReprocessCasResponseSchema>;
+
+// ── 8. Capas Operacionales GIS de Faena, Rutas y Perfil de Elevación ─────────
+
+export const SiteWaypointCategorySchema = z.enum([
+    'BOCAMINA',
+    'ACOPIO',
+    'BOTADERO',
+    'POLVORIN',
+    'ZONA_SEGURIDAD',
+    'ACCESO',
+    'PLANTA',
+]);
+export type SiteWaypointCategory = z.infer<typeof SiteWaypointCategorySchema>;
+
+export const SiteGisFeatureKindSchema = z.enum([
+    'WAYPOINT',
+    'FREE_TRACK',
+    'ROAD_ROUTE',
+    'POLYGON',
+    'BLAST_RADIUS',
+]);
+export type SiteGisFeatureKind = z.infer<typeof SiteGisFeatureKindSchema>;
+
+export const SiteGisFeatureSourceSchema = z.enum([
+    'MANUAL',
+    'GOOGLE_ROUTES',
+    'GOOGLE_ELEVATION',
+    'KMZ_IMPORT',
+    'HAVERSINE_ESTIMATE',
+]);
+export type SiteGisFeatureSource = z.infer<typeof SiteGisFeatureSourceSchema>;
+
+export const SiteGisVertexSchema = z.object({
+    lat: z.number().finite().min(-85.05112878).max(85.05112878),
+    lng: z.number().finite().min(-180).max(180),
+    altM: z.number().finite().nullable().optional(),
+    utmFormatted: z.string().trim().max(120).optional(),
+});
+export type SiteGisVertex = z.infer<typeof SiteGisVertexSchema>;
+
+export const SiteGisMetricsSchema = z.object({
+    distanceM: z.number().nonnegative().optional(),
+    areaM2: z.number().nonnegative().optional(),
+    areaHa: z.number().nonnegative().optional(),
+    perimeterM: z.number().nonnegative().optional(),
+    bearingDeg: z.number().min(0).max(360).optional(),
+    elevationGainM: z.number().nonnegative().optional(),
+    elevationLossM: z.number().nonnegative().optional(),
+    maxGradePct: z.number().nonnegative().optional(),
+    maxSlopeDeg: z.number().min(0).max(90).optional(),
+    durationMin: z.number().nonnegative().optional(),
+    heavyVehicleDurationMin: z.number().nonnegative().optional(),
+    hasUnpavedApproachWarning: z.boolean().optional(),
+});
+export type SiteGisMetrics = z.infer<typeof SiteGisMetricsSchema>;
+
+export const SiteGisFeatureSchema = z.object({
+    id: z.string().trim().min(1).max(128),
+    projectId: z.string().trim().min(1).max(128),
+    tenantId: z.string().trim().min(1).max(128),
+    kind: SiteGisFeatureKindSchema,
+    name: z.string().trim().min(1).max(160),
+    category: SiteWaypointCategorySchema.nullable().optional(),
+    radiusM: z.number().positive().max(50_000).nullable().optional(),
+    vertices: z.array(SiteGisVertexSchema).min(1).max(500),
+    encodedPolyline: z.string().max(100_000).nullable().optional(),
+    metrics: SiteGisMetricsSchema,
+    gradeAlert: z.boolean().optional(),
+    rampCriticalAlert: z.boolean().optional(),
+    slopeAlert: z.boolean().optional(),
+    notes: z.string().trim().max(600).nullable().optional(),
+    source: SiteGisFeatureSourceSchema,
+    createdByUid: z.string().trim().min(1).max(128),
+    createdByRole: z.string().trim().max(64).optional(),
+    createdAtIso: z.string().trim().min(10).max(64),
+    updatedAtIso: z.string().trim().min(10).max(64),
+});
+export type SiteGisFeature = z.infer<typeof SiteGisFeatureSchema>;
+
+export const CreateSiteGisFeaturePayloadSchema = z.object({
+    kind: SiteGisFeatureKindSchema,
+    name: z.string().trim().min(1).max(160),
+    category: SiteWaypointCategorySchema.nullable().optional(),
+    radiusM: z.number().positive().max(50_000).nullable().optional(),
+    vertices: z.array(SiteGisVertexSchema).min(1).max(500),
+    encodedPolyline: z.string().max(100_000).nullable().optional(),
+    metrics: SiteGisMetricsSchema.optional(),
+    notes: z.string().trim().max(600).nullable().optional(),
+    source: SiteGisFeatureSourceSchema.optional().default('MANUAL'),
+    confirmationKeyword: z.literal('ACTUALIZAR').optional(),
+    stepUpProof: z.string().trim().min(16).max(256).optional(),
+});
+export type CreateSiteGisFeaturePayload = z.infer<typeof CreateSiteGisFeaturePayloadSchema>;
+
+export const UpdateSiteGisFeaturePayloadSchema = z.object({
+    name: z.string().trim().min(1).max(160).optional(),
+    category: SiteWaypointCategorySchema.nullable().optional(),
+    radiusM: z.number().positive().max(50_000).nullable().optional(),
+    vertices: z.array(SiteGisVertexSchema).min(1).max(500).optional(),
+    encodedPolyline: z.string().max(100_000).nullable().optional(),
+    metrics: SiteGisMetricsSchema.optional(),
+    notes: z.string().trim().max(600).nullable().optional(),
+    source: SiteGisFeatureSourceSchema.optional(),
+    confirmationKeyword: z.literal('ACTUALIZAR').optional(),
+    stepUpProof: z.string().trim().min(16).max(256).optional(),
+});
+export type UpdateSiteGisFeaturePayload = z.infer<typeof UpdateSiteGisFeaturePayloadSchema>;
+
+export const DeleteSiteGisFeaturePayloadSchema = z.object({
+    confirmationKeyword: z.literal('ACTUALIZAR').optional(),
+    stepUpProof: z.string().trim().min(16).max(256).optional(),
+});
+export type DeleteSiteGisFeaturePayload = z.infer<typeof DeleteSiteGisFeaturePayloadSchema>;
+
+export function isCriticalSiteGisFeature(
+    kind: SiteGisFeatureKind,
+    category?: SiteWaypointCategory | null
+): boolean {
+    return kind === 'BLAST_RADIUS' || category === 'POLVORIN' || category === 'ZONA_SEGURIDAD';
+}
+
+const GeoLatLngPointSchema = z.object({
+    lat: z.number().finite().min(-85.05112878).max(85.05112878),
+    lng: z.number().finite().min(-180).max(180),
+});
+
+export const GeoRouteRequestSchema = z.object({
+    origin: GeoLatLngPointSchema,
+    destination: GeoLatLngPointSchema,
+    intermediates: z.array(GeoLatLngPointSchema).max(10).optional().default([]),
+});
+export type GeoRouteRequest = z.infer<typeof GeoRouteRequestSchema>;
+
+export const GeoRouteResponseSchema = z.object({
+    ok: z.boolean(),
+    cached: z.boolean().optional(),
+    distanceM: z.number().nonnegative(),
+    distanceKm: z.number().nonnegative(),
+    durationMin: z.number().nonnegative(),
+    heavyVehicleDurationMin: z.number().nonnegative(),
+    encodedPolyline: z.string().max(100_000).nullable(),
+    hasUnpavedApproachWarning: z.boolean(),
+    source: z.enum(['GOOGLE_ROUTES', 'HAVERSINE_ESTIMATE']),
+});
+export type GeoRouteResponse = z.infer<typeof GeoRouteResponseSchema>;
+
+export const GeoElevationProfileRequestSchema = z.object({
+    points: z.array(GeoLatLngPointSchema).min(2).max(50),
+    samples: z.number().int().min(2).max(128).optional().default(32),
+});
+export type GeoElevationProfileRequest = z.infer<typeof GeoElevationProfileRequestSchema>;
+
+export const GeoElevationProfileSampleSchema = z.object({
+    lat: z.number().finite().min(-90).max(90),
+    lng: z.number().finite().min(-180).max(180),
+    distM: z.number().nonnegative(),
+    elevationM: z.number().finite(),
+    resolutionM: z.number().nonnegative().nullable().optional(),
+});
+export type GeoElevationProfileSample = z.infer<typeof GeoElevationProfileSampleSchema>;
+
+export const GeoElevationProfileResponseSchema = z.object({
+    ok: z.boolean(),
+    cached: z.boolean().optional(),
+    samples: z.array(GeoElevationProfileSampleSchema).max(128),
+    source: z.enum(['GOOGLE_ELEVATION', 'UNAVAILABLE']),
+});
+export type GeoElevationProfileResponse = z.infer<typeof GeoElevationProfileResponseSchema>;

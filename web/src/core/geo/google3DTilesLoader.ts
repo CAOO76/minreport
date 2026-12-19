@@ -61,13 +61,19 @@ export interface ExtractedGeoJsonPrimitives {
     points: Array<GeoCoord2D & { label?: string }>;
 }
 
-export type Tiles3DRuntimeMode = 'LOADING' | 'GOOGLE_3D_TILES' | 'SOVEREIGN_LOCAL';
+export type Tiles3DRuntimeMode = 'IDLE' | 'LOADING' | 'GOOGLE_3D_TILES' | 'SOVEREIGN_LOCAL';
+
+export const GOOGLE_3DTILES_MAX_TRAVERSAL_DEPTH = 28;
+const SUB_TILESET_CACHE_MAX = 200;
+const REFINE_COOLDOWN_MS = 500;
+const DEFAULT_MAX_NEW_FETCHES_PER_PASS = 12;
 
 export interface Tiles3DStatusSnapshot {
     mode: Tiles3DRuntimeMode;
     activeTileCount: number;
     copyrights: string[];
     statusTag: string;
+    terrainCalibrated?: boolean;
 }
 
 interface TilesetBoundingVolume {
@@ -580,10 +586,10 @@ export function buildSovereignTerrainGroup(options: {
     planeGeo.computeVertexNormals();
 
     const wireMat = new THREE.MeshBasicMaterial({
-        color: isDark ? 0x263042 : 0x94a3b8,
+        color: isDark ? 0x263042 : 0x64748b,
         wireframe: true,
         transparent: true,
-        opacity: isDark ? 0.55 : 0.45,
+        opacity: isDark ? 0.55 : 0.62,
     });
     const terrainMesh = new THREE.Mesh(planeGeo, wireMat);
     group.add(terrainMesh);
@@ -830,10 +836,57 @@ export interface Google3DTilesControllerOptions {
 interface PendingTileCandidate {
     uri: string;
     distanceToSiteM: number;
+    centerDistanceToSiteM: number;
+    distanceToOriginM: number;
+    anchorEcef: EcefPoint;
     geometricError: number;
     accumulatedTransform: number[];
     gltfUpAxis: 'X' | 'Y' | 'Z';
     isSubTileset: boolean;
+}
+
+interface ActiveTileEntry {
+    uri: string;
+    object: THREE.Object3D;
+    distanceM: number;
+    anchorEcef: EcefPoint;
+}
+
+/**
+ * Muestrea la altitud geodésica (m) del terreno 3D bajo `(lat, lng)` mediante raycast vertical.
+ * Si `rootGroup` ya incluye la calibración vertical de `Google3DTilesController`, omita `terrainOffsetY`.
+ */
+export function sampleTerrainAltitudeAtPoint(
+    rootGroup: THREE.Object3D,
+    frame: EnuFrame,
+    lat: number,
+    lng: number,
+    terrainOffsetY?: number
+): number | null {
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+    rootGroup.updateMatrixWorld(true);
+
+    const localPos = geodeticToThree(lat, lng, frame.originAltM, frame);
+    const raycaster = new THREE.Raycaster();
+    raycaster.set(
+        new THREE.Vector3(localPos.x, 12000, localPos.z),
+        new THREE.Vector3(0, -1, 0)
+    );
+
+    const hits = raycaster.intersectObject(rootGroup, true);
+    if (hits.length === 0 || !Number.isFinite(hits[0].point.y)) {
+        return null;
+    }
+
+    const hitPt = hits[0].point;
+    const adjustedY =
+        typeof terrainOffsetY === 'number' && Number.isFinite(terrainOffsetY)
+            ? hitPt.y - terrainOffsetY
+            : hitPt.y;
+    const enu = threeToEnu(new THREE.Vector3(hitPt.x, adjustedY, hitPt.z));
+    const ecef = enuToEcef(enu, frame);
+    const geo = ecefToGeodetic(ecef.x, ecef.y, ecef.z);
+    return Number.isFinite(geo.altM) ? geo.altM : null;
 }
 
 export class Google3DTilesController {
@@ -850,19 +903,28 @@ export class Google3DTilesController {
         Google3DTilesControllerOptions;
 
     private readonly abortController: AbortController;
+    private refineAbortController: AbortController | null = null;
     private readonly gltfLoader: GLTFLoader;
     private readonly dracoLoader: DRACOLoader;
-    private readonly loadedUris = new Set<string>();
+    private rootDoc: TilesetDocument | null = null;
+    private readonly subTilesetCache = new Map<string, TilesetDocument>();
+    private readonly loadedMeshUris = new Set<string>();
+    private readonly inFlightUris = new Set<string>();
     private readonly copyrights = new Set<string>();
-    private readonly activeTiles: Array<{ uri: string; object: THREE.Object3D; distanceM: number }> =
-        [];
+    private readonly activeTiles: ActiveTileEntry[] = [];
+    private focusEcef: [number, number, number] | null = null;
+    private cameraEcef: [number, number, number] | null = null;
+    private lastRefineAtMs = 0;
+    private refining = false;
     private mode: Tiles3DRuntimeMode = 'LOADING';
+    private calibratedTerrainOffsetY: number | null = null;
+    private terrainCalibrationQuality: 0 | 1 | 2 | 3 = 0;
     private disposed = false;
 
     constructor(options: Google3DTilesControllerOptions) {
         this.options = {
             ...options,
-            maxActiveTiles: options.maxActiveTiles ?? 22,
+            maxActiveTiles: options.maxActiveTiles ?? 56,
             maxRadiusM: options.maxRadiusM ?? 5500,
             targetGeometricErrorM: options.targetGeometricErrorM ?? 14,
         };
@@ -889,6 +951,14 @@ export class Google3DTilesController {
         return this.mode;
     }
 
+    public isRefining(): boolean {
+        return this.refining;
+    }
+
+    public getTerrainOffsetY(): number {
+        return this.calibratedTerrainOffsetY ?? 0;
+    }
+
     private emitStatus(): void {
         if (this.disposed) return;
         const statusTag =
@@ -902,6 +972,7 @@ export class Google3DTilesController {
             activeTileCount: this.activeTiles.length,
             copyrights: Array.from(this.copyrights),
             statusTag,
+            terrainCalibrated: this.calibratedTerrainOffsetY !== null,
         });
     }
 
@@ -942,6 +1013,116 @@ export class Google3DTilesController {
             headers['X-Active-Account-Id'] = this.options.accountId;
         }
         return headers;
+    }
+
+    private getCachedSubTileset(uri: string): TilesetDocument | undefined {
+        const hit = this.subTilesetCache.get(uri);
+        if (!hit) return undefined;
+        this.subTilesetCache.delete(uri);
+        this.subTilesetCache.set(uri, hit);
+        return hit;
+    }
+
+    private setCachedSubTileset(uri: string, doc: TilesetDocument): void {
+        if (this.subTilesetCache.has(uri)) {
+            this.subTilesetCache.delete(uri);
+        }
+        this.subTilesetCache.set(uri, doc);
+        while (this.subTilesetCache.size > SUB_TILESET_CACHE_MAX) {
+            const oldestKey = this.subTilesetCache.keys().next().value;
+            if (oldestKey === undefined) break;
+            this.subTilesetCache.delete(oldestKey);
+        }
+    }
+
+    private getCurrentFocusEcef(): EcefPoint {
+        if (this.focusEcef) {
+            return { x: this.focusEcef[0], y: this.focusEcef[1], z: this.focusEcef[2] };
+        }
+        return this.frame.originEcef;
+    }
+
+    private evictExcessTilesForFocus(focusPoint: EcefPoint): boolean {
+        let evictedAny = false;
+        for (const tile of this.activeTiles) {
+            tile.distanceM = distanceEcef(tile.anchorEcef, focusPoint);
+        }
+        while (this.activeTiles.length > this.options.maxActiveTiles) {
+            let farthestIdx = 0;
+            let farthestDist = -1;
+            for (let i = 0; i < this.activeTiles.length; i++) {
+                if (this.activeTiles[i].distanceM > farthestDist) {
+                    farthestDist = this.activeTiles[i].distanceM;
+                    farthestIdx = i;
+                }
+            }
+            const [evicted] = this.activeTiles.splice(farthestIdx, 1);
+            this.tilesGroup.remove(evicted.object);
+            disposeThreeObjectDeep(evicted.object);
+            this.loadedMeshUris.delete(evicted.uri);
+            evictedAny = true;
+        }
+        return evictedAny;
+    }
+
+    public async updateViewFocus(
+        cameraPosThree: THREE.Vector3,
+        targetPosThree: THREE.Vector3,
+        opts?: { maxNewFetches?: number }
+    ): Promise<void> {
+        if (this.disposed) return;
+
+        const camEnu = threeToEnu(cameraPosThree);
+        const tgtEnu = threeToEnu(targetPosThree);
+        const camEcef = enuToEcef(camEnu, this.frame);
+        const tgtEcef = enuToEcef(tgtEnu, this.frame);
+
+        this.cameraEcef = [camEcef.x, camEcef.y, camEcef.z];
+        this.focusEcef = [tgtEcef.x, tgtEcef.y, tgtEcef.z];
+
+        if (!this.rootDoc || this.disposed) return;
+
+        const now = Date.now();
+        if (now - this.lastRefineAtMs < REFINE_COOLDOWN_MS) return;
+        this.lastRefineAtMs = now;
+
+        if (this.refineAbortController) {
+            this.refineAbortController.abort();
+        }
+        const localAbort = new AbortController();
+        this.refineAbortController = localAbort;
+        this.refining = true;
+
+        const budget = { remaining: Math.max(1, opts?.maxNewFetches ?? DEFAULT_MAX_NEW_FETCHES_PER_PASS) };
+        const visitedSubTilesets = new Set<string>();
+
+        try {
+            const evictedBefore = this.evictExcessTilesForFocus(tgtEcef);
+            await this.traverseAndLoadTileset(
+                this.rootDoc,
+                identityMat4F64(),
+                this.rootDoc.asset?.gltfUpAxis || 'Y',
+                0,
+                localAbort.signal,
+                budget,
+                visitedSubTilesets,
+                true
+            );
+            if (!localAbort.signal.aborted && !this.disposed) {
+                const evictedAfter = this.evictExcessTilesForFocus(tgtEcef);
+                if (evictedBefore || evictedAfter) {
+                    this.emitStatus();
+                    this.options.onTilesUpdated?.();
+                }
+            }
+        } catch {
+            // Pasada de refinamiento cancelada o interrumpida; ignorar de forma segura
+        } finally {
+            if (this.refineAbortController === localAbort) {
+                this.refineAbortController = null;
+                this.refining = false;
+            }
+        }
     }
 
     public async start(): Promise<void> {
@@ -996,6 +1177,7 @@ export class Google3DTilesController {
                 this.activateSovereignFallback();
                 return;
             }
+            this.rootDoc = rootDoc;
             if (rootDoc.asset?.copyright) {
                 this.collectCopyright(rootDoc.asset.copyright);
             }
@@ -1005,7 +1187,11 @@ export class Google3DTilesController {
                 rootDoc,
                 identityMat4F64(),
                 rootDoc.asset?.gltfUpAxis || 'Y',
-                0
+                0,
+                signal,
+                { remaining: this.options.maxActiveTiles },
+                new Set<string>(),
+                false
             );
 
             if (signal.aborted || this.disposed) return;
@@ -1035,19 +1221,35 @@ export class Google3DTilesController {
         doc: TilesetDocument,
         parentTransform: number[],
         inheritedUpAxis: 'X' | 'Y' | 'Z',
-        depth: number
+        depth: number,
+        signal: AbortSignal,
+        budget: { remaining: number },
+        visitedSubTilesets: Set<string>,
+        allowEvictWhileLoading: boolean
     ): Promise<void> {
-        if (this.disposed || this.abortController.signal.aborted || depth > 14) return;
+        if (
+            this.disposed ||
+            this.abortController.signal.aborted ||
+            signal.aborted ||
+            depth > GOOGLE_3DTILES_MAX_TRAVERSAL_DEPTH ||
+            budget.remaining <= 0
+        ) {
+            return;
+        }
         if (!doc.root) return;
 
         const upAxis = doc.asset?.gltfUpAxis || inheritedUpAxis;
         const candidates: PendingTileCandidate[] = [];
         this.collectNodeCandidates(doc.root, parentTransform, upAxis, candidates, depth);
 
-        // Ordenar por proximidad a la faena (primero los que intersectan la faena y menor error geométrico)
+        // Ordenar por proximidad al foco; en empate (bounding volumes anidados con distanceToSiteM === 0),
+        // priorizar centro más cercano y luego mayor error geométrico
         candidates.sort((a, b) => {
             if (a.distanceToSiteM !== b.distanceToSiteM) {
                 return a.distanceToSiteM - b.distanceToSiteM;
+            }
+            if (a.centerDistanceToSiteM !== b.centerDistanceToSiteM) {
+                return a.centerDistanceToSiteM - b.centerDistanceToSiteM;
             }
             return b.geometricError - a.geometricError;
         });
@@ -1060,21 +1262,52 @@ export class Google3DTilesController {
                 idx < candidates.length &&
                 !this.disposed &&
                 !this.abortController.signal.aborted &&
-                this.activeTiles.length < this.options.maxActiveTiles
+                !signal.aborted &&
+                budget.remaining > 0 &&
+                (allowEvictWhileLoading || this.activeTiles.length < this.options.maxActiveTiles)
             ) {
                 const candidate = candidates[idx++];
-                if (!candidate || this.loadedUris.has(candidate.uri)) continue;
-                this.loadedUris.add(candidate.uri);
+                if (!candidate) continue;
 
                 if (candidate.isSubTileset) {
-                    await this.fetchSubTileset(candidate, depth + 1);
+                    if (visitedSubTilesets.has(candidate.uri)) continue;
+                    visitedSubTilesets.add(candidate.uri);
+                    await this.fetchSubTileset(
+                        candidate,
+                        depth + 1,
+                        signal,
+                        budget,
+                        visitedSubTilesets,
+                        allowEvictWhileLoading
+                    );
                 } else {
-                    await this.fetchAndMountTileBinary(candidate, depth);
+                    if (
+                        this.loadedMeshUris.has(candidate.uri) ||
+                        this.inFlightUris.has(candidate.uri)
+                    ) {
+                        continue;
+                    }
+                    budget.remaining -= 1;
+                    this.inFlightUris.add(candidate.uri);
+                    try {
+                        await this.fetchAndMountTileBinary(
+                            candidate,
+                            depth,
+                            signal,
+                            budget,
+                            visitedSubTilesets,
+                            allowEvictWhileLoading
+                        );
+                    } finally {
+                        this.inFlightUris.delete(candidate.uri);
+                    }
                 }
             }
         };
 
-        await Promise.all(Array.from({ length: Math.min(concurrency, candidates.length) }, () => worker()));
+        await Promise.all(
+            Array.from({ length: Math.min(concurrency, candidates.length) }, () => worker())
+        );
     }
 
     private collectNodeCandidates(
@@ -1089,15 +1322,33 @@ export class Google3DTilesController {
                 ? multiplyMat4F64(parentTransform, node.transform)
                 : parentTransform;
 
+        const focusPoint = this.getCurrentFocusEcef();
+        const camPoint: EcefPoint = this.cameraEcef
+            ? { x: this.cameraEcef[0], y: this.cameraEcef[1], z: this.cameraEcef[2] }
+            : focusPoint;
+
         const sphere = computeBoundingSphereEcef(node.boundingVolume, accumulated);
+        const anchorEcef: EcefPoint = sphere
+            ? sphere.center
+            : { x: accumulated[12], y: accumulated[13], z: accumulated[14] };
+
         let distanceToSiteM = 0;
+        let centerDistanceToSiteM = 0;
+        let distanceToOriginM = distanceEcef(anchorEcef, this.frame.originEcef);
+        let distToCameraM = 0;
         if (sphere) {
-            const centerDist = distanceEcef(sphere.center, this.frame.originEcef);
-            distanceToSiteM = Math.max(0, centerDist - sphere.radius);
-            // Poda espacial estricta fuera del radio de interés de la faena
+            centerDistanceToSiteM = distanceEcef(sphere.center, focusPoint);
+            distanceToSiteM = Math.max(0, centerDistanceToSiteM - sphere.radius);
+            distanceToOriginM = Math.max(0, distanceToOriginM - sphere.radius);
+            distToCameraM = Math.max(0, distanceEcef(sphere.center, camPoint) - sphere.radius);
+            // Poda espacial estricta fuera del radio de interés del foco activo
             if (distanceToSiteM > this.options.maxRadiusM) {
                 return;
             }
+        } else {
+            centerDistanceToSiteM = distanceEcef(anchorEcef, focusPoint);
+            distanceToSiteM = centerDistanceToSiteM;
+            distToCameraM = distanceEcef(anchorEcef, camPoint);
         }
 
         const geometricError =
@@ -1111,11 +1362,19 @@ export class Google3DTilesController {
             node.contents?.[0]?.uri ||
             node.contents?.[0]?.url;
 
+        const effectiveTargetErr = this.cameraEcef
+            ? Math.min(120, Math.max(2.0, distToCameraM * 0.018))
+            : distanceToSiteM < 450
+              ? this.options.targetGeometricErrorM
+              : distanceToSiteM < 1400
+                ? Math.max(24, this.options.targetGeometricErrorM * 2)
+                : Math.max(55, this.options.targetGeometricErrorM * 4.5);
+
         const hasChildren = Array.isArray(node.children) && node.children.length > 0;
         const shouldRefineChildren =
             hasChildren &&
-            (geometricError > this.options.targetGeometricErrorM || distanceToSiteM < 1500) &&
-            depth < 14;
+            geometricError > effectiveTargetErr &&
+            depth < GOOGLE_3DTILES_MAX_TRAVERSAL_DEPTH;
 
         if (shouldRefineChildren && node.children) {
             for (const child of node.children) {
@@ -1128,7 +1387,13 @@ export class Google3DTilesController {
         }
 
         if (contentUri) {
-            const lower = contentUri.toLowerCase();
+            let decodedUri = contentUri;
+            try {
+                decodedUri = decodeURIComponent(contentUri);
+            } catch {
+                decodedUri = contentUri;
+            }
+            const lower = decodedUri.toLowerCase();
             const isSubTileset =
                 lower.includes('.json') &&
                 !lower.includes('.glb') &&
@@ -1136,6 +1401,9 @@ export class Google3DTilesController {
             out.push({
                 uri: contentUri,
                 distanceToSiteM,
+                centerDistanceToSiteM,
+                distanceToOriginM,
+                anchorEcef,
                 geometricError,
                 accumulatedTransform: accumulated,
                 gltfUpAxis: upAxis,
@@ -1146,22 +1414,55 @@ export class Google3DTilesController {
 
     private async fetchSubTileset(
         candidate: PendingTileCandidate,
-        nextDepth: number
+        nextDepth: number,
+        signal: AbortSignal,
+        budget: { remaining: number },
+        visitedSubTilesets: Set<string>,
+        allowEvictWhileLoading: boolean
     ): Promise<void> {
-        if (this.disposed || this.abortController.signal.aborted) return;
+        if (this.disposed || this.abortController.signal.aborted || signal.aborted) return;
+
+        const cached = this.getCachedSubTileset(candidate.uri);
+        if (cached) {
+            if (cached.asset?.copyright) {
+                this.collectCopyright(cached.asset.copyright);
+            }
+            await this.traverseAndLoadTileset(
+                cached,
+                candidate.accumulatedTransform,
+                candidate.gltfUpAxis,
+                nextDepth,
+                signal,
+                budget,
+                visitedSubTilesets,
+                allowEvictWhileLoading
+            );
+            return;
+        }
+
+        if (this.inFlightUris.has(candidate.uri) || budget.remaining <= 0) return;
+        this.inFlightUris.add(candidate.uri);
         try {
             const res = await coreAuthFetch(resolveProxyTileEndpoint(candidate.uri), {
                 headers: this.buildHeaders(),
-                signal: this.abortController.signal,
+                signal,
             });
-            if (!res.ok || this.disposed || this.abortController.signal.aborted) return;
+            if (
+                !res.ok ||
+                this.disposed ||
+                this.abortController.signal.aborted ||
+                signal.aborted
+            ) {
+                return;
+            }
             const ct = (res.headers.get('content-type') || '').toLowerCase();
             if (!ct.includes('json')) {
                 const buf = await res.arrayBuffer();
-                await this.mountTileBinaryBuffer(buf, candidate);
+                await this.mountTileBinaryBuffer(buf, candidate, signal);
                 return;
             }
             const subDoc = (await res.json()) as TilesetDocument;
+            this.setCachedSubTileset(candidate.uri, subDoc);
             if (subDoc.asset?.copyright) {
                 this.collectCopyright(subDoc.asset.copyright);
             }
@@ -1169,27 +1470,63 @@ export class Google3DTilesController {
                 subDoc,
                 candidate.accumulatedTransform,
                 candidate.gltfUpAxis,
-                nextDepth
+                nextDepth,
+                signal,
+                budget,
+                visitedSubTilesets,
+                allowEvictWhileLoading
             );
         } catch {
             // Sub-tileset abortado o inaccesible; continuar con el resto
+        } finally {
+            this.inFlightUris.delete(candidate.uri);
         }
     }
 
     private async fetchAndMountTileBinary(
         candidate: PendingTileCandidate,
-        depth: number
+        depth: number,
+        signal: AbortSignal,
+        budget: { remaining: number },
+        visitedSubTilesets: Set<string>,
+        allowEvictWhileLoading: boolean
     ): Promise<void> {
-        if (this.disposed || this.abortController.signal.aborted) return;
+        if (this.disposed || this.abortController.signal.aborted || signal.aborted) return;
+        const cachedDoc = this.getCachedSubTileset(candidate.uri);
+        if (cachedDoc) {
+            if (cachedDoc.asset?.copyright) {
+                this.collectCopyright(cachedDoc.asset.copyright);
+            }
+            await this.traverseAndLoadTileset(
+                cachedDoc,
+                candidate.accumulatedTransform,
+                candidate.gltfUpAxis,
+                depth + 1,
+                signal,
+                budget,
+                visitedSubTilesets,
+                allowEvictWhileLoading
+            );
+            return;
+        }
         try {
             const res = await coreAuthFetch(resolveProxyTileEndpoint(candidate.uri), {
                 headers: this.buildHeaders(),
-                signal: this.abortController.signal,
+                signal,
             });
-            if (!res.ok || this.disposed || this.abortController.signal.aborted) return;
+            if (
+                !res.ok ||
+                this.disposed ||
+                this.abortController.signal.aborted ||
+                signal.aborted
+            ) {
+                return;
+            }
             const ct = (res.headers.get('content-type') || '').toLowerCase();
             if (ct.includes('json')) {
                 const subDoc = (await res.json()) as TilesetDocument;
+                this.setCachedSubTileset(candidate.uri, subDoc);
+                visitedSubTilesets.add(candidate.uri);
                 if (subDoc.asset?.copyright) {
                     this.collectCopyright(subDoc.asset.copyright);
                 }
@@ -1197,12 +1534,16 @@ export class Google3DTilesController {
                     subDoc,
                     candidate.accumulatedTransform,
                     candidate.gltfUpAxis,
-                    depth + 1
+                    depth + 1,
+                    signal,
+                    budget,
+                    visitedSubTilesets,
+                    allowEvictWhileLoading
                 );
                 return;
             }
             const buf = await res.arrayBuffer();
-            await this.mountTileBinaryBuffer(buf, candidate);
+            await this.mountTileBinaryBuffer(buf, candidate, signal);
         } catch {
             // Tile individual omitido de forma segura
         }
@@ -1210,9 +1551,11 @@ export class Google3DTilesController {
 
     private async mountTileBinaryBuffer(
         buffer: ArrayBuffer,
-        candidate: PendingTileCandidate
+        candidate: PendingTileCandidate,
+        signal: AbortSignal
     ): Promise<void> {
-        if (this.disposed || this.abortController.signal.aborted) return;
+        if (this.disposed || this.abortController.signal.aborted || signal.aborted) return;
+        if (this.loadedMeshUris.has(candidate.uri)) return;
         const extracted = extractGltfFromTileBinary(buffer);
         if (!extracted) return;
 
@@ -1228,7 +1571,7 @@ export class Google3DTilesController {
             return;
         }
 
-        if (this.disposed || this.abortController.signal.aborted) {
+        if (this.disposed || this.abortController.signal.aborted || signal.aborted) {
             disposeThreeObjectDeep(gltf.scene);
             return;
         }
@@ -1250,20 +1593,26 @@ export class Google3DTilesController {
         wrapper.matrix.copy(localMatrix);
         wrapper.add(gltf.scene);
 
-        // Si superamos el presupuesto de memoria, desalojar el tile más lejano
+        const focusPoint = this.getCurrentFocusEcef();
+        const candidateDistToFocus = distanceEcef(candidate.anchorEcef, focusPoint);
+
+        // Si superamos el presupuesto de memoria, desalojar el tile más lejano al foco activo
         if (this.activeTiles.length >= this.options.maxActiveTiles) {
             let farthestIdx = -1;
             let farthestDist = -1;
             for (let i = 0; i < this.activeTiles.length; i++) {
-                if (this.activeTiles[i].distanceM > farthestDist) {
-                    farthestDist = this.activeTiles[i].distanceM;
+                const d = distanceEcef(this.activeTiles[i].anchorEcef, focusPoint);
+                this.activeTiles[i].distanceM = d;
+                if (d > farthestDist) {
+                    farthestDist = d;
                     farthestIdx = i;
                 }
             }
-            if (farthestIdx >= 0 && farthestDist > candidate.distanceToSiteM) {
+            if (farthestIdx >= 0 && farthestDist > candidateDistToFocus) {
                 const [evicted] = this.activeTiles.splice(farthestIdx, 1);
                 this.tilesGroup.remove(evicted.object);
                 disposeThreeObjectDeep(evicted.object);
+                this.loadedMeshUris.delete(evicted.uri);
             } else {
                 disposeThreeObjectDeep(wrapper);
                 return;
@@ -1271,11 +1620,16 @@ export class Google3DTilesController {
         }
 
         this.tilesGroup.add(wrapper);
+        this.loadedMeshUris.add(candidate.uri);
         this.activeTiles.push({
             uri: candidate.uri,
             object: wrapper,
-            distanceM: candidate.distanceToSiteM,
+            distanceM: candidateDistToFocus,
+            anchorEcef: candidate.anchorEcef,
         });
+
+        // Anclar calibración vertical estrictamente al origen inicial (no mover tilesGroup al volar)
+        this.calibrateVerticalOffsetIfNeeded(wrapper, candidate.distanceToOriginM);
 
         if (this.mode !== 'GOOGLE_3D_TILES') {
             this.mode = 'GOOGLE_3D_TILES';
@@ -1290,10 +1644,89 @@ export class Google3DTilesController {
         this.options.onTilesUpdated?.();
     }
 
+    /**
+     * Calibra el desplazamiento vertical (ondulación geoidal WGS84 elipsoidal vs originAltM)
+     * alineando la superficie fotorrealista cercana al plano y = 0 del marco ENU local.
+     */
+    private calibrateVerticalOffsetIfNeeded(
+        tileWrapper: THREE.Object3D,
+        distanceToSiteM: number
+    ): void {
+        if (this.disposed) return;
+        const shouldAttempt =
+            distanceToSiteM <= 180 ||
+            (this.calibratedTerrainOffsetY === null && distanceToSiteM < 500);
+        if (!shouldAttempt) return;
+        if (this.terrainCalibrationQuality === 3) return;
+
+        const currentGroupOffsetY = this.tilesGroup.position.y;
+        this.tilesGroup.updateMatrixWorld(true);
+        tileWrapper.updateMatrixWorld(true);
+
+        const box = new THREE.Box3().setFromObject(tileWrapper);
+        if (box.isEmpty()) return;
+
+        const probePoints: Array<[number, number]> = [
+            [0, 0],
+            [30, 0],
+            [-30, 0],
+            [0, 30],
+            [0, -30],
+        ];
+        const raycaster = new THREE.Raycaster();
+        const downDir = new THREE.Vector3(0, -1, 0);
+        const rayOriginY = box.max.y + 200;
+
+        let sampledOffsetY: number | null = null;
+        let sampleQuality: 0 | 1 | 2 | 3 = 0;
+
+        for (let i = 0; i < probePoints.length; i++) {
+            const [px, pz] = probePoints[i];
+            raycaster.set(new THREE.Vector3(px, rayOriginY, pz), downDir);
+            const hits = raycaster.intersectObject(tileWrapper, true);
+            if (hits.length > 0 && Number.isFinite(hits[0].point.y)) {
+                sampledOffsetY = hits[0].point.y - currentGroupOffsetY;
+                sampleQuality = i === 0 ? 3 : 2;
+                break;
+            }
+        }
+
+        if (
+            sampledOffsetY === null &&
+            box.min.x <= 0 &&
+            box.max.x >= 0 &&
+            box.min.z <= 0 &&
+            box.max.z >= 0
+        ) {
+            const avgY = (box.min.y + box.max.y) * 0.5;
+            if (Number.isFinite(avgY)) {
+                sampledOffsetY = avgY - currentGroupOffsetY;
+                sampleQuality = 1;
+            }
+        }
+
+        if (
+            sampledOffsetY !== null &&
+            sampleQuality > this.terrainCalibrationQuality &&
+            Number.isFinite(sampledOffsetY) &&
+            Math.abs(sampledOffsetY) <= 450
+        ) {
+            this.calibratedTerrainOffsetY = sampledOffsetY;
+            this.terrainCalibrationQuality = sampleQuality;
+            this.tilesGroup.position.y = -sampledOffsetY;
+            this.tilesGroup.updateMatrixWorld(true);
+        }
+    }
+
     public dispose(): void {
         if (this.disposed) return;
         this.disposed = true;
         this.abortController.abort();
+        if (this.refineAbortController) {
+            this.refineAbortController.abort();
+            this.refineAbortController = null;
+        }
+        this.refining = false;
         try {
             this.dracoLoader.dispose();
         } catch {
@@ -1303,7 +1736,14 @@ export class Google3DTilesController {
         this.tilesGroup.clear();
         this.rootGroup.clear();
         this.activeTiles.length = 0;
-        this.loadedUris.clear();
+        this.loadedMeshUris.clear();
+        this.inFlightUris.clear();
+        this.subTilesetCache.clear();
         this.copyrights.clear();
+        this.rootDoc = null;
+        this.focusEcef = null;
+        this.cameraEcef = null;
+        this.calibratedTerrainOffsetY = null;
+        this.terrainCalibrationQuality = 0;
     }
 }

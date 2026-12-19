@@ -31,7 +31,7 @@ rules_version = '2';
 //     equipment_inspections, stockpiles, job_profiles, report_templates, generated_reports,
 //     edu_sandbox_fleet):
 //     Requieren tenantId/tenant_id/accountId string no vacío con pertenencia verificada, inmutabilidad cross-tenant en update y delete exclusivo isTenantAdminOrOwner.
-//   - /project_profiles/{projectId}: Proyectos Mineros B2B (Fase 1 Chile) — Lectura isAdmin(), hasAssignedProjectAccess(tenantId, projectId) o sandbox propio TEST-PILOT; mutación 100% Server-Only (/api/b2b/projects/* con Step-Up OTP + "ACTUALIZAR"). Subcolecciones: mining_tenures, legal_documents, manager_assignments, compliance_alerts (acceso por proyecto asignado); legal_private y commercial_offtake_digests (exclusivo isContractualAdminOrOwner/isAdmin). Todas write == false.
+//   - /project_profiles/{projectId}: Proyectos Mineros B2B (Fase 1 Chile) — Lectura isAdmin(), hasAssignedProjectAccess(tenantId, projectId) o sandbox propio TEST-PILOT; mutación 100% Server-Only (/api/b2b/projects/* con Step-Up OTP + "ACTUALIZAR"). Subcolecciones: mining_tenures, legal_documents, manager_assignments, compliance_alerts, gis_features (acceso por proyecto asignado); legal_private y commercial_offtake_digests (exclusivo isContractualAdminOrOwner/isAdmin). Todas write == false.
 //   - /stockpiles/{stkId}: Acopios STOCKPILE CONTROL Next-Gen — Aislamiento multi-tenant estricto + descripción, mapa estático CAS (static_map_url/sha256/bytes), deltas de volumen, proyecto (project_id/project_name), cierre de ciclo exclusivo móvil (closed_at/by, closure_reason ['SHIPPED'|'FIELD_REMOVED'|'ZERO_VOLUME'|'MANUAL_CLOSE'], closure_cause <= 300, closure_origin ['MOBILE_FIELD'], dispatch_reference, dispatch_transport <= 200, dispatch_destination <= 200, dispatch_timestamp >= 0, shipped_weight_t, pre_closure_volume_m3) y bloqueo data: Base64 en URLs.
 //   - /stockpiles/{stkId}/measurements/{measId}: Mediciones STOCKPILE CONTROL Next-Gen — volumen_m3 >= 0, peso_t >= 0, cadena previa (previous_measurement_id/photo_url), deltas, metadatos de cierre y despacho (closure_reason ['SHIPPED'|'FIELD_REMOVED'|'ZERO_VOLUME'|'MANUAL_CLOSE'], closure_cause <= 300, closure_origin ['MOBILE_FIELD'], dispatch_transport <= 200, dispatch_destination <= 200, dispatch_timestamp >= 0) y bloqueo data: Base64 en photo_url/previous_photo_url/mesh_url.
 //   - /device_calibrations/{calId}: Calibración geométrica on-demand por dispositivo (R5) — Aislamiento multi-tenant estricto, rango scaleFactor [0.85..1.15], distancias y calibratedAt > 0, campos opcionales (id, calibrationId, deviceId, deviceModel, platform <= 32, calibratedBy, userId, actorUid, tenantId, region, planeNoiseRmsM, imuPitchOffsetDeg, imuRollOffsetDeg, createdAt), sin PII (actorEmail/email/ipAddress prohibidos), append-only en cliente (update == false, delete exclusivo isAdmin).
@@ -1775,6 +1775,14 @@ service cloud.firestore {
       }
 
       match /compliance_alerts/{alertId} {
+        allow read: if isAuthenticated() && (
+          isAdmin() ||
+          hasParentProjectAssignedAccess(projectId)
+        );
+        allow write: if false;
+      }
+
+      match /gis_features/{featureId} {
         allow read: if isAuthenticated() && (
           isAdmin() ||
           hasParentProjectAssignedAccess(projectId)

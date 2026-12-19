@@ -3,14 +3,30 @@ import { useTranslation } from 'react-i18next';
 import type {
     CriticalPoiCategory,
     CriticalPoiItem,
+    CreateSiteGisFeaturePayload,
+    GeoRouteResponse,
     OperationalGateEvaluation,
     ProjectLocationPrecision,
     SiteEnvironmentalOperationsSnapshot,
     SiteGeoIntelligence,
     SiteGeoPrecision,
+    SiteGisFeature,
+    SiteGisFeatureKind,
+    SiteWaypointCategory,
 } from '../../../contracts/mining-projects.contracts';
+import { isCriticalSiteGisFeature } from '../../../contracts/mining-projects.contracts';
 import type { CanonicalGeoFix } from '../../../contracts/geo.contracts';
 import { b2bProjectsService } from '../../../services/b2bProjectsService';
+import {
+    bearingToCardinal,
+    computeElevationAndSlopeMetrics,
+    computePolygonMetrics,
+    computePolylineMetrics,
+    decodeEncodedPolylineLatLng,
+    detectBlastRadiusCollisions,
+    generateBlastRadiusRing,
+    type GeoElevationSample,
+} from '../../../core/geo/gisMeasurementKernel';
 import {
     buildCanonicalGeoFix,
     parseChileanUtmString,
@@ -24,6 +40,11 @@ import {
 } from '../../../core/geo/siteLocationOfflineCache';
 import { downloadDs132EmergencyCardPdf } from '../../../core/geo/emergencyCardPdfGenerator';
 import { SovereignGeoMapLazy } from '../../geo/SovereignGeoMapLazy';
+import type {
+    SovereignGeoFeature,
+    SovereignGeoTool,
+    SovereignGeoVertex,
+} from '../../geo/SovereignGeoMap';
 import { SitePhotorealistic3DStageLazy } from '../../geo/SitePhotorealistic3DStageLazy';
 import { CopyButton } from '../../common/CopyButton';
 import { M3LinearProgress } from '../../common/M3LinearProgress';
@@ -59,12 +80,112 @@ export interface FaenaLocationTabProps {
     hasExactLocation?: boolean | null;
     hasDocuments?: boolean;
     readOnly?: boolean;
+    canEditOperationalGis?: boolean;
     onRequestRefreshProject?: () => Promise<void> | void;
     onReprocessCas?: () => Promise<void> | void;
 }
 
 type StageViewMode = '2D' | '3D';
 type LocationEditMode = 'UTM' | 'WGS84';
+type RailSubmenu = 'NONE' | 'ROUTE' | 'LAYERS';
+type MapBasemapOption = 'google-hybrid' | 'google-satellite';
+
+const WAYPOINT_CATEGORIES: readonly SiteWaypointCategory[] = [
+    'BOCAMINA',
+    'ACOPIO',
+    'BOTADERO',
+    'POLVORIN',
+    'ZONA_SEGURIDAD',
+    'ACCESO',
+    'PLANTA',
+];
+
+function formatMetersMetric(m: number): string {
+    if (!Number.isFinite(m) || m <= 0) return '0 m';
+    if (m >= 1000) {
+        return `${(m / 1000).toFixed(2).replace('.', ',')} km`;
+    }
+    return `${Math.round(m).toLocaleString('es-CL')} m`;
+}
+
+function formatAreaMetric(areaM2: number, areaHa: number): string {
+    if (!Number.isFinite(areaM2) || areaM2 <= 0) return '0 m²';
+    if (areaM2 < 10_000) {
+        return `${Math.round(areaM2).toLocaleString('es-CL')} m²`;
+    }
+    return `${areaHa.toFixed(2).replace('.', ',')} ha`;
+}
+
+function formatDecimalComma(value: number, decimals: number = 1): string {
+    if (!Number.isFinite(value)) return '0';
+    return value.toFixed(decimals).replace('.', ',');
+}
+
+function mapToolToGisKind(tool: SovereignGeoTool): SiteGisFeatureKind | null {
+    switch (tool) {
+        case 'MEASURE':
+        case 'FREE_TRACK':
+            return 'FREE_TRACK';
+        case 'AREA':
+            return 'POLYGON';
+        case 'BLAST_RADIUS':
+            return 'BLAST_RADIUS';
+        case 'ROAD_ROUTE':
+            return 'ROAD_ROUTE';
+        case 'WAYPOINT':
+            return 'WAYPOINT';
+        default:
+            return null;
+    }
+}
+
+function renderGisKindIcon(kind: SiteGisFeatureKind, className: string): React.ReactNode {
+    switch (kind) {
+        case 'WAYPOINT':
+            return <span className={`material-symbols-outlined ${className}`}>place</span>;
+        case 'FREE_TRACK':
+            return <span className={`material-symbols-outlined ${className}`}>polyline</span>;
+        case 'ROAD_ROUTE':
+            return <span className={`material-symbols-outlined ${className}`}>route</span>;
+        case 'POLYGON':
+            return <span className={`material-symbols-outlined ${className}`}>square_foot</span>;
+        case 'BLAST_RADIUS':
+            return (
+                <span className={`material-symbols-outlined ${className}`}>
+                    radio_button_checked
+                </span>
+            );
+    }
+}
+
+function formatFeatureShortMetric(feature: SiteGisFeature): string {
+    if (feature.kind === 'BLAST_RADIUS') {
+        const r = feature.radiusM ?? 0;
+        const areaHa = (Math.PI * r * r) / 10_000;
+        return `R ${Math.round(r)} m · ${formatDecimalComma(areaHa, 2)} ha`;
+    }
+    if (feature.kind === 'POLYGON') {
+        const areaM2 = feature.metrics?.areaM2 ?? 0;
+        const areaHa = feature.metrics?.areaHa ?? areaM2 / 10_000;
+        return formatAreaMetric(areaM2, areaHa);
+    }
+    if (feature.kind === 'ROAD_ROUTE') {
+        const distM = feature.metrics?.distanceM ?? 0;
+        const km = distM / 1000;
+        const min = feature.metrics?.durationMin;
+        return typeof min === 'number' && Number.isFinite(min)
+            ? `${formatDecimalComma(km, 1)} km · ${Math.round(min)} min`
+            : `${formatDecimalComma(km, 1)} km`;
+    }
+    if (feature.kind === 'FREE_TRACK') {
+        const distM = feature.metrics?.distanceM ?? 0;
+        return formatMetersMetric(distM);
+    }
+    const v0 = feature.vertices[0];
+    if (v0?.utmFormatted) return v0.utmFormatted;
+    if (v0) return `${v0.lat.toFixed(5)}, ${v0.lng.toFixed(5)}`;
+    return '--';
+}
 
 interface PendingLocationPayload {
     mode: LocationEditMode;
@@ -306,13 +427,53 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
     hasExactLocation = null,
     hasDocuments = false,
     readOnly = false,
+    canEditOperationalGis,
     onRequestRefreshProject,
     onReprocessCas,
 }) => {
     const { t } = useTranslation();
+    const effectiveCanEditOperationalGis =
+        typeof canEditOperationalGis === 'boolean' ? canEditOperationalGis : !readOnly;
     const kmzInputRef = useRef<HTMLInputElement | null>(null);
+    const viewerContainerRef = useRef<HTMLDivElement | null>(null);
+    const routeReqIdRef = useRef(0);
+    const elevReqIdRef = useRef(0);
+    const focusNonceRef = useRef(0);
 
     const [viewMode, setViewMode] = useState<StageViewMode>('2D');
+    const [basemapId, setBasemapId] = useState<MapBasemapOption>('google-hybrid');
+    const [showUtmGrid, setShowUtmGrid] = useState(false);
+    const [isFullscreen, setIsFullscreen] = useState(false);
+    const [fullscreenHeightPx, setFullscreenHeightPx] = useState<number>(() =>
+        typeof window !== 'undefined' ? Math.max(500, window.innerHeight) : 720
+    );
+    const [openRailMenu, setOpenRailMenu] = useState<RailSubmenu>('NONE');
+    const [activeTool, setActiveTool] = useState<SovereignGeoTool>('NONE');
+    const [draftVertices, setDraftVertices] = useState<SovereignGeoVertex[]>([]);
+    const [draftBlastRadiusM, setDraftBlastRadiusM] = useState<300 | 500>(300);
+    const [gisFeatures, setGisFeatures] = useState<SiteGisFeature[]>([]);
+    const [selectedGisFeatureId, setSelectedGisFeatureId] = useState<string | null>(null);
+    const [focusRequest3D, setFocusRequest3D] = useState<{
+        lat: number;
+        lng: number;
+        radiusM?: number;
+        nonce: number;
+    } | null>(null);
+    const [routeResult, setRouteResult] = useState<GeoRouteResponse | null>(null);
+    const [routeLoading, setRouteLoading] = useState(false);
+    const [elevationSamples, setElevationSamples] = useState<GeoElevationSample[]>([]);
+    const [elevationLoading, setElevationLoading] = useState(false);
+    const [showProfileChart, setShowProfileChart] = useState(false);
+    const [showSaveDraftForm, setShowSaveDraftForm] = useState(false);
+    const [draftName, setDraftName] = useState('');
+    const [draftWaypointCategory, setDraftWaypointCategory] =
+        useState<SiteWaypointCategory>('BOCAMINA');
+    const [savingGis, setSavingGis] = useState(false);
+    const [gisStepUp, setGisStepUp] = useState<{
+        title: string;
+        payloadForHash: unknown;
+        execute: (res: AdminStepUpOtpConfirmResult) => Promise<void>;
+    } | null>(null);
     const [panelSubView, setPanelSubView] = useState<LocationPanelSubView>('POIS');
     const [intelligence, setIntelligence] = useState<SiteGeoIntelligence | null>(null);
     const [envSnapshot, setEnvSnapshot] = useState<SiteEnvironmentalOperationsSnapshot | null>(
@@ -320,6 +481,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
     );
     const [envLoading, setEnvLoading] = useState(false);
     const [fuelRefreshSignal, setFuelRefreshSignal] = useState(0);
+    const [mapRefreshSignal, setMapRefreshSignal] = useState(0);
     const [selectedPoiId, setSelectedPoiId] = useState<string | null>(null);
     const [isFromOfflineCache, setIsFromOfflineCache] = useState(false);
     const [loading, setLoading] = useState(true);
@@ -547,9 +709,766 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
             void loadEnvironmental(false);
         } else {
             setEnvSnapshot(null);
-            if (viewMode === '3D') setViewMode('2D');
         }
-    }, [hasExactCoordinates, loadEnvironmental, viewMode]);
+    }, [hasExactCoordinates, loadEnvironmental]);
+
+    // Retornar a 2D cuando desaparecen las coordenadas exactas verificadas
+    useEffect(() => {
+        if (!hasExactCoordinates && viewMode === '3D') {
+            setViewMode('2D');
+        }
+    }, [hasExactCoordinates, viewMode]);
+
+    // Cargar capas operacionales GIS guardadas de la faena
+    const loadGisFeatures = useCallback(async () => {
+        if (!projectId || !hasExactCoordinates) {
+            setGisFeatures([]);
+            return;
+        }
+        const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+        if (isOffline) return;
+        try {
+            const list = await b2bProjectsService.listProjectGisFeatures(projectId, accountId);
+            setGisFeatures(list);
+        } catch {
+            // Degradación silenciosa sin bloquear el visor
+        }
+    }, [accountId, hasExactCoordinates, projectId]);
+
+    useEffect(() => {
+        void loadGisFeatures();
+    }, [loadGisFeatures]);
+
+    // Fullscreen API + fallback CSS
+    useEffect(() => {
+        const handleFsChange = () => {
+            const active =
+                typeof document !== 'undefined' &&
+                Boolean(document.fullscreenElement) &&
+                document.fullscreenElement === viewerContainerRef.current;
+            if (!active) {
+                setIsFullscreen(false);
+            }
+        };
+        const handleResize = () => {
+            if (typeof window !== 'undefined') {
+                setFullscreenHeightPx(Math.max(500, window.innerHeight));
+            }
+        };
+        const handleKeyDown = (e: KeyboardEvent) => {
+            if (e.key === 'Escape' && isFullscreen) {
+                if (typeof document !== 'undefined' && document.fullscreenElement) {
+                    void document.exitFullscreen().catch(() => {});
+                }
+                setIsFullscreen(false);
+            }
+        };
+        document.addEventListener('fullscreenchange', handleFsChange);
+        window.addEventListener('resize', handleResize);
+        window.addEventListener('keydown', handleKeyDown);
+        return () => {
+            document.removeEventListener('fullscreenchange', handleFsChange);
+            window.removeEventListener('resize', handleResize);
+            window.removeEventListener('keydown', handleKeyDown);
+        };
+    }, [isFullscreen]);
+
+    const handleToggleFullscreen = useCallback(() => {
+        const next = !isFullscreen;
+        const el = viewerContainerRef.current;
+        if (next) {
+            if (typeof window !== 'undefined') {
+                setFullscreenHeightPx(Math.max(500, window.innerHeight));
+            }
+            setIsFullscreen(true);
+            if (el && typeof el.requestFullscreen === 'function') {
+                void el.requestFullscreen().catch(() => {
+                    // Fallback CSS fixed inset-0 permanece activo
+                });
+            }
+        } else {
+            if (typeof document !== 'undefined' && document.fullscreenElement === el) {
+                void document.exitFullscreen().catch(() => {});
+            }
+            setIsFullscreen(false);
+        }
+    }, [isFullscreen]);
+
+    // Cálculo vial /api/geo/route (debounce 300ms) para ROAD_ROUTE
+    useEffect(() => {
+        if (activeTool !== 'ROAD_ROUTE' || draftVertices.length < 2) {
+            routeReqIdRef.current += 1;
+            setRouteResult(null);
+            setRouteLoading(false);
+            return;
+        }
+        const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+        if (isOffline) {
+            setRouteResult(null);
+            setRouteLoading(false);
+            return;
+        }
+        const reqId = ++routeReqIdRef.current;
+        const timer = window.setTimeout(async () => {
+            setRouteLoading(true);
+            try {
+                const origin = draftVertices[0];
+                const destination = draftVertices[draftVertices.length - 1];
+                const intermediates = draftVertices.slice(1, -1).slice(0, 10);
+                const res = await b2bProjectsService.computeGeoRoute({
+                    origin: { lat: origin.lat, lng: origin.lng },
+                    destination: { lat: destination.lat, lng: destination.lng },
+                    intermediates: intermediates.map((v) => ({ lat: v.lat, lng: v.lng })),
+                });
+                if (routeReqIdRef.current === reqId) {
+                    setRouteResult(res);
+                }
+            } catch {
+                if (routeReqIdRef.current === reqId) {
+                    setRouteResult(null);
+                }
+            } finally {
+                if (routeReqIdRef.current === reqId) {
+                    setRouteLoading(false);
+                }
+            }
+        }, 300);
+        return () => window.clearTimeout(timer);
+    }, [activeTool, draftVertices]);
+
+    // Perfil altimétrico 2D (debounce 400ms) — en 3D lo provee onTerrainSamplesReady
+    useEffect(() => {
+        if (viewMode !== '2D') return;
+        if ((activeTool !== 'MEASURE' && activeTool !== 'FREE_TRACK') || draftVertices.length < 2) {
+            elevReqIdRef.current += 1;
+            setElevationSamples([]);
+            setElevationLoading(false);
+            return;
+        }
+        const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+        if (isOffline) {
+            setElevationSamples([]);
+            setElevationLoading(false);
+            return;
+        }
+        const reqId = ++elevReqIdRef.current;
+        const timer = window.setTimeout(async () => {
+            setElevationLoading(true);
+            try {
+                const res = await b2bProjectsService.fetchGeoElevationProfile({
+                    points: draftVertices.slice(0, 50).map((v) => ({ lat: v.lat, lng: v.lng })),
+                    samples: 32,
+                });
+                if (elevReqIdRef.current === reqId) {
+                    if (res.source === 'GOOGLE_ELEVATION' && res.samples.length >= 2) {
+                        setElevationSamples(
+                            res.samples.map((s) => ({
+                                lat: s.lat,
+                                lng: s.lng,
+                                distM: s.distM,
+                                elevationM: s.elevationM,
+                            }))
+                        );
+                    } else {
+                        setElevationSamples([]);
+                    }
+                }
+            } catch {
+                if (elevReqIdRef.current === reqId) {
+                    setElevationSamples([]);
+                }
+            } finally {
+                if (elevReqIdRef.current === reqId) {
+                    setElevationLoading(false);
+                }
+            }
+        }, 400);
+        return () => window.clearTimeout(timer);
+    }, [activeTool, draftVertices, viewMode]);
+
+    const handleTerrainSamplesReady = useCallback(
+        (samples: Array<{ lat: number; lng: number; distM: number; elevationM: number }>) => {
+            setElevationSamples(samples);
+        },
+        []
+    );
+
+    const gisOverlays = useMemo<SovereignGeoFeature[]>(
+        () =>
+            gisFeatures.map((f) => ({
+                id: f.id,
+                kind: f.kind,
+                name: f.name,
+                category: f.category ?? undefined,
+                radiusM: f.radiusM ?? undefined,
+                vertices: f.vertices.map((v) => ({
+                    lat: v.lat,
+                    lng: v.lng,
+                    altM: typeof v.altM === 'number' ? v.altM : undefined,
+                })),
+                encodedPolyline: f.encodedPolyline ?? null,
+                gradeAlert: f.gradeAlert,
+                slopeAlert: f.slopeAlert,
+            })),
+        [gisFeatures]
+    );
+
+    const selectedGisFeature = useMemo(
+        () => gisFeatures.find((f) => f.id === selectedGisFeatureId) || null,
+        [gisFeatures, selectedGisFeatureId]
+    );
+
+    const handleActivateTool = useCallback((tool: SovereignGeoTool) => {
+        setOpenRailMenu('NONE');
+        setSelectedGisFeatureId(null);
+        setShowSaveDraftForm(false);
+        setShowProfileChart(false);
+        setRouteResult(null);
+        setElevationSamples([]);
+        setDraftName('');
+        setActiveTool((prev) => {
+            if (prev === tool) {
+                setDraftVertices([]);
+                return 'NONE';
+            }
+            setDraftVertices([]);
+            return tool;
+        });
+    }, []);
+
+    const handleClearToolAndSelection = useCallback(() => {
+        setActiveTool('NONE');
+        setOpenRailMenu('NONE');
+        setDraftVertices([]);
+        setSelectedGisFeatureId(null);
+        setRouteResult(null);
+        setElevationSamples([]);
+        setShowProfileChart(false);
+        setShowSaveDraftForm(false);
+        setDraftName('');
+    }, []);
+
+    const handleUndoVertex = useCallback(() => {
+        setDraftVertices((prev) => prev.slice(0, -1));
+    }, []);
+
+    const handleMapVertexClick = useCallback(
+        (pt: { lat: number; lng: number; fix?: CanonicalGeoFix }) => {
+            if (activeTool === 'NONE') return;
+            setSelectedGisFeatureId(null);
+            setShowSaveDraftForm(false);
+            if (activeTool === 'BLAST_RADIUS' || activeTool === 'WAYPOINT') {
+                setDraftVertices([{ lat: pt.lat, lng: pt.lng }]);
+                return;
+            }
+            setDraftVertices((prev) => [...prev.slice(0, 49), { lat: pt.lat, lng: pt.lng }]);
+        },
+        [activeTool]
+    );
+
+    const handleTerrainVertexClick = useCallback(
+        (pt: { lat: number; lng: number; altM?: number }) => {
+            if (activeTool === 'NONE') return;
+            setSelectedGisFeatureId(null);
+            setShowSaveDraftForm(false);
+            const nextPt: SovereignGeoVertex = {
+                lat: pt.lat,
+                lng: pt.lng,
+                ...(typeof pt.altM === 'number' && Number.isFinite(pt.altM)
+                    ? { altM: pt.altM }
+                    : {}),
+            };
+            if (activeTool === 'BLAST_RADIUS' || activeTool === 'WAYPOINT') {
+                setDraftVertices([nextPt]);
+                return;
+            }
+            setDraftVertices((prev) => [...prev.slice(0, 49), nextPt]);
+        },
+        [activeTool]
+    );
+
+    const handleSelectGisFeature = useCallback(
+        (featureId: string) => {
+            const target = gisFeatures.find((f) => f.id === featureId);
+            if (!target) return;
+            setActiveTool('NONE');
+            setOpenRailMenu('NONE');
+            setDraftVertices([]);
+            setShowSaveDraftForm(false);
+            setShowProfileChart(false);
+            setSelectedGisFeatureId(target.id);
+            const v0 = target.vertices[0];
+            if (v0) {
+                focusNonceRef.current += 1;
+                setFocusRequest3D({
+                    lat: v0.lat,
+                    lng: v0.lng,
+                    radiusM: target.radiusM ?? undefined,
+                    nonce: focusNonceRef.current,
+                });
+            }
+        },
+        [gisFeatures]
+    );
+
+    const activeDraftMetrics = useMemo(() => {
+        if (activeTool === 'MEASURE' || activeTool === 'FREE_TRACK') {
+            const line = computePolylineMetrics(draftVertices);
+            const elev = computeElevationAndSlopeMetrics(elevationSamples);
+            return { line, elev };
+        }
+        if (activeTool === 'AREA') {
+            const poly = computePolygonMetrics(draftVertices);
+            return { poly };
+        }
+        if (activeTool === 'BLAST_RADIUS') {
+            const center = draftVertices[0];
+            const ring = center ? generateBlastRadiusRing(center, draftBlastRadiusM) : null;
+            const collisionCandidates = gisFeatures
+                .filter((f) => f.kind === 'WAYPOINT' && f.vertices[0])
+                .map((f) => ({
+                    id: f.id,
+                    name: f.name,
+                    category: f.category ?? undefined,
+                    lat: f.vertices[0].lat,
+                    lng: f.vertices[0].lng,
+                }));
+            const collisions = center
+                ? detectBlastRadiusCollisions(center, draftBlastRadiusM, collisionCandidates)
+                : [];
+            return { ring, collisions };
+        }
+        if (activeTool === 'WAYPOINT') {
+            const v0 = draftVertices[0];
+            let utmText = '';
+            if (v0) {
+                try {
+                    utmText = wgs84ToUtm(v0.lat, v0.lng).formatted;
+                } catch {
+                    utmText = `${v0.lat.toFixed(5)}, ${v0.lng.toFixed(5)}`;
+                }
+            }
+            return { utmText };
+        }
+        return {};
+    }, [activeTool, draftBlastRadiusM, draftVertices, elevationSamples, gisFeatures]);
+
+    const selectedFeatureCollisions = useMemo(() => {
+        if (!selectedGisFeature || selectedGisFeature.kind !== 'BLAST_RADIUS') return [];
+        const center = selectedGisFeature.vertices[0];
+        const radiusM = selectedGisFeature.radiusM ?? 0;
+        if (!center || radiusM <= 0) return [];
+        const collisionCandidates = gisFeatures
+            .filter((f) => f.kind === 'WAYPOINT' && f.id !== selectedGisFeature.id && f.vertices[0])
+            .map((f) => ({
+                id: f.id,
+                name: f.name,
+                category: f.category ?? undefined,
+                lat: f.vertices[0].lat,
+                lng: f.vertices[0].lng,
+            }));
+        return detectBlastRadiusCollisions(center, radiusM, collisionCandidates);
+    }, [gisFeatures, selectedGisFeature]);
+
+    const canSaveDraft = useMemo(() => {
+        if (!effectiveCanEditOperationalGis || activeTool === 'NONE') return false;
+        if (activeTool === 'WAYPOINT' || activeTool === 'BLAST_RADIUS') {
+            return draftVertices.length >= 1;
+        }
+        if (activeTool === 'AREA') {
+            return draftVertices.length >= 3;
+        }
+        if (activeTool === 'MEASURE' || activeTool === 'FREE_TRACK') {
+            return draftVertices.length >= 2;
+        }
+        if (activeTool === 'ROAD_ROUTE') {
+            return draftVertices.length >= 2 && Boolean(routeResult);
+        }
+        return false;
+    }, [activeTool, draftVertices.length, effectiveCanEditOperationalGis, routeResult]);
+
+    const hudSummaryText = useMemo(() => {
+        if (selectedGisFeature) {
+            if (selectedGisFeature.kind === 'BLAST_RADIUS') {
+                const r = selectedGisFeature.radiusM ?? 0;
+                const ha = (Math.PI * r * r) / 10_000;
+                return `R ${Math.round(r)} m · ${formatDecimalComma(ha, 2)} ha`;
+            }
+            if (selectedGisFeature.kind === 'POLYGON') {
+                const aM2 = selectedGisFeature.metrics?.areaM2 ?? 0;
+                const aHa = selectedGisFeature.metrics?.areaHa ?? aM2 / 10_000;
+                const pM = selectedGisFeature.metrics?.perimeterM ?? 0;
+                return `${formatAreaMetric(aM2, aHa)} · ${formatMetersMetric(pM)}`;
+            }
+            if (selectedGisFeature.kind === 'ROAD_ROUTE') {
+                const distM = selectedGisFeature.metrics?.distanceM ?? 0;
+                const min = selectedGisFeature.metrics?.durationMin ?? 0;
+                const heavy = selectedGisFeature.metrics?.heavyVehicleDurationMin;
+                const base = `${formatDecimalComma(distM / 1000, 1)} km · ${Math.round(min)} min`;
+                const heavyPart =
+                    typeof heavy === 'number' && Number.isFinite(heavy)
+                        ? ` · ${t('b2b_location.tool_heavy_short', 'PESADO')} ${Math.round(heavy)} min`
+                        : '';
+                const estPart =
+                    selectedGisFeature.source === 'HAVERSINE_ESTIMATE'
+                        ? ` · ${t('b2b_location.tool_route_haversine_short', 'EST.')}`
+                        : '';
+                return `${base}${heavyPart}${estPart}`;
+            }
+            if (selectedGisFeature.kind === 'FREE_TRACK') {
+                const distM = selectedGisFeature.metrics?.distanceM ?? 0;
+                const brg = selectedGisFeature.metrics?.bearingDeg ?? 0;
+                const gain = selectedGisFeature.metrics?.elevationGainM;
+                const maxG = selectedGisFeature.metrics?.maxGradePct;
+                const elevPart =
+                    typeof gain === 'number' && gain > 0
+                        ? ` · Δ+${Math.round(gain)} m · ${formatDecimalComma(maxG ?? 0, 1)}%`
+                        : '';
+                return `${formatMetersMetric(distM)} · ${Math.round(brg)}° ${bearingToCardinal(brg)}${elevPart}`;
+            }
+            const v0 = selectedGisFeature.vertices[0];
+            return v0?.utmFormatted || (v0 ? `${v0.lat.toFixed(5)}, ${v0.lng.toFixed(5)}` : '--');
+        }
+
+        if (activeTool === 'MEASURE' || activeTool === 'FREE_TRACK') {
+            if (draftVertices.length < 2 || !activeDraftMetrics.line) {
+                return draftVertices[0]
+                    ? wgs84ToUtm(draftVertices[0].lat, draftVertices[0].lng).formatted
+                    : '--';
+            }
+            const { distanceM, bearingDeg, overallCardinal } = activeDraftMetrics.line;
+            const elev = activeDraftMetrics.elev;
+            const elevPart =
+                elev && elev.maxAltM !== null && elev.minAltM !== null
+                    ? ` · Δ+${Math.round(elev.elevationGainM)} m · ${formatDecimalComma(elev.maxGradePct, 1)}%`
+                    : '';
+            return `${formatMetersMetric(distanceM)} · ${Math.round(bearingDeg)}° ${overallCardinal}${elevPart}`;
+        }
+        if (activeTool === 'AREA') {
+            if (draftVertices.length < 3 || !activeDraftMetrics.poly) {
+                return `${draftVertices.length}/3`;
+            }
+            return `${formatAreaMetric(activeDraftMetrics.poly.areaM2, activeDraftMetrics.poly.areaHa)} · ${formatMetersMetric(activeDraftMetrics.poly.perimeterM)}`;
+        }
+        if (activeTool === 'BLAST_RADIUS') {
+            const ha = (Math.PI * draftBlastRadiusM * draftBlastRadiusM) / 10_000;
+            return `R ${draftBlastRadiusM} m · ${formatDecimalComma(ha, 2)} ha`;
+        }
+        if (activeTool === 'ROAD_ROUTE') {
+            if (!routeResult) return draftVertices.length < 2 ? `${draftVertices.length}/2` : '--';
+            const base = `${formatDecimalComma(routeResult.distanceKm, 1)} km · ${Math.round(routeResult.durationMin)} min · ${t('b2b_location.tool_heavy_short', 'PESADO')} ${Math.round(routeResult.heavyVehicleDurationMin)} min`;
+            return routeResult.source === 'HAVERSINE_ESTIMATE'
+                ? `${base} · ${t('b2b_location.tool_route_haversine_short', 'EST.')}`
+                : base;
+        }
+        if (activeTool === 'WAYPOINT') {
+            return activeDraftMetrics.utmText || '--';
+        }
+        return '';
+    }, [
+        activeDraftMetrics,
+        activeTool,
+        draftBlastRadiusM,
+        draftVertices,
+        routeResult,
+        selectedGisFeature,
+        t,
+    ]);
+
+    const hudHasAlert = useMemo(() => {
+        if (selectedGisFeature) {
+            return Boolean(
+                selectedGisFeature.gradeAlert ||
+                    selectedGisFeature.slopeAlert ||
+                    selectedGisFeature.category === 'POLVORIN' ||
+                    selectedGisFeature.category === 'ZONA_SEGURIDAD' ||
+                    selectedFeatureCollisions.length > 0
+            );
+        }
+        if (activeTool === 'MEASURE' || activeTool === 'FREE_TRACK') {
+            return Boolean(
+                activeDraftMetrics.elev?.rampAlert || activeDraftMetrics.elev?.slopeAlert
+            );
+        }
+        if (activeTool === 'BLAST_RADIUS') {
+            return Boolean((activeDraftMetrics.collisions || []).length > 0);
+        }
+        if (activeTool === 'WAYPOINT') {
+            return (
+                draftWaypointCategory === 'POLVORIN' ||
+                draftWaypointCategory === 'ZONA_SEGURIDAD'
+            );
+        }
+        return false;
+    }, [
+        activeDraftMetrics.collisions,
+        activeDraftMetrics.elev?.rampAlert,
+        activeDraftMetrics.elev?.slopeAlert,
+        activeTool,
+        draftWaypointCategory,
+        selectedFeatureCollisions.length,
+        selectedGisFeature,
+    ]);
+
+    const handleCopyHudMetrics = useCallback(() => {
+        const parts: string[] = [];
+        if (hudSummaryText && hudSummaryText !== '--') parts.push(hudSummaryText);
+        if (selectedGisFeature?.vertices[0]?.utmFormatted) {
+            parts.push(selectedGisFeature.vertices[0].utmFormatted);
+        } else if (draftVertices[0]) {
+            try {
+                parts.push(wgs84ToUtm(draftVertices[0].lat, draftVertices[0].lng).formatted);
+            } catch {
+                parts.push(`${draftVertices[0].lat.toFixed(6)}, ${draftVertices[0].lng.toFixed(6)}`);
+            }
+        }
+        const text = parts.join(' | ');
+        if (!text || typeof navigator === 'undefined' || !navigator.clipboard) return;
+        void navigator.clipboard.writeText(text).catch(() => {});
+    }, [draftVertices, hudSummaryText, selectedGisFeature]);
+
+    const handleSubmitSaveDraft = useCallback(async () => {
+        if (!effectiveCanEditOperationalGis || !canSaveDraft) return;
+        const kind = mapToolToGisKind(activeTool);
+        if (!kind) return;
+        const cleanName = draftName.trim();
+        if (!cleanName) return;
+
+        const category: SiteWaypointCategory | null =
+            kind === 'WAYPOINT' ? draftWaypointCategory : null;
+
+        let verticesToSave = draftVertices.map((v) => ({
+            lat: v.lat,
+            lng: v.lng,
+            ...(typeof v.altM === 'number' && Number.isFinite(v.altM) ? { altM: v.altM } : {}),
+        }));
+        let encodedPolyline: string | null = null;
+        let source: CreateSiteGisFeaturePayload['source'] = 'MANUAL';
+        let metrics: CreateSiteGisFeaturePayload['metrics'] = {};
+
+        if (kind === 'ROAD_ROUTE' && routeResult) {
+            encodedPolyline = routeResult.encodedPolyline ?? null;
+            source = routeResult.source;
+            metrics = {
+                distanceM: routeResult.distanceM,
+                durationMin: routeResult.durationMin,
+                heavyVehicleDurationMin: routeResult.heavyVehicleDurationMin,
+                hasUnpavedApproachWarning: routeResult.hasUnpavedApproachWarning,
+            };
+            if (encodedPolyline) {
+                const decoded = decodeEncodedPolylineLatLng(encodedPolyline);
+                if (decoded.length >= 2) {
+                    const step = Math.max(1, Math.ceil(decoded.length / 450));
+                    verticesToSave = decoded
+                        .filter((_, idx) => idx === 0 || idx === decoded.length - 1 || idx % step === 0)
+                        .slice(0, 500);
+                }
+            }
+        } else if (kind === 'FREE_TRACK') {
+            const line = computePolylineMetrics(draftVertices);
+            const elev = computeElevationAndSlopeMetrics(elevationSamples);
+            if (elevationSamples.length >= 2) {
+                source = 'GOOGLE_ELEVATION';
+            }
+            metrics = {
+                distanceM: line.distanceM,
+                bearingDeg: line.bearingDeg,
+                ...(elev.maxAltM !== null ? { elevationGainM: elev.elevationGainM } : {}),
+                ...(elev.maxAltM !== null ? { elevationLossM: elev.elevationLossM } : {}),
+                ...(elev.maxAltM !== null ? { maxGradePct: elev.maxGradePct } : {}),
+                ...(elev.maxAltM !== null ? { maxSlopeDeg: elev.maxSlopeDeg } : {}),
+            };
+        } else if (kind === 'POLYGON') {
+            const poly = computePolygonMetrics(draftVertices);
+            metrics = {
+                areaM2: poly.areaM2,
+                areaHa: poly.areaHa,
+                perimeterM: poly.perimeterM,
+            };
+        } else if (kind === 'BLAST_RADIUS') {
+            const ring = generateBlastRadiusRing(draftVertices[0], draftBlastRadiusM);
+            metrics = {
+                areaM2: ring.areaM2,
+                areaHa: ring.areaHa,
+                perimeterM: ring.perimeterM,
+            };
+        }
+
+        const basePayload: Omit<CreateSiteGisFeaturePayload, 'confirmationKeyword' | 'stepUpProof'> = {
+            kind,
+            name: cleanName,
+            ...(category ? { category } : {}),
+            ...(kind === 'BLAST_RADIUS' ? { radiusM: draftBlastRadiusM } : {}),
+            vertices: verticesToSave,
+            ...(encodedPolyline ? { encodedPolyline } : {}),
+            metrics,
+            source,
+        };
+
+        const isCritical = isCriticalSiteGisFeature(kind, category);
+        if (isCritical) {
+            setGisStepUp({
+                title: t('b2b_location.tool_save_critical_title', 'GUARDAR CAPA CRÍTICA DS 132'),
+                payloadForHash: basePayload,
+                execute: async (res) => {
+                    setSavingGis(true);
+                    setErrorMessage(null);
+                    try {
+                        const created = await b2bProjectsService.createProjectGisFeature(
+                            projectId,
+                            {
+                                ...basePayload,
+                                confirmationKeyword: 'ACTUALIZAR',
+                                stepUpProof: res.stepUpProof,
+                            },
+                            res.payloadHash,
+                            accountId
+                        );
+                        setGisFeatures((prev) => [created, ...prev]);
+                        setGisStepUp(null);
+                        setShowSaveDraftForm(false);
+                        setDraftName('');
+                        setActiveTool('NONE');
+                        setDraftVertices([]);
+                        setSelectedGisFeatureId(created.id);
+                    } catch (err) {
+                        setErrorMessage(
+                            err instanceof Error && err.message
+                                ? err.message
+                                : t('b2b_location.load_err', 'Error guardando capa operacional.')
+                        );
+                        throw err;
+                    } finally {
+                        setSavingGis(false);
+                    }
+                },
+            });
+            return;
+        }
+
+        setSavingGis(true);
+        setErrorMessage(null);
+        try {
+            const created = await b2bProjectsService.createProjectGisFeature(
+                projectId,
+                basePayload,
+                undefined,
+                accountId
+            );
+            setGisFeatures((prev) => [created, ...prev]);
+            setShowSaveDraftForm(false);
+            setDraftName('');
+            setActiveTool('NONE');
+            setDraftVertices([]);
+            setSelectedGisFeatureId(created.id);
+        } catch (err) {
+            setErrorMessage(
+                err instanceof Error && err.message
+                    ? err.message
+                    : t('b2b_location.load_err', 'Error guardando capa operacional.')
+            );
+        } finally {
+            setSavingGis(false);
+        }
+    }, [
+        accountId,
+        activeTool,
+        canSaveDraft,
+        draftBlastRadiusM,
+        draftName,
+        draftVertices,
+        draftWaypointCategory,
+        effectiveCanEditOperationalGis,
+        elevationSamples,
+        projectId,
+        routeResult,
+        t,
+    ]);
+
+    const handleRequestDeleteSelectedGis = useCallback(() => {
+        if (!effectiveCanEditOperationalGis || !selectedGisFeature) return;
+        const targetId = selectedGisFeature.id;
+        setGisStepUp({
+            title: t('b2b_location.tool_delete_title', 'ELIMINAR CAPA OPERACIONAL'),
+            payloadForHash: {},
+            execute: async (res) => {
+                setSavingGis(true);
+                setErrorMessage(null);
+                try {
+                    await b2bProjectsService.deleteProjectGisFeature(
+                        projectId,
+                        targetId,
+                        {
+                            confirmationKeyword: 'ACTUALIZAR',
+                            stepUpProof: res.stepUpProof,
+                        },
+                        res.payloadHash,
+                        accountId
+                    );
+                    setGisFeatures((prev) => prev.filter((f) => f.id !== targetId));
+                    setSelectedGisFeatureId(null);
+                    setGisStepUp(null);
+                } catch (err) {
+                    setErrorMessage(
+                        err instanceof Error && err.message
+                            ? err.message
+                            : t('b2b_location.load_err', 'Error eliminando capa operacional.')
+                    );
+                    throw err;
+                } finally {
+                    setSavingGis(false);
+                }
+            },
+        });
+    }, [accountId, effectiveCanEditOperationalGis, projectId, selectedGisFeature, t]);
+
+    const renderElevationProfileSvg = () => {
+        if (!showProfileChart || elevationSamples.length < 2) return null;
+        const elevMetrics = computeElevationAndSlopeMetrics(elevationSamples);
+        const minAlt = elevMetrics.minAltM ?? 0;
+        const maxAlt = elevMetrics.maxAltM ?? minAlt + 1;
+        const spanAlt = Math.max(1, maxAlt - minAlt);
+        const maxDist = Math.max(1, elevationSamples[elevationSamples.length - 1].distM);
+        const w = 600;
+        const h = 44;
+        const padY = 4;
+
+        return (
+            <div className="px-fib-13 py-1 border-t border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#07090D] flex items-center gap-fib-13">
+                <div className="flex flex-col text-[11px] font-mono tabular-nums text-[#475569] dark:text-[#8A93A6] shrink-0 leading-tight">
+                    <span>{Math.round(maxAlt)} m</span>
+                    <span>{Math.round(minAlt)} m</span>
+                </div>
+                <svg
+                    viewBox={`0 0 ${w} ${h}`}
+                    preserveAspectRatio="none"
+                    className="w-full h-[56px] select-none pointer-events-none"
+                    aria-hidden="true"
+                >
+                    {elevationSamples.slice(1).map((curr, idx) => {
+                        const prev = elevationSamples[idx];
+                        const seg = elevMetrics.segmentGrades[idx];
+                        const isAlert = Boolean(seg?.rampAlert || seg?.slopeAlert);
+                        const x1 = (prev.distM / maxDist) * w;
+                        const x2 = (curr.distM / maxDist) * w;
+                        const y1 = padY + (1 - (prev.elevationM - minAlt) / spanAlt) * (h - padY * 2);
+                        const y2 = padY + (1 - (curr.elevationM - minAlt) / spanAlt) * (h - padY * 2);
+                        return (
+                            <line
+                                key={`${idx}-${curr.distM}`}
+                                x1={x1}
+                                y1={y1}
+                                x2={x2}
+                                y2={y2}
+                                stroke={isAlert ? '#C68346' : '#00AEEF'}
+                                strokeWidth={isAlert ? 3 : 2}
+                            />
+                        );
+                    })}
+                </svg>
+            </div>
+        );
+    };
 
     const criticalPois = useMemo<CriticalPoiItem[]>(
         () => (hasExactCoordinates ? intelligence?.criticalPois || [] : []),
@@ -903,6 +1822,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
 
     const handleRefreshAll = async () => {
         await loadIntelligence(true);
+        setMapRefreshSignal((n) => n + 1);
         if (hasExactCoordinates) {
             void loadEnvironmental(true);
             setFuelRefreshSignal((n) => n + 1);
@@ -1563,8 +2483,333 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                             </div>
                         )}
 
-                        {/* Visor Principal (500px, embedBare sin cabecera ni footer duplicados) */}
-                        <div className="w-full">
+                        {/* Visor Principal (500px o fullscreen, riel vertical plano Icon-First en borde izquierdo) */}
+                        <div
+                            ref={viewerContainerRef}
+                            className={
+                                isFullscreen
+                                    ? 'fixed inset-0 z-[180] bg-[#FFFFFF] dark:bg-[#000000] flex flex-col'
+                                    : 'relative w-full'
+                            }
+                        >
+                            {/* Riel vertical plano Icon-First (borde izquierdo, targets >=48px, JSX literal) */}
+                            <div
+                                role="toolbar"
+                                aria-orientation="vertical"
+                                aria-label={t('b2b_location.layers_aria', 'Herramientas y capas')}
+                                className="absolute top-2 left-2 z-20 w-12 bg-[#FFFFFF]/85 dark:bg-[#000000]/85 rounded-none shadow-none border-0 flex flex-col"
+                            >
+                                <button
+                                    type="button"
+                                    onClick={() => handleActivateTool('MEASURE')}
+                                    title={t(
+                                        'b2b_location.tool_measure_aria',
+                                        'Medir distancia y pendiente'
+                                    )}
+                                    aria-label={t(
+                                        'b2b_location.tool_measure_aria',
+                                        'Medir distancia y pendiente'
+                                    )}
+                                    aria-pressed={activeTool === 'MEASURE'}
+                                    className={`min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none transition-colors ${
+                                        activeTool === 'MEASURE'
+                                            ? 'border-l-[3px] border-l-[#C68346] text-[#C68346]'
+                                            : 'text-[#0F172A] dark:text-[#F3F4F6] hover:text-[#C68346]'
+                                    }`}
+                                >
+                                    <span className="material-symbols-outlined text-[22px]">
+                                        straighten
+                                    </span>
+                                </button>
+
+                                <button
+                                    type="button"
+                                    onClick={() => handleActivateTool('AREA')}
+                                    title={t(
+                                        'b2b_location.tool_area_aria',
+                                        'Medir área y perímetro'
+                                    )}
+                                    aria-label={t(
+                                        'b2b_location.tool_area_aria',
+                                        'Medir área y perímetro'
+                                    )}
+                                    aria-pressed={activeTool === 'AREA'}
+                                    className={`min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none transition-colors ${
+                                        activeTool === 'AREA'
+                                            ? 'border-l-[3px] border-l-[#C68346] text-[#C68346]'
+                                            : 'text-[#0F172A] dark:text-[#F3F4F6] hover:text-[#C68346]'
+                                    }`}
+                                >
+                                    <span className="material-symbols-outlined text-[22px]">
+                                        square_foot
+                                    </span>
+                                </button>
+
+                                <button
+                                    type="button"
+                                    onClick={() => handleActivateTool('BLAST_RADIUS')}
+                                    title={t(
+                                        'b2b_location.tool_blast_radius_aria',
+                                        'Radio de seguridad DS 132'
+                                    )}
+                                    aria-label={t(
+                                        'b2b_location.tool_blast_radius_aria',
+                                        'Radio de seguridad DS 132'
+                                    )}
+                                    aria-pressed={activeTool === 'BLAST_RADIUS'}
+                                    className={`min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none transition-colors ${
+                                        activeTool === 'BLAST_RADIUS'
+                                            ? 'border-l-[3px] border-l-[#C68346] text-[#C68346]'
+                                            : 'text-[#0F172A] dark:text-[#F3F4F6] hover:text-[#C68346]'
+                                    }`}
+                                >
+                                    <span className="material-symbols-outlined text-[22px]">
+                                        radio_button_checked
+                                    </span>
+                                </button>
+
+                                <div className="relative">
+                                    <button
+                                        type="button"
+                                        onClick={() =>
+                                            setOpenRailMenu((m) => (m === 'ROUTE' ? 'NONE' : 'ROUTE'))
+                                        }
+                                        title={t(
+                                            'b2b_location.tool_route_menu_aria',
+                                            'Trazar ruta o huella'
+                                        )}
+                                        aria-label={t(
+                                            'b2b_location.tool_route_menu_aria',
+                                            'Trazar ruta o huella'
+                                        )}
+                                        aria-expanded={openRailMenu === 'ROUTE'}
+                                        className={`min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none transition-colors ${
+                                            activeTool === 'FREE_TRACK' ||
+                                            activeTool === 'ROAD_ROUTE'
+                                                ? 'border-l-[3px] border-l-[#C68346] text-[#C68346]'
+                                                : 'text-[#0F172A] dark:text-[#F3F4F6] hover:text-[#C68346]'
+                                        }`}
+                                    >
+                                        <span className="material-symbols-outlined text-[22px]">
+                                            alt_route
+                                        </span>
+                                    </button>
+                                    {openRailMenu === 'ROUTE' && (
+                                        <div className="absolute left-12 top-0 flex flex-row bg-[#FFFFFF]/90 dark:bg-[#000000]/90 border border-[#E2E8F0] dark:border-[#12151C] rounded-none shadow-none">
+                                            <button
+                                                type="button"
+                                                onClick={() => handleActivateTool('FREE_TRACK')}
+                                                title={t(
+                                                    'b2b_location.tool_free_track_aria',
+                                                    'Huella libre'
+                                                )}
+                                                aria-label={t(
+                                                    'b2b_location.tool_free_track_aria',
+                                                    'Huella libre'
+                                                )}
+                                                className={`min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none ${
+                                                    activeTool === 'FREE_TRACK'
+                                                        ? 'text-[#C68346]'
+                                                        : 'text-[#0F172A] dark:text-[#F3F4F6] hover:text-[#C68346]'
+                                                }`}
+                                            >
+                                                <span className="material-symbols-outlined text-[22px]">
+                                                    polyline
+                                                </span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => handleActivateTool('ROAD_ROUTE')}
+                                                title={t(
+                                                    'b2b_location.tool_road_route_aria',
+                                                    'Ruta vial real'
+                                                )}
+                                                aria-label={t(
+                                                    'b2b_location.tool_road_route_aria',
+                                                    'Ruta vial real'
+                                                )}
+                                                className={`min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none ${
+                                                    activeTool === 'ROAD_ROUTE'
+                                                        ? 'text-[#C68346]'
+                                                        : 'text-[#0F172A] dark:text-[#F3F4F6] hover:text-[#C68346]'
+                                                }`}
+                                            >
+                                                <span className="material-symbols-outlined text-[22px]">
+                                                    route
+                                                </span>
+                                            </button>
+                                        </div>
+                                    )}
+                                </div>
+
+                                {effectiveCanEditOperationalGis && (
+                                    <button
+                                        type="button"
+                                        onClick={() => handleActivateTool('WAYPOINT')}
+                                        title={t(
+                                            'b2b_location.tool_waypoint_aria',
+                                            'Marcar punto operacional'
+                                        )}
+                                        aria-label={t(
+                                            'b2b_location.tool_waypoint_aria',
+                                            'Marcar punto operacional'
+                                        )}
+                                        aria-pressed={activeTool === 'WAYPOINT'}
+                                        className={`min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none transition-colors ${
+                                            activeTool === 'WAYPOINT'
+                                                ? 'border-l-[3px] border-l-[#C68346] text-[#C68346]'
+                                                : 'text-[#0F172A] dark:text-[#F3F4F6] hover:text-[#C68346]'
+                                        }`}
+                                    >
+                                        <span className="material-symbols-outlined text-[22px]">
+                                            add_location_alt
+                                        </span>
+                                    </button>
+                                )}
+
+                                <div className="h-px w-full bg-[#E2E8F0] dark:bg-[#12151C]" />
+
+                                <div className="relative">
+                                    <button
+                                        type="button"
+                                        onClick={() =>
+                                            setOpenRailMenu((m) =>
+                                                m === 'LAYERS' ? 'NONE' : 'LAYERS'
+                                            )
+                                        }
+                                        title={t(
+                                            'b2b_location.layers_aria',
+                                            'Capas del mapa'
+                                        )}
+                                        aria-label={t(
+                                            'b2b_location.layers_aria',
+                                            'Capas del mapa'
+                                        )}
+                                        aria-expanded={openRailMenu === 'LAYERS'}
+                                        className={`min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none transition-colors ${
+                                            openRailMenu === 'LAYERS' || showUtmGrid
+                                                ? 'border-l-[3px] border-l-[#00AEEF] text-[#00AEEF]'
+                                                : 'text-[#0F172A] dark:text-[#F3F4F6] hover:text-[#00AEEF]'
+                                        }`}
+                                    >
+                                        <span className="material-symbols-outlined text-[22px]">
+                                            layers
+                                        </span>
+                                    </button>
+                                    {openRailMenu === 'LAYERS' && (
+                                        <div className="absolute left-12 top-0 flex flex-row bg-[#FFFFFF]/90 dark:bg-[#000000]/90 border border-[#E2E8F0] dark:border-[#12151C] rounded-none shadow-none">
+                                            <button
+                                                type="button"
+                                                onClick={() =>
+                                                    setBasemapId((b) =>
+                                                        b === 'google-hybrid'
+                                                            ? 'google-satellite'
+                                                            : 'google-hybrid'
+                                                    )
+                                                }
+                                                title={
+                                                    basemapId === 'google-hybrid'
+                                                        ? t(
+                                                              'b2b_location.basemap_satellite_aria',
+                                                              'Satélite puro'
+                                                          )
+                                                        : t(
+                                                              'b2b_location.basemap_hybrid_aria',
+                                                              'Satélite híbrido'
+                                                          )
+                                                }
+                                                aria-label={
+                                                    basemapId === 'google-hybrid'
+                                                        ? t(
+                                                              'b2b_location.basemap_satellite_aria',
+                                                              'Satélite puro'
+                                                          )
+                                                        : t(
+                                                              'b2b_location.basemap_hybrid_aria',
+                                                              'Satélite híbrido'
+                                                          )
+                                                }
+                                                className={`min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none ${
+                                                    basemapId === 'google-hybrid'
+                                                        ? 'text-[#00AEEF]'
+                                                        : 'text-[#0F172A] dark:text-[#F3F4F6]'
+                                                }`}
+                                            >
+                                                <span className="material-symbols-outlined text-[22px]">
+                                                    satellite_alt
+                                                </span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => setShowUtmGrid((g) => !g)}
+                                                title={t(
+                                                    'b2b_location.utm_grid_toggle_aria',
+                                                    'Alternar grilla UTM'
+                                                )}
+                                                aria-label={t(
+                                                    'b2b_location.utm_grid_toggle_aria',
+                                                    'Alternar grilla UTM'
+                                                )}
+                                                aria-pressed={showUtmGrid}
+                                                className={`min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none ${
+                                                    showUtmGrid
+                                                        ? 'text-[#00AEEF]'
+                                                        : 'text-[#0F172A] dark:text-[#F3F4F6]'
+                                                }`}
+                                            >
+                                                {showUtmGrid ? (
+                                                    <span className="material-symbols-outlined text-[22px]">
+                                                        grid_off
+                                                    </span>
+                                                ) : (
+                                                    <span className="material-symbols-outlined text-[22px]">
+                                                        grid_on
+                                                    </span>
+                                                )}
+                                            </button>
+                                        </div>
+                                    )}
+                                </div>
+
+                                <button
+                                    type="button"
+                                    onClick={handleToggleFullscreen}
+                                    title={
+                                        isFullscreen
+                                            ? t(
+                                                  'b2b_location.fullscreen_exit_aria',
+                                                  'Salir de pantalla completa'
+                                              )
+                                            : t(
+                                                  'b2b_location.fullscreen_enter_aria',
+                                                  'Pantalla completa'
+                                              )
+                                    }
+                                    aria-label={
+                                        isFullscreen
+                                            ? t(
+                                                  'b2b_location.fullscreen_exit_aria',
+                                                  'Salir de pantalla completa'
+                                              )
+                                            : t(
+                                                  'b2b_location.fullscreen_enter_aria',
+                                                  'Pantalla completa'
+                                              )
+                                    }
+                                    className="min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none text-[#0F172A] dark:text-[#F3F4F6] hover:text-[#00AEEF] transition-colors"
+                                >
+                                    {isFullscreen ? (
+                                        <span className="material-symbols-outlined text-[22px]">
+                                            close_fullscreen
+                                        </span>
+                                    ) : (
+                                        <span className="material-symbols-outlined text-[22px]">
+                                            open_in_full
+                                        </span>
+                                    )}
+                                </button>
+                            </div>
+
                             {viewMode === '3D' && rawCoordinates ? (
                                 <SitePhotorealistic3DStageLazy
                                     coordinates={rawCoordinates}
@@ -1573,30 +2818,314 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                     accountId={accountId}
                                     kmzGeoJson={intelligence?.kmzAsset?.geoJson ?? null}
                                     criticalPois={criticalPois}
-                                    activeRoutePolyline={selectedPoi?.routePolyline ?? null}
+                                    activeRoutePolyline={
+                                        activeTool === 'ROAD_ROUTE'
+                                            ? routeResult?.encodedPolyline ?? null
+                                            : selectedGisFeature?.encodedPolyline ??
+                                              selectedPoi?.routePolyline ??
+                                              null
+                                    }
                                     selectedPoiId={selectedPoiId}
                                     onSelectPoi={handleSelectPoi}
-                                    heightPx={500}
+                                    onFallbackTo2D={() => setViewMode('2D')}
+                                    retrySignal={mapRefreshSignal}
+                                    heightPx={isFullscreen ? fullscreenHeightPx : 500}
                                     className="border-0"
+                                    focusRequest={focusRequest3D}
+                                    activeTool={activeTool}
+                                    draftVertices={draftVertices}
+                                    draftBlastRadiusM={draftBlastRadiusM}
+                                    gisFeatures={gisOverlays}
+                                    onTerrainClick={handleTerrainVertexClick}
+                                    onTerrainSamplesReady={handleTerrainSamplesReady}
+                                    bannerOffsetLeftPx={64}
                                 />
                             ) : (
                                 <SovereignGeoMapLazy
                                     fix={canonicalFix}
                                     interactive={true}
                                     embedBare={true}
-                                    basemapId="google-hybrid"
+                                    basemapId={basemapId}
                                     label={projectName}
                                     kmzGeoJson={intelligence?.kmzAsset?.geoJson ?? null}
                                     criticalPois={map2DPois}
-                                    activeRoutePolyline={selectedPoi?.routePolyline ?? null}
+                                    activeRoutePolyline={
+                                        activeTool === 'ROAD_ROUTE'
+                                            ? routeResult?.encodedPolyline ?? null
+                                            : selectedGisFeature?.encodedPolyline ??
+                                              selectedPoi?.routePolyline ??
+                                              null
+                                    }
                                     selectedPoiId={selectedPoiId}
                                     onSelectPoi={handleSelectPoi}
                                     autoFitBounds={true}
-                                    heightPx={500}
+                                    retrySignal={mapRefreshSignal}
+                                    heightPx={isFullscreen ? fullscreenHeightPx : 500}
                                     className="border-0"
+                                    showUtmGrid={showUtmGrid}
+                                    activeTool={activeTool}
+                                    draftVertices={draftVertices}
+                                    draftBlastRadiusM={draftBlastRadiusM}
+                                    gisFeatures={gisOverlays}
+                                    selectedGisFeatureId={selectedGisFeatureId}
+                                    onSelectGisFeature={handleSelectGisFeature}
+                                    onMapClick={handleMapVertexClick}
+                                    bannerOffsetLeftPx={64}
                                 />
                             )}
                         </div>
+
+                        {/* Cinta HUD tabular inferior (visible solo con herramienta activa o capa seleccionada) */}
+                        {(activeTool !== 'NONE' || selectedGisFeature) && (
+                            <div
+                                className={`border-t border-[#E2E8F0] dark:border-[#12151C] border-l-[3px] ${
+                                    hudHasAlert ? 'border-l-[#C68346]' : 'border-l-[#00AEEF]'
+                                } bg-[#FFFFFF] dark:bg-[#000000] rounded-none shadow-none`}
+                            >
+                                {(routeLoading || elevationLoading || savingGis) && (
+                                    <M3LinearProgress
+                                        indeterminate
+                                        ariaLabel={t(
+                                            'b2b_location.loading_intelligence',
+                                            'ACTUALIZANDO'
+                                        )}
+                                    />
+                                )}
+                                <div className="min-h-[48px] px-fib-13 flex items-center justify-between gap-fib-8 flex-wrap">
+                                    <div className="flex items-center gap-fib-13 flex-wrap min-w-0 font-mono tabular-nums text-[15px] font-bold text-[#0F172A] dark:text-[#F3F4F6]">
+                                        {hudHasAlert && (
+                                            <span className="material-symbols-outlined text-[20px] text-[#C68346] shrink-0">
+                                                warning
+                                            </span>
+                                        )}
+                                        {selectedGisFeature && (
+                                            <span className="text-[13px] uppercase text-[#475569] dark:text-[#8A93A6] truncate max-w-[180px]">
+                                                {selectedGisFeature.name}
+                                            </span>
+                                        )}
+                                        <span className="select-text">{hudSummaryText}</span>
+
+                                        {/* Chips planos de radio de seguridad DS 132 */}
+                                        {activeTool === 'BLAST_RADIUS' && (
+                                            <div className="inline-flex items-center border border-[#E2E8F0] dark:border-[#12151C] divide-x divide-[#E2E8F0] dark:divide-[#12151C]">
+                                                {([300, 500] as const).map((r) => (
+                                                    <button
+                                                        key={r}
+                                                        type="button"
+                                                        onClick={() => setDraftBlastRadiusM(r)}
+                                                        className={`min-h-[48px] px-fib-13 font-mono text-[13px] font-bold cursor-pointer rounded-none shadow-none border-0 ${
+                                                            draftBlastRadiusM === r
+                                                                ? 'bg-[#C68346] text-[#000000]'
+                                                                : 'bg-transparent text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
+                                                        }`}
+                                                    >
+                                                        {r} m
+                                                    </button>
+                                                ))}
+                                            </div>
+                                        )}
+
+                                        {/* Alerta colisión DS 132 */}
+                                        {((activeTool === 'BLAST_RADIUS' &&
+                                            (activeDraftMetrics.collisions || []).length > 0) ||
+                                            selectedFeatureCollisions.length > 0) && (
+                                            <span className="text-[13px] uppercase text-[#C68346]">
+                                                {t(
+                                                    'b2b_location.tool_blast_collision_alert',
+                                                    'COLISIÓN DS 132'
+                                                )}
+                                            </span>
+                                        )}
+
+                                        {/* Selector compacto de categoría para Waypoint */}
+                                        {activeTool === 'WAYPOINT' && (
+                                            <select
+                                                value={draftWaypointCategory}
+                                                onChange={(e) =>
+                                                    setDraftWaypointCategory(
+                                                        e.target.value as SiteWaypointCategory
+                                                    )
+                                                }
+                                                autoComplete="off"
+                                                aria-label={t(
+                                                    'b2b_location.tool_waypoint_aria',
+                                                    'Categoría'
+                                                )}
+                                                className="min-h-[48px] px-fib-8 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] font-mono text-[13px] font-bold uppercase text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none outline-none"
+                                            >
+                                                {WAYPOINT_CATEGORIES.map((cat) => (
+                                                    <option key={cat} value={cat}>
+                                                        {t(`b2b_location.wp_cat_${cat}`, cat)}
+                                                    </option>
+                                                ))}
+                                            </select>
+                                        )}
+
+                                        {selectedGisFeature?.kind === 'WAYPOINT' &&
+                                            selectedGisFeature.category && (
+                                                <span className="text-[13px] uppercase text-[#475569] dark:text-[#8A93A6]">
+                                                    {t(
+                                                        `b2b_location.wp_cat_${selectedGisFeature.category}`,
+                                                        selectedGisFeature.category
+                                                    )}
+                                                </span>
+                                            )}
+                                    </div>
+
+                                    <div className="flex items-center shrink-0">
+                                        {activeTool !== 'NONE' && draftVertices.length > 0 && (
+                                            <button
+                                                type="button"
+                                                onClick={handleUndoVertex}
+                                                title={t('b2b_location.tool_undo_aria', 'Deshacer')}
+                                                aria-label={t(
+                                                    'b2b_location.tool_undo_aria',
+                                                    'Deshacer'
+                                                )}
+                                                className={FLAT_ICON_BTN_CLASS}
+                                            >
+                                                <span className="material-symbols-outlined text-[22px]">
+                                                    undo
+                                                </span>
+                                            </button>
+                                        )}
+
+                                        <button
+                                            type="button"
+                                            onClick={handleCopyHudMetrics}
+                                            title={t(
+                                                'b2b_location.tool_copy_aria',
+                                                'Copiar métricas'
+                                            )}
+                                            aria-label={t(
+                                                'b2b_location.tool_copy_aria',
+                                                'Copiar métricas'
+                                            )}
+                                            className={FLAT_ICON_BTN_CLASS}
+                                        >
+                                            <span className="material-symbols-outlined text-[22px]">
+                                                content_copy
+                                            </span>
+                                        </button>
+
+                                        {elevationSamples.length >= 2 && (
+                                            <button
+                                                type="button"
+                                                onClick={() => setShowProfileChart((v) => !v)}
+                                                title={t(
+                                                    'b2b_location.tool_profile_toggle_aria',
+                                                    'Ver perfil altimétrico'
+                                                )}
+                                                aria-label={t(
+                                                    'b2b_location.tool_profile_toggle_aria',
+                                                    'Ver perfil altimétrico'
+                                                )}
+                                                aria-pressed={showProfileChart}
+                                                className={FLAT_ICON_BTN_CLASS}
+                                            >
+                                                <span className="material-symbols-outlined text-[22px]">
+                                                    height
+                                                </span>
+                                            </button>
+                                        )}
+
+                                        {effectiveCanEditOperationalGis && canSaveDraft && (
+                                            <button
+                                                type="button"
+                                                onClick={() => setShowSaveDraftForm((v) => !v)}
+                                                disabled={savingGis}
+                                                title={t(
+                                                    'b2b_location.tool_save_aria',
+                                                    'Guardar capa'
+                                                )}
+                                                aria-label={t(
+                                                    'b2b_location.tool_save_aria',
+                                                    'Guardar capa'
+                                                )}
+                                                className={FLAT_ICON_BTN_CLASS}
+                                            >
+                                                <span className="material-symbols-outlined text-[22px] text-[#C68346]">
+                                                    save
+                                                </span>
+                                            </button>
+                                        )}
+
+                                        {effectiveCanEditOperationalGis && selectedGisFeature && (
+                                            <button
+                                                type="button"
+                                                onClick={handleRequestDeleteSelectedGis}
+                                                disabled={savingGis}
+                                                title={t(
+                                                    'b2b_location.tool_delete_aria',
+                                                    'Eliminar capa'
+                                                )}
+                                                aria-label={t(
+                                                    'b2b_location.tool_delete_aria',
+                                                    'Eliminar capa'
+                                                )}
+                                                className={FLAT_ICON_BTN_CLASS}
+                                            >
+                                                <span className="material-symbols-outlined text-[22px] text-[#C68346]">
+                                                    delete
+                                                </span>
+                                            </button>
+                                        )}
+
+                                        <button
+                                            type="button"
+                                            onClick={handleClearToolAndSelection}
+                                            title={t('b2b_location.tool_clear_aria', 'Cerrar')}
+                                            aria-label={t('b2b_location.tool_clear_aria', 'Cerrar')}
+                                            className={FLAT_ICON_BTN_CLASS}
+                                        >
+                                            <span className="material-symbols-outlined text-[22px]">
+                                                close
+                                            </span>
+                                        </button>
+                                    </div>
+                                </div>
+
+                                {showSaveDraftForm && canSaveDraft && (
+                                    <form
+                                        onSubmit={(e) => {
+                                            e.preventDefault();
+                                            void handleSubmitSaveDraft();
+                                        }}
+                                        autoComplete="off"
+                                        spellCheck={false}
+                                        className="px-fib-13 py-fib-8 border-t border-[#E2E8F0] dark:border-[#12151C] flex items-center gap-fib-8"
+                                    >
+                                        <input
+                                            type="text"
+                                            value={draftName}
+                                            onChange={(e) => setDraftName(e.target.value)}
+                                            placeholder={t(
+                                                'b2b_location.tool_feature_name_placeholder',
+                                                'Nombre de capa'
+                                            )}
+                                            autoComplete="off"
+                                            spellCheck={false}
+                                            className="flex-1 min-w-0 min-h-[48px] px-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] font-mono text-[14px] text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none outline-none focus:border-[#00AEEF] select-text"
+                                        />
+                                        <button
+                                            type="submit"
+                                            disabled={savingGis || !draftName.trim()}
+                                            aria-label={t(
+                                                'b2b_location.tool_save_aria',
+                                                'Guardar capa'
+                                            )}
+                                            className="min-w-[48px] min-h-[48px] px-fib-13 bg-[#0F172A] dark:bg-[#F3F4F6] text-[#FFFFFF] dark:text-[#000000] border-0 font-mono text-[13px] font-bold uppercase cursor-pointer rounded-none shadow-none disabled:opacity-40 inline-flex items-center justify-center"
+                                        >
+                                            <span className="material-symbols-outlined text-[20px]">
+                                                save
+                                            </span>
+                                        </button>
+                                    </form>
+                                )}
+
+                                {renderElevationProfileSvg()}
+                            </div>
+                        )}
 
                         {/* 1 SOLA cinta inferior unificada (Fila 1: UTM · WGS84 · Altitud | Fila 2: Clima vivo · Luz día · Excepciones ISA-101) */}
                         <div className="border-t border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000] divide-y divide-[#E2E8F0] dark:divide-[#12151C] font-mono tabular-nums">
@@ -1787,6 +3316,60 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                 </div>
                             )}
                         </div>
+                        {/* Lista compacta de capas operacionales guardadas */}
+                        {gisFeatures.length > 0 && (
+                            <div className="border-t border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000] divide-y divide-[#E2E8F0] dark:divide-[#12151C]">
+                                <div className="px-fib-13 h-10 flex items-center justify-between text-[12px] font-mono font-bold uppercase tracking-wider text-[#475569] dark:text-[#8A93A6]">
+                                    <span>
+                                        {t(
+                                            'b2b_location.tool_saved_layers_header',
+                                            'CAPAS OPERACIONALES'
+                                        )}
+                                    </span>
+                                    <span className="tabular-nums">{gisFeatures.length}</span>
+                                </div>
+                                {gisFeatures.map((feat) => {
+                                    const isSel = selectedGisFeatureId === feat.id;
+                                    const isCrit =
+                                        Boolean(feat.gradeAlert) ||
+                                        Boolean(feat.slopeAlert) ||
+                                        isCriticalSiteGisFeature(feat.kind, feat.category ?? null);
+                                    return (
+                                        <button
+                                            key={feat.id}
+                                            type="button"
+                                            onClick={() => handleSelectGisFeature(feat.id)}
+                                            className={`w-full min-h-[48px] px-fib-13 py-fib-8 bg-transparent border-0 border-l-[3px] ${
+                                                isSel
+                                                    ? 'border-l-[#00AEEF] bg-[#F8FAFC] dark:bg-[#07090D]'
+                                                    : isCrit
+                                                      ? 'border-l-[#C68346]'
+                                                      : 'border-l-transparent'
+                                            } flex items-center justify-between gap-fib-13 text-left cursor-pointer rounded-none shadow-none hover:bg-[#F8FAFC] dark:hover:bg-[#07090D] transition-colors`}
+                                        >
+                                            <span className="inline-flex items-center gap-fib-8 min-w-0">
+                                                {renderGisKindIcon(
+                                                    feat.kind,
+                                                    `text-[20px] shrink-0 ${
+                                                        isCrit
+                                                            ? 'text-[#C68346]'
+                                                            : isSel
+                                                              ? 'text-[#00AEEF]'
+                                                              : 'text-[#475569] dark:text-[#8A93A6]'
+                                                    }`
+                                                )}
+                                                <span className="text-[14px] font-semibold text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                                                    {feat.name}
+                                                </span>
+                                            </span>
+                                            <span className="text-[13px] font-mono tabular-nums text-[#475569] dark:text-[#8A93A6] shrink-0">
+                                                {formatFeatureShortMetric(feat)}
+                                            </span>
+                                        </button>
+                                    );
+                                })}
+                            </div>
+                        )}
                     </div>
 
                     {/* ══ ESTADO 2 — CON COORDENADAS EXACTAS · ÁREA MENOR (38.2%) ══ */}
@@ -2226,6 +3809,29 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                     if (!savingLocation) {
                         setStepUpOpen(false);
                         setPendingLocationPayload(null);
+                    }
+                }}
+            />
+
+            {/* Gate criptográfico Step-Up OTP para capas operacionales críticas (DS 132) y eliminación */}
+            <AdminStepUpOtpModal
+                open={Boolean(gisStepUp)}
+                accountId={accountId}
+                actionType="GIS_FEATURE_CRITICAL"
+                payloadForHash={gisStepUp?.payloadForHash ?? {}}
+                title={
+                    gisStepUp?.title ||
+                    t('b2b_location.tool_save_critical_title', 'GUARDAR CAPA CRÍTICA DS 132')
+                }
+                loading={savingGis}
+                onConfirmed={async (res) => {
+                    if (gisStepUp) {
+                        await gisStepUp.execute(res);
+                    }
+                }}
+                onCancel={() => {
+                    if (!savingGis) {
+                        setGisStepUp(null);
                     }
                 }}
             />

@@ -13,11 +13,17 @@ import {
     CorporateKycLevel1Schema,
     CreateDraftProjectPayloadSchema,
     CreateMiningProjectPayloadSchema,
+    CreateSiteGisFeaturePayloadSchema,
+    DeleteSiteGisFeaturePayloadSchema,
     DynamicContractDigestSchema,
     EnamiReadinessReportSchema,
     ExtractDocumentPreviewPayloadSchema,
     ExtractedProjectMediaSchema,
     ExtractProjectDocumentPayloadSchema,
+    GeoElevationProfileRequestSchema,
+    GeoElevationProfileResponseSchema,
+    GeoRouteRequestSchema,
+    GeoRouteResponseSchema,
     InstrumentDigestSchema,
     KmzGeometrySummarySchema,
     MiningProjectProfileSchema,
@@ -33,12 +39,14 @@ import {
     SiteFuelPriceHistoryRecordSchema,
     SiteFuelPricesReportSchema,
     SiteGeoIntelligenceSchema,
+    SiteGisFeatureSchema,
     SiteSeismicEventSchema,
     StepUpOtpSendSchema,
     StepUpOtpVerifySchema,
     UpdateB2BAccountProfilePayloadSchema,
     UpdateCorporateKycPayloadSchema,
     UpdateMiningProjectPayloadSchema,
+    UpdateSiteGisFeaturePayloadSchema,
     UpgradeTopologySchema,
     UpsertMiningTenurePayloadSchema,
     type AssignProjectManagerPayload,
@@ -48,6 +56,8 @@ import {
     type CorporateKycLevel1,
     type CreateDraftProjectPayload,
     type CreateMiningProjectPayload,
+    type CreateSiteGisFeaturePayload,
+    type DeleteSiteGisFeaturePayload,
     type DocumentSlotHint,
     type DynamicContractDigest,
     type DynamicContractFact,
@@ -59,6 +69,10 @@ import {
     type ExtractProjectDocumentPayload,
     type FieldProvenanceEntry,
     type GeoCandidate,
+    type GeoElevationProfileRequest,
+    type GeoElevationProfileResponse,
+    type GeoRouteRequest,
+    type GeoRouteResponse,
     type InstrumentDigest,
     type KmzGeometrySummary,
     type MiningDocumentCategory,
@@ -80,6 +94,7 @@ import {
     type SiteFuelPriceHistoryRecord,
     type SiteFuelPricesReport,
     type SiteGeoIntelligence,
+    type SiteGisFeature,
     type SiteSeismicEvent,
     type StepUpActionType,
     type StepUpOtpSendPayload,
@@ -88,6 +103,7 @@ import {
     type UpdateB2BAccountProfilePayload,
     type UpdateCorporateKycPayload,
     type UpdateMiningProjectPayload,
+    type UpdateSiteGisFeaturePayload,
     type UpgradeTopologyPayload,
     type UpsertMiningTenurePayload,
 } from '../contracts/mining-projects.contracts';
@@ -701,10 +717,12 @@ async function requestJson<T>(
         method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
         accountId?: string;
         body?: unknown;
+        stepUpPayloadHash?: string;
     } = {}
 ): Promise<T> {
     const headers = await getAuthHeaders(options.accountId, options.method !== 'GET');
-    const stepUpHash = await buildStepUpPayloadHashHeader(options.body);
+    const stepUpHash =
+        options.stepUpPayloadHash || (await buildStepUpPayloadHashHeader(options.body));
     if (stepUpHash) {
         headers['X-StepUp-Payload-Hash'] = stepUpHash;
     }
@@ -1955,6 +1973,116 @@ export const b2bProjectsService = {
             ? decodeURIComponent(match[1])
             : `minreport_combustibles_${projectId}.csv`;
         return { blob, filename };
+    },
+
+    async computeGeoRoute(payload: GeoRouteRequest): Promise<GeoRouteResponse> {
+        const validated = parseOutboundPayload(GeoRouteRequestSchema, payload);
+        const res = await requestJson<GeoRouteResponse>('/api/geo/route', {
+            method: 'POST',
+            body: validated,
+        });
+        const parsed = GeoRouteResponseSchema.safeParse(res);
+        if (!parsed.success) {
+            throw createCodedError('b2b_errors.invalid_response', 'INVALID_RESPONSE', undefined, {
+                details: parsed.error.issues,
+            });
+        }
+        return parsed.data;
+    },
+
+    async fetchGeoElevationProfile(
+        payload: GeoElevationProfileRequest
+    ): Promise<GeoElevationProfileResponse> {
+        const validated = parseOutboundPayload(GeoElevationProfileRequestSchema, payload);
+        const res = await requestJson<GeoElevationProfileResponse>('/api/geo/elevation-profile', {
+            method: 'POST',
+            body: validated,
+        });
+        const parsed = GeoElevationProfileResponseSchema.safeParse(res);
+        if (!parsed.success) {
+            throw createCodedError('b2b_errors.invalid_response', 'INVALID_RESPONSE', undefined, {
+                details: parsed.error.issues,
+            });
+        }
+        return parsed.data;
+    },
+
+    async listProjectGisFeatures(projectId: string, accountId?: string): Promise<SiteGisFeature[]> {
+        const res = await requestJson<{ ok?: boolean; features?: SiteGisFeature[] }>(
+            `/api/b2b/projects/${encodeURIComponent(projectId)}/location/gis-features`,
+            {
+                method: 'GET',
+                accountId,
+            }
+        );
+        return parseArrayItemsWithSchema(res?.features, SiteGisFeatureSchema);
+    },
+
+    async createProjectGisFeature(
+        projectId: string,
+        payload: CreateSiteGisFeaturePayload,
+        stepUpPayloadHash?: string,
+        accountId?: string
+    ): Promise<SiteGisFeature> {
+        const validated = parseOutboundPayload(CreateSiteGisFeaturePayloadSchema, payload);
+        const res = await requestJson<{ ok?: boolean; feature?: SiteGisFeature }>(
+            `/api/b2b/projects/${encodeURIComponent(projectId)}/location/gis-features`,
+            {
+                method: 'POST',
+                accountId,
+                body: validated,
+                stepUpPayloadHash,
+            }
+        );
+        if (!res?.feature) {
+            throw createCodedError('b2b_errors.invalid_response', 'INVALID_RESPONSE');
+        }
+        const parsed = SiteGisFeatureSchema.safeParse(res.feature);
+        return parsed.success ? parsed.data : res.feature;
+    },
+
+    async updateProjectGisFeature(
+        projectId: string,
+        featureId: string,
+        payload: UpdateSiteGisFeaturePayload,
+        stepUpPayloadHash?: string,
+        accountId?: string
+    ): Promise<SiteGisFeature> {
+        const validated = parseOutboundPayload(UpdateSiteGisFeaturePayloadSchema, payload);
+        const res = await requestJson<{ ok?: boolean; feature?: SiteGisFeature }>(
+            `/api/b2b/projects/${encodeURIComponent(projectId)}/location/gis-features/${encodeURIComponent(featureId)}`,
+            {
+                method: 'PATCH',
+                accountId,
+                body: validated,
+                stepUpPayloadHash,
+            }
+        );
+        if (!res?.feature) {
+            throw createCodedError('b2b_errors.invalid_response', 'INVALID_RESPONSE');
+        }
+        const parsed = SiteGisFeatureSchema.safeParse(res.feature);
+        return parsed.success ? parsed.data : res.feature;
+    },
+
+    async deleteProjectGisFeature(
+        projectId: string,
+        featureId: string,
+        payload: DeleteSiteGisFeaturePayload,
+        stepUpPayloadHash?: string,
+        accountId?: string
+    ): Promise<{ success: boolean }> {
+        const validated = parseOutboundPayload(DeleteSiteGisFeaturePayloadSchema, payload);
+        const res = await requestJson<{ ok?: boolean; success?: boolean }>(
+            `/api/b2b/projects/${encodeURIComponent(projectId)}/location/gis-features/${encodeURIComponent(featureId)}`,
+            {
+                method: 'DELETE',
+                accountId,
+                body: validated,
+                stepUpPayloadHash,
+            }
+        );
+        return { success: Boolean(res?.success ?? res?.ok ?? true) };
     },
 };
 

@@ -24,12 +24,23 @@ import {
 } from '../contracts/geo.contracts';
 import { evaluatePilotExpiration } from '../contracts/session.contracts';
 import {
+    GeoElevationProfileRequestSchema,
+    GeoElevationProfileResponseSchema,
+    GeoRouteRequestSchema,
+    GeoRouteResponseSchema,
+} from '../contracts/mining-projects.contracts';
+import {
     buildCanonicalGeoFix,
     buildGeoStampVectorSvg,
     computeDeterministicGeoStampHash,
     sha256Hex,
     wgs84ToUtm,
 } from '../core/geo/wgs84UtmProjection';
+import { haversineDistanceM } from '../core/geo/gisMeasurementKernel';
+import {
+    computeGoogleRoute,
+    fetchGoogleElevationProfile,
+} from '../core/geo/SiteGeoIntelligenceService';
 import {
     PMTILES_MAX_ZOOM,
     PMTILES_V3_HEADER_BYTES,
@@ -1234,7 +1245,7 @@ function buildSyntheticPmtilesMetadata(basemapId: string): PmtilesHeaderMetadata
         specVersion: 3,
         tileType: 'UNKNOWN',
         minZoom: 0,
-        maxZoom: 18,
+        maxZoom: GOOGLE_2DTILES_MAX_ZOOM,
         minLon: -180,
         minLat: -80,
         maxLon: 180,
@@ -1686,6 +1697,8 @@ export async function get3DTilesTileHandler(req: Request, res: Response) {
 // Cero API Keys en cliente · Gestión de sesión TTL en memoria · Sin grilla SVG falsa
 // ═══════════════════════════════════════════════════════════════════════════════
 
+export const GOOGLE_2DTILES_MAX_ZOOM = 21;
+const GOOGLE_2DTILES_HARD_MAX_ZOOM = 22;
 const GOOGLE_2DTILES_SESSION_TTL_FALLBACK_MS = 12 * 60 * 60 * 1000; // 12 horas
 const GOOGLE_2DTILES_SESSION_MIN_BUFFER_MS = 60 * 1000; // 60s de holgura antes de expiración
 
@@ -1799,6 +1812,79 @@ async function getOrCreateGoogleMapTilesSession(
     return createPromise;
 }
 
+const GOOGLE_2DTILES_RESPONSE_CACHE_MAX = 192;
+const GOOGLE_2DTILES_RESPONSE_CACHE_TTL_MS = 5 * 60 * 1000;
+const GOOGLE_2DTILES_NOT_FOUND_CACHE_MAX = 512;
+const GOOGLE_2DTILES_NOT_FOUND_CACHE_TTL_MS = 30 * 60 * 1000;
+const GOOGLE_2DTILES_FETCH_TIMEOUT_MS = 8000;
+
+interface CachedGoogleMapTileResponse {
+    buf: Buffer;
+    contentType: string;
+    expiresAtMs: number;
+}
+
+const googleMapTileResponseCache = new Map<string, CachedGoogleMapTileResponse>();
+const googleMapTileNotFoundCache = new Map<string, number>();
+
+export function clearGoogleMapTileResponseCache(): void {
+    googleMapTileResponseCache.clear();
+    googleMapTileNotFoundCache.clear();
+}
+
+function getCachedGoogleMapTileNotFound(key: string): boolean {
+    const expiresAtMs = googleMapTileNotFoundCache.get(key);
+    if (expiresAtMs === undefined) {
+        return false;
+    }
+    if (expiresAtMs <= Date.now()) {
+        googleMapTileNotFoundCache.delete(key);
+        return false;
+    }
+    googleMapTileNotFoundCache.delete(key);
+    googleMapTileNotFoundCache.set(key, expiresAtMs);
+    return true;
+}
+
+function setCachedGoogleMapTileNotFound(key: string): void {
+    if (googleMapTileNotFoundCache.has(key)) {
+        googleMapTileNotFoundCache.delete(key);
+    }
+    while (googleMapTileNotFoundCache.size >= GOOGLE_2DTILES_NOT_FOUND_CACHE_MAX) {
+        const oldestKey = googleMapTileNotFoundCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        googleMapTileNotFoundCache.delete(oldestKey);
+    }
+    googleMapTileNotFoundCache.set(key, Date.now() + GOOGLE_2DTILES_NOT_FOUND_CACHE_TTL_MS);
+}
+
+function getCachedGoogleMapTileResponse(key: string): CachedGoogleMapTileResponse | null {
+    const cached = googleMapTileResponseCache.get(key);
+    if (!cached) {
+        return null;
+    }
+    if (cached.expiresAtMs <= Date.now()) {
+        googleMapTileResponseCache.delete(key);
+        return null;
+    }
+    // Refrescar orden LRU
+    googleMapTileResponseCache.delete(key);
+    googleMapTileResponseCache.set(key, cached);
+    return cached;
+}
+
+function setCachedGoogleMapTileResponse(key: string, entry: CachedGoogleMapTileResponse): void {
+    if (googleMapTileResponseCache.has(key)) {
+        googleMapTileResponseCache.delete(key);
+    }
+    while (googleMapTileResponseCache.size >= GOOGLE_2DTILES_RESPONSE_CACHE_MAX) {
+        const oldestKey = googleMapTileResponseCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        googleMapTileResponseCache.delete(oldestKey);
+    }
+    googleMapTileResponseCache.set(key, entry);
+}
+
 /**
  * GET /api/geo/maptiles/tile/:z/:x/:y?layer=satellite|hybrid
  * Proxy server-side de Google Map Tiles 2D sin exponer API keys ni tokens de sesión.
@@ -1816,16 +1902,11 @@ export async function getGoogleMapTileHandler(req: Request, res: Response) {
     const z = Number(zRaw);
     const x = Number(xRaw);
     const y = Number(yRaw);
+    if (!Number.isInteger(z) || z < 0 || z > GOOGLE_2DTILES_HARD_MAX_ZOOM) {
+        return res.status(400).json({ error: 'ZOOM_OUT_OF_RANGE' });
+    }
     const maxCoord = Math.pow(2, z);
-    if (
-        !Number.isInteger(z) ||
-        z < 0 ||
-        z > PMTILES_MAX_ZOOM ||
-        x < 0 ||
-        y < 0 ||
-        x >= maxCoord ||
-        y >= maxCoord
-    ) {
+    if (x < 0 || y < 0 || x >= maxCoord || y >= maxCoord) {
         return res.status(400).json({ error: 'Coordenadas z/x/y fuera de rango.' });
     }
 
@@ -1834,14 +1915,62 @@ export async function getGoogleMapTileHandler(req: Request, res: Response) {
         return res.status(400).json({ error: 'Parámetro layer inválido (satellite | hybrid).' });
     }
     const layer: GoogleMapTileLayer = rawLayer;
+    const cacheKey = `${layer}:${z}:${x}:${y}`;
+
+    const cachedTile = getCachedGoogleMapTileResponse(cacheKey);
+    if (cachedTile) {
+        res.setHeader('Content-Type', cachedTile.contentType);
+        res.setHeader('Cache-Control', 'private, max-age=86400');
+        res.setHeader('X-Minreport-Tile-Source', 'GOOGLE_MAP_TILES');
+        res.setHeader('Content-Length', String(cachedTile.buf.length));
+        return res.status(200).send(cachedTile.buf);
+    }
+
+    if (getCachedGoogleMapTileNotFound(cacheKey)) {
+        res.setHeader('Cache-Control', 'private, max-age=3600');
+        return res.status(404).json({
+            error: 'TILE_NOT_FOUND',
+            code: 'UPSTREAM_NO_COVERAGE',
+        });
+    }
+
+    const upstreamAbortController = new AbortController();
+    let clientDisconnected = false;
+    const onReqClose = () => {
+        if (!res.writableEnded && req.aborted) {
+            clientDisconnected = true;
+            upstreamAbortController.abort();
+        }
+    };
+    const onResClose = () => {
+        if (!res.writableEnded) {
+            clientDisconnected = true;
+            upstreamAbortController.abort();
+        }
+    };
+    if (typeof req.on === 'function') {
+        req.on('close', onReqClose);
+    }
+    if (typeof res.on === 'function') {
+        res.on('close', onResClose);
+    }
+    const timeoutId = setTimeout(() => {
+        upstreamAbortController.abort();
+    }, GOOGLE_2DTILES_FETCH_TIMEOUT_MS);
 
     try {
         const apiKey = await resolveGoogleMapsApiKey();
+        if (clientDisconnected || res.writableEnded || res.headersSent) {
+            return;
+        }
         if (!apiKey) {
             return res.status(503).json({ error: 'MAP_TILES_UNAVAILABLE' });
         }
 
         let sessionToken = await getOrCreateGoogleMapTilesSession(apiKey, layer, false);
+        if (clientDisconnected || res.writableEnded || res.headersSent) {
+            return;
+        }
         if (!sessionToken) {
             return res.status(503).json({ error: 'MAP_TILES_UNAVAILABLE' });
         }
@@ -1852,20 +1981,38 @@ export async function getGoogleMapTileHandler(req: Request, res: Response) {
             tileUrl.searchParams.set('key', apiKey);
             return fetch(tileUrl.toString(), {
                 method: 'GET',
-                signal: AbortSignal.timeout(8000),
+                signal: upstreamAbortController.signal,
             });
         };
 
         let upstreamRes = await fetchTileUpstream(sessionToken);
+        if (clientDisconnected || res.writableEnded || res.headersSent) {
+            return;
+        }
 
         // Si la sesión expiró o fue rechazada (401/403), invalidar caché en memoria y reintentar una vez
         if (upstreamRes.status === 401 || upstreamRes.status === 403) {
             invalidateGoogleMapTilesSessionCache(layer);
             sessionToken = await getOrCreateGoogleMapTilesSession(apiKey, layer, true);
+            if (clientDisconnected || res.writableEnded || res.headersSent) {
+                return;
+            }
             if (!sessionToken) {
                 return res.status(503).json({ error: 'MAP_TILES_UNAVAILABLE' });
             }
             upstreamRes = await fetchTileUpstream(sessionToken);
+            if (clientDisconnected || res.writableEnded || res.headersSent) {
+                return;
+            }
+        }
+
+        if (upstreamRes.status === 404 || upstreamRes.status === 204) {
+            setCachedGoogleMapTileNotFound(cacheKey);
+            res.setHeader('Cache-Control', 'private, max-age=3600');
+            return res.status(404).json({
+                error: 'TILE_NOT_FOUND',
+                code: 'UPSTREAM_NO_COVERAGE',
+            });
         }
 
         if (!upstreamRes.ok) {
@@ -1873,8 +2020,19 @@ export async function getGoogleMapTileHandler(req: Request, res: Response) {
         }
 
         const arrayBuf = await upstreamRes.arrayBuffer();
+        if (clientDisconnected || res.writableEnded || res.headersSent) {
+            return;
+        }
         const tileBuffer = Buffer.from(arrayBuf);
         if (tileBuffer.length === 0) {
+            if (z >= 19) {
+                setCachedGoogleMapTileNotFound(cacheKey);
+                res.setHeader('Cache-Control', 'private, max-age=3600');
+                return res.status(404).json({
+                    error: 'TILE_NOT_FOUND',
+                    code: 'UPSTREAM_NO_COVERAGE',
+                });
+            }
             return res.status(503).json({ error: 'MAP_TILES_UNAVAILABLE' });
         }
 
@@ -1887,17 +2045,282 @@ export async function getGoogleMapTileHandler(req: Request, res: Response) {
                 ? 'image/png'
                 : 'image/jpeg';
 
+        setCachedGoogleMapTileResponse(cacheKey, {
+            buf: tileBuffer,
+            contentType,
+            expiresAtMs: Date.now() + GOOGLE_2DTILES_RESPONSE_CACHE_TTL_MS,
+        });
+
         res.setHeader('Content-Type', contentType);
         res.setHeader('Cache-Control', 'private, max-age=86400');
         res.setHeader('X-Minreport-Tile-Source', 'GOOGLE_MAP_TILES');
         res.setHeader('Content-Length', String(tileBuffer.length));
         return res.status(200).send(tileBuffer);
     } catch {
+        if (clientDisconnected || res.writableEnded || res.headersSent) {
+            return;
+        }
         return res.status(503).json({ error: 'MAP_TILES_UNAVAILABLE' });
+    } finally {
+        clearTimeout(timeoutId);
+        if (typeof req.off === 'function') {
+            req.off('close', onReqClose);
+        } else if (typeof req.removeListener === 'function') {
+            req.removeListener('close', onReqClose);
+        }
+        if (typeof res.off === 'function') {
+            res.off('close', onResClose);
+        } else if (typeof res.removeListener === 'function') {
+            res.removeListener('close', onResClose);
+        }
+    }
+}
+
+function roundGeoCoord5(value: number): number {
+    return Math.round(value * 100_000) / 100_000;
+}
+
+/**
+ * POST /api/geo/route
+ * Proxy server-side de cálculo de rutas viales (hasta 10 puntos intermedios),
+ * caché determinista SHA-256 de 30 días en Firestore (Zero PII) y degradación honesta Haversine.
+ */
+export async function computeGeoRouteHandler(req: AuthRequest, res: Response) {
+    try {
+        const parsed = GeoRouteRequestSchema.safeParse(req.body);
+        if (!parsed.success) {
+            return res.status(400).json({
+                error: 'Parámetros de ruta inválidos.',
+                code: 'INVALID_ROUTE_REQUEST',
+            });
+        }
+
+        const { origin, destination, intermediates } = parsed.data;
+        const roundedOrigin = { lat: roundGeoCoord5(origin.lat), lng: roundGeoCoord5(origin.lng) };
+        const roundedDest = { lat: roundGeoCoord5(destination.lat), lng: roundGeoCoord5(destination.lng) };
+        const roundedIntermediates = intermediates.map((p) => ({
+            lat: roundGeoCoord5(p.lat),
+            lng: roundGeoCoord5(p.lng),
+        }));
+
+        const cacheKey = sha256Hex(
+            JSON.stringify({
+                v: 1,
+                origin: roundedOrigin,
+                destination: roundedDest,
+                intermediates: roundedIntermediates,
+            })
+        );
+
+        try {
+            const cachedSnap = await db.collection('geo_route_cache').doc(cacheKey).get();
+            if (cachedSnap.exists) {
+                const cachedData = cachedSnap.data() || {};
+                const expiresAtMs = toEpochMillis(cachedData.expiresAt);
+                if (expiresAtMs > Date.now() && cachedData.result) {
+                    const validCached = GeoRouteResponseSchema.safeParse({
+                        ...cachedData.result,
+                        ok: true,
+                        cached: true,
+                    });
+                    if (validCached.success) {
+                        return res.status(200).json(validCached.data);
+                    }
+                }
+            }
+        } catch (cacheReadErr) {
+            console.warn('[GEO-ROUTE] Advertencia leyendo geo_route_cache:', cacheReadErr);
+        }
+
+        const isTestMode = env.NODE_ENV === 'test' || process.env.NODE_ENV === 'test';
+        const apiKey = isTestMode ? null : await resolveGoogleMapsApiKey();
+
+        let responsePayload;
+        if (apiKey) {
+            const googleRoute = await computeGoogleRoute(
+                origin,
+                destination,
+                intermediates,
+                apiKey
+            );
+            if (
+                googleRoute &&
+                typeof googleRoute.distanceMeters === 'number' &&
+                Number.isFinite(googleRoute.distanceMeters)
+            ) {
+                const distanceM = Math.round(googleRoute.distanceMeters);
+                const distanceKm = Math.round((distanceM / 1000) * 100) / 100;
+                const durationMin = googleRoute.durationMin ?? Math.max(1, Math.round(((distanceKm) / 55) * 60));
+                const heavyVehicleDurationMin =
+                    googleRoute.heavyVehicleDurationMin ?? Math.max(durationMin, Math.round(durationMin * 1.25));
+
+                responsePayload = GeoRouteResponseSchema.parse({
+                    ok: true,
+                    cached: false,
+                    distanceM,
+                    distanceKm,
+                    durationMin,
+                    heavyVehicleDurationMin,
+                    encodedPolyline: googleRoute.encodedPolyline ?? null,
+                    hasUnpavedApproachWarning: Boolean(googleRoute.hasUnpavedApproachWarning),
+                    source: 'GOOGLE_ROUTES',
+                });
+            }
+        }
+
+        if (!responsePayload) {
+            const pathPoints = [origin, ...intermediates, destination];
+            let straightM = 0;
+            for (let i = 1; i < pathPoints.length; i++) {
+                straightM += haversineDistanceM(pathPoints[i - 1], pathPoints[i]);
+            }
+            const roadEstM = Math.round(straightM * 1.35);
+            const roadEstKm = Math.round((roadEstM / 1000) * 100) / 100;
+            const durationMin = roadEstKm > 0 ? Math.max(1, Math.round((roadEstKm / 55) * 60)) : 0;
+            const heavyVehicleDurationMin = Math.round(durationMin * 1.25);
+
+            responsePayload = GeoRouteResponseSchema.parse({
+                ok: true,
+                cached: false,
+                distanceM: roadEstM,
+                distanceKm: roadEstKm,
+                durationMin,
+                heavyVehicleDurationMin,
+                encodedPolyline: null,
+                hasUnpavedApproachWarning: false,
+                source: 'HAVERSINE_ESTIMATE',
+            });
+        }
+
+        if (responsePayload.source === 'GOOGLE_ROUTES') {
+            try {
+                await db
+                    .collection('geo_route_cache')
+                    .doc(cacheKey)
+                    .set({
+                        cacheKey,
+                        result: {
+                            distanceM: responsePayload.distanceM,
+                            distanceKm: responsePayload.distanceKm,
+                            durationMin: responsePayload.durationMin,
+                            heavyVehicleDurationMin: responsePayload.heavyVehicleDurationMin,
+                            encodedPolyline: responsePayload.encodedPolyline,
+                            hasUnpavedApproachWarning: responsePayload.hasUnpavedApproachWarning,
+                            source: responsePayload.source,
+                        },
+                        createdAt: new Date().toISOString(),
+                        expiresAt: computeThirtyDayTtlTimestamp(),
+                    });
+            } catch (cacheWriteErr) {
+                console.warn('[GEO-ROUTE] Advertencia escribiendo geo_route_cache:', cacheWriteErr);
+            }
+        }
+
+        return res.status(200).json(responsePayload);
+    } catch (err: any) {
+        console.error('[GEO-ROUTE] Error calculando ruta:', err?.message || err);
+        return res.status(500).json({ error: 'Error interno calculando ruta.' });
+    }
+}
+
+/**
+ * POST /api/geo/elevation-profile
+ * Proxy server-side de perfil altimétrico (2..50 vértices, 2..128 muestras, precisión 0.1 m),
+ * caché determinista SHA-256 de 30 días en Firestore (Zero PII) y degradación honesta sin datos inventados.
+ */
+export async function getGeoElevationProfileHandler(req: AuthRequest, res: Response) {
+    try {
+        const parsed = GeoElevationProfileRequestSchema.safeParse(req.body);
+        if (!parsed.success) {
+            return res.status(400).json({
+                error: 'Parámetros de perfil altimétrico inválidos.',
+                code: 'INVALID_ELEVATION_PROFILE_REQUEST',
+            });
+        }
+
+        const { points, samples } = parsed.data;
+        const roundedPoints = points.map((p) => ({
+            lat: roundGeoCoord5(p.lat),
+            lng: roundGeoCoord5(p.lng),
+        }));
+
+        const cacheKey = sha256Hex(
+            JSON.stringify({
+                v: 1,
+                points: roundedPoints,
+                samples,
+            })
+        );
+
+        try {
+            const cachedSnap = await db.collection('geo_elevation_cache').doc(cacheKey).get();
+            if (cachedSnap.exists) {
+                const cachedData = cachedSnap.data() || {};
+                const expiresAtMs = toEpochMillis(cachedData.expiresAt);
+                if (expiresAtMs > Date.now() && Array.isArray(cachedData.samples)) {
+                    const validCached = GeoElevationProfileResponseSchema.safeParse({
+                        ok: true,
+                        cached: true,
+                        samples: cachedData.samples,
+                        source: 'GOOGLE_ELEVATION',
+                    });
+                    if (validCached.success) {
+                        return res.status(200).json(validCached.data);
+                    }
+                }
+            }
+        } catch (cacheReadErr) {
+            console.warn('[GEO-ELEVATION] Advertencia leyendo geo_elevation_cache:', cacheReadErr);
+        }
+
+        const isTestMode = env.NODE_ENV === 'test' || process.env.NODE_ENV === 'test';
+        const apiKey = isTestMode ? null : await resolveGoogleMapsApiKey();
+        if (!apiKey) {
+            return res.status(200).json(
+                GeoElevationProfileResponseSchema.parse({
+                    ok: true,
+                    cached: false,
+                    samples: [],
+                    source: 'UNAVAILABLE',
+                })
+            );
+        }
+
+        const result = await fetchGoogleElevationProfile(points, samples, apiKey);
+        if (result.source === 'GOOGLE_ELEVATION' && result.samples.length > 0) {
+            try {
+                await db
+                    .collection('geo_elevation_cache')
+                    .doc(cacheKey)
+                    .set({
+                        cacheKey,
+                        samples: result.samples,
+                        source: result.source,
+                        createdAt: new Date().toISOString(),
+                        expiresAt: computeThirtyDayTtlTimestamp(),
+                    });
+            } catch (cacheWriteErr) {
+                console.warn('[GEO-ELEVATION] Advertencia escribiendo geo_elevation_cache:', cacheWriteErr);
+            }
+        }
+
+        return res.status(200).json(
+            GeoElevationProfileResponseSchema.parse({
+                ok: true,
+                cached: false,
+                samples: result.samples,
+                source: result.source,
+            })
+        );
+    } catch (err: any) {
+        console.error('[GEO-ELEVATION] Error obteniendo perfil de elevación:', err?.message || err);
+        return res.status(500).json({ error: 'Error interno obteniendo perfil de elevación.' });
     }
 }
 
 router.post('/resolve', requireAuth, mutationRateLimiter, resolveGeoHandler);
+router.post('/route', requireAuth, mutationRateLimiter, computeGeoRouteHandler);
+router.post('/elevation-profile', requireAuth, mutationRateLimiter, getGeoElevationProfileHandler);
 router.post('/report-stamp', requireAuth, mutationRateLimiter, createGeoReportStampHandler);
 router.get('/pmtiles/:basemapId/metadata', requireAuth, getPmtilesMetadataHandler);
 router.get('/pmtiles/:basemapId/tile/:z/:x/:y', requireAuth, getPmtilesTileHandler);

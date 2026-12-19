@@ -16,6 +16,10 @@ import {
     type DemGridInput,
 } from '../core/utils/demGridGeometry';
 import {
+    createResilientWebGLRenderer,
+    type WebGLFailureReasonCode,
+} from '../../../core/3d/createResilientWebGLRenderer';
+import {
     buildTwin3DDimensionsOverlay,
     disposeMaterialResources,
     disposeObject3DTree,
@@ -291,6 +295,7 @@ export const StockpileTwin3D: React.FC<StockpileTwin3DProps> = ({
     }>({ helper: null, extent: 12, divisions: 12 });
     const resetCameraFnRef = useRef<(() => void) | null>(null);
     const requestRenderRef = useRef<(() => void) | null>(null);
+    const pendingLossRef = useRef<{ timer: number; renderer: THREE.WebGLRenderer } | null>(null);
 
     const [isWireframe, setIsWireframe] = useState(false);
     const [showConfidenceLayer, setShowConfidenceLayer] = useState(false);
@@ -303,6 +308,7 @@ export const StockpileTwin3D: React.FC<StockpileTwin3DProps> = ({
     const [failureReason, setFailureReason] = useState<string | null>(null);
     const [retryCounter, setRetryCounter] = useState(0);
     const [webglUnavailable, setWebglUnavailable] = useState(false);
+    const [webglDiagCode, setWebglDiagCode] = useState<WebGLFailureReasonCode | null>(null);
     const [isDark, setIsDark] = useState<boolean>(() =>
         typeof document !== 'undefined'
             ? document.documentElement.classList.contains('dark')
@@ -386,6 +392,52 @@ export const StockpileTwin3D: React.FC<StockpileTwin3DProps> = ({
                 tierTag: 'IN-SITU',
                 hasVertexColors: true,
             });
+            return;
+        }
+
+        // Verificar disponibilidad de WebGL2 antes de descargar el .glb remoto (evita descargar MB en vano)
+        const preflightWebglUnavailable =
+            typeof window === 'undefined' ||
+            typeof window.WebGL2RenderingContext === 'undefined';
+        if (preflightWebglUnavailable) {
+            setIsLoading(false);
+            setLoadFailed(false);
+            setFailureReason(null);
+            setMeshBuffer(null);
+            setWebglUnavailable(true);
+            setWebglDiagCode('WEBGL2_DISABLED');
+            if (hasDem && localPreviewMesh) {
+                setActiveRenderMode('DEM_V1');
+                const builtDem = buildThreeGeometryFromDemGridV1(localPreviewMesh);
+                if (builtDem) {
+                    setTelemetry({
+                        boundingBoxM: builtDem.boundingBoxM,
+                        triangleCount: builtDem.triangleCount,
+                        vertexCount: builtDem.vertexCount,
+                        tinVolumeM3:
+                            typeof tinVolumeM3 === 'number'
+                                ? tinVolumeM3
+                                : builtDem.tinVolumeM3,
+                        originalBytes: casMetrics?.originalBytes,
+                        optimizedBytes: casMetrics?.optimizedBytes,
+                        savingsPct: casMetrics?.savingsPct,
+                        sourceLabel: meshSource || defaultDemSourceLabel,
+                        tierTag: 'IN-SITU',
+                        hasVertexColors: builtDem.hasConfidenceColors,
+                    });
+                    builtDem.geometry.dispose();
+                } else {
+                    setTelemetry(null);
+                }
+            } else {
+                setActiveRenderMode('NONE');
+                setTelemetry(null);
+            }
+            return;
+        }
+
+        if (webglUnavailable && webglDiagCode === 'WEBGL2_DISABLED') {
+            setIsLoading(false);
             return;
         }
 
@@ -486,6 +538,11 @@ export const StockpileTwin3D: React.FC<StockpileTwin3DProps> = ({
             return;
         }
 
+        if (pendingLossRef.current !== null) {
+            window.clearTimeout(pendingLossRef.current.timer);
+            pendingLossRef.current = null;
+        }
+
         let disposed = false;
         let rafId = 0;
         let renderer: THREE.WebGLRenderer | null = null;
@@ -503,21 +560,15 @@ export const StockpileTwin3D: React.FC<StockpileTwin3DProps> = ({
         const camera = new THREE.PerspectiveCamera(42, initWidth / initHeight, 0.1, 1000);
         camera.position.set(14, 10, 14);
 
-        try {
-            renderer = new THREE.WebGLRenderer({
-                antialias: true,
-                powerPreference: 'high-performance',
-            });
-            renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, compact ? 1.5 : 2));
-            renderer.setSize(initWidth, initHeight);
-            renderer.outputColorSpace = THREE.SRGBColorSpace;
-            renderer.toneMapping = THREE.ACESFilmicToneMapping;
-            renderer.toneMappingExposure = 1.05;
-            host.innerHTML = '';
-            host.appendChild(renderer.domElement);
-            setWebglUnavailable(false);
-        } catch {
+        const created = createResilientWebGLRenderer({
+            alpha: false,
+            antialias: true,
+        });
+        renderer = created.renderer;
+
+        if (!renderer) {
             sceneRef.current = null;
+            setWebglDiagCode(created.reasonCode ?? 'WEBGL2_DISABLED');
             setWebglUnavailable(true);
             if (activeRenderMode === 'DEM_V1' && localPreviewMesh) {
                 const builtDem = buildThreeGeometryFromDemGridV1(localPreviewMesh);
@@ -543,6 +594,47 @@ export const StockpileTwin3D: React.FC<StockpileTwin3DProps> = ({
             return;
         }
 
+        const effectiveMaxDpr = compact ? Math.min(1.5, created.maxDpr) : created.maxDpr;
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, effectiveMaxDpr));
+        renderer.setSize(initWidth, initHeight);
+        renderer.outputColorSpace = THREE.SRGBColorSpace;
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        renderer.toneMappingExposure = 1.05;
+        host.innerHTML = '';
+        host.appendChild(renderer.domElement);
+        setWebglUnavailable(false);
+        setWebglDiagCode(null);
+
+        const canvasEl = renderer.domElement;
+        const handleWebglContextLost = (ev: Event) => {
+            ev.preventDefault();
+            if (rafId) {
+                window.cancelAnimationFrame(rafId);
+                rafId = 0;
+            }
+            if (!disposed) {
+                setWebglDiagCode('GPU_CONTEXT_LOST');
+                setWebglUnavailable(true);
+            }
+        };
+        const handleWebglContextRestored = () => {
+            if (!disposed) {
+                setWebglDiagCode(null);
+                setWebglUnavailable(false);
+                setRetryCounter((c) => c + 1);
+            }
+        };
+        const handleWebglContextCreationError = () => {
+            if (!disposed) {
+                setWebglDiagCode('WEBGL2_DISABLED');
+                setWebglUnavailable(true);
+            }
+        };
+
+        canvasEl.addEventListener('webglcontextlost', handleWebglContextLost);
+        canvasEl.addEventListener('webglcontextrestored', handleWebglContextRestored);
+        canvasEl.addEventListener('webglcontextcreationerror', handleWebglContextCreationError);
+
         const prevCamPos = new THREE.Vector3();
         const prevTarget = new THREE.Vector3();
 
@@ -567,13 +659,29 @@ export const StockpileTwin3D: React.FC<StockpileTwin3DProps> = ({
         };
         requestRenderRef.current = requestRender;
 
-        controls = new OrbitControls(camera, renderer.domElement);
-        controls.enableDamping = true;
-        controls.dampingFactor = 0.08;
-        controls.maxPolarAngle = Math.PI * 0.495;
-        controls.minDistance = 0.25;
-        controls.maxDistance = 80;
-        controls.addEventListener('change', requestRender);
+        try {
+            controls = new OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+            controls.dampingFactor = 0.08;
+            controls.maxPolarAngle = Math.PI * 0.495;
+            controls.minDistance = 0.25;
+            controls.maxDistance = 80;
+            controls.addEventListener('change', requestRender);
+        } catch {
+            canvasEl.removeEventListener('webglcontextlost', handleWebglContextLost);
+            canvasEl.removeEventListener('webglcontextrestored', handleWebglContextRestored);
+            canvasEl.removeEventListener('webglcontextcreationerror', handleWebglContextCreationError);
+            disposeObject3DTree(scene);
+            sceneRef.current = null;
+            renderer.dispose();
+            renderer.forceContextLoss();
+            if (renderer.domElement.parentNode === host) {
+                host.removeChild(renderer.domElement);
+            }
+            setWebglDiagCode('CONTROLS_INIT_FAILED');
+            setWebglUnavailable(true);
+            return;
+        }
 
         const hemiLight = new THREE.HemisphereLight(0xffffff, 0x334155, 0.85);
         scene.add(hemiLight);
@@ -764,17 +872,29 @@ export const StockpileTwin3D: React.FC<StockpileTwin3DProps> = ({
                 controls.removeEventListener('change', requestRender);
                 controls.dispose();
             }
+            canvasEl.removeEventListener('webglcontextlost', handleWebglContextLost);
+            canvasEl.removeEventListener('webglcontextrestored', handleWebglContextRestored);
+            canvasEl.removeEventListener('webglcontextcreationerror', handleWebglContextCreationError);
             disposeObject3DTree(scene);
             if (renderer) {
-                renderer.dispose();
-                renderer.forceContextLoss();
-                if (renderer.domElement.parentNode === host) {
-                    host.removeChild(renderer.domElement);
+                const activeRenderer = renderer;
+                activeRenderer.dispose();
+                if (activeRenderer.domElement.parentNode === host) {
+                    host.removeChild(activeRenderer.domElement);
                 }
+                const timer = window.setTimeout(() => {
+                    pendingLossRef.current = null;
+                    try {
+                        activeRenderer.forceContextLoss();
+                    } catch {
+                        // No-op
+                    }
+                }, 120);
+                pendingLossRef.current = { timer, renderer: activeRenderer };
             }
         };
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [meshBuffer, activeRenderMode, demKey, heightPx, compact]);
+    }, [meshBuffer, activeRenderMode, demKey, heightPx, compact, retryCounter]);
 
     // Actualizar fondo y grilla al alternar modo claro/oscuro liberando geometría previa
     useEffect(() => {
@@ -1028,18 +1148,24 @@ export const StockpileTwin3D: React.FC<StockpileTwin3DProps> = ({
                             </span>
                             {!isLoading && (
                                 <span className="text-microcopy font-mono uppercase text-[#94A3B8] dark:text-[#5A6072]">
-                                    {t('twin3d.no_model_3d', 'SIN MODELO 3D')}
+                                    {webglUnavailable
+                                        ? webglDiagCode ?? 'WEBGL2_DISABLED'
+                                        : t('twin3d.no_model_3d', 'SIN MODELO 3D')}
                                 </span>
                             )}
-                            {!isLoading && failureReason && (
+                            {!isLoading && !webglUnavailable && failureReason && (
                                 <span className="text-microcopy font-mono uppercase text-[#C68346]">
                                     {failureReason}
                                 </span>
                             )}
-                            {!isLoading && loadFailed && hasCleanMeshUrl && (
+                            {!isLoading && (webglUnavailable || (loadFailed && hasCleanMeshUrl)) && (
                                 <button
                                     type="button"
-                                    onClick={() => setRetryCounter((c) => c + 1)}
+                                    onClick={() => {
+                                        setWebglUnavailable(false);
+                                        setWebglDiagCode(null);
+                                        setRetryCounter((c) => c + 1);
+                                    }}
                                     title={t('twin3d.retry_load', 'REINTENTAR')}
                                     aria-label={t('twin3d.retry_load', 'REINTENTAR')}
                                     className={`${FLAT_ICON_BTN_CLASS} min-w-[48px] min-h-[48px] text-[#00AEEF]`}
@@ -1195,20 +1321,26 @@ export const StockpileTwin3D: React.FC<StockpileTwin3DProps> = ({
                         <p className="text-data-dense font-mono text-[#94A3B8] dark:text-[#5A6072]">
                             {isLoading
                                 ? t('twin3d.loading_mesh', 'CARGANDO MALLA .glb...')
-                                : t('twin3d.no_model_3d', 'SIN MODELO 3D')}
+                                : webglUnavailable
+                                  ? webglDiagCode ?? 'WEBGL2_DISABLED'
+                                  : t('twin3d.no_model_3d', 'SIN MODELO 3D')}
                         </p>
-                        {!isLoading && failureReason && (
+                        {!isLoading && !webglUnavailable && failureReason && (
                             <p className="text-microcopy font-mono uppercase text-[#C68346]">
                                 {failureReason}
                             </p>
                         )}
-                        {!isLoading && loadFailed && hasCleanMeshUrl && (
+                        {!isLoading && (webglUnavailable || (loadFailed && hasCleanMeshUrl)) && (
                             <button
                                 type="button"
-                                onClick={() => setRetryCounter((c) => c + 1)}
+                                onClick={() => {
+                                    setWebglUnavailable(false);
+                                    setWebglDiagCode(null);
+                                    setRetryCounter((c) => c + 1);
+                                }}
                                 title={t('twin3d.retry_load', 'REINTENTAR')}
                                 aria-label={t('twin3d.retry_load', 'REINTENTAR')}
-                                className={`${FLAT_ICON_BTN_CLASS} text-[#00AEEF]`}
+                                className={`${FLAT_ICON_BTN_CLASS} min-w-[48px] min-h-[48px] text-[#00AEEF]`}
                             >
                                 <span className="material-symbols-outlined text-[22px]">
                                     refresh

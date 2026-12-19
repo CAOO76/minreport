@@ -18,6 +18,7 @@ import {
     wgs84ToUtm,
     type ChileanGeodeticDatum,
 } from './wgs84UtmProjection';
+import { haversineDistanceM } from './gisMeasurementKernel';
 import {
     CHILE_EMERGENCY_NUMBERS,
     findNearestDeisHealthFacilities,
@@ -893,21 +894,63 @@ async function computeGoogleRouteMatrix(
     return map;
 }
 
-/**
- * Google Routes API — Compute Routes con FieldMask estricto para obtener polilínea codificada
- * y detectar desvío inicial de huella minera no mapeada.
- */
-async function computeGoogleRoutePolyline(
-    origin: { lat: number; lng: number },
-    destination: { lat: number; lng: number },
-    apiKey: string
-): Promise<{
+export interface GoogleRouteResult {
     distanceMeters?: number;
+    distanceKm?: number;
     durationSeconds?: number;
+    durationMin?: number;
+    heavyVehicleDurationMin?: number;
     encodedPolyline?: string;
     hasUnpavedApproachWarning?: boolean;
-} | null> {
+}
+
+/**
+ * Google Routes API — Compute Routes con soporte opcional de hasta 10 puntos intermedios,
+ * FieldMask estricto, detección de desvío inicial en huella minera y tiempo para vehículo pesado.
+ */
+export async function computeGoogleRoute(
+    origin: { lat: number; lng: number },
+    destination: { lat: number; lng: number },
+    intermediates: Array<{ lat: number; lng: number }> = [],
+    apiKey: string
+): Promise<GoogleRouteResult | null> {
+    if (!apiKey) return null;
     try {
+        const cleanIntermediates = Array.isArray(intermediates)
+            ? intermediates
+                  .filter(
+                      (p) =>
+                          p &&
+                          Number.isFinite(p.lat) &&
+                          Number.isFinite(p.lng) &&
+                          p.lat >= -85.05112878 &&
+                          p.lat <= 85.05112878 &&
+                          p.lng >= -180 &&
+                          p.lng <= 180
+                  )
+                  .slice(0, 10)
+            : [];
+
+        const body: Record<string, unknown> = {
+            origin: {
+                location: { latLng: { latitude: origin.lat, longitude: origin.lng } },
+            },
+            destination: {
+                location: { latLng: { latitude: destination.lat, longitude: destination.lng } },
+            },
+            ...(cleanIntermediates.length > 0
+                ? {
+                      intermediates: cleanIntermediates.map((pt) => ({
+                          location: { latLng: { latitude: pt.lat, longitude: pt.lng } },
+                      })),
+                  }
+                : {}),
+            travelMode: 'DRIVE',
+            routingPreference: 'TRAFFIC_UNAWARE',
+            polylineQuality: 'OVERVIEW',
+            polylineEncoding: 'ENCODED_POLYLINE',
+        };
+
         const res = await fetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
             method: 'POST',
             headers: {
@@ -916,18 +959,7 @@ async function computeGoogleRoutePolyline(
                 'X-Goog-FieldMask':
                     'routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline,routes.legs.startLocation',
             },
-            body: JSON.stringify({
-                origin: {
-                    location: { latLng: { latitude: origin.lat, longitude: origin.lng } },
-                },
-                destination: {
-                    location: { latLng: { latitude: destination.lat, longitude: destination.lng } },
-                },
-                travelMode: 'DRIVE',
-                routingPreference: 'TRAFFIC_UNAWARE',
-                polylineQuality: 'OVERVIEW',
-                polylineEncoding: 'ENCODED_POLYLINE',
-            }),
+            body: JSON.stringify(body),
             signal: AbortSignal.timeout(4500),
         });
         if (!res.ok) return null;
@@ -957,15 +989,162 @@ async function computeGoogleRoutePolyline(
             hasUnpavedApproachWarning = snapOffsetKm >= UNPAVED_APPROACH_THRESHOLD_KM;
         }
 
+        const distanceMeters =
+            typeof route.distanceMeters === 'number' && Number.isFinite(route.distanceMeters)
+                ? route.distanceMeters
+                : undefined;
+        const durationSeconds = parseGoogleDurationSeconds(route.duration) ?? undefined;
+        const distanceKm =
+            distanceMeters !== undefined ? Math.round((distanceMeters / 1000) * 100) / 100 : undefined;
+        const durationMin =
+            durationSeconds !== undefined ? Math.max(1, Math.round(durationSeconds / 60)) : undefined;
+        const heavyVehicleDurationMin =
+            durationMin !== undefined
+                ? Math.max(durationMin, Math.round(durationMin * HEAVY_VEHICLE_TIME_FACTOR))
+                : undefined;
+
         return {
-            distanceMeters:
-                typeof route.distanceMeters === 'number' ? route.distanceMeters : undefined,
-            durationSeconds: parseGoogleDurationSeconds(route.duration) ?? undefined,
+            distanceMeters,
+            distanceKm,
+            durationSeconds,
+            durationMin,
+            heavyVehicleDurationMin,
             encodedPolyline: route.polyline?.encodedPolyline || undefined,
             hasUnpavedApproachWarning,
         };
     } catch {
         return null;
+    }
+}
+
+/**
+ * Google Routes API — Compute Routes con FieldMask estricto para obtener polilínea codificada
+ * y detectar desvío inicial de huella minera no mapeada.
+ */
+async function computeGoogleRoutePolyline(
+    origin: { lat: number; lng: number },
+    destination: { lat: number; lng: number },
+    apiKey: string
+): Promise<{
+    distanceMeters?: number;
+    durationSeconds?: number;
+    encodedPolyline?: string;
+    hasUnpavedApproachWarning?: boolean;
+} | null> {
+    return computeGoogleRoute(origin, destination, [], apiKey);
+}
+
+export interface GoogleElevationProfileSample {
+    lat: number;
+    lng: number;
+    distM: number;
+    elevationM: number;
+    resolutionM: number | null;
+}
+
+export interface GoogleElevationProfileResult {
+    samples: GoogleElevationProfileSample[];
+    source: 'GOOGLE_ELEVATION' | 'UNAVAILABLE';
+}
+
+/**
+ * Google Elevation API — Perfil de elevación sobre una trayectoria (2..50 vértices, 2..128 muestras).
+ * Precisión de salida: 0.1 m. Degrada honestamente a `{ samples: [], source: 'UNAVAILABLE' }`.
+ */
+export async function fetchGoogleElevationProfile(
+    points: Array<{ lat: number; lng: number }>,
+    samples: number,
+    apiKey: string
+): Promise<GoogleElevationProfileResult> {
+    if (!apiKey || !Array.isArray(points) || points.length < 2) {
+        return { samples: [], source: 'UNAVAILABLE' };
+    }
+
+    const cleanPoints = points
+        .filter(
+            (p) =>
+                p &&
+                Number.isFinite(p.lat) &&
+                Number.isFinite(p.lng) &&
+                p.lat >= -85.05112878 &&
+                p.lat <= 85.05112878 &&
+                p.lng >= -180 &&
+                p.lng <= 180
+        )
+        .slice(0, 50);
+
+    if (cleanPoints.length < 2) {
+        return { samples: [], source: 'UNAVAILABLE' };
+    }
+
+    const clampedSamples = Math.min(128, Math.max(2, Math.round(samples)));
+    const pathParam = cleanPoints
+        .map((p) => `${p.lat.toFixed(6)},${p.lng.toFixed(6)}`)
+        .join('|');
+
+    try {
+        const url = new URL('https://maps.googleapis.com/maps/api/elevation/json');
+        url.searchParams.set('path', pathParam);
+        url.searchParams.set('samples', String(clampedSamples));
+        url.searchParams.set('key', apiKey);
+
+        const res = await fetch(url.toString(), {
+            method: 'GET',
+            signal: AbortSignal.timeout(6000),
+        });
+        if (!res.ok) {
+            return { samples: [], source: 'UNAVAILABLE' };
+        }
+
+        const json = (await res.json()) as {
+            status?: string;
+            results?: Array<{
+                elevation?: number;
+                resolution?: number;
+                location?: { lat?: number; lng?: number };
+            }>;
+        };
+
+        if (json.status !== 'OK' || !Array.isArray(json.results) || json.results.length < 2) {
+            return { samples: [], source: 'UNAVAILABLE' };
+        }
+
+        const outSamples: GoogleElevationProfileSample[] = [];
+        let cumulativeDistM = 0;
+
+        for (let i = 0; i < json.results.length; i++) {
+            const row = json.results[i];
+            const lat = Number(row?.location?.lat);
+            const lng = Number(row?.location?.lng);
+            const rawElev = Number(row?.elevation);
+            if (!Number.isFinite(lat) || !Number.isFinite(lng) || !Number.isFinite(rawElev)) {
+                return { samples: [], source: 'UNAVAILABLE' };
+            }
+            if (i > 0) {
+                cumulativeDistM += haversineDistanceM(
+                    { lat: outSamples[i - 1].lat, lng: outSamples[i - 1].lng },
+                    { lat, lng }
+                );
+            }
+            const rawResolution = Number(row?.resolution);
+            outSamples.push({
+                lat: Math.round(lat * 1_000_000) / 1_000_000,
+                lng: Math.round(lng * 1_000_000) / 1_000_000,
+                distM: Math.round(cumulativeDistM * 10) / 10,
+                elevationM: Math.round(rawElev * 10) / 10,
+                resolutionM:
+                    Number.isFinite(rawResolution) && rawResolution >= 0
+                        ? Math.round(rawResolution * 10) / 10
+                        : null,
+            });
+        }
+
+        return {
+            samples: outSamples,
+            source: 'GOOGLE_ELEVATION',
+        };
+    } catch {
+        return { samples: [], source: 'UNAVAILABLE' };
     }
 }
 

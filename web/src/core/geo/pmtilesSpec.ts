@@ -228,7 +228,7 @@ export function zxyToPmtilesTileId(z: number, x: number, y: number): number {
         const rx = (bx & s) > 0n ? 1n : 0n;
         const ry = (by & s) > 0n ? 1n : 0n;
         d += s * s * ((3n * rx) ^ ry);
-        [bx, by] = rotateHilbert(s, bx, by, rx, ry);
+        [bx, by] = rotateHilbert(maxCoord, bx, by, rx, ry);
     }
 
     return Number(tzOffset + d);

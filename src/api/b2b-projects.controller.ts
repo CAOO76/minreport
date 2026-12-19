@@ -12,6 +12,8 @@ import {
     computeEffectiveLegalExpiryDate,
     CreateDraftProjectPayloadSchema,
     CreateMiningProjectPayloadSchema,
+    CreateSiteGisFeaturePayloadSchema,
+    DeleteSiteGisFeaturePayloadSchema,
     DynamicContractDigestSchema,
     EnamiPadronDocumentSchema,
     EnamiPadronStatusSchema,
@@ -23,6 +25,7 @@ import {
     ExtractProjectDocumentPayloadSchema,
     GeoCandidateSchema,
     InstrumentDigestSchema,
+    isCriticalSiteGisFeature,
     KmzGeometrySummarySchema,
     MiningProjectProfileSchema,
     MiningTenureSchema,
@@ -35,6 +38,7 @@ import {
     RegulatoryStageSchema,
     ReprocessCasResponseSchema,
     SernageominMetadataSchema,
+    SiteGisFeatureSchema,
     StepUpOtpSendSchema,
     StepUpOtpVerifySchema,
     ThirdPartyContractTypeSchema,
@@ -42,6 +46,7 @@ import {
     UpdateB2BAccountProfilePayloadSchema,
     UpdateCorporateKycPayloadSchema,
     UpdateMiningProjectPayloadSchema,
+    UpdateSiteGisFeaturePayloadSchema,
     UpgradeTopologySchema,
     UpsertMiningTenurePayloadSchema,
     type B2BScope,
@@ -71,6 +76,10 @@ import {
     type RegulatoryStage,
     type ReprocessCasDocumentOutcome,
     type SernageominMetadata,
+    type SiteGisFeature,
+    type SiteGisFeatureKind,
+    type SiteGisMetrics,
+    type SiteGisVertex,
     type ThirdPartyMiningContract,
 } from '../contracts/mining-projects.contracts';
 import { evaluatePilotExpiration } from '../contracts/session.contracts';
@@ -93,8 +102,18 @@ import {
     buildCanonicalGeoFix,
     parseChileanUtmString,
     utmToWgs84WithDatum,
+    wgs84ToUtm,
     type ChileanGeodeticDatum,
 } from '../core/geo/wgs84UtmProjection';
+import {
+    computePolygonMetrics,
+    computePolylineMetrics,
+    decodeEncodedPolylineLatLng,
+    generateBlastRadiusRing,
+    RAMP_ALERT_GRADE_PCT,
+    RAMP_CRITICAL_ALERT_GRADE_PCT,
+    SLOPE_ALERT_DEG,
+} from '../core/geo/gisMeasurementKernel';
 import { CasStorageService } from '../core/media/CasStorageService';
 import { MediaDigestorServer } from '../core/media/MediaDigestorServer';
 import { deriveInstrumentExpiryDate } from '../core/mining/ChileanLegalDateParser';
@@ -2579,6 +2598,139 @@ function canAccessProject(ctx: ResolvedB2BContext, projectId: string, projectDat
     return false;
 }
 
+function canMutateOperationalGis(
+    ctx: ResolvedB2BContext,
+    projectId: string,
+    projectData?: Record<string, any>
+): boolean {
+    if (ctx.canAdminB2B) return true;
+    return ctx.b2bScope === 'OPERATIONS_MANAGER' && canAccessProject(ctx, projectId, projectData);
+}
+
+function normalizeAndMeasureGisFeature(params: {
+    kind: SiteGisFeatureKind;
+    vertices: SiteGisVertex[];
+    radiusM?: number | null;
+    encodedPolyline?: string | null;
+    clientMetrics?: Partial<SiteGisMetrics> | null;
+}): {
+    vertices: SiteGisVertex[];
+    metrics: SiteGisMetrics;
+    epsg: string | null;
+    gradeAlert: boolean;
+    rampCriticalAlert: boolean;
+    slopeAlert: boolean;
+} {
+    const normalizedVertices: SiteGisVertex[] = params.vertices.map((v) => {
+        let utmFormatted: string | undefined = v.utmFormatted;
+        if (v.lat >= -80 && v.lat <= 84) {
+            try {
+                utmFormatted = wgs84ToUtm(v.lat, v.lng).formatted;
+            } catch {
+                // Mantener sin UTM si está fuera de banda
+            }
+        }
+        return {
+            lat: Number(v.lat.toFixed(7)),
+            lng: Number(v.lng.toFixed(7)),
+            ...(v.altM !== undefined ? { altM: v.altM } : {}),
+            ...(utmFormatted ? { utmFormatted } : {}),
+        };
+    });
+
+    const metrics: SiteGisMetrics = {};
+    let epsg: string | null = null;
+
+    if (normalizedVertices.length > 0 && normalizedVertices[0].lat >= -80 && normalizedVertices[0].lat <= 84) {
+        try {
+            epsg = wgs84ToUtm(normalizedVertices[0].lat, normalizedVertices[0].lng).epsg;
+        } catch {
+            epsg = null;
+        }
+    }
+
+    const cm = params.clientMetrics || {};
+    if (params.kind === 'FREE_TRACK' || params.kind === 'ROAD_ROUTE') {
+        const lineVertices =
+            params.kind === 'ROAD_ROUTE' && params.encodedPolyline
+                ? decodeEncodedPolylineLatLng(params.encodedPolyline)
+                : normalizedVertices;
+        const poly = computePolylineMetrics(lineVertices.length >= 2 ? lineVertices : normalizedVertices);
+        metrics.distanceM = poly.distanceM;
+        metrics.bearingDeg = poly.bearingDeg;
+        if (poly.epsg) epsg = poly.epsg;
+    } else if (params.kind === 'POLYGON') {
+        const areaRes = computePolygonMetrics(normalizedVertices);
+        metrics.areaM2 = areaRes.areaM2;
+        metrics.areaHa = areaRes.areaHa;
+        metrics.perimeterM = areaRes.perimeterM;
+        if (areaRes.epsg) epsg = areaRes.epsg;
+    } else if (params.kind === 'BLAST_RADIUS') {
+        const r = typeof params.radiusM === 'number' && Number.isFinite(params.radiusM) && params.radiusM > 0
+            ? params.radiusM
+            : 0;
+        const ringRes = generateBlastRadiusRing(normalizedVertices[0], r, 64);
+        metrics.areaM2 = ringRes.areaM2;
+        metrics.areaHa = ringRes.areaHa;
+        metrics.perimeterM = ringRes.perimeterM;
+    }
+
+    if (typeof cm.elevationGainM === 'number' && Number.isFinite(cm.elevationGainM) && cm.elevationGainM >= 0) {
+        metrics.elevationGainM = Math.round(cm.elevationGainM * 10) / 10;
+    }
+    if (typeof cm.elevationLossM === 'number' && Number.isFinite(cm.elevationLossM) && cm.elevationLossM >= 0) {
+        metrics.elevationLossM = Math.round(cm.elevationLossM * 10) / 10;
+    }
+    if (typeof cm.maxGradePct === 'number' && Number.isFinite(cm.maxGradePct) && cm.maxGradePct >= 0) {
+        metrics.maxGradePct = Math.round(cm.maxGradePct * 10) / 10;
+    }
+    if (typeof cm.maxSlopeDeg === 'number' && Number.isFinite(cm.maxSlopeDeg) && cm.maxSlopeDeg >= 0 && cm.maxSlopeDeg <= 90) {
+        metrics.maxSlopeDeg = Math.round(cm.maxSlopeDeg * 10) / 10;
+    }
+    if (typeof cm.durationMin === 'number' && Number.isFinite(cm.durationMin) && cm.durationMin >= 0) {
+        metrics.durationMin = Math.round(cm.durationMin);
+    }
+    if (
+        typeof cm.heavyVehicleDurationMin === 'number' &&
+        Number.isFinite(cm.heavyVehicleDurationMin) &&
+        cm.heavyVehicleDurationMin >= 0
+    ) {
+        metrics.heavyVehicleDurationMin = Math.round(cm.heavyVehicleDurationMin);
+    }
+    if (typeof cm.hasUnpavedApproachWarning === 'boolean') {
+        metrics.hasUnpavedApproachWarning = cm.hasUnpavedApproachWarning;
+    }
+
+    const gradeAlert = typeof metrics.maxGradePct === 'number' && metrics.maxGradePct > RAMP_ALERT_GRADE_PCT;
+    const rampCriticalAlert =
+        typeof metrics.maxGradePct === 'number' && metrics.maxGradePct > RAMP_CRITICAL_ALERT_GRADE_PCT;
+    const slopeAlert = typeof metrics.maxSlopeDeg === 'number' && metrics.maxSlopeDeg > SLOPE_ALERT_DEG;
+
+    return {
+        vertices: normalizedVertices,
+        metrics,
+        epsg,
+        gradeAlert,
+        rampCriticalAlert,
+        slopeAlert,
+    };
+}
+
+function summarizeGisMetricsForAudit(metrics: SiteGisMetrics): Record<string, number | boolean> {
+    const summary: Record<string, number | boolean> = {};
+    if (typeof metrics.distanceM === 'number') summary.distanceM = metrics.distanceM;
+    if (typeof metrics.areaM2 === 'number') summary.areaM2 = metrics.areaM2;
+    if (typeof metrics.areaHa === 'number') summary.areaHa = metrics.areaHa;
+    if (typeof metrics.perimeterM === 'number') summary.perimeterM = metrics.perimeterM;
+    if (typeof metrics.maxGradePct === 'number') summary.maxGradePct = metrics.maxGradePct;
+    if (typeof metrics.maxSlopeDeg === 'number') summary.maxSlopeDeg = metrics.maxSlopeDeg;
+    if (typeof metrics.durationMin === 'number') summary.durationMin = metrics.durationMin;
+    if (typeof metrics.hasUnpavedApproachWarning === 'boolean') {
+        summary.hasUnpavedApproachWarning = metrics.hasUnpavedApproachWarning;
+    }
+    return summary;
+}
+
 function computeCanonicalRequestStepUpHash(
     req: Request
 ): { ok: true; payloadHash: string } | { ok: false; status: number; errorCode: string; error: string } {
@@ -2620,11 +2772,12 @@ function requireStepUpActorAccess(req: B2BScopedRequest, res: Response, next: Ne
         });
     }
     const requestedActionType = String(req.body?.actionType || '').trim().toUpperCase();
-    const isOpsManagerStaffStepUp =
+    const isOpsManagerScopedStepUp =
         ctx.b2bScope === 'OPERATIONS_MANAGER' &&
         (requestedActionType === 'STAFF_MUTATION' ||
+            requestedActionType === 'GIS_FEATURE_CRITICAL' ||
             (req.path.endsWith('/verify') && !requestedActionType));
-    if (!ctx.canAdminB2B && !isOpsManagerStaffStepUp) {
+    if (!ctx.canAdminB2B && !isOpsManagerScopedStepUp) {
         return res.status(403).json({
             error: 'Acceso restringido a Administrador Contractual B2B (OWNER / CONTRACTUAL_ADMIN).',
             code: 'CONTRACTUAL_ADMIN_REQUIRED',
@@ -10072,6 +10225,25 @@ b2bProjectsRouter.get(
                 });
             }
 
+            const gisFeaturesSnap = await projectRef
+                .collection('gis_features')
+                .orderBy('createdAtIso', 'desc')
+                .limit(200)
+                .get()
+                .catch(() => null);
+            const gisFeatures: SiteGisFeature[] = [];
+            if (gisFeaturesSnap && !gisFeaturesSnap.empty) {
+                for (const d of gisFeaturesSnap.docs) {
+                    const parsedFeature = SiteGisFeatureSchema.safeParse({
+                        id: d.id,
+                        ...(d.data() || {}),
+                    });
+                    if (parsedFeature.success) {
+                        gisFeatures.push(parsedFeature.data);
+                    }
+                }
+            }
+
             const kmzBuffer = generateSiteKmzBuffer({
                 projectName: String(projectData.projectName || projectId),
                 projectId,
@@ -10080,6 +10252,7 @@ b2bProjectsRouter.get(
                 coordinates: intelligence.coordinates,
                 kmzGeoJson: kmzAsset?.geoJson ?? intelligence.kmzAsset?.geoJson ?? null,
                 criticalPois: intelligence.criticalPois,
+                gisFeatures,
             });
 
             const safeSlug =
@@ -10098,6 +10271,533 @@ b2bProjectsRouter.get(
         } catch (err: any) {
             return res.status(500).json({
                 error: err?.message || 'Error generando exportación KMZ de la faena.',
+            });
+        }
+    }
+);
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// CAPAS OPERACIONALES GIS DE FAENA (`gis_features`) — CRUD MULTI-TENANT
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/**
+ * GET /api/b2b/projects/:projectId/location/gis-features
+ */
+b2bProjectsRouter.get(
+    '/projects/:projectId/location/gis-features',
+    async (req: B2BScopedRequest, res: Response) => {
+        try {
+            const ctx = req.b2bContext!;
+            const projectId = String(req.params.projectId || '').trim();
+            const projectRef = db.collection('project_profiles').doc(projectId);
+            const projectSnap = await projectRef.get();
+            if (!projectSnap.exists) {
+                return res.status(404).json({ error: 'Proyecto minero no encontrado.' });
+            }
+            const projectData = projectSnap.data() || {};
+            const resourceTenantId = String(projectData.tenantId || '').trim() || ctx.tenantId;
+            if (resourceTenantId !== ctx.tenantId && !ctx.isSuperAdmin && !ctx.isDevRoot) {
+                return res.status(403).json({ error: 'Acceso denegado.' });
+            }
+            if (!canAccessProject(ctx, projectId, projectData)) {
+                return res.status(403).json({
+                    error: 'Acceso denegado: la faena no está asignada a este usuario.',
+                    code: 'PROJECT_ACCESS_DENIED',
+                });
+            }
+
+            const snap = await projectRef
+                .collection('gis_features')
+                .orderBy('createdAtIso', 'desc')
+                .limit(200)
+                .get();
+
+            const features: SiteGisFeature[] = [];
+            for (const doc of snap.docs) {
+                const parsed = SiteGisFeatureSchema.safeParse({
+                    id: doc.id,
+                    ...(doc.data() || {}),
+                });
+                if (parsed.success) {
+                    features.push(parsed.data);
+                }
+            }
+
+            return res.status(200).json({
+                ok: true,
+                projectId,
+                features,
+            });
+        } catch (err: any) {
+            return res.status(500).json({
+                error: err?.message || 'Error leyendo capas operacionales de la faena.',
+            });
+        }
+    }
+);
+
+/**
+ * POST /api/b2b/projects/:projectId/location/gis-features
+ */
+b2bProjectsRouter.post(
+    '/projects/:projectId/location/gis-features',
+    mutationRateLimiter,
+    async (req: B2BScopedRequest, res: Response) => {
+        try {
+            const ctx = req.b2bContext!;
+            const projectId = String(req.params.projectId || '').trim();
+            const projectRef = db.collection('project_profiles').doc(projectId);
+            const projectSnap = await projectRef.get();
+            if (!projectSnap.exists) {
+                return res.status(404).json({ error: 'Proyecto minero no encontrado.' });
+            }
+            const projectData = projectSnap.data() || {};
+            const resourceTenantId = String(projectData.tenantId || '').trim() || ctx.tenantId;
+            if (resourceTenantId !== ctx.tenantId && !ctx.isSuperAdmin && !ctx.isDevRoot) {
+                return res.status(403).json({ error: 'Acceso denegado.' });
+            }
+            if (!canMutateOperationalGis(ctx, projectId, projectData)) {
+                return res.status(403).json({
+                    error: 'Acceso restringido: no posee permisos para crear capas operacionales.',
+                    code: 'GIS_MUTATION_FORBIDDEN',
+                });
+            }
+
+            const parsed = CreateSiteGisFeaturePayloadSchema.safeParse(req.body || {});
+            if (!parsed.success) {
+                return res.status(400).json({
+                    error: 'Datos de capa operacional inválidos.',
+                    code: 'INVALID_GIS_FEATURE_PAYLOAD',
+                });
+            }
+            const payload = parsed.data;
+
+            if (payload.kind === 'POLYGON' && payload.vertices.length < 3) {
+                return res.status(400).json({
+                    error: 'Un polígono requiere al menos 3 vértices.',
+                    code: 'POLYGON_MIN_VERTICES',
+                });
+            }
+            if (
+                (payload.kind === 'FREE_TRACK' || payload.kind === 'ROAD_ROUTE') &&
+                payload.vertices.length < 2
+            ) {
+                return res.status(400).json({
+                    error: 'Un trazado o ruta requiere al menos 2 vértices.',
+                    code: 'ROUTE_MIN_VERTICES',
+                });
+            }
+            if (payload.kind === 'BLAST_RADIUS' && !(typeof payload.radiusM === 'number' && payload.radiusM > 0)) {
+                return res.status(400).json({
+                    error: 'Un radio de tronadura requiere un radio válido mayor a 0 metros.',
+                    code: 'BLAST_RADIUS_REQUIRED',
+                });
+            }
+
+            const critical = isCriticalSiteGisFeature(payload.kind, payload.category ?? null);
+            if (critical) {
+                if (payload.confirmationKeyword !== 'ACTUALIZAR' || !payload.stepUpProof) {
+                    return res.status(403).json({
+                        error: 'Esta capa operacional requiere verificación adicional y confirmación ACTUALIZAR.',
+                        code: 'GIS_CRITICAL_STEPUP_REQUIRED',
+                    });
+                }
+                const hashCheck = computeCanonicalRequestStepUpHash(req);
+                if (!hashCheck.ok) {
+                    return res.status(hashCheck.status).json({
+                        error: hashCheck.error,
+                        code: hashCheck.errorCode,
+                    });
+                }
+                const stepUpRes = await StepUpOtpService.consumeStepUpProof({
+                    stepUpProof: payload.stepUpProof,
+                    uid: ctx.uid,
+                    email: ctx.email,
+                    tenantId: ctx.tenantId,
+                    actionType: 'GIS_FEATURE_CRITICAL',
+                    payloadHash: hashCheck.payloadHash,
+                    ipAddress: extractClientIp(req),
+                    channel: 'WEB',
+                });
+                if (!stepUpRes.ok) {
+                    return res.status(stepUpRes.status).json({
+                        error: stepUpRes.error,
+                        code: stepUpRes.errorCode,
+                    });
+                }
+            }
+
+            const measured = normalizeAndMeasureGisFeature({
+                kind: payload.kind,
+                vertices: payload.vertices,
+                radiusM: payload.radiusM ?? null,
+                encodedPolyline: payload.encodedPolyline ?? null,
+                clientMetrics: payload.metrics ?? null,
+            });
+
+            const featureId = `gis_${crypto.randomBytes(9).toString('hex')}`;
+            const nowIso = new Date().toISOString();
+
+            const feature = SiteGisFeatureSchema.parse({
+                id: featureId,
+                projectId,
+                tenantId: resourceTenantId,
+                kind: payload.kind,
+                name: payload.name,
+                category: payload.category ?? null,
+                radiusM: payload.kind === 'BLAST_RADIUS' ? payload.radiusM ?? null : null,
+                vertices: measured.vertices,
+                encodedPolyline: payload.encodedPolyline ?? null,
+                metrics: measured.metrics,
+                gradeAlert: measured.gradeAlert,
+                rampCriticalAlert: measured.rampCriticalAlert,
+                slopeAlert: measured.slopeAlert,
+                notes: payload.notes ?? null,
+                source: payload.source,
+                createdByUid: ctx.uid,
+                createdByRole: ctx.b2bScope || (ctx.canAdminB2B ? 'ADMIN' : undefined),
+                createdAtIso: nowIso,
+                updatedAtIso: nowIso,
+            });
+
+            await projectRef.collection('gis_features').doc(featureId).set(feature);
+
+            await AuditLedger.record({
+                tenantId: resourceTenantId,
+                actorUid: ctx.uid,
+                actorEmail: ctx.email,
+                action: 'B2B_PROJECT_GIS_FEATURE_CREATED',
+                module: 'b2b-core',
+                targetEntity: `project_profiles/${projectId}/gis_features/${featureId}`,
+                ipAddress: extractClientIp(req),
+                details: {
+                    projectId,
+                    featureId,
+                    kind: feature.kind,
+                    category: feature.category ?? null,
+                    critical,
+                    epsg: measured.epsg,
+                    vertexCount: feature.vertices.length,
+                    metrics: summarizeGisMetricsForAudit(feature.metrics),
+                    source: feature.source,
+                    channel: 'WEB',
+                },
+            });
+
+            return res.status(201).json({
+                ok: true,
+                feature,
+            });
+        } catch (err: any) {
+            return res.status(500).json({
+                error: err?.message || 'Error guardando capa operacional.',
+            });
+        }
+    }
+);
+
+/**
+ * PATCH /api/b2b/projects/:projectId/location/gis-features/:featureId
+ */
+b2bProjectsRouter.patch(
+    '/projects/:projectId/location/gis-features/:featureId',
+    mutationRateLimiter,
+    async (req: B2BScopedRequest, res: Response) => {
+        try {
+            const ctx = req.b2bContext!;
+            const projectId = String(req.params.projectId || '').trim();
+            const featureId = String(req.params.featureId || '').trim();
+            const projectRef = db.collection('project_profiles').doc(projectId);
+            const projectSnap = await projectRef.get();
+            if (!projectSnap.exists) {
+                return res.status(404).json({ error: 'Proyecto minero no encontrado.' });
+            }
+            const projectData = projectSnap.data() || {};
+            const resourceTenantId = String(projectData.tenantId || '').trim() || ctx.tenantId;
+            if (resourceTenantId !== ctx.tenantId && !ctx.isSuperAdmin && !ctx.isDevRoot) {
+                return res.status(403).json({ error: 'Acceso denegado.' });
+            }
+            if (!canMutateOperationalGis(ctx, projectId, projectData)) {
+                return res.status(403).json({
+                    error: 'Acceso restringido: no posee permisos para actualizar capas operacionales.',
+                    code: 'GIS_MUTATION_FORBIDDEN',
+                });
+            }
+
+            const featureRef = projectRef.collection('gis_features').doc(featureId);
+            const existingSnap = await featureRef.get();
+            if (!existingSnap.exists) {
+                return res.status(404).json({ error: 'Capa operacional no encontrada.' });
+            }
+            const existingParsed = SiteGisFeatureSchema.safeParse({
+                id: existingSnap.id,
+                ...(existingSnap.data() || {}),
+            });
+            if (!existingParsed.success) {
+                return res.status(409).json({ error: 'Registro de capa operacional inconsistente.' });
+            }
+            const existing = existingParsed.data;
+
+            const parsed = UpdateSiteGisFeaturePayloadSchema.safeParse(req.body || {});
+            if (!parsed.success) {
+                return res.status(400).json({
+                    error: 'Datos de actualización de capa operacional inválidos.',
+                    code: 'INVALID_GIS_FEATURE_PAYLOAD',
+                });
+            }
+            const patch = parsed.data;
+
+            const nextCategory = patch.category !== undefined ? patch.category : existing.category ?? null;
+            const critical =
+                isCriticalSiteGisFeature(existing.kind, existing.category ?? null) ||
+                isCriticalSiteGisFeature(existing.kind, nextCategory);
+
+            if (critical) {
+                if (patch.confirmationKeyword !== 'ACTUALIZAR' || !patch.stepUpProof) {
+                    return res.status(403).json({
+                        error: 'Esta modificación requiere verificación adicional y confirmación ACTUALIZAR.',
+                        code: 'GIS_CRITICAL_STEPUP_REQUIRED',
+                    });
+                }
+                const hashCheck = computeCanonicalRequestStepUpHash(req);
+                if (!hashCheck.ok) {
+                    return res.status(hashCheck.status).json({
+                        error: hashCheck.error,
+                        code: hashCheck.errorCode,
+                    });
+                }
+                const stepUpRes = await StepUpOtpService.consumeStepUpProof({
+                    stepUpProof: patch.stepUpProof,
+                    uid: ctx.uid,
+                    email: ctx.email,
+                    tenantId: ctx.tenantId,
+                    actionType: 'GIS_FEATURE_CRITICAL',
+                    payloadHash: hashCheck.payloadHash,
+                    ipAddress: extractClientIp(req),
+                    channel: 'WEB',
+                });
+                if (!stepUpRes.ok) {
+                    return res.status(stepUpRes.status).json({
+                        error: stepUpRes.error,
+                        code: stepUpRes.errorCode,
+                    });
+                }
+            }
+
+            const nextVertices = patch.vertices ?? existing.vertices;
+            const nextRadiusM = patch.radiusM !== undefined ? patch.radiusM : existing.radiusM ?? null;
+            const nextEncodedPolyline =
+                patch.encodedPolyline !== undefined
+                    ? patch.encodedPolyline
+                    : existing.encodedPolyline ?? null;
+
+            if (existing.kind === 'POLYGON' && nextVertices.length < 3) {
+                return res.status(400).json({
+                    error: 'Un polígono requiere al menos 3 vértices.',
+                    code: 'POLYGON_MIN_VERTICES',
+                });
+            }
+            if (
+                (existing.kind === 'FREE_TRACK' || existing.kind === 'ROAD_ROUTE') &&
+                nextVertices.length < 2
+            ) {
+                return res.status(400).json({
+                    error: 'Un trazado o ruta requiere al menos 2 vértices.',
+                    code: 'ROUTE_MIN_VERTICES',
+                });
+            }
+            if (existing.kind === 'BLAST_RADIUS' && !(typeof nextRadiusM === 'number' && nextRadiusM > 0)) {
+                return res.status(400).json({
+                    error: 'Un radio de tronadura requiere un radio válido mayor a 0 metros.',
+                    code: 'BLAST_RADIUS_REQUIRED',
+                });
+            }
+
+            const measured = normalizeAndMeasureGisFeature({
+                kind: existing.kind,
+                vertices: nextVertices,
+                radiusM: nextRadiusM,
+                encodedPolyline: nextEncodedPolyline,
+                clientMetrics: {
+                    ...existing.metrics,
+                    ...(patch.metrics || {}),
+                },
+            });
+
+            const updatedFeature = SiteGisFeatureSchema.parse({
+                ...existing,
+                name: patch.name ?? existing.name,
+                category: nextCategory,
+                radiusM: existing.kind === 'BLAST_RADIUS' ? nextRadiusM : null,
+                vertices: measured.vertices,
+                encodedPolyline: nextEncodedPolyline,
+                metrics: measured.metrics,
+                gradeAlert: measured.gradeAlert,
+                rampCriticalAlert: measured.rampCriticalAlert,
+                slopeAlert: measured.slopeAlert,
+                notes: patch.notes !== undefined ? patch.notes : existing.notes ?? null,
+                source: patch.source ?? existing.source,
+                updatedAtIso: new Date().toISOString(),
+            });
+
+            await featureRef.set(updatedFeature);
+
+            await AuditLedger.record({
+                tenantId: resourceTenantId,
+                actorUid: ctx.uid,
+                actorEmail: ctx.email,
+                action: 'B2B_PROJECT_GIS_FEATURE_UPDATED',
+                module: 'b2b-core',
+                targetEntity: `project_profiles/${projectId}/gis_features/${featureId}`,
+                ipAddress: extractClientIp(req),
+                details: {
+                    projectId,
+                    featureId,
+                    kind: updatedFeature.kind,
+                    category: updatedFeature.category ?? null,
+                    critical,
+                    epsg: measured.epsg,
+                    vertexCount: updatedFeature.vertices.length,
+                    metrics: summarizeGisMetricsForAudit(updatedFeature.metrics),
+                    source: updatedFeature.source,
+                    channel: 'WEB',
+                },
+            });
+
+            return res.status(200).json({
+                ok: true,
+                feature: updatedFeature,
+            });
+        } catch (err: any) {
+            return res.status(500).json({
+                error: err?.message || 'Error actualizando capa operacional.',
+            });
+        }
+    }
+);
+
+/**
+ * DELETE /api/b2b/projects/:projectId/location/gis-features/:featureId
+ */
+b2bProjectsRouter.delete(
+    '/projects/:projectId/location/gis-features/:featureId',
+    mutationRateLimiter,
+    async (req: B2BScopedRequest, res: Response) => {
+        try {
+            const ctx = req.b2bContext!;
+            const projectId = String(req.params.projectId || '').trim();
+            const featureId = String(req.params.featureId || '').trim();
+            const projectRef = db.collection('project_profiles').doc(projectId);
+            const projectSnap = await projectRef.get();
+            if (!projectSnap.exists) {
+                return res.status(404).json({ error: 'Proyecto minero no encontrado.' });
+            }
+            const projectData = projectSnap.data() || {};
+            const resourceTenantId = String(projectData.tenantId || '').trim() || ctx.tenantId;
+            if (resourceTenantId !== ctx.tenantId && !ctx.isSuperAdmin && !ctx.isDevRoot) {
+                return res.status(403).json({ error: 'Acceso denegado.' });
+            }
+            if (!canMutateOperationalGis(ctx, projectId, projectData)) {
+                return res.status(403).json({
+                    error: 'Acceso restringido: no posee permisos para eliminar capas operacionales.',
+                    code: 'GIS_MUTATION_FORBIDDEN',
+                });
+            }
+
+            const featureRef = projectRef.collection('gis_features').doc(featureId);
+            const existingSnap = await featureRef.get();
+            if (!existingSnap.exists) {
+                return res.status(404).json({ error: 'Capa operacional no encontrada.' });
+            }
+            const existingData = (existingSnap.data() || {}) as Record<string, any>;
+
+            const parsed = DeleteSiteGisFeaturePayloadSchema.safeParse(req.body || {});
+            if (!parsed.success) {
+                return res.status(400).json({
+                    error: 'Confirmación de eliminación inválida.',
+                    code: 'INVALID_DELETE_PAYLOAD',
+                });
+            }
+            const body = parsed.data;
+            if (body.confirmationKeyword !== 'ACTUALIZAR' || !body.stepUpProof) {
+                return res.status(403).json({
+                    error: 'La eliminación de capas operacionales requiere verificación adicional y confirmación ACTUALIZAR.',
+                    code: 'GIS_CRITICAL_STEPUP_REQUIRED',
+                });
+            }
+
+            const hashCheck = computeCanonicalRequestStepUpHash(req);
+            if (!hashCheck.ok) {
+                return res.status(hashCheck.status).json({
+                    error: hashCheck.error,
+                    code: hashCheck.errorCode,
+                });
+            }
+            const stepUpRes = await StepUpOtpService.consumeStepUpProof({
+                stepUpProof: body.stepUpProof,
+                uid: ctx.uid,
+                email: ctx.email,
+                tenantId: ctx.tenantId,
+                actionType: 'GIS_FEATURE_CRITICAL',
+                payloadHash: hashCheck.payloadHash,
+                ipAddress: extractClientIp(req),
+                channel: 'WEB',
+            });
+            if (!stepUpRes.ok) {
+                return res.status(stepUpRes.status).json({
+                    error: stepUpRes.error,
+                    code: stepUpRes.errorCode,
+                });
+            }
+
+            let epsg: string | null = null;
+            const firstVertex = Array.isArray(existingData.vertices) ? existingData.vertices[0] : null;
+            if (
+                firstVertex &&
+                typeof firstVertex.lat === 'number' &&
+                typeof firstVertex.lng === 'number' &&
+                firstVertex.lat >= -80 &&
+                firstVertex.lat <= 84
+            ) {
+                try {
+                    epsg = wgs84ToUtm(firstVertex.lat, firstVertex.lng).epsg;
+                } catch {
+                    epsg = null;
+                }
+            }
+
+            await featureRef.delete();
+
+            await AuditLedger.record({
+                tenantId: resourceTenantId,
+                actorUid: ctx.uid,
+                actorEmail: ctx.email,
+                action: 'B2B_PROJECT_GIS_FEATURE_DELETED',
+                module: 'b2b-core',
+                targetEntity: `project_profiles/${projectId}/gis_features/${featureId}`,
+                ipAddress: extractClientIp(req),
+                details: {
+                    projectId,
+                    featureId,
+                    kind: String(existingData.kind || ''),
+                    category: existingData.category ?? null,
+                    epsg,
+                    metrics:
+                        existingData.metrics && typeof existingData.metrics === 'object'
+                            ? summarizeGisMetricsForAudit(existingData.metrics as SiteGisMetrics)
+                            : {},
+                    channel: 'WEB',
+                },
+            });
+
+            return res.status(200).json({
+                ok: true,
+                deleted: true,
+                featureId,
+            });
+        } catch (err: any) {
+            return res.status(500).json({
+                error: err?.message || 'Error eliminando capa operacional.',
             });
         }
     }

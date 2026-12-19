@@ -1,4 +1,9 @@
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
+import type { SiteGisFeature } from '../../contracts/mining-projects.contracts';
+import {
+    decodeEncodedPolylineLngLat,
+    generateBlastRadiusRing,
+} from './gisMeasurementKernel';
 
 /**
  * MINREPORT — PROCESADOR SOBERANO KMZ / KML (ZERO-DEPENDENCY, ANTI-XXE)
@@ -81,6 +86,7 @@ export interface GenerateSiteKmzInput {
     kmzGeoJson?: Record<string, any> | null;
     criticalPois?: GenerateSiteKmzPoiInput[];
     activeRoutes?: GenerateSiteKmzRouteInput[];
+    gisFeatures?: SiteGisFeature[];
 }
 
 const MAX_KMZ_INPUT_BYTES = 25 * 1024 * 1024; // 25 MB máximo entrada
@@ -730,6 +736,8 @@ export function generateSiteKmzBuffer(input: GenerateSiteKmzInput): Buffer {
         '<Style id="minreport-site"><IconStyle><color>ff4683c6</color><scale>1.2</scale></IconStyle><LineStyle><color>ff4683c6</color><width>2.5</width></LineStyle><PolyStyle><color>404683c6</color></PolyStyle></Style>',
         '<Style id="minreport-emergency"><IconStyle><color>ff4683c6</color><scale>1.0</scale></IconStyle><LineStyle><color>ff4683c6</color><width>3</width></LineStyle></Style>',
         '<Style id="minreport-logistics"><IconStyle><color>ffefae00</color><scale>1.0</scale></IconStyle><LineStyle><color>ffefae00</color><width>2.5</width></LineStyle></Style>',
+        '<Style id="minreport-gis-alert"><IconStyle><color>ff4683c6</color><scale>1.1</scale></IconStyle><LineStyle><color>ff4683c6</color><width>3</width></LineStyle><PolyStyle><color>404683c6</color></PolyStyle></Style>',
+        '<Style id="minreport-gis-nominal"><IconStyle><color>ffefae00</color><scale>1.0</scale></IconStyle><LineStyle><color>ffefae00</color><width>2.5</width></LineStyle><PolyStyle><color>40efae00</color></PolyStyle></Style>',
         // 1. Pin principal de la faena
         '<Folder>',
         '<name>Faena Minera</name>',
@@ -849,6 +857,120 @@ export function generateSiteKmzBuffer(input: GenerateSiteKmzInput): Buffer {
                 ...(route.desc ? [`<description>${escapeXml(route.desc)}</description>`] : []),
                 `<styleUrl>${route.isEmergency ? '#minreport-emergency' : '#minreport-logistics'}</styleUrl>`,
                 `<LineString><tessellate>1</tessellate><coordinates>${coordsStr}</coordinates></LineString>`,
+                '</Placemark>'
+            );
+        }
+        kmlParts.push('</Folder>');
+    }
+
+    // 5. Capas Operacionales de Faena (`gis_features`)
+    const gisFeatures = Array.isArray(input.gisFeatures) ? input.gisFeatures : [];
+    if (gisFeatures.length > 0) {
+        kmlParts.push('<Folder>', '<name>Capas Operacionales de Faena</name>');
+        for (const feat of gisFeatures) {
+            if (!feat || !Array.isArray(feat.vertices) || feat.vertices.length === 0) continue;
+            const isAlertStyle =
+                feat.kind === 'BLAST_RADIUS' ||
+                feat.category === 'POLVORIN' ||
+                feat.category === 'ZONA_SEGURIDAD' ||
+                Boolean(feat.gradeAlert) ||
+                Boolean(feat.rampCriticalAlert) ||
+                Boolean(feat.slopeAlert);
+            const styleUrl = isAlertStyle ? '#minreport-gis-alert' : '#minreport-gis-nominal';
+
+            let geomXml = '';
+            if (feat.kind === 'WAYPOINT') {
+                const v = feat.vertices[0];
+                if (Number.isFinite(v.lat) && Number.isFinite(v.lng)) {
+                    const alt = typeof v.altM === 'number' && Number.isFinite(v.altM) ? v.altM : 0;
+                    geomXml = `<Point><coordinates>${roundCoord(v.lng)},${roundCoord(v.lat)},${Math.round(alt)}</coordinates></Point>`;
+                }
+            } else if (feat.kind === 'FREE_TRACK' || feat.kind === 'ROAD_ROUTE') {
+                const decoded =
+                    feat.kind === 'ROAD_ROUTE' && feat.encodedPolyline
+                        ? decodeEncodedPolylineLngLat(feat.encodedPolyline)
+                        : [];
+                const lineCoords: Array<[number, number, number]> =
+                    decoded.length >= 2
+                        ? decoded.map((pt) => [roundCoord(pt[0]), roundCoord(pt[1]), 0])
+                        : feat.vertices
+                              .filter((v) => Number.isFinite(v.lat) && Number.isFinite(v.lng))
+                              .map((v) => [
+                                  roundCoord(v.lng),
+                                  roundCoord(v.lat),
+                                  typeof v.altM === 'number' && Number.isFinite(v.altM)
+                                      ? Math.round(v.altM)
+                                      : 0,
+                              ]);
+                if (lineCoords.length >= 2) {
+                    const coordsStr = lineCoords.map((c) => `${c[0]},${c[1]},${c[2]}`).join(' ');
+                    geomXml = `<LineString><tessellate>1</tessellate><coordinates>${coordsStr}</coordinates></LineString>`;
+                }
+            } else if (feat.kind === 'POLYGON') {
+                const ring = feat.vertices
+                    .filter((v) => Number.isFinite(v.lat) && Number.isFinite(v.lng))
+                    .map((v) => [
+                        roundCoord(v.lng),
+                        roundCoord(v.lat),
+                        typeof v.altM === 'number' && Number.isFinite(v.altM) ? Math.round(v.altM) : 0,
+                    ] as [number, number, number]);
+                if (ring.length >= 3) {
+                    const first = ring[0];
+                    const last = ring[ring.length - 1];
+                    if (first[0] !== last[0] || first[1] !== last[1]) {
+                        ring.push([first[0], first[1], first[2]]);
+                    }
+                    const coordsStr = ring.map((c) => `${c[0]},${c[1]},${c[2]}`).join(' ');
+                    geomXml = `<Polygon><tessellate>1</tessellate><outerBoundaryIs><LinearRing><coordinates>${coordsStr}</coordinates></LinearRing></outerBoundaryIs></Polygon>`;
+                }
+            } else if (feat.kind === 'BLAST_RADIUS') {
+                const center = feat.vertices[0];
+                const radiusM =
+                    typeof feat.radiusM === 'number' && Number.isFinite(feat.radiusM) && feat.radiusM > 0
+                        ? feat.radiusM
+                        : 0;
+                if (Number.isFinite(center.lat) && Number.isFinite(center.lng) && radiusM > 0) {
+                    const generated = generateBlastRadiusRing(
+                        { lat: center.lat, lng: center.lng },
+                        radiusM,
+                        64
+                    );
+                    if (generated.ring.length >= 4) {
+                        const coordsStr = generated.ring
+                            .map((pt) => `${roundCoord(pt.lng)},${roundCoord(pt.lat)},0`)
+                            .join(' ');
+                        geomXml = `<Polygon><tessellate>1</tessellate><outerBoundaryIs><LinearRing><coordinates>${coordsStr}</coordinates></LinearRing></outerBoundaryIs></Polygon>`;
+                    }
+                }
+            }
+
+            if (!geomXml) continue;
+
+            const descParts = [
+                `Tipo: ${feat.kind}`,
+                feat.category ? `Categoría: ${feat.category}` : null,
+                typeof feat.radiusM === 'number' ? `Radio: ${Math.round(feat.radiusM)} m` : null,
+                typeof feat.metrics?.distanceM === 'number'
+                    ? `Distancia: ${feat.metrics.distanceM >= 1000 ? `${(feat.metrics.distanceM / 1000).toFixed(2)} km` : `${feat.metrics.distanceM.toFixed(1)} m`}`
+                    : null,
+                typeof feat.metrics?.areaHa === 'number'
+                    ? `Área: ${feat.metrics.areaHa.toFixed(2)} ha`
+                    : null,
+                typeof feat.metrics?.perimeterM === 'number'
+                    ? `Perímetro: ${feat.metrics.perimeterM.toFixed(1)} m`
+                    : null,
+                typeof feat.metrics?.maxGradePct === 'number'
+                    ? `Pendiente máx.: ${feat.metrics.maxGradePct.toFixed(1)}%`
+                    : null,
+                feat.notes ? `Notas: ${feat.notes}` : null,
+            ].filter(Boolean);
+
+            kmlParts.push(
+                '<Placemark>',
+                `<name>${escapeXml(feat.name)}</name>`,
+                `<description>${escapeXml(descParts.join('\n'))}</description>`,
+                `<styleUrl>${styleUrl}</styleUrl>`,
+                geomXml,
                 '</Placemark>'
             );
         }

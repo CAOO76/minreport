@@ -115,7 +115,7 @@ function hasNonEmptyValue(val: unknown): boolean {
 
 export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }) => {
     const { t } = useTranslation();
-    const { user, currentAccount } = useAuth();
+    const { user, profile, currentAccount } = useAuth();
     const readOnly = mode === 'OPERACIONES';
     const accountId = currentAccount?.id || '';
     const accountTaxId = String((currentAccount as any)?.taxId || '');
@@ -1818,6 +1818,44 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
         return members.find((m) => m.uid === uid)?.fullName || null;
     }, [members, project?.effectiveManagerUid, project?.primaryManagerUid]);
 
+    const canEditOperationalGis = useMemo(() => {
+        if (mode === 'ADMIN') return true;
+        const activeMembership = (profile?.memberships || []).find(
+            (m) => m.accountId === accountId
+        );
+        const activeMember = user?.uid
+            ? members.find((m) => m.uid === user.uid)
+            : undefined;
+        const rawScope = String(
+            (activeMember as any)?.b2bScope ||
+                (activeMembership as any)?.b2bScope ||
+                (profile as any)?.b2bScope ||
+                (currentAccount as any)?.b2bScope ||
+                ''
+        )
+            .trim()
+            .toUpperCase();
+        if (rawScope === 'FIELD_WORKER' || rawScope === 'SITE_AUDITOR') {
+            return false;
+        }
+        if (rawScope === 'OPERATIONS_MANAGER' || rawScope === 'CONTRACTUAL_ADMIN') {
+            return true;
+        }
+        const rawRole = String(
+            activeMembership?.role || profile?.role || (activeMember as any)?.role || ''
+        )
+            .trim()
+            .toUpperCase();
+        return (
+            rawRole === 'DEV_ROOT' ||
+            rawRole === 'SUPER_ADMIN' ||
+            rawRole === 'OWNER' ||
+            rawRole === 'ADMIN' ||
+            rawRole === 'GENERAL_ADMIN' ||
+            rawRole === 'SUBSCRIPTION_ADMIN'
+        );
+    }, [accountId, currentAccount, members, mode, profile, user?.uid]);
+
     const hasDocuments = useMemo(() => {
         if (!project) return false;
         if ((detail?.legalDocuments?.length ?? 0) > 0) return true;
@@ -2328,6 +2366,7 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                                     hasExactLocation={project.hasExactLocation ?? null}
                                     hasDocuments={hasDocuments}
                                     readOnly={readOnly}
+                                    canEditOperationalGis={canEditOperationalGis}
                                     onReprocessCas={readOnly ? undefined : handleReprocessCas}
                                     onRequestRefreshProject={async () => {
                                         await refreshAfterMutation(project.projectId);
