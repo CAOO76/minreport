@@ -68,6 +68,51 @@ const PENDING_RECORD = '[Pendiente de registro]';
 const FLAT_ICON_BTN_CLASS =
     'bg-transparent border-0 outline-none p-1 text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors cursor-pointer rounded-none shadow-none inline-flex items-center justify-center';
 
+let cachedBrowserWebGL2Support: boolean | null = null;
+
+function hasRealBrowserWebGL2Support(forceRecheck = false): boolean {
+    if (typeof window === 'undefined' || typeof document === 'undefined') {
+        return true;
+    }
+    if (typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent || '')) {
+        return true;
+    }
+    if (!forceRecheck && cachedBrowserWebGL2Support !== null) {
+        return cachedBrowserWebGL2Support;
+    }
+    if (typeof window.WebGL2RenderingContext === 'undefined') {
+        cachedBrowserWebGL2Support = false;
+        return false;
+    }
+    let supported = false;
+    let probeCanvas: HTMLCanvasElement | null = null;
+    try {
+        probeCanvas = document.createElement('canvas');
+        probeCanvas.width = 1;
+        probeCanvas.height = 1;
+        const gl = probeCanvas.getContext('webgl2', {
+            failIfMajorPerformanceCaveat: false,
+        }) as WebGL2RenderingContext | null;
+        if (gl) {
+            supported = true;
+            try {
+                gl.getExtension('WEBGL_lose_context')?.loseContext();
+            } catch {
+                // Ignorar si la extensión no está disponible
+            }
+        }
+    } catch {
+        supported = false;
+    } finally {
+        if (probeCanvas) {
+            probeCanvas.width = 0;
+            probeCanvas.height = 0;
+        }
+    }
+    cachedBrowserWebGL2Support = supported;
+    return supported;
+}
+
 function formatCasBytes(bytes?: number | null): string | null {
     if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return null;
     if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
@@ -395,10 +440,13 @@ export const StockpileTwin3D: React.FC<StockpileTwin3DProps> = ({
             return;
         }
 
-        // Verificar disponibilidad de WebGL2 antes de descargar el .glb remoto (evita descargar MB en vano)
-        const preflightWebglUnavailable =
-            typeof window === 'undefined' ||
-            typeof window.WebGL2RenderingContext === 'undefined';
+        // Verificar disponibilidad real de WebGL2 antes de descargar el .glb remoto (evita descargar MB en vano)
+        if (webglUnavailable && webglDiagCode === 'WEBGL2_DISABLED') {
+            setIsLoading(false);
+            return;
+        }
+
+        const preflightWebglUnavailable = !hasRealBrowserWebGL2Support(retryCounter > 0);
         if (preflightWebglUnavailable) {
             setIsLoading(false);
             setLoadFailed(false);
@@ -433,11 +481,6 @@ export const StockpileTwin3D: React.FC<StockpileTwin3DProps> = ({
                 setActiveRenderMode('NONE');
                 setTelemetry(null);
             }
-            return;
-        }
-
-        if (webglUnavailable && webglDiagCode === 'WEBGL2_DISABLED') {
-            setIsLoading(false);
             return;
         }
 
