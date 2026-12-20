@@ -44,7 +44,14 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
     uploading = false,
     onUploadInstrumentPdf,
 }) => {
-    const { t } = useTranslation();
+    const { t, i18n } = useTranslation();
+    const numberLocale =
+        i18n.language?.startsWith('en')
+            ? 'en-US'
+            : i18n.language?.startsWith('pt')
+              ? 'pt-BR'
+              : 'es-CL';
+    const formatNum = (n: number) => n.toLocaleString(numberLocale);
     const fileInputRef = useRef<HTMLInputElement>(null);
     const [pdfError, setPdfError] = useState<string | null>(null);
     const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
@@ -331,6 +338,9 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
     const effectiveTpm = digest?.authorizedMonthlyTpm ?? serna?.authorizedMonthlyTpm ?? null;
     const isExpired =
         isIsoDateExpired(effectiveExpiry) || Boolean(project.instrumentSummary?.isExpired);
+    const daysRemaining = computeDaysUntilIso(effectiveExpiry);
+    const isExpiringSoon =
+        !isExpired && daysRemaining !== null && daysRemaining >= 0 && daysRemaining <= 60;
 
     const effectiveRol = digest?.rolNacionalMinero?.trim() || null;
     const effectiveSurfaceHa =
@@ -344,9 +354,11 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                   .map((c) => {
                       const bits = [
                           c.concessionName,
-                          c.rolNacionalMinero ? `ROL ${c.rolNacionalMinero}` : null,
+                          c.rolNacionalMinero
+                              ? `${t('b2b_faenas.rol_prefix')} ${c.rolNacionalMinero}`
+                              : null,
                           typeof c.surfaceHa === 'number' && c.surfaceHa > 0
-                              ? `${c.surfaceHa.toLocaleString('es-CL')} ha`
+                              ? `${formatNum(c.surfaceHa)} ${t('b2b_faenas.unit_ha')}`
                               : null,
                       ].filter(Boolean);
                       return bits.join(' · ');
@@ -374,11 +386,30 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
         digest?.closurePlanResolutionDate || serna?.closurePlanResolutionDate || null;
     const effectiveClosureExpiry =
         digest?.closurePlanExpiryDate || serna?.closurePlanExpiryDate || null;
+    const effectiveClosureGuarantee =
+        digest?.closurePlanFinancialGuaranteeClpOrUf?.trim() ||
+        serna?.closurePlanFinancialGuaranteeClpOrUf?.trim() ||
+        null;
+    const effectiveClosureAuditDue =
+        digest?.closurePlanAuditDueDate || serna?.closurePlanAuditDueDate || null;
     const isClosurePlanExpired = isIsoDateExpired(effectiveClosureExpiry);
     const closureExpiryFormatted =
         formatIsoToChileanDate(effectiveClosureExpiry) ||
         effectiveClosureExpiry?.slice(0, 10) ||
         null;
+    const closureAuditDueFormatted =
+        formatIsoToChileanDate(effectiveClosureAuditDue) ||
+        effectiveClosureAuditDue?.slice(0, 10) ||
+        null;
+
+    const amendments =
+        (Array.isArray(digest?.amendments) && digest.amendments.length > 0
+            ? digest.amendments
+            : serna?.amendments) || [];
+    const extensions =
+        (Array.isArray(digest?.extensions) && digest.extensions.length > 0
+            ? digest.extensions
+            : serna?.extensions) || [];
 
     const effectiveRca = digest?.rcaNumber?.trim() || serna?.rcaNumber?.trim() || null;
     const criticalFacts = digest?.criticalFacts || [];
@@ -392,7 +423,13 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
             effectiveTpm !== null ||
             effectiveClosureRes ||
             effectiveClosureExpiry ||
-            criticalFacts.length > 0
+            effectiveClosureGuarantee ||
+            effectiveClosureAuditDue ||
+            amendments.length > 0 ||
+            extensions.length > 0 ||
+            criticalFacts.length > 0 ||
+            extractedMedia.length > 0 ||
+            deadlines.length > 0
     );
 
     const expiredDateFormatted =
@@ -431,6 +468,27 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                         </span>
                         <span className="font-mono text-body-main font-bold uppercase tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
                             {t('b2b_faenas.instrument_expired_banner', {
+                                date: expiredDateFormatted,
+                            })}
+                        </span>
+                    </div>
+                )}
+
+                {/* Excepción preventiva 1 línea cuando el permiso vence en <= 60 días */}
+                {isExpiringSoon && daysRemaining !== null && (
+                    <div
+                        role="alert"
+                        className="pl-fib-13 py-fib-13 border-l-[3px] border-l-[#C68346] border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center gap-fib-8"
+                    >
+                        <span
+                            aria-hidden="true"
+                            className="material-symbols-outlined text-[20px] text-[#C68346] shrink-0"
+                        >
+                            warning
+                        </span>
+                        <span className="font-mono text-body-main font-bold uppercase tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
+                            {t('b2b_faenas.instrument_expiring_banner', {
+                                days: daysRemaining,
                                 date: expiredDateFormatted,
                             })}
                         </span>
@@ -521,7 +579,9 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                                     }
                                     copyable={Boolean(effectiveExpiry)}
                                     fallback={undeclaredFallback}
-                                    exception={isExpired ? 'critical' : null}
+                                    exception={
+                                        isExpired ? 'critical' : isExpiringSoon ? 'attention' : null
+                                    }
                                 />
                                 {typeof digest?.usefulLifeYears === 'number' && (
                                     <FaenaSpecRow
@@ -545,7 +605,7 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                                     label={t('b2b_faenas.field_tpm')}
                                     value={
                                         effectiveTpm !== null
-                                            ? `${effectiveTpm.toLocaleString('es-CL')} t/mes · ${(effectiveTpm * 12).toLocaleString('es-CL')} t/año`
+                                            ? `${formatNum(effectiveTpm)} ${t('b2b_faenas.unit_t_month')} · ${formatNum(effectiveTpm * 12)} ${t('b2b_faenas.unit_t_year')}`
                                             : null
                                     }
                                     fallback={undeclaredFallback}
@@ -560,7 +620,7 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                                     label={t('b2b_faenas.tenure_surface')}
                                     value={
                                         effectiveSurfaceHa !== null
-                                            ? `${effectiveSurfaceHa.toLocaleString('es-CL')} ha`
+                                            ? `${formatNum(effectiveSurfaceHa)} ${t('b2b_faenas.unit_ha')}`
                                             : null
                                     }
                                     fallback={undeclaredFallback}
@@ -632,6 +692,20 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                                     fallback={undeclaredFallback}
                                     exception={isClosurePlanExpired ? 'critical' : null}
                                 />
+                                {effectiveClosureGuarantee && (
+                                    <FaenaSpecRow
+                                        label={t('b2b_faenas.field_closure_guarantee')}
+                                        value={effectiveClosureGuarantee}
+                                        fallback={undeclaredFallback}
+                                    />
+                                )}
+                                {closureAuditDueFormatted && (
+                                    <FaenaSpecRow
+                                        label={t('b2b_faenas.field_closure_audit_due')}
+                                        value={closureAuditDueFormatted}
+                                        fallback={undeclaredFallback}
+                                    />
+                                )}
                                 <FaenaSpecRow
                                     label={t('b2b_faenas.field_rca_sea')}
                                     value={effectiveRca}
@@ -657,9 +731,110 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                                     />
                                 )}
                             </div>
+                        </section>
 
-                            {criticalFacts.length > 0 && (
-                                <div className="pt-fib-8">
+                        {/* Modificaciones y Prórrogas (si existen) */}
+                        {(amendments.length > 0 || extensions.length > 0) && (
+                            <section className="space-y-fib-8">
+                                <header className="pb-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
+                                    <h3 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
+                                        {t('b2b_faenas.sec_inst_amendments')}
+                                    </h3>
+                                    <span className="font-mono text-data-dense font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
+                                        {amendments.length + extensions.length}
+                                    </span>
+                                </header>
+                                <div>
+                                    {amendments.map((am, idx) => {
+                                        const headerBits = [
+                                            t('b2b_faenas.field_amendment'),
+                                            am.resolutionNumber
+                                                ? `${t('b2b_faenas.field_resolution_prefix')} ${am.resolutionNumber}`
+                                                : null,
+                                            am.resolutionDate
+                                                ? formatIsoToChileanDate(am.resolutionDate) ||
+                                                  am.resolutionDate.slice(0, 10)
+                                                : null,
+                                        ]
+                                            .filter(Boolean)
+                                            .join(' · ');
+                                        const valueBits = [
+                                            am.summary,
+                                            am.newExpiryDate
+                                                ? `${t('b2b_faenas.field_new_expiry')}: ${formatIsoToChileanDate(am.newExpiryDate) || am.newExpiryDate.slice(0, 10)}`
+                                                : null,
+                                            typeof am.newMonthlyTpm === 'number'
+                                                ? `${t('b2b_faenas.field_new_tpm')}: ${formatNum(am.newMonthlyTpm)} ${t('b2b_faenas.unit_t_month')}`
+                                                : null,
+                                        ]
+                                            .filter(Boolean)
+                                            .join(' · ');
+                                        return (
+                                            <FaenaSpecRow
+                                                key={`amend_${idx}_${am.resolutionNumber || ''}`}
+                                                label={headerBits}
+                                                value={valueBits}
+                                                mono={false}
+                                                fallback={undeclaredFallback}
+                                                action={
+                                                    typeof am.sourcePage === 'number' &&
+                                                    am.sourcePage >= 1
+                                                        ? renderPageRefButton(am.sourcePage)
+                                                        : undefined
+                                                }
+                                            />
+                                        );
+                                    })}
+                                    {extensions.map((ex, idx) => {
+                                        const headerBits = [
+                                            t('b2b_faenas.field_extension'),
+                                            ex.resolutionNumber
+                                                ? `${t('b2b_faenas.field_resolution_prefix')} ${ex.resolutionNumber}`
+                                                : null,
+                                        ]
+                                            .filter(Boolean)
+                                            .join(' · ');
+                                        const valueBits = [
+                                            ex.label,
+                                            ex.extendedUntilDate
+                                                ? formatIsoToChileanDate(ex.extendedUntilDate) ||
+                                                  ex.extendedUntilDate.slice(0, 10)
+                                                : null,
+                                        ]
+                                            .filter(Boolean)
+                                            .join(' · ');
+                                        return (
+                                            <FaenaSpecRow
+                                                key={`ext_${idx}_${ex.resolutionNumber || ''}`}
+                                                label={headerBits}
+                                                value={valueBits}
+                                                mono={false}
+                                                fallback={undeclaredFallback}
+                                                action={
+                                                    typeof ex.sourcePage === 'number' &&
+                                                    ex.sourcePage >= 1
+                                                        ? renderPageRefButton(ex.sourcePage)
+                                                        : undefined
+                                                }
+                                            />
+                                        );
+                                    })}
+                                </div>
+                            </section>
+                        )}
+
+                        {/* Hechos Dinámicos Extraídos */}
+                        {criticalFacts.length > 0 && (
+                            <section className="space-y-fib-8">
+                                <header className="pb-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
+                                    <h3 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
+                                        {t('b2b_faenas.sec_dynamic_facts')}
+                                    </h3>
+                                    <span className="font-mono text-data-dense font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
+                                        {criticalFacts.length}
+                                    </span>
+                                </header>
+                                <div>
                                     {criticalFacts.map((fact, idx) => (
                                         <FaenaSpecRow
                                             key={fact.factId || `${fact.label}_${idx}`}
@@ -677,8 +852,8 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                                         />
                                     ))}
                                 </div>
-                            )}
-                        </section>
+                            </section>
+                        )}
 
                         {/* Galería de Planos y Figuras (divisores hairline limpios, sin tarjetas de 4 bordes) */}
                         <section className="space-y-fib-13">

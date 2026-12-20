@@ -1170,8 +1170,8 @@ function testStaticHmiAnd3DGpuHygiene(): void {
         'SitePhotorealistic3DStageLazy.tsx debe usar <M3LinearProgress> como fallback de Suspense.'
     );
 
-    // 5.3 Pestañas estrictas v4 en `FaenaWorkspaceShell.tsx`, `FaenaCommercialTab.tsx`, `FaenasPage.tsx` y `OperacionFaenasPage.tsx`
-    // (Arquitectura 7 pestañas: OVERVIEW/RESUMEN, DOMINIO, PATENTE, TIPO_USO/USO, INSTRUMENTO, COMERCIAL [sub-tabs ENAMI/COMPRADORES], UBICACION)
+    // 5.3 Pestañas estrictas v5 en `FaenaWorkspaceShell.tsx`, `FaenaEnamiTab.tsx`, `FaenaPoderesCompraTab.tsx`, `FaenasPage.tsx` y `OperacionFaenasPage.tsx`
+    // (Arquitectura 8 pestañas de primer nivel: OVERVIEW, DOMINIO, PATENTE, TIPO_USO, INSTRUMENTO [SERNAGEOMIN], ENAMI, PODERES_COMPRA [COMPRADORES], UBICACION)
     const faenasPageSrc = fs.readFileSync(
         path.join(repoRoot, 'web/src/pages/b2b/FaenasPage.tsx'),
         'utf8'
@@ -1184,16 +1184,23 @@ function testStaticHmiAnd3DGpuHygiene(): void {
         path.join(repoRoot, 'web/src/components/b2b/faenas/FaenaWorkspaceShell.tsx'),
         'utf8'
     );
-    const commercialTabSrc = fs.readFileSync(
-        path.join(repoRoot, 'web/src/components/b2b/faenas/FaenaCommercialTab.tsx'),
-        'utf8'
-    );
     const faenasTypesSrc = fs.readFileSync(
         path.join(repoRoot, 'web/src/components/b2b/faenas/faenasFormTypes.ts'),
         'utf8'
     );
+    const miningLocalesSrc = fs.readFileSync(
+        path.join(repoRoot, 'web/src/locales/coreMiningProjectsLocales.ts'),
+        'utf8'
+    );
 
-    // Verificar unión estricta `FaenaTab` (7 pestañas raíz + alias legacy de navegación ENAMI/PODERES_COMPRA)
+    // Verificar eliminación de FaenaCommercialTab.tsx
+    assert.equal(
+        fs.existsSync(path.join(repoRoot, 'web/src/components/b2b/faenas/FaenaCommercialTab.tsx')),
+        false,
+        'FaenaCommercialTab.tsx debe estar eliminado en la arquitectura de 8 pestañas.'
+    );
+
+    // Verificar unión estricta `FaenaTab` (8 pestañas de primer nivel, sin 'COMERCIAL')
     const tabUnionMatch = faenasTypesSrc.match(/export\s+type\s+FaenaTab\s*=\s*([^;]+);/);
     assert.ok(tabUnionMatch, 'faenasFormTypes.ts debe exportar type FaenaTab.');
     const declaredTabs = Array.from(tabUnionMatch[1].matchAll(/'([A-Z_]+)'/g)).map((m) => m[1]);
@@ -1203,25 +1210,30 @@ function testStaticHmiAnd3DGpuHygiene(): void {
         'PATENTE',
         'TIPO_USO',
         'INSTRUMENTO',
-        'COMERCIAL',
-        'UBICACION',
         'ENAMI',
         'PODERES_COMPRA',
+        'UBICACION',
     ];
     assert.deepEqual(
         declaredTabs,
         expectedFaenaTabUnion,
-        'FaenaTab debe contener OVERVIEW, DOMINIO, PATENTE, TIPO_USO, INSTRUMENTO, COMERCIAL, UBICACION y alias ENAMI/PODERES_COMPRA.'
+        'FaenaTab debe contener estrictamente OVERVIEW, DOMINIO, PATENTE, TIPO_USO, INSTRUMENTO, ENAMI, PODERES_COMPRA y UBICACION (sin COMERCIAL).'
+    );
+    assert.equal(
+        declaredTabs.includes('COMERCIAL'),
+        false,
+        'FaenaTab NO debe contener COMERCIAL.'
     );
 
-    // Verificar arquitectura estricta de 7 pestañas en FaenaWorkspaceShell.tsx
+    // Verificar arquitectura estricta de 8 pestañas en FaenaWorkspaceShell.tsx
     const expectedShellTabs = [
         'OVERVIEW',
         'DOMINIO',
         'PATENTE',
         'TIPO_USO',
         'INSTRUMENTO',
-        'COMERCIAL',
+        'ENAMI',
+        'PODERES_COMPRA',
         'UBICACION',
     ] as const;
     const shellTabUnionMatch = workspaceShellSrc.match(/type\s+ShellTab\s*=\s*([^;]+);/);
@@ -1232,7 +1244,7 @@ function testStaticHmiAnd3DGpuHygiene(): void {
     assert.deepEqual(
         declaredShellTabs,
         [...expectedShellTabs],
-        'ShellTab debe contener estrictamente las 7 pestañas v4 (OVERVIEW, DOMINIO, PATENTE, TIPO_USO, INSTRUMENTO, COMERCIAL, UBICACION).'
+        'ShellTab debe contener estrictamente las 8 pestañas (OVERVIEW, DOMINIO, PATENTE, TIPO_USO, INSTRUMENTO, ENAMI, PODERES_COMPRA, UBICACION).'
     );
     for (const requiredTab of expectedShellTabs) {
         assert.ok(
@@ -1245,26 +1257,34 @@ function testStaticHmiAnd3DGpuHygiene(): void {
         false,
         'FaenaWorkspaceShell.tsx debe mantener UBICACION siempre visible sin ocultarla tras showLocationTab.'
     );
+    assert.equal(
+        workspaceShellSrc.includes('FaenaCommercialTab'),
+        false,
+        'FaenaWorkspaceShell.tsx NO debe importar ni referenciar FaenaCommercialTab (eliminado).'
+    );
     assert.ok(
-        workspaceShellSrc.includes('FaenaCommercialTab') &&
+        workspaceShellSrc.includes('FaenaEnamiTab') &&
+            workspaceShellSrc.includes('FaenaPoderesCompraTab') &&
             workspaceShellSrc.includes('FaenaDraftCreateDialog'),
-        'FaenaWorkspaceShell.tsx debe integrar FaenaCommercialTab y FaenaDraftCreateDialog.'
+        'FaenaWorkspaceShell.tsx debe integrar directamente FaenaEnamiTab, FaenaPoderesCompraTab y FaenaDraftCreateDialog.'
+    );
+    assert.ok(
+        /tab_sernageomin/.test(workspaceShellSrc) &&
+            /tab_enami/.test(workspaceShellSrc) &&
+            /tab_poderes_compra/.test(workspaceShellSrc) &&
+            /role="tablist"/.test(workspaceShellSrc),
+        'FaenaWorkspaceShell.tsx debe usar tab_sernageomin, tab_enami, tab_poderes_compra y role="tablist".'
+    );
+    assert.ok(
+        /tab_sernageomin:\s*'SERNAGEOMIN'/.test(miningLocalesSrc) &&
+            /tab_enami:\s*'ENAMI'/.test(miningLocalesSrc) &&
+            /tab_poderes_compra:\s*'COMPRADORES'/.test(miningLocalesSrc),
+        'coreMiningProjectsLocales.ts debe mapear tab_sernageomin (SERNAGEOMIN), tab_enami (ENAMI) y tab_poderes_compra (COMPRADORES).'
     );
     assert.equal(
         /id:\s*'MANAGER'|FaenaManagerTab|tab_manager/.test(workspaceShellSrc),
         false,
         'FaenaWorkspaceShell.tsx NO debe contener pestaña legacy MANAGER.'
-    );
-
-    // Verificar sub-tabs ENAMI / COMPRADORES en FaenaCommercialTab.tsx
-    assert.ok(
-        /id:\s*'ENAMI'/.test(commercialTabSrc) && /id:\s*'COMPRADORES'/.test(commercialTabSrc),
-        'FaenaCommercialTab.tsx debe incluir los sub-tabs ENAMI y COMPRADORES.'
-    );
-    assert.ok(
-        commercialTabSrc.includes('FaenaEnamiTab') &&
-            commercialTabSrc.includes('FaenaPoderesCompraTab'),
-        'FaenaCommercialTab.tsx debe integrar FaenaEnamiTab y FaenaPoderesCompraTab.'
     );
 
     // Verificar wrappers delgados FaenasPage.tsx (ADMIN) y OperacionFaenasPage.tsx (OPERACIONES)

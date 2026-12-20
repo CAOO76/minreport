@@ -10,7 +10,7 @@ import { type EphemeralLegalTokenizer } from '../../privacy/ConfidentialityAirlo
 import { type InlineMediaPart } from '../../resilient-ai-client';
 import { daysInMonth } from '../ChileanLegalDateParser';
 import {
-    LegalStructuredExtractionAiSchema,
+    P2TgrOnlyAiSchema,
     type ExtractedLocationHints,
     type LegalDeterministicValidationReport,
     type MiningDocumentExtractionContext,
@@ -874,7 +874,7 @@ export async function runP2TgrDualExtractor(params: {
         tokenizer,
         singlePassMedia,
         singlePassRawNativeText: rawNativeCombined,
-        zodSchema: LegalStructuredExtractionAiSchema,
+        zodSchema: P2TgrOnlyAiSchema,
         buildPrompt: ({ windowHeader, tokenizedNativeText, isPdfMultimodal }) =>
             [
                 'Actúa como Especialista Tributario y Legal Minero en Chile (Tesorería General de la República TGR, Formulario 40 de Patente Minera, Código de Minería Art. 142-149). Pilar P2: PATENTE_TGR.',
@@ -949,7 +949,7 @@ export async function runP2TgrDualExtractor(params: {
             crossCheckFlags.push({
                 flagCode: 'INVALID_CHILEAN_RUT_MOD11',
                 severity: 'ATTENTION',
-                message: `RUT detectado en ${chk.field} (${chk.value}) no supera validación Módulo-11; requiere revisión manual HITL.`,
+                message: `RUT detectado en ${chk.field} (${chk.value}) no supera validación Módulo-11; requiere verificación manual.`,
             });
         }
     }

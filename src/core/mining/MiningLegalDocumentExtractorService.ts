@@ -21,11 +21,21 @@ import { runP6EnamiExtractor } from './pillars/p6-enami';
 import { runP7OtherBuyersExtractor } from './pillars/p7-other-buyers';
 import { evaluateOfftakeCrossCheckFlags } from './pillars/offtake-crosscheck';
 import {
+    PILLAR_AGENT_REGISTRY,
+    resolvePillarAgentByCategory,
+    type PillarAgentMetadata,
+    type PillarId,
+} from './pillars/registry';
+import {
+    BuyerContractAdaptiveAiSchema,
     ClarificationDocumentAiSchema,
     DynamicOfftakeAiSchema,
+    EnamiDocumentAiSchema,
     HybridInstrumentAiSchema,
     HybridThirdPartyAiSchema,
     LegalStructuredExtractionAiSchema,
+    P1CdvOnlyAiSchema,
+    P2TgrOnlyAiSchema,
     sanitizeMiningExtractionRawPayload,
     TgrPatentProposalSchema,
     type ClarificationExtractionBlock,
@@ -52,11 +62,17 @@ import {
 import * as wgs84ProjectionModule from '../geo/wgs84UtmProjection';
 
 export {
+    BuyerContractAdaptiveAiSchema,
     ClarificationDocumentAiSchema,
     DynamicOfftakeAiSchema,
+    EnamiDocumentAiSchema,
     HybridInstrumentAiSchema,
     HybridThirdPartyAiSchema,
     LegalStructuredExtractionAiSchema,
+    P1CdvOnlyAiSchema,
+    P2TgrOnlyAiSchema,
+    PILLAR_AGENT_REGISTRY,
+    resolvePillarAgentByCategory,
     TgrPatentProposalSchema,
     detectTgrDocumentSubtype,
     enrichTgrPatentFromRawText,
@@ -71,6 +87,8 @@ export {
     type MiningDocumentExtractionContext,
     type MiningDocumentExtractionResult,
     type MiningExtractionSanitizeMode,
+    type PillarAgentMetadata,
+    type PillarId,
     type TgrPatentProposal,
 };
 
@@ -255,7 +273,7 @@ export class MiningLegalDocumentExtractorService {
      */
     public static async extractFromPdfBuffer(
         pdfBuffer: Buffer,
-        ctx: MiningDocumentExtractionContext
+        ctx: MiningDocumentExtractionContext & { db?: any; forceReextract?: boolean }
     ): Promise<MiningDocumentExtractionResult> {
         const inspectCap = Math.max(1, Math.min(MAX_INSPECTABLE_PDF_PAGES, ctx.maxPages || MAX_INSPECTABLE_PDF_PAGES));
         const pages = await extractPdfPageTexts(pdfBuffer, inspectCap, DEFAULT_NATIVE_TEXT_THRESHOLD_CHARS);
@@ -462,6 +480,65 @@ export class MiningLegalDocumentExtractorService {
                 isClarificationHint ||
                 (documentCategory === 'OTRO' && ctx.hintCategory === 'ACLARACION_DOCUMENTAL');
 
+            const agentMeta = resolvePillarAgentByCategory(resolvedCategory);
+            const cacheDb = ctx.db;
+            const cacheDocId =
+                ctx.tenantId && ctx.casSha256
+                    ? `${ctx.casSha256.toLowerCase()}_${agentMeta.id}_${agentMeta.version}`
+                    : null;
+            const cacheRef =
+                cacheDb && typeof cacheDb.collection === 'function' && cacheDocId
+                    ? cacheDb
+                          .collection('accounts')
+                          .doc(ctx.tenantId)
+                          .collection('pillar_extraction_cache')
+                          .doc(cacheDocId)
+                    : null;
+
+            const tryReadCache = async (): Promise<MiningDocumentExtractionResult | null> => {
+                if (!cacheRef || ctx.forceReextract) return null;
+                try {
+                    const snap = await cacheRef.get();
+                    if (!snap?.exists) return null;
+                    const cached = snap.data()?.result;
+                    if (!cached || typeof cached !== 'object') return null;
+                    return cached as MiningDocumentExtractionResult;
+                } catch (cacheErr) {
+                    console.warn('[MINING-EXTRACTOR] Advertencia lectura caché SHA-256:', cacheErr);
+                    return null;
+                }
+            };
+
+            const tryWriteCache = async (
+                result: MiningDocumentExtractionResult
+            ): Promise<MiningDocumentExtractionResult> => {
+                if (!cacheRef) return result;
+                try {
+                    await cacheRef.set(
+                        {
+                            tenantId: ctx.tenantId,
+                            casSha256: ctx.casSha256.toLowerCase(),
+                            pillarId: agentMeta.id,
+                            agentVersion: agentMeta.version,
+                            schemaName: agentMeta.schemaName,
+                            cachedAt: new Date().toISOString(),
+                            result,
+                        },
+                        { merge: true }
+                    );
+                } catch (cacheErr) {
+                    console.warn('[MINING-EXTRACTOR] Advertencia escritura caché SHA-256:', cacheErr);
+                }
+                return result;
+            };
+
+            if (!isClarificationDocument) {
+                const cachedHit = await tryReadCache();
+                if (cachedHit) {
+                    return cachedHit;
+                }
+            }
+
             if (isClarificationDocument) {
                 return applyDeterministicUtmFallback(
                     await runClarificationDocumentExtractor({
@@ -480,123 +557,137 @@ export class MiningLegalDocumentExtractorService {
 
             // ── PILAR P6: AGENTE ESPECIAL ENAMI (`ENAMI_PADRON`, `ENAMI_CONTRACT`, `ENAMI_CERTIFICATE`, `ENAMI_ANEXO`) ──
             if (ENAMI_CATEGORIES.has(resolvedCategory)) {
-                return applyDeterministicUtmFallback(
-                    await runP6EnamiExtractor({
-                        pdfBuffer,
-                        pages,
-                        singlePassMedia: renderedScannedMedia,
-                        rawNativeCombined,
-                        tokenizer,
-                        ctx,
-                        effectiveCategory: resolvedCategory,
-                        classification,
-                        casMetadata,
-                        pageStats,
-                    })
+                return tryWriteCache(
+                    applyDeterministicUtmFallback(
+                        await runP6EnamiExtractor({
+                            pdfBuffer,
+                            pages,
+                            singlePassMedia: renderedScannedMedia,
+                            rawNativeCombined,
+                            tokenizer,
+                            ctx,
+                            effectiveCategory: resolvedCategory,
+                            classification,
+                            casMetadata,
+                            pageStats,
+                        })
+                    )
                 );
             }
 
             // ── PILAR P7: OTROS PODERES DE COMPRA / MAQUILA SIN FORMATO FIJO ──
             if (OTHER_BUYER_CATEGORIES.has(resolvedCategory)) {
-                return applyDeterministicUtmFallback(
-                    await runP7OtherBuyersExtractor({
-                        pdfBuffer,
-                        pages,
-                        singlePassMedia: renderedScannedMedia,
-                        rawNativeCombined,
-                        tokenizer,
-                        ctx,
-                        effectiveCategory: resolvedCategory,
-                        classification,
-                        casMetadata,
-                        pageStats,
-                    })
+                return tryWriteCache(
+                    applyDeterministicUtmFallback(
+                        await runP7OtherBuyersExtractor({
+                            pdfBuffer,
+                            pages,
+                            singlePassMedia: renderedScannedMedia,
+                            rawNativeCombined,
+                            tokenizer,
+                            ctx,
+                            effectiveCategory: resolvedCategory,
+                            classification,
+                            casMetadata,
+                            pageStats,
+                        })
+                    )
                 );
             }
 
             // ── PILAR P3: CONTRATO / TÍTULO NOTARIADO DE TERCEROS (100% PÁGINAS, SIN FALLBACK A CDV) ──
             if (resolvedCategory === 'CONTRATO_TERCERO') {
-                return applyDeterministicUtmFallback(
-                    await runP3ThirdPartyExtractor({
-                        pdfBuffer,
-                        pages,
-                        singlePassMedia: renderedScannedMedia,
-                        rawNativeCombined,
-                        tokenizer,
-                        ctx,
-                        classification,
-                        casMetadata,
-                        pageStats,
-                    })
+                return tryWriteCache(
+                    applyDeterministicUtmFallback(
+                        await runP3ThirdPartyExtractor({
+                            pdfBuffer,
+                            pages,
+                            singlePassMedia: renderedScannedMedia,
+                            rawNativeCombined,
+                            tokenizer,
+                            ctx,
+                            classification,
+                            casMetadata,
+                            pageStats,
+                        })
+                    )
                 );
             }
 
             // ── PILAR P4: INSTRUMENTO SERNAGEOMIN (PEC / DECLARACIÓN MINERA + COSECHA VISUAL) ──
             if (HYBRID_INSTRUMENT_CATEGORIES.has(resolvedCategory)) {
-                return applyDeterministicUtmFallback(
-                    await runP4InstrumentExtractor({
-                        pdfBuffer,
-                        pages,
-                        singlePassMedia: renderedScannedMedia,
-                        rawNativeCombined,
-                        tokenizer,
-                        ctx,
-                        effectiveCategory: resolvedCategory,
-                        classification,
-                        casMetadata,
-                        pageStats,
-                    })
+                return tryWriteCache(
+                    applyDeterministicUtmFallback(
+                        await runP4InstrumentExtractor({
+                            pdfBuffer,
+                            pages,
+                            singlePassMedia: renderedScannedMedia,
+                            rawNativeCombined,
+                            tokenizer,
+                            ctx,
+                            effectiveCategory: resolvedCategory,
+                            classification,
+                            casMetadata,
+                            pageStats,
+                        })
+                    )
                 );
             }
 
             // ── PILAR P2: PATENTE MINERA TGR DUAL (CERTIFICADO_PAGO vs COMPROBANTE_TRANSACCION) ──
             if (resolvedCategory === 'PATENTE_TGR') {
-                return applyDeterministicUtmFallback(
-                    await runP2TgrDualExtractor({
-                        pdfBuffer,
-                        pages,
-                        singlePassMedia: renderedScannedMedia,
-                        rawNativeCombined,
-                        tokenizer,
-                        ctx,
-                        classification,
-                        casMetadata,
-                        pageStats,
-                    })
+                return tryWriteCache(
+                    applyDeterministicUtmFallback(
+                        await runP2TgrDualExtractor({
+                            pdfBuffer,
+                            pages,
+                            singlePassMedia: renderedScannedMedia,
+                            rawNativeCombined,
+                            tokenizer,
+                            ctx,
+                            classification,
+                            casMetadata,
+                            pageStats,
+                        })
+                    )
                 );
             }
 
             // ── PILAR P1: CERTIFICADO DE DOMINIO VIGENTE (CDV CONSERVADOR DE MINAS) ──
             if (resolvedCategory === 'CDV') {
-                return applyDeterministicUtmFallback(
-                    await runP1CdvExtractor({
+                return tryWriteCache(
+                    applyDeterministicUtmFallback(
+                        await runP1CdvExtractor({
+                            pdfBuffer,
+                            pages,
+                            singlePassMedia: renderedScannedMedia,
+                            rawNativeCombined,
+                            tokenizer,
+                            ctx,
+                            classification,
+                            casMetadata,
+                            pageStats,
+                        })
+                    )
+                );
+            }
+
+            // ── PILAR P5: KYC / CARPETA SII / PODERES RES-CBR / OTRO ──
+            return tryWriteCache(
+                applyDeterministicUtmFallback(
+                    await runP5KycLegalExtractor({
                         pdfBuffer,
                         pages,
                         singlePassMedia: renderedScannedMedia,
                         rawNativeCombined,
                         tokenizer,
                         ctx,
+                        documentCategory: resolvedCategory,
                         classification,
                         casMetadata,
                         pageStats,
                     })
-                );
-            }
-
-            // ── PILAR P5: KYC / CARPETA SII / PODERES RES-CBR / OTRO ──
-            return applyDeterministicUtmFallback(
-                await runP5KycLegalExtractor({
-                    pdfBuffer,
-                    pages,
-                    singlePassMedia: renderedScannedMedia,
-                    rawNativeCombined,
-                    tokenizer,
-                    ctx,
-                    documentCategory: resolvedCategory,
-                    classification,
-                    casMetadata,
-                    pageStats,
-                })
+                )
             );
         } finally {
             tokenizer.destroy();

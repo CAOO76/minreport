@@ -9,6 +9,7 @@ import { validateTaxId } from '../../../utils/taxIdValidator';
 import { type ExtractedPdfPageText } from '../../media/PdfPageExtractor';
 import { type EphemeralLegalTokenizer } from '../../privacy/ConfidentialityAirlockService';
 import { type InlineMediaPart } from '../../resilient-ai-client';
+import { isPrivateEconomicFact } from './privacy';
 import {
     HybridThirdPartyAiSchema,
     type LegalDeterministicValidationReport,
@@ -28,9 +29,6 @@ import {
     type PdfPageTextLike,
 } from './shared';
 
-const THIRD_PARTY_PRIVATE_ECONOMIC_PATTERN =
-    /\b(canon|renta\s+mensual|arriendo\s+mensual|regal[ií]a|nsr|venta\s+bruta|%\s*(?:de\s+la\s+)?venta|precio\s+de\s+(?:opci[oó]n|compraventa|compra)|anticipo|multa\s+pecuniaria|garant[ií]a\s+bancaria|clp|usd|uf\s*\/?\s*mes|d[oó]lares)\b/i;
-
 function segregateThirdPartyEconomicFacts(
     critical: DynamicContractFact[],
     privateEcon: DynamicContractFact[]
@@ -42,10 +40,7 @@ function segregateThirdPartyEconomicFacts(
     );
 
     for (const f of critical) {
-        const probe = `${f.section} ${f.label} ${f.value}`;
-        const isPurePatentPayer =
-            /\bpatente\b/i.test(f.label) && !/\b(canon|renta|regal[ií]a|venta|precio|usd|clp)\b/i.test(probe);
-        if (THIRD_PARTY_PRIVATE_ECONOMIC_PATTERN.test(probe) && !isPurePatentPayer) {
+        if (isPrivateEconomicFact(f)) {
             const sig = `${stripAccentsUpper(f.label)}|${stripAccentsUpper(f.value)}`;
             if (!seenPrivate.has(sig)) {
                 seenPrivate.add(sig);
@@ -185,10 +180,8 @@ export async function runP3ThirdPartyExtractor(params: {
         cleanEndDate = null;
     }
 
-    const effectiveLegalExpiryDate = computeEffectiveLegalExpiryDate(
-        ctx.project?.sernageomin?.expiryDate ?? null,
-        cleanEndDate
-    );
+    // P3 aislado: no cruzar anticipadamente contra `ctx.project.sernageomin.expiryDate` (vive en P8).
+    const effectiveLegalExpiryDate = computeEffectiveLegalExpiryDate(null, cleanEndDate);
 
     const crossCheckFlags: DynamicCrossCheckFlag[] = [];
     if (cleanEndDate) {
@@ -234,7 +227,7 @@ export async function runP3ThirdPartyExtractor(params: {
             crossCheckFlags.push({
                 flagCode: 'INVALID_CHILEAN_RUT_MOD11',
                 severity: 'ATTENTION',
-                message: `RUT detectado en ${chk.field} (${chk.value}) no supera validación Módulo-11; requiere revisión manual HITL.`,
+                message: `RUT detectado en ${chk.field} (${chk.value}) no supera validación Módulo-11; requiere verificación manual.`,
             });
         }
     }

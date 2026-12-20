@@ -5,8 +5,10 @@ import path from 'node:path';
 import { Duplex } from 'node:stream';
 import express from 'express';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { z } from 'zod';
 import { auth, db } from '../../config/firebase';
 import b2bProjectsRouter from '../../api/b2b-projects.controller';
+import { DynamicContractDigestSchema } from '../../contracts/mining-projects.contracts';
 import {
     addYearsPreservingLeap,
     deriveInstrumentExpiryDate,
@@ -48,6 +50,19 @@ import {
 import { MediaDigestorServer } from '../media/MediaDigestorServer';
 import { computeEffectivePageTexts } from '../media/PdfPageExtractor';
 import { consolidateProjectStatePure } from '../mining/ProjectConsolidationEngine';
+import {
+    PILLAR_AGENT_REGISTRY,
+    normalizePillarId,
+    resolvePillarAgentByCategory,
+} from '../mining/pillars/registry';
+import {
+    BuyerContractAdaptiveAiSchema,
+    EnamiDocumentAiSchema,
+} from '../mining/pillars/schemas';
+import {
+    filterPublicFactsForOperations,
+    isPrivateEconomicFact,
+} from '../mining/pillars/privacy';
 
 const REPO_ROOT = path.resolve(__dirname, '../../..');
 
@@ -1600,6 +1615,348 @@ async function testCompuerta13BlindajeCommuneCentroidYFixIzaje(): Promise<void> 
     assert.ok(craneNoGo.triggerMetric && craneNoGo.triggerMetric.includes('52'));
 }
 
+function unwrapZodObjectShape(schema: z.ZodTypeAny): Record<string, z.ZodTypeAny> {
+    let current: z.ZodTypeAny = schema;
+    while (current instanceof z.ZodEffects) {
+        current = current._def.schema;
+    }
+    assert.ok(current instanceof z.ZodObject, 'Schema debe envolver un ZodObject.');
+    return (current as z.ZodObject<any>).shape;
+}
+
+// ---------------------------------------------------------------------------
+// Compuerta 14 (v5): Registro PillarAgent y schemas exclusivos P6 vs P7
+// ---------------------------------------------------------------------------
+function testCompuerta14RegistroPilaresYSchemasP6P7(): void {
+    const expectedPillars = [
+        'P1_CDV',
+        'P2_TGR',
+        'P3_THIRD_PARTY',
+        'P4_SERNAGEOMIN',
+        'P5_KYC_CLARIFICATION',
+        'P6_ENAMI',
+        'P7_COMPRADORES',
+    ] as const;
+    assert.deepEqual(
+        Object.keys(PILLAR_AGENT_REGISTRY).sort(),
+        [...expectedPillars].sort(),
+        'PILLAR_AGENT_REGISTRY debe definir exactamente los pilares P1..P7.'
+    );
+    assert.equal(normalizePillarId('P4_INSTRUMENT'), 'P4_SERNAGEOMIN');
+    assert.equal(normalizePillarId('P7_OFFTAKE'), 'P7_COMPRADORES');
+    assert.equal(resolvePillarAgentByCategory('ENAMI_CONTRACT').id, 'P6_ENAMI');
+    assert.equal(resolvePillarAgentByCategory('PRIVATE_BUYER_CONTRACT').id, 'P7_COMPRADORES');
+    assert.equal(resolvePillarAgentByCategory('RES_SERNAGEOMIN_DM').id, 'P4_SERNAGEOMIN');
+
+    const buyerShapeKeys = Object.keys(unwrapZodObjectShape(BuyerContractAdaptiveAiSchema));
+    const enamiLeakKeys = buyerShapeKeys.filter((k) => /^enami/i.test(k));
+    assert.deepEqual(
+        enamiLeakKeys,
+        [],
+        `BuyerContractAdaptiveAiSchema NO debe incluir campos enami*: ${enamiLeakKeys.join(', ')}`
+    );
+
+    const enamiShapeKeys = Object.keys(unwrapZodObjectShape(EnamiDocumentAiSchema));
+    for (const requiredKey of ['plantQuotas', 'enamiPadronNumber', 'tariffScheduleRef']) {
+        assert.ok(
+            enamiShapeKeys.includes(requiredKey),
+            `EnamiDocumentAiSchema debe incluir el campo '${requiredKey}'.`
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compuerta 15 (v5): Routing alertas ENAMI/COMPRADORES y Plan Cierre preventivo
+// ---------------------------------------------------------------------------
+function testCompuerta15RoutingAlertasYPlanCierrePreventivo(): void {
+    const nowMs = Date.UTC(2026, 11, 20, 12, 0, 0); // 2026-12-20
+
+    const routingEval = evaluateProjectComplianceAlerts({
+        projectId: 'proj-routing-v5',
+        tenantId: 'acc-routing-v5',
+        nowMs,
+        projectData: {
+            operationalStatus: 'ACTIVE',
+            regulatoryStage: 'PROYECTO_MINERO_PEQUENA',
+            sernageomin: {
+                expiryDate: '2028-12-31',
+                closurePlanExpiryDate: '2027-02-03', // +45 días -> <= 60d
+            },
+        },
+        tenures: [
+            {
+                id: 'ten-routing-1',
+                data: {
+                    concessionType: 'EXPLOITATION',
+                    exploitationTitleType: 'OWNED',
+                    cdvIssueDate: '2026-12-01',
+                    tgrPatentCasSha256: 'a'.repeat(64),
+                    tgrPatentPaidYears: [2026],
+                    rolNacionalMinero: '0220174689',
+                    surfaceHa: 52,
+                },
+            },
+        ],
+        offtakeDigests: [
+            {
+                id: 'dig-enami-1',
+                data: {
+                    documentCategory: 'ENAMI_CONTRACT',
+                    buyerEntityName: 'ENAMI',
+                    extractedDeadlines: [
+                        {
+                            label: 'Renovación anexo cupo ENAMI',
+                            dueDate: '2026-12-30',
+                            leadAlertDays: 30,
+                        },
+                    ],
+                },
+            },
+            {
+                id: 'dig-buyer-1',
+                data: {
+                    documentCategory: 'PRIVATE_BUYER_CONTRACT',
+                    buyerEntityName: 'Fundición Privada SpA',
+                    extractedDeadlines: [
+                        {
+                            label: 'Confirmación embarque comprador',
+                            dueDate: '2026-12-30',
+                            leadAlertDays: 30,
+                        },
+                    ],
+                },
+            },
+        ],
+    });
+
+    const enamiDeadlineAlert = routingEval.alerts.find(
+        (a) => a.sourceEntityId === 'dig-enami-1' && a.category === 'BUYER_CONTRACT_DEADLINE'
+    );
+    assert.ok(enamiDeadlineAlert, 'Debe emitir alerta para ENAMI_CONTRACT en commercial_offtake_digests.');
+    assert.equal(enamiDeadlineAlert.remediationTab, 'ENAMI');
+
+    const buyerDeadlineAlert = routingEval.alerts.find(
+        (a) => a.sourceEntityId === 'dig-buyer-1' && a.category === 'BUYER_CONTRACT_DEADLINE'
+    );
+    assert.ok(buyerDeadlineAlert, 'Debe emitir alerta para PRIVATE_BUYER_CONTRACT en commercial_offtake_digests.');
+    assert.equal(buyerDeadlineAlert.remediationTab, 'PODERES_COMPRA');
+
+    const closure60 = routingEval.alerts.find((a) => a.ruleCode === 'CLOSURE_PLAN_EXPIRING_60D');
+    assert.ok(closure60, 'Debe emitir CLOSURE_PLAN_EXPIRING_60D cuando faltan <= 60 días.');
+    assert.equal(closure60.severity, 'CRITICAL');
+    assert.equal(closure60.blocking, false);
+    assert.equal(closure60.remediationTab, 'INSTRUMENTO');
+
+    const eval180 = evaluateProjectComplianceAlerts({
+        projectId: 'proj-closure-180',
+        tenantId: 'acc-routing-v5',
+        nowMs,
+        projectData: {
+            operationalStatus: 'ACTIVE',
+            regulatoryStage: 'PROYECTO_MINERO_PEQUENA',
+            sernageomin: {
+                expiryDate: '2028-12-31',
+                closurePlanExpiryDate: '2027-04-19', // +120 días -> <= 180d
+            },
+        },
+        tenures: [],
+    });
+    const closure180 = eval180.alerts.find((a) => a.ruleCode === 'CLOSURE_PLAN_EXPIRING_180D');
+    assert.ok(closure180, 'Debe emitir CLOSURE_PLAN_EXPIRING_180D cuando faltan entre 61 y 180 días.');
+    assert.equal(closure180.severity, 'ATTENTION');
+    assert.equal(closure180.blocking, false);
+    assert.equal(closure180.remediationTab, 'INSTRUMENTO');
+}
+
+// ---------------------------------------------------------------------------
+// Compuerta 16 (v5): Compat retroactiva Digest, privacidad unificada y paridad contratos
+// ---------------------------------------------------------------------------
+function testCompuerta16CompatDigestAdaptativoPrivacidadYParidadContratos(): void {
+    const sha = 'd'.repeat(64);
+    const legacyPalomaDigest = DynamicContractDigestSchema.parse({
+        digestId: 'dig-paloma-legacy',
+        documentCategory: 'PRIVATE_BUYER_CONTRACT',
+        buyerEntityName: 'Comprador Legacy SpA',
+        modality: 'Compra Directa',
+        criticalFacts: [
+            {
+                factId: 'f-leg-1',
+                section: 'OPERACION',
+                label: 'Puerto de entrega',
+                value: 'Antofagasta',
+                severity: 'NOMINAL',
+                sourcePage: 1,
+                verbatimExcerpt: 'Entrega en puerto de Antofagasta.',
+                confidence: 0.95,
+            },
+        ],
+        casSha256: sha,
+        originalBytes: 120000,
+        optimizedBytes: 42000,
+        savingsPct: 65,
+    });
+    assert.equal(legacyPalomaDigest.buyerEntityName, 'Comprador Legacy SpA');
+    assert.equal(legacyPalomaDigest.dynamicSections, undefined);
+    assert.equal(legacyPalomaDigest.keyClauses, undefined);
+    assert.equal(legacyPalomaDigest.financialTerms, undefined);
+    assert.equal(legacyPalomaDigest.tables, undefined);
+
+    const adaptiveDigest = DynamicContractDigestSchema.parse({
+        digestId: 'dig-adaptive-v5',
+        documentCategory: 'MAQUILA_AGREEMENT',
+        buyerEntityName: 'Planta Privada Norte SpA',
+        modality: 'Maquila por lotes',
+        contractTitle: 'Contrato Marco de Maquila 2027',
+        contractTypeLabel: 'Maquila con cláusulas variables',
+        documentLanguage: 'es',
+        effectiveDates: {
+            signedAt: '2026-12-01',
+            startsAt: '2027-01-01',
+            endsAt: '2027-12-31',
+            renewalClause: 'Renovación tácita anual salvo aviso 60 días.',
+        },
+        dynamicSections: [
+            {
+                sectionId: 'sec-entrega',
+                heading: 'Programa de entregas',
+                kind: 'DELIVERY',
+                isPrivateEconomic: false,
+                items: [
+                    {
+                        factId: 'f-del-1',
+                        section: 'ENTREGA',
+                        label: 'Horario recepción romana',
+                        value: '08:00 a 17:00',
+                        severity: 'NOMINAL',
+                        sourcePage: 3,
+                        verbatimExcerpt: 'Recepción de lunes a viernes.',
+                        confidence: 0.94,
+                    },
+                ],
+                evidenceRef: { sourcePage: 3, verbatimExcerpt: 'Recepción de lunes a viernes.' },
+            },
+            {
+                sectionId: 'sec-pricing',
+                heading: 'Fórmula de precio',
+                kind: 'PRICING',
+                isPrivateEconomic: true,
+                items: [],
+            },
+        ],
+        keyClauses: [
+            {
+                clauseNumber: '4.1',
+                title: 'Tolerancia granulométrica',
+                summary: 'Máximo 12 pulgadas en chancador primario.',
+                obligationParty: 'SELLER',
+                isPrivateEconomic: false,
+                sourcePage: 4,
+            },
+        ],
+        financialTerms: [
+            {
+                label: 'TC/RC base',
+                value: 'USD 85/TMS',
+                unit: 'USD/TMS',
+                sourcePage: 6,
+            },
+        ],
+        tables: [
+            {
+                title: 'Matriz de muestreo',
+                headers: ['Parámetro', 'Método'],
+                rows: [['Ley Cu', 'ISO 12743']],
+                isPrivateEconomic: false,
+                sourcePage: 5,
+            },
+        ],
+        deliverables: [
+            {
+                label: 'Guía de despacho',
+                detail: 'Emisión por camión en romana',
+                frequency: 'Por lote',
+                sourcePage: 3,
+            },
+        ],
+        obligations: [
+            {
+                party: 'SELLER',
+                summary: 'Entregar lotes con trazabilidad de origen.',
+                sourcePage: 4,
+            },
+        ],
+        penalties: [
+            {
+                trigger: 'Contaminación fuera de norma',
+                consequence: 'Rechazo del lote o cargo por reproceso.',
+                isPrivateEconomic: true,
+                sourcePage: 7,
+            },
+        ],
+        criticalFacts: [],
+        casSha256: sha,
+        originalBytes: 240000,
+        optimizedBytes: 80000,
+        savingsPct: 66.67,
+    });
+    assert.equal(adaptiveDigest.dynamicSections?.length, 2);
+    assert.equal(adaptiveDigest.keyClauses?.length, 1);
+    assert.equal(adaptiveDigest.financialTerms?.length, 1);
+    assert.equal(adaptiveDigest.tables?.length, 1);
+    assert.equal(adaptiveDigest.dynamicSections?.[1].isPrivateEconomic, true);
+
+    const sensitiveTerms = [
+        'USD/TMS',
+        'ANTICIPO',
+        'TC/RC',
+        'MAQUILA',
+        'DEDUCCIÓN METALÚRGICA',
+        'PROVISIONALIDAD',
+        'REGALÍA',
+        'TARIFA',
+    ];
+    for (const term of sensitiveTerms) {
+        assert.equal(
+            isPrivateEconomicFact({ label: term, value: 'Referencia contractual' }),
+            true,
+            `isPrivateEconomicFact debe detectar término sensible '${term}'.`
+        );
+    }
+
+    const mixedFacts = [
+        { id: 'pub-1', label: 'Plazo de entrega', value: '5 días hábiles' },
+        { id: 'pub-2', label: 'Horario de recepción', value: '08:00 a 17:00' },
+        ...sensitiveTerms.map((term, idx) => ({
+            id: `priv-${idx}`,
+            label: term,
+            value: 'Confidencial',
+        })),
+    ];
+    const segregated = filterPublicFactsForOperations(mixedFacts);
+    assert.deepEqual(
+        segregated.publicFacts.map((f) => f.id),
+        ['pub-1', 'pub-2'],
+        'filterPublicFactsForOperations debe conservar solo hechos operativos públicos.'
+    );
+    assert.equal(
+        segregated.privateFacts.length,
+        sensitiveTerms.length,
+        'filterPublicFactsForOperations debe aislar todos los términos económicos privados.'
+    );
+
+    const coreContractsBuf = fs.readFileSync(
+        path.join(REPO_ROOT, 'src/contracts/mining-projects.contracts.ts')
+    );
+    const webContractsBuf = fs.readFileSync(
+        path.join(REPO_ROOT, 'web/src/contracts/mining-projects.contracts.ts')
+    );
+    assert.equal(
+        coreContractsBuf.equals(webContractsBuf),
+        true,
+        'src/contracts/mining-projects.contracts.ts y web/src/contracts/mining-projects.contracts.ts deben ser idénticos byte-a-byte.'
+    );
+}
+
 async function run(): Promise<void> {
     await testCompuerta1PecVencidoYBloqueoBypass();
     await testCompuerta2AislamientoP3VsP1CdvSlm();
@@ -1614,9 +1971,12 @@ async function run(): Promise<void> {
     testCompuerta11ParserUtmSufijoChilenoYCentroideL1L6();
     testCompuerta12ProjectConsolidationEngineP8();
     await testCompuerta13BlindajeCommuneCentroidYFixIzaje();
+    testCompuerta14RegistroPilaresYSchemasP6P7();
+    testCompuerta15RoutingAlertasYPlanCierrePreventivo();
+    testCompuerta16CompatDigestAdaptativoPrivacidadYParidadContratos();
 
     console.log(
-        'PASS faenas-reingenieria-pilares-paloma.test.ts: 13/13 compuertas verificadas (incl. v4).'
+        'PASS faenas-reingenieria-pilares-paloma.test.ts: 16/16 compuertas verificadas (incl. v4 y v5).'
     );
 }
 

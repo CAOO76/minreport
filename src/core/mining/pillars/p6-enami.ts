@@ -9,8 +9,9 @@ import { type ExtractedPdfPageText } from '../../media/PdfPageExtractor';
 import { type EphemeralLegalTokenizer } from '../../privacy/ConfidentialityAirlockService';
 import { type InlineMediaPart } from '../../resilient-ai-client';
 import { evaluateOfftakeCrossCheckFlags } from './offtake-crosscheck';
+import { filterPublicFactsForOperations, isPrivateEconomicFact } from './privacy';
 import {
-    DynamicOfftakeAiSchema,
+    EnamiDocumentAiSchema,
     type MiningDocumentExtractionContext,
     type MiningDocumentExtractionResult,
 } from './schemas';
@@ -24,29 +25,31 @@ import {
     stripAccentsUpper,
 } from './shared';
 
-const ECONOMIC_SENSITIVE_PATTERN =
-    /\b(precio|tarifa|usd\s*\/\s*tms|tc\s*\/\s*rc|treatment\s+charge|refining\s+charge|maquila\s+usd|anticipo|adelanto|bono\s+precio|escala\s+de\s+pago)\b/i;
-
 function segregateEnamiFacts(
     critical: DynamicContractFact[],
     privateEcon: DynamicContractFact[]
 ): { criticalFacts: DynamicContractFact[]; privateEconomicFacts: DynamicContractFact[] } {
+    const { publicFacts, privateFacts: detectedPrivate } = filterPublicFactsForOperations(critical);
     const cleanCritical: DynamicContractFact[] = [];
     const combinedPrivate: DynamicContractFact[] = [...privateEcon];
     const seenPrivate = new Set<string>(
         combinedPrivate.map((f) => `${stripAccentsUpper(f.label)}|${stripAccentsUpper(f.value)}`)
     );
 
-    for (const f of critical) {
-        const text = `${f.section} ${f.label} ${f.value}`;
-        if (ECONOMIC_SENSITIVE_PATTERN.test(text) && !/\bcupo\b|\bplantas?\b|\bpadron\b/i.test(f.label)) {
-            const sig = `${stripAccentsUpper(f.label)}|${stripAccentsUpper(f.value)}`;
-            if (!seenPrivate.has(sig)) {
-                seenPrivate.add(sig);
-                combinedPrivate.push(f);
-            }
-            continue;
+    const pushPrivate = (f: DynamicContractFact) => {
+        const sig = `${stripAccentsUpper(f.label)}|${stripAccentsUpper(f.value)}`;
+        if (!seenPrivate.has(sig)) {
+            seenPrivate.add(sig);
+            combinedPrivate.push({ ...f, isPrivateEconomic: true });
         }
+    };
+
+    for (const f of detectedPrivate) {
+        if (isPrivateEconomicFact(f)) {
+            pushPrivate(f);
+        }
+    }
+    for (const f of publicFacts) {
         cleanCritical.push(f);
     }
 
@@ -100,18 +103,19 @@ export async function runP6EnamiExtractor(params: {
         tokenizer,
         singlePassMedia,
         singlePassRawNativeText: rawNativeCombined,
-        zodSchema: DynamicOfftakeAiSchema,
+        zodSchema: EnamiDocumentAiSchema,
         buildPrompt: ({ windowHeader, tokenizedNativeText, isPdfMultimodal }) =>
             [
                 `Actúa como Abogado Minero y Especialista Comercial ENAMI / Ventanilla Minera / Kairos en Chile. Pilar P6 (${effectiveCategory}).`,
                 'REGLAS INVIOLABLES DE AISLAMIENTO P6 ENAMI:',
                 '1. TOLERANCIA CERO A ALUCINACIONES: extrae ÚNICAMENTE hechos reales explícitamente presentes en el PDF.',
                 '2. Conserva EXACTAMENTE los marcadores de tokenización (`<<RUT_1>>`, `<<CONTRACT_1>>`, `<<EMAIL_1>>`, `<<TEL_1>>`, `<<UTM_1>>`, `<<GPS_1>>`).',
-                '3. Completa `structuredProposal`/`enamiPadron` y los campos de Padrón ENAMI en el JSON raíz:',
+                '3. Completa `enamiPadron` y los campos de Padrón/Contrato/Anexo ENAMI en el JSON raíz:',
                 '   - `enamiPadronNumber` / `enamiPadron.padronNumber`: número de padrón o código Kairos.',
                 '   - `enamiIssueDate` / `enamiPadron.issueDate` y `enamiExpiryDate` / `enamiPadron.expiryDate` (ISO `YYYY-MM-DD`).',
                 '   - `monthlyVolumeLimitTms` / `enamiPadron.authorizedMonthlyTms`: cupo mensual autorizado en TMS/mes.',
                 '   - `enamiEnabledPlants` / `enamiPadron.enabledPlants`: plantas o poderes de compra habilitados (ej. Matta, Vallenar, Salado, Taltal, Paipote).',
+                '   - `plantQuotas[]` / `enamiPadron.plantQuotas[]`: cupo desglosado por planta/poder de compra (`plantName`, `buyerPower`, `monthlyTms`, `mineralType`, `sourcePage`).',
                 '   - `authorizedMinerals` / `enamiPadron.authorizedMinerals`: minerales autorizados (ej. Cu, Au, Ag, óxidos, sulfuros).',
                 '   - `enamiModality` / `enamiPadron.modality`: "TARIFA_ENAMI_SONAMI" | "CONTRATO_ESCRITO" | "MAQUILA" | "NONE".',
                 '   - `corporateGoodStandingDate` / `enamiPadron.corporateGoodStandingDate`: fecha certificado vigencia sociedad/CBR/RES (ISO).',
@@ -119,9 +123,11 @@ export async function runP6EnamiExtractor(params: {
                 '   - `coordsCertPre1983Attached` / `enamiPadron.coordsCertPre1983Attached`: true si acredita o adjunta certificado de coordenadas o pertenencia pre-1983.',
                 '   - `authorizedTransporters` / `enamiPadron.authorizedTransporters`: transportistas o patentes autorizadas en Kairos/padrón.',
                 '   - `kairosRef` / `enamiPadron.kairosRef`: referencia/folio Ventanilla Minera / Kairos.',
+                '   - `tariffScheduleRef`, `contractNumber`, `effectiveFrom`, `effectiveTo`, `renewalRule`, `anexoSubtype` ("QUOTA_EXPANSION" | "TRANSPORTERS" | "TARIFF" | "PLANT_ENABLEMENT" | "OTHER").',
+                '   - `documentSummary`: resumen técnico breve (máx. 4 líneas, cero marketing).',
                 '4. Separa estrictamente:',
                 '   - `criticalFacts[]`: hechos operacionales, habilitaciones, cupos TMS/mes, plantas, minerales, vigencia, transportistas, requisitos de inscripción y cláusulas de entrega, con `sourcePage` y `verbatimExcerpt`.',
-                '   - `privateEconomicFacts[]`: tarifas USD/TMS, descuentos, cargos de tratamiento/refinación (TC/RC), maquilas, bonos o anticipos, con `sourcePage` y `verbatimExcerpt`.',
+                '   - `privateEconomicFacts[]`: tarifas USD/TMS, descuentos, cargos de tratamiento/refinación (TC/RC), maquilas, bonos, fletes o anticipos, marcando `isPrivateEconomic: true`, con `sourcePage` y `verbatimExcerpt`.',
                 '5. Extrae en `extractedDeadlines[]` todo vencimiento temporal (vigencia padrón, renovación certificado vigencia sociedad, expiración poderes, vencimiento contrato/anexo) en formato ISO `YYYY-MM-DD`, `leadAlertDays`, `consequence` y `sourcePage`.',
                 windowHeader,
                 tokenizedNativeText
@@ -130,7 +136,7 @@ export async function runP6EnamiExtractor(params: {
                     ? '\nDOCUMENTO PDF ADJUNTO: analiza íntegramente todas las páginas de esta ventana.'
                     : '\nDOCUMENTO ESCANEADO: analiza las imágenes PNG adjuntas página por página.',
                 '\nDevuelve ÚNICAMENTE un único objeto JSON plano raíz {...} (NUNCA envuelto en un array [...], omite claves sin datos en vez de usar null):',
-                '{"buyerEntityName":"ENAMI","modality":"Tarifa ENAMI-SONAMI","enamiModality":"TARIFA_ENAMI_SONAMI","summaryTitle":"...","contractEndDate":"YYYY-MM-DD","monthlyVolumeLimitTms":1000,"enamiPadronNumber":"","enamiIssueDate":"YYYY-MM-DD","enamiExpiryDate":"YYYY-MM-DD","enamiEnabledPlants":[],"authorizedMinerals":[],"corporateGoodStandingDate":"YYYY-MM-DD","legalRepPowersExpiryDate":"YYYY-MM-DD","coordsCertPre1983Attached":false,"authorizedTransporters":[],"kairosRef":"","enamiPadron":{"enrolled":true,"padronNumber":"","issueDate":"YYYY-MM-DD","expiryDate":"YYYY-MM-DD","authorizedMonthlyTms":1000,"enabledPlants":[],"authorizedMinerals":[],"modality":"TARIFA_ENAMI_SONAMI","corporateGoodStandingDate":"YYYY-MM-DD","legalRepPowersExpiryDate":"YYYY-MM-DD","coordsCertPre1983Attached":false,"authorizedTransporters":[],"kairosRef":""},"criticalFacts":[],"privateEconomicFacts":[],"extractedDeadlines":[],"aiCrossCheckFlags":[]}',
+                '{"buyerEntityName":"ENAMI","modality":"Tarifa ENAMI-SONAMI","enamiModality":"TARIFA_ENAMI_SONAMI","summaryTitle":"...","documentSummary":"","contractNumber":"","effectiveFrom":"YYYY-MM-DD","effectiveTo":"YYYY-MM-DD","renewalRule":"","tariffScheduleRef":"","anexoSubtype":"OTHER","contractEndDate":"YYYY-MM-DD","monthlyVolumeLimitTms":1000,"enamiPadronNumber":"","enamiIssueDate":"YYYY-MM-DD","enamiExpiryDate":"YYYY-MM-DD","enamiEnabledPlants":[],"plantQuotas":[],"authorizedMinerals":[],"corporateGoodStandingDate":"YYYY-MM-DD","legalRepPowersExpiryDate":"YYYY-MM-DD","coordsCertPre1983Attached":false,"authorizedTransporters":[],"kairosRef":"","enamiPadron":{"enrolled":true,"padronNumber":"","issueDate":"YYYY-MM-DD","expiryDate":"YYYY-MM-DD","authorizedMonthlyTms":1000,"enabledPlants":[],"plantQuotas":[],"authorizedMinerals":[],"modality":"TARIFA_ENAMI_SONAMI","corporateGoodStandingDate":"YYYY-MM-DD","legalRepPowersExpiryDate":"YYYY-MM-DD","coordsCertPre1983Attached":false,"authorizedTransporters":[],"kairosRef":"","tariffScheduleRef":"","contractNumber":"","effectiveFrom":"YYYY-MM-DD","effectiveTo":"YYYY-MM-DD","renewalRule":"","anexoSubtype":"OTHER"},"criticalFacts":[],"privateEconomicFacts":[],"extractedDeadlines":[],"aiCrossCheckFlags":[]}',
             ].join('\n'),
     });
 
@@ -139,8 +145,12 @@ export async function runP6EnamiExtractor(params: {
     const ep = hydrated.enamiPadron;
     const padronNumber = (ep?.padronNumber || hydrated.enamiPadronNumber || '').trim();
     const issueDate = normalizeIsoDateOrNull(ep?.issueDate ?? hydrated.enamiIssueDate);
+    const effectiveFrom = normalizeIsoDateOrNull(ep?.effectiveFrom ?? hydrated.effectiveFrom ?? issueDate);
+    const effectiveTo = normalizeIsoDateOrNull(
+        ep?.effectiveTo ?? hydrated.effectiveTo ?? ep?.expiryDate ?? hydrated.enamiExpiryDate ?? hydrated.contractEndDate
+    );
     const expiryDate = normalizeIsoDateOrNull(
-        ep?.expiryDate ?? hydrated.enamiExpiryDate ?? hydrated.contractEndDate
+        ep?.expiryDate ?? hydrated.enamiExpiryDate ?? effectiveTo ?? hydrated.contractEndDate
     );
     const authorizedMonthlyTms =
         ep?.authorizedMonthlyTms ?? hydrated.monthlyVolumeLimitTms ?? null;
@@ -148,6 +158,10 @@ export async function runP6EnamiExtractor(params: {
         ep?.enabledPlants && ep.enabledPlants.length > 0
             ? ep.enabledPlants
             : hydrated.enamiEnabledPlants || [];
+    const plantQuotas =
+        ep?.plantQuotas && ep.plantQuotas.length > 0
+            ? ep.plantQuotas
+            : hydrated.plantQuotas || [];
     const authorizedMinerals =
         ep?.authorizedMinerals && ep.authorizedMinerals.length > 0
             ? ep.authorizedMinerals
@@ -171,6 +185,10 @@ export async function runP6EnamiExtractor(params: {
             ? ep.authorizedTransporters
             : hydrated.authorizedTransporters || [];
     const kairosRef = (ep?.kairosRef || hydrated.kairosRef || '').trim();
+    const tariffScheduleRef = (ep?.tariffScheduleRef ?? hydrated.tariffScheduleRef ?? '').toString().trim() || null;
+    const contractNumber = (ep?.contractNumber ?? hydrated.contractNumber ?? '').toString().trim() || null;
+    const renewalRule = (ep?.renewalRule ?? hydrated.renewalRule ?? '').toString().trim() || null;
+    const anexoSubtype = ep?.anexoSubtype ?? hydrated.anexoSubtype ?? null;
 
     const enamiPadronStructured = {
         enrolled: ep?.enrolled ?? true,
@@ -186,6 +204,13 @@ export async function runP6EnamiExtractor(params: {
         coordsCertPre1983Attached,
         authorizedTransporters,
         ...(kairosRef ? { kairosRef } : { kairosRef: '' }),
+        ...(plantQuotas.length > 0 ? { plantQuotas } : {}),
+        ...(tariffScheduleRef ? { tariffScheduleRef } : {}),
+        ...(contractNumber ? { contractNumber } : {}),
+        ...(effectiveFrom ? { effectiveFrom } : {}),
+        ...(effectiveTo ? { effectiveTo } : {}),
+        ...(renewalRule ? { renewalRule } : {}),
+        ...(anexoSubtype ? { anexoSubtype } : {}),
     };
 
     const rawCritical = enrichFactsWithEvidenceRef(hydrated.criticalFacts || [], 'enami_fact');
@@ -239,6 +264,7 @@ export async function runP6EnamiExtractor(params: {
         classificationConfidence: classification.confidence,
         classificationEngine: classification.engineUsed,
         summaryTitle: digest.summaryTitle || buyerEntityName,
+        executiveSummary: hydrated.documentSummary || undefined,
         criticalFacts,
         privateEconomicFacts,
         locationHints: rehydratedLocationHints,

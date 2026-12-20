@@ -32,10 +32,9 @@ export type FaenaTab =
     | 'PATENTE'
     | 'TIPO_USO'
     | 'INSTRUMENTO'
-    | 'COMERCIAL'
-    | 'UBICACION'
     | 'ENAMI'
-    | 'PODERES_COMPRA';
+    | 'PODERES_COMPRA'
+    | 'UBICACION';
 
 export type FaenaListFilter = 'ALL' | 'ALERTS' | 'PEC' | 'DECLARACION_MINERA' | 'PROYECTO';
 
@@ -210,14 +209,73 @@ export function formatCasTelemetry(
     return `${formatBytesCompact(originalBytes)} ➔ ${formatBytesCompact(optimizedBytes)} (-${pct.toFixed(1)}%)`;
 }
 
-const PRIVATE_ECONOMIC_PATTERN =
-    /ECONOM|CANON|REGAL|NSR|PRECIO|TARIF|PAGO|MONTO|VALOR|CUOTA|RENTA|COMERCIAL_PRIV|ROYALTY/i;
+export interface PrivacyInspectableFact {
+    section?: string | null;
+    label?: string | null;
+    value?: string | null;
+    unit?: string | null;
+    isPrivateEconomic?: boolean | null;
+}
 
-export function isPrivateEconomicFact(section?: string, label?: string): boolean {
-    return (
-        PRIVATE_ECONOMIC_PATTERN.test(section || '') ||
-        PRIVATE_ECONOMIC_PATTERN.test(label || '')
-    );
+export interface PrivacyInspectableSection {
+    heading?: string | null;
+    kind?: string | null;
+    isPrivateEconomic?: boolean | null;
+}
+
+export const PRIVATE_ECONOMIC_PATTERN =
+    /USD|CLP|UF|US\$|\$|ANTICIPO|TC\s*\/\s*RC|MAQUILA|BONO|PENALIDAD\s+ECON|DEDUCCI[OÓ]N\s+METAL|PROVISIONALIDAD|TARIFA|PRECIO|REGAL[IÍ]A|ROYALTY|DESCUENTO|FACTOR\s+DE\s+PAGO|FLETE|CARGO\s+DE\s+TRATAMIENTO|LIQUIDACI[OÓ]N|ESCALADOR|RENTA\s+DE\s+ARRENDAMIENTO|CANON|COMISI[OÓ]N/i;
+
+export function isPrivateEconomicText(text?: string | null): boolean {
+    if (!text) return false;
+    return PRIVATE_ECONOMIC_PATTERN.test(text);
+}
+
+export function isPrivateEconomicFact(
+    sectionOrFact?: string | null | PrivacyInspectableFact,
+    label?: string | null,
+    value?: string | null,
+    unit?: string | null,
+    isPrivateEconomic?: boolean | null
+): boolean {
+    if (sectionOrFact && typeof sectionOrFact === 'object') {
+        if (sectionOrFact.isPrivateEconomic === true) return true;
+        const combined = [
+            sectionOrFact.section ?? '',
+            sectionOrFact.label ?? '',
+            sectionOrFact.value ?? '',
+            sectionOrFact.unit ?? '',
+        ]
+            .join(' ')
+            .trim();
+        return isPrivateEconomicText(combined);
+    }
+    if (isPrivateEconomic === true) return true;
+    const combined = [
+        sectionOrFact ?? '',
+        label ?? '',
+        value ?? '',
+        unit ?? '',
+    ]
+        .join(' ')
+        .trim();
+    return isPrivateEconomicText(combined);
+}
+
+export function isPrivateCommercialFact(
+    sectionOrFact?: string | null | PrivacyInspectableFact,
+    label?: string | null,
+    value?: string | null,
+    unit?: string | null,
+    isPrivateEconomic?: boolean | null
+): boolean {
+    return isPrivateEconomicFact(sectionOrFact, label, value, unit, isPrivateEconomic);
+}
+
+export function isPrivateEconomicSection(section: PrivacyInspectableSection): boolean {
+    if (section.isPrivateEconomic === true) return true;
+    if (String(section.kind ?? '').trim().toUpperCase() === 'PRICING') return true;
+    return isPrivateEconomicText(section.heading ?? '');
 }
 
 export type TgrPatentClientStatusCode = 'VALID' | 'DUE_MARCH' | 'OVERDUE' | 'MISSING';
@@ -1076,9 +1134,6 @@ export function resolveAlertClarificationMeta(alertCode?: string | null): AlertC
 export function isAlertForFaenaTab(alertCode: string | undefined | null, tab: FaenaTab): boolean {
     if (!alertCode) return false;
     const target = resolveAlertClarificationMeta(alertCode).remediationTab;
-    if (tab === 'COMERCIAL') {
-        return target === 'COMERCIAL' || target === 'ENAMI' || target === 'PODERES_COMPRA';
-    }
     return target === tab;
 }
 

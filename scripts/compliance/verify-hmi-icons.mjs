@@ -413,6 +413,50 @@ if (supplyLocaleKeys.es && supplyLocaleKeys.en && supplyLocaleKeys.pt) {
     }
 }
 
+// 6d. Checks estrictos en web/src/components/b2b/faenas/*.tsx (cero siglas IA/AI/CAS/HITL, marca/tokens, rounded)
+function stripComments(src) {
+    return src
+        .replace(/\{\/\*[\s\S]*?\*\/\}/g, '')
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/^\s*\/\/.*$/gm, '');
+}
+
+const faenasDir = path.join(repoRoot, 'web', 'src', 'components', 'b2b', 'faenas');
+const faenasTsxFiles = fs.existsSync(faenasDir)
+    ? fs
+          .readdirSync(faenasDir)
+          .filter((f) => f.endsWith('.tsx'))
+          .sort()
+          .map((f) => path.join(faenasDir, f))
+    : [];
+const forbiddenFaenasTextRegex = /\b(?:IA|AI|CAS|HITL)\b|DIGIRIENDO|EXTRAYENDO|ORIG:/;
+
+for (const absFile of faenasTsxFiles) {
+    const relFile = path.relative(repoRoot, absFile);
+    const withoutComments = stripComments(fs.readFileSync(absFile, 'utf8'));
+
+    const forbiddenMatch = withoutComments.match(forbiddenFaenasTextRegex);
+    if (forbiddenMatch) {
+        violations.push(
+            `[FAENAS CERO SIGLAS/IA] ${relFile} expone texto prohibido '${forbiddenMatch[0]}'.`
+        );
+    }
+    if (/#FFCD00/i.test(withoutComments)) {
+        violations.push(`[FAENAS TOKEN] ${relFile} contiene #FFCD00 prohibido.`);
+    }
+    if (/\bAdminSwitch\b/.test(withoutComments)) {
+        violations.push(`[FAENAS SWITCH] ${relFile} usa AdminSwitch prohibido.`);
+    }
+    if (/material-symbols-rounded/.test(withoutComments)) {
+        violations.push(`[FAENAS ICONOS] ${relFile} usa material-symbols-rounded prohibido.`);
+    }
+    if (forbiddenRoundedRegex.test(withoutComments)) {
+        violations.push(
+            `[FAENAS GEOMETRÍA] ${relFile} usa bordes redondeados no autorizados (geometría estricta rounded-none).`
+        );
+    }
+}
+
 if (violations.length > 0) {
     console.error(`\nFAIL verify-hmi-icons (${violations.length} hallazgos):`);
     for (const v of violations) {
@@ -422,5 +466,5 @@ if (violations.length > 0) {
 }
 
 console.log(
-    `OK verify-hmi-icons: Anti-FOUT, glifos WOFF (${woffGlyphs ? woffGlyphs.size : 0} verificados), Escritorio Solo Lectura, Supply WCAG AAA e i18n (${supplyLocaleKeys.es ? supplyLocaleKeys.es.length : 0} llaves es/en/pt) conformes.`
+    `OK verify-hmi-icons: Anti-FOUT, glifos WOFF (${woffGlyphs ? woffGlyphs.size : 0} verificados), Escritorio Solo Lectura, Supply WCAG AAA, Faenas (${faenasTsxFiles.length} TSX) e i18n (${supplyLocaleKeys.es ? supplyLocaleKeys.es.length : 0} llaves es/en/pt) conformes.`
 );

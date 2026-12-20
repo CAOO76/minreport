@@ -203,6 +203,24 @@ export const ProjectOperationalStatusSchema = z.enum([
 ]);
 export type ProjectOperationalStatus = z.infer<typeof ProjectOperationalStatusSchema>;
 
+export const InstrumentAmendmentSchema = z.object({
+    resolutionNumber: z.string().trim().max(120).nullable().optional(),
+    resolutionDate: IsoDateStringSchema.nullable().optional(),
+    summary: z.string().trim().min(1).max(1000),
+    newExpiryDate: IsoDateStringSchema.nullable().optional(),
+    newMonthlyTpm: z.number().nonnegative().max(10_000_000).nullable().optional(),
+    sourcePage: z.number().int().min(1).max(2000).nullable().optional(),
+});
+export type InstrumentAmendment = z.infer<typeof InstrumentAmendmentSchema>;
+
+export const InstrumentExtensionSchema = z.object({
+    label: z.string().trim().min(1).max(240),
+    extendedUntilDate: IsoDateStringSchema.nullable().optional(),
+    resolutionNumber: z.string().trim().max(120).nullable().optional(),
+    sourcePage: z.number().int().min(1).max(2000).nullable().optional(),
+});
+export type InstrumentExtension = z.infer<typeof InstrumentExtensionSchema>;
+
 export const SernageominMetadataSchema = z.object({
     resolutionNumber: z.string().trim().max(80).optional().default(''),
     resolutionDate: IsoDateStringSchema.nullable().optional(),
@@ -215,14 +233,36 @@ export const SernageominMetadataSchema = z.object({
     closurePlanExpiryDate: IsoDateStringSchema.nullable().optional(),
     closurePlanUsefulLifeYears: z.number().nonnegative().max(200).nullable().optional(),
     closurePlanType: z.enum(['EXEMPT_DM', 'SIMPLIFIED', 'GENERAL', 'PENDING']).default('PENDING'),
+    closurePlanFinancialGuaranteeClpOrUf: z.string().trim().max(120).nullable().optional(),
+    closurePlanAuditDueDate: IsoDateStringSchema.nullable().optional(),
     rcaNumber: z.string().trim().max(80).optional().default(''),
     financialGuaranteeExpiryDate: IsoDateStringSchema.nullable().optional(),
     quinquennialAuditDueDate: IsoDateStringSchema.nullable().optional(),
     tempSuspensionStartDate: IsoDateStringSchema.nullable().optional(),
     tempSuspensionMaxMonths: z.number().int().min(1).max(60).nullable().optional(),
     resolutionCasSha256: Sha256HexSchema.nullable().optional(),
+    amendments: z.array(InstrumentAmendmentSchema).max(60).optional(),
+    extensions: z.array(InstrumentExtensionSchema).max(60).optional(),
 });
 export type SernageominMetadata = z.infer<typeof SernageominMetadataSchema>;
+
+export const EnamiPlantQuotaSchema = z.object({
+    plantName: z.string().trim().min(1).max(160),
+    buyerPower: z.string().trim().max(160).nullable().optional(),
+    monthlyTms: z.number().nonnegative().max(1_000_000).nullable().optional(),
+    mineralType: z.string().trim().max(80).nullable().optional(),
+    sourcePage: z.number().int().min(1).max(2000).nullable().optional(),
+});
+export type EnamiPlantQuota = z.infer<typeof EnamiPlantQuotaSchema>;
+
+export const EnamiAnexoSubtypeSchema = z.enum([
+    'QUOTA_EXPANSION',
+    'TRANSPORTERS',
+    'TARIFF',
+    'PLANT_ENABLEMENT',
+    'OTHER',
+]);
+export type EnamiAnexoSubtype = z.infer<typeof EnamiAnexoSubtypeSchema>;
 
 export const EnamiPadronModalitySchema = z.enum([
     'NONE',
@@ -266,6 +306,13 @@ export const EnamiPadronStatusSchema = z.object({
     coordsCertPre1983Attached: z.boolean().optional().default(false),
     authorizedTransporters: z.array(z.string().trim().min(1).max(160)).max(50).optional().default([]),
     kairosRef: z.string().trim().max(120).optional().default(''),
+    plantQuotas: z.array(EnamiPlantQuotaSchema).max(60).optional(),
+    tariffScheduleRef: z.string().trim().max(160).nullable().optional(),
+    contractNumber: z.string().trim().max(120).nullable().optional(),
+    effectiveFrom: IsoDateStringSchema.nullable().optional(),
+    effectiveTo: IsoDateStringSchema.nullable().optional(),
+    renewalRule: z.string().trim().max(320).nullable().optional(),
+    anexoSubtype: EnamiAnexoSubtypeSchema.nullable().optional(),
     documents: z.array(EnamiPadronDocumentSchema).optional().default([]),
 });
 export type EnamiPadronStatus = z.infer<typeof EnamiPadronStatusSchema>;
@@ -774,6 +821,9 @@ export const ExpiryBasisSchema = z.enum([
     'COMPUTED_FROM_USEFUL_LIFE',
     'RELATIVE_FROM_NOTIFICATION',
     'UNVERIFIED',
+    'EXPLICITA_RESOLUCION',
+    'NOTIFICACION',
+    'INDEFINIDA_CONDICIONADA',
 ]);
 export type ExpiryBasis = z.infer<typeof ExpiryBasisSchema>;
 
@@ -793,6 +843,8 @@ export const DynamicContractFactSchema = z.object({
     hitlApproved: z.boolean().optional(),
     editedValue: z.string().trim().max(500).optional(),
     evidenceRef: EvidenceRefSchema.optional(),
+    isPrivateEconomic: z.boolean().optional(),
+    linkedMediaIds: z.array(z.string().trim().min(1).max(128)).max(20).optional(),
 });
 export type DynamicContractFact = z.infer<typeof DynamicContractFactSchema>;
 
@@ -838,6 +890,10 @@ export const InstrumentDigestSchema = z.object({
     closurePlanExpiryDate: IsoDateStringSchema.nullable().optional(),
     closurePlanUsefulLifeYears: z.number().nonnegative().max(200).nullable().optional(),
     closurePlanType: z.enum(['EXEMPT_DM', 'SIMPLIFIED', 'GENERAL', 'PENDING']).nullable().optional(),
+    closurePlanFinancialGuaranteeClpOrUf: z.string().trim().max(120).nullable().optional(),
+    closurePlanAuditDueDate: IsoDateStringSchema.nullable().optional(),
+    amendments: z.array(InstrumentAmendmentSchema).max(60).optional(),
+    extensions: z.array(InstrumentExtensionSchema).max(60).optional(),
     concessionVerticesUtm: z.array(GeoCandidateSchema).max(200).optional(),
     elevationM: z.number().finite().min(-1000).max(12000).nullable().optional(),
     siteCommuneDeclared: z.string().trim().max(120).nullable().optional(),
@@ -1006,6 +1062,24 @@ export const OfftakeSummarySchema = z.object({
 });
 export type OfftakeSummary = z.infer<typeof OfftakeSummarySchema>;
 
+export const EnamiSummarySchema = z.object({
+    activeContractCount: z.number().int().nonnegative().default(0),
+    totalMonthlyTms: z.number().nonnegative().nullable().optional().default(null),
+    earliestExpiryDate: IsoDateStringSchema.nullable().optional().default(null),
+    buyers: z.array(z.string().trim().max(160)).max(30).optional(),
+    enabledPlants: z.array(z.string().trim().max(120)).max(30).optional(),
+});
+export type EnamiSummary = z.infer<typeof EnamiSummarySchema>;
+
+export const BuyersSummarySchema = z.object({
+    activeContractCount: z.number().int().nonnegative().default(0),
+    totalMonthlyTms: z.number().nonnegative().nullable().optional().default(null),
+    earliestExpiryDate: IsoDateStringSchema.nullable().optional().default(null),
+    buyers: z.array(z.string().trim().max(160)).max(30).optional(),
+    enabledPlants: z.array(z.string().trim().max(120)).max(30).optional(),
+});
+export type BuyersSummary = z.infer<typeof BuyersSummarySchema>;
+
 export const MiningProjectProfileSchema = z.object({
     projectId: z.string().min(1).max(128),
     tenantId: z.string().min(1).max(128),
@@ -1043,6 +1117,8 @@ export const MiningProjectProfileSchema = z.object({
         documents: [],
     }),
     offtakeSummary: OfftakeSummarySchema.optional(),
+    enamiSummary: EnamiSummarySchema.optional(),
+    buyersSummary: BuyersSummarySchema.optional(),
     instrumentDigest: InstrumentDigestSchema.nullable().optional(),
     alertsSummary: ProjectAlertsSummarySchema.nullable().optional(),
     operationalEligibility: OperationalEligibilitySchema.optional(),
@@ -1632,6 +1708,104 @@ export const DynamicCrossCheckFlagSchema = z.object({
 });
 export type DynamicCrossCheckFlag = z.infer<typeof DynamicCrossCheckFlagSchema>;
 
+export const ContractEffectiveDatesSchema = z.object({
+    signedAt: IsoDateStringSchema.nullable().optional(),
+    startsAt: IsoDateStringSchema.nullable().optional(),
+    endsAt: IsoDateStringSchema.nullable().optional(),
+    renewalClause: z.string().trim().max(500).nullable().optional(),
+});
+export type ContractEffectiveDates = z.infer<typeof ContractEffectiveDatesSchema>;
+
+export const DynamicSectionKindSchema = z.enum([
+    'SCOPE',
+    'VOLUME',
+    'QUALITY_SPECS',
+    'DELIVERY',
+    'SAMPLING',
+    'PRICING',
+    'OBLIGATIONS',
+    'PENALTIES',
+    'GUARANTEES',
+    'TERMINATION',
+    'OTHER',
+]);
+export type DynamicSectionKind = z.infer<typeof DynamicSectionKindSchema>;
+
+export const DynamicSectionEvidenceRefSchema = z.object({
+    sourcePage: z.number().int().min(1).max(2000).nullable().optional(),
+    verbatimExcerpt: z.string().trim().max(800).nullable().optional(),
+});
+export type DynamicSectionEvidenceRef = z.infer<typeof DynamicSectionEvidenceRefSchema>;
+
+export const DynamicContractSectionSchema = z.object({
+    sectionId: z.string().trim().min(1).max(120),
+    heading: z.string().trim().min(1).max(240),
+    kind: DynamicSectionKindSchema,
+    isPrivateEconomic: z.boolean(),
+    items: z.array(DynamicContractFactSchema).max(200).default([]),
+    evidenceRef: DynamicSectionEvidenceRefSchema.nullable().optional(),
+});
+export type DynamicContractSection = z.infer<typeof DynamicContractSectionSchema>;
+
+export const ContractObligationPartySchema = z.enum(['SELLER', 'BUYER', 'BOTH', 'OTHER']);
+export type ContractObligationParty = z.infer<typeof ContractObligationPartySchema>;
+
+export const DynamicContractKeyClauseSchema = z.object({
+    clauseNumber: z.string().trim().max(64).nullable().optional(),
+    title: z.string().trim().min(1).max(240),
+    summary: z.string().trim().min(1).max(2000),
+    obligationParty: ContractObligationPartySchema.nullable().optional(),
+    isPrivateEconomic: z.boolean(),
+    sourcePage: z.number().int().min(1).max(2000).nullable().optional(),
+    verbatimExcerpt: z.string().trim().max(800).nullable().optional(),
+});
+export type DynamicContractKeyClause = z.infer<typeof DynamicContractKeyClauseSchema>;
+
+export const DynamicContractFinancialTermSchema = z.object({
+    label: z.string().trim().min(1).max(200),
+    value: z.string().trim().min(1).max(600),
+    unit: z.string().trim().max(64).nullable().optional(),
+    notes: z.string().trim().max(1000).nullable().optional(),
+    sourcePage: z.number().int().min(1).max(2000).nullable().optional(),
+    verbatimExcerpt: z.string().trim().max(800).nullable().optional(),
+});
+export type DynamicContractFinancialTerm = z.infer<typeof DynamicContractFinancialTermSchema>;
+
+export const DynamicContractTableSchema = z.object({
+    title: z.string().trim().min(1).max(240),
+    headers: z.array(z.string().trim().max(160)).max(30).default([]),
+    rows: z.array(z.array(z.string().trim().max(400)).max(30)).max(200).default([]),
+    isPrivateEconomic: z.boolean(),
+    sourcePage: z.number().int().min(1).max(2000).nullable().optional(),
+});
+export type DynamicContractTable = z.infer<typeof DynamicContractTableSchema>;
+
+export const DynamicContractDeliverableSchema = z.object({
+    label: z.string().trim().min(1).max(200),
+    detail: z.string().trim().min(1).max(1000),
+    frequency: z.string().trim().max(120).nullable().optional(),
+    sourcePage: z.number().int().min(1).max(2000).nullable().optional(),
+});
+export type DynamicContractDeliverable = z.infer<typeof DynamicContractDeliverableSchema>;
+
+export const DynamicContractObligationPartySchema = z.enum(['SELLER', 'BUYER', 'BOTH']);
+export type DynamicContractObligationParty = z.infer<typeof DynamicContractObligationPartySchema>;
+
+export const DynamicContractObligationSchema = z.object({
+    party: DynamicContractObligationPartySchema,
+    summary: z.string().trim().min(1).max(1200),
+    sourcePage: z.number().int().min(1).max(2000).nullable().optional(),
+});
+export type DynamicContractObligation = z.infer<typeof DynamicContractObligationSchema>;
+
+export const DynamicContractPenaltySchema = z.object({
+    trigger: z.string().trim().min(1).max(500),
+    consequence: z.string().trim().min(1).max(1000),
+    isPrivateEconomic: z.boolean(),
+    sourcePage: z.number().int().min(1).max(2000).nullable().optional(),
+});
+export type DynamicContractPenalty = z.infer<typeof DynamicContractPenaltySchema>;
+
 export const DynamicContractDigestSchema = z.object({
     digestId: z.string().trim().min(1).max(128).optional(),
     projectId: z.string().trim().min(1).max(128).optional(),
@@ -1640,6 +1814,17 @@ export const DynamicContractDigestSchema = z.object({
     buyerEntityName: z.string().trim().min(1).max(200),
     modality: z.string().trim().min(1).max(160),
     summaryTitle: z.string().trim().max(220).optional(),
+    contractTitle: z.string().trim().max(240).nullable().optional(),
+    contractTypeLabel: z.string().trim().max(160).nullable().optional(),
+    documentLanguage: z.string().trim().max(16).nullable().optional(),
+    effectiveDates: ContractEffectiveDatesSchema.nullable().optional(),
+    dynamicSections: z.array(DynamicContractSectionSchema).max(60).optional(),
+    keyClauses: z.array(DynamicContractKeyClauseSchema).max(100).optional(),
+    financialTerms: z.array(DynamicContractFinancialTermSchema).max(100).optional(),
+    tables: z.array(DynamicContractTableSchema).max(40).optional(),
+    deliverables: z.array(DynamicContractDeliverableSchema).max(80).optional(),
+    obligations: z.array(DynamicContractObligationSchema).max(100).optional(),
+    penalties: z.array(DynamicContractPenaltySchema).max(80).optional(),
     criticalFacts: z.array(DynamicContractFactSchema).max(200),
     extractedDeadlines: z.array(DynamicExtractedDeadlineSchema).max(100).default([]),
     crossCheckFlags: z.array(DynamicCrossCheckFlagSchema).max(100).default([]),

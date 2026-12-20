@@ -1,7 +1,9 @@
 import {
     computeEffectiveLegalExpiryDate,
+    type BuyersSummary,
     type ComplianceAlertCategory,
     type DynamicFactSeverity,
+    type EnamiSummary,
     type OfftakeSummary,
     type OperationalEligibility,
     type ProjectAlertsSummary,
@@ -71,6 +73,8 @@ export interface ReconcileProjectAlertsResult {
     alertsSummary: ProjectAlertsSummary;
     effectiveLegalExpiryDate: string | null;
     offtakeSummary?: OfftakeSummary;
+    enamiSummary?: EnamiSummary;
+    buyersSummary?: BuyersSummary;
     evaluatedAtMs: number;
 }
 
@@ -347,6 +351,8 @@ export function suggestClarificationDocumentForAlert(alertCode: string): string 
         case 'INSTRUMENT_MISSING':
             return 'Resolución Exenta SERNAGEOMIN vigente (PEC, Proyecto de Explotación o Declaración Minera)';
         case 'CLOSURE_PLAN_EXPIRED':
+        case 'CLOSURE_PLAN_EXPIRING_60D':
+        case 'CLOSURE_PLAN_EXPIRING_180D':
             return 'Resolución Exenta SERNAGEOMIN que aprueba actualización o renovación de Plan de Cierre (Ley 20.551)';
         case 'CROSS_PILLAR_COMMUNE_CONFLICT':
             return 'Certificado aclaratorio de comuna/ubicación oficial SERNAGEOMIN o Conservador de Minas';
@@ -755,17 +761,44 @@ function computeOfftakeSummaryAndTms(
     todayUtcMs: number
 ): {
     offtakeSummary: OfftakeSummary;
+    enamiSummary: EnamiSummary;
+    buyersSummary: BuyersSummary;
     p6DigestTms: number;
     p7DigestTms: number;
 } {
     const buyers: string[] = [];
     const seenBuyers = new Set<string>();
+    const enamiBuyers: string[] = [];
+    const seenEnamiBuyers = new Set<string>();
+    const enamiPlants: string[] = [];
+    const seenEnamiPlants = new Set<string>();
+    const privateBuyers: string[] = [];
+    const seenPrivateBuyers = new Set<string>();
+
     let activeContractCount = 0;
     let totalMonthlyTms = 0;
     let hasAnyTms = false;
     let earliestExpiryDate: string | null = null;
+
+    let enamiActiveCount = 0;
     let p6DigestTms = 0;
+    let hasEnamiTms = false;
+    let enamiEarliestExpiryDate: string | null = null;
+
+    let privateActiveCount = 0;
     let p7DigestTms = 0;
+    let hasPrivateTms = false;
+    let privateEarliestExpiryDate: string | null = null;
+
+    const pushUnique = (list: string[], seen: Set<string>, raw: unknown) => {
+        const val = String(raw || '').trim();
+        if (!val) return;
+        const norm = normalizeMiningText(val);
+        if (norm && !seen.has(norm) && list.length < 30) {
+            seen.add(norm);
+            list.push(val.slice(0, 160));
+        }
+    };
 
     for (const item of offtakeDigests) {
         const d = item.data || {};
@@ -776,14 +809,15 @@ function computeOfftakeSummaryAndTms(
         }
         activeContractCount += 1;
 
-        const buyerName = String(d.buyerEntityName || '').trim();
-        if (buyerName) {
-            const normBuyer = normalizeMiningText(buyerName);
-            if (normBuyer && !seenBuyers.has(normBuyer) && buyers.length < 30) {
-                seenBuyers.add(normBuyer);
-                buyers.push(buyerName.slice(0, 160));
-            }
-        }
+        const cat = String(d.documentCategory || '').trim().toUpperCase();
+        const isEnami =
+            cat === 'ENAMI_PADRON' ||
+            cat === 'ENAMI_CONTRACT' ||
+            cat === 'ENAMI_CERTIFICATE' ||
+            cat === 'ENAMI_ANEXO';
+
+        const buyerName = String(d.buyerEntityName || (isEnami ? 'ENAMI' : '')).trim();
+        pushUnique(buyers, seenBuyers, buyerName);
 
         if (expiryIso) {
             earliestExpiryDate = computeEffectiveLegalExpiryDate(earliestExpiryDate, expiryIso);
@@ -793,15 +827,38 @@ function computeOfftakeSummaryAndTms(
         if (monthlyTms !== null && monthlyTms > 0) {
             hasAnyTms = true;
             totalMonthlyTms += monthlyTms;
-            const cat = String(d.documentCategory || '').trim().toUpperCase();
-            if (
-                cat === 'ENAMI_PADRON' ||
-                cat === 'ENAMI_CONTRACT' ||
-                cat === 'ENAMI_CERTIFICATE' ||
-                cat === 'ENAMI_ANEXO'
-            ) {
+        }
+
+        if (isEnami) {
+            enamiActiveCount += 1;
+            pushUnique(enamiBuyers, seenEnamiBuyers, buyerName);
+            if (Array.isArray(d.enabledPlants)) {
+                for (const pl of d.enabledPlants) pushUnique(enamiPlants, seenEnamiPlants, pl);
+            }
+            if (Array.isArray(d.enamiEnabledPlants)) {
+                for (const pl of d.enamiEnabledPlants) pushUnique(enamiPlants, seenEnamiPlants, pl);
+            }
+            if (expiryIso) {
+                enamiEarliestExpiryDate = computeEffectiveLegalExpiryDate(
+                    enamiEarliestExpiryDate,
+                    expiryIso
+                );
+            }
+            if (monthlyTms !== null && monthlyTms > 0) {
+                hasEnamiTms = true;
                 p6DigestTms += monthlyTms;
-            } else {
+            }
+        } else {
+            privateActiveCount += 1;
+            pushUnique(privateBuyers, seenPrivateBuyers, buyerName);
+            if (expiryIso) {
+                privateEarliestExpiryDate = computeEffectiveLegalExpiryDate(
+                    privateEarliestExpiryDate,
+                    expiryIso
+                );
+            }
+            if (monthlyTms !== null && monthlyTms > 0) {
+                hasPrivateTms = true;
                 p7DigestTms += monthlyTms;
             }
         }
@@ -813,6 +870,19 @@ function computeOfftakeSummaryAndTms(
             buyers,
             totalMonthlyTms: hasAnyTms ? Number(totalMonthlyTms.toFixed(3)) : null,
             earliestExpiryDate,
+        },
+        enamiSummary: {
+            activeContractCount: enamiActiveCount,
+            totalMonthlyTms: hasEnamiTms ? Number(p6DigestTms.toFixed(3)) : null,
+            earliestExpiryDate: enamiEarliestExpiryDate,
+            buyers: enamiBuyers,
+            enabledPlants: enamiPlants,
+        },
+        buyersSummary: {
+            activeContractCount: privateActiveCount,
+            totalMonthlyTms: hasPrivateTms ? Number(p7DigestTms.toFixed(3)) : null,
+            earliestExpiryDate: privateEarliestExpiryDate,
+            buyers: privateBuyers,
         },
         p6DigestTms: Number(p6DigestTms.toFixed(3)),
         p7DigestTms: Number(p7DigestTms.toFixed(3)),
@@ -1086,6 +1156,8 @@ export function evaluateProjectComplianceAlerts(
     alertsSummary: ProjectAlertsSummary;
     effectiveLegalExpiryDate: string | null;
     offtakeSummary: OfftakeSummary;
+    enamiSummary: EnamiSummary;
+    buyersSummary: BuyersSummary;
 } {
     const nowMs =
         typeof input.nowMs === 'number' && Number.isFinite(input.nowMs) ? input.nowMs : Date.now();
@@ -1112,6 +1184,19 @@ export function evaluateProjectComplianceAlerts(
                 buyers: [],
                 totalMonthlyTms: null,
                 earliestExpiryDate: null,
+            },
+            enamiSummary: {
+                activeContractCount: 0,
+                totalMonthlyTms: null,
+                earliestExpiryDate: null,
+                buyers: [],
+                enabledPlants: [],
+            },
+            buyersSummary: {
+                activeContractCount: 0,
+                totalMonthlyTms: null,
+                earliestExpiryDate: null,
+                buyers: [],
             },
         };
     }
@@ -1192,7 +1277,7 @@ export function evaluateProjectComplianceAlerts(
     const instrumentLabel =
         regulatoryStage === 'DECLARACION_MINERA' ||
         instrumentDigest.instrumentCategory === 'DECLARACION_MINERA'
-            ? 'Declaración Minera'
+            ? 'Declaración Minera SERNAGEOMIN'
             : 'PEC / Resolución SERNAGEOMIN';
 
     const hasInstrumentLoaded = Boolean(
@@ -1348,13 +1433,14 @@ export function evaluateProjectComplianceAlerts(
     if (closurePlanExpiryMs !== null) {
         const closureDaysRemaining = Math.floor((closurePlanExpiryMs - todayUtcMs) / DAY_MS);
         const closureDueIso = formatDateIso(closurePlanExpiryMs);
+        const closureResRef = String(
+            sernageomin.closurePlanResolution || instrumentDigest.closurePlanResolution || ''
+        ).trim();
+        const closureLabel = closureResRef
+            ? `Plan de Cierre Ley 20.551 (${closureResRef})`
+            : 'Plan de Cierre Ley 20.551';
         if (closureDaysRemaining <= 0) {
-            const closureResRef = String(
-                sernageomin.closurePlanResolution || instrumentDigest.closurePlanResolution || ''
-            ).trim();
-            const msg = closureResRef
-                ? `Plan de Cierre Ley 20.551 (${closureResRef}) vencido (${closureDueIso}).`
-                : `Plan de Cierre Ley 20.551 vencido (${closureDueIso}).`;
+            const msg = `${closureLabel} vencido (${closureDueIso}).`;
             pushAlert({
                 alertId: `${pidKey}_closure_plan_expired`,
                 tenantId,
@@ -1366,6 +1452,44 @@ export function evaluateProjectComplianceAlerts(
                 remediationTab: 'INSTRUMENTO',
                 title: msg,
                 summary: `${msg} Requiere actualización o renovación aprobada por SERNAGEOMIN para operar legalmente.`,
+                dueDate: closureDueIso,
+                daysRemaining: closureDaysRemaining,
+                status: 'OPEN',
+                sourceRef: `project_profiles/${projectId}`,
+                metadata: { expiryBasis: derivedClosureExpiry.expiryBasis },
+            });
+        } else if (closureDaysRemaining <= 60) {
+            const msg = `${closureLabel} vence en ${closureDaysRemaining} días (${closureDueIso}).`;
+            pushAlert({
+                alertId: `${pidKey}_closure_plan_expiring_60d`,
+                tenantId,
+                projectId,
+                category: 'TEMP_SUSPENSION_CLOSURE',
+                ruleCode: 'CLOSURE_PLAN_EXPIRING_60D',
+                severity: 'CRITICAL',
+                blocking: false,
+                remediationTab: 'INSTRUMENTO',
+                title: msg,
+                summary: `${msg} Gestione actualización o prórroga ante SERNAGEOMIN antes del vencimiento.`,
+                dueDate: closureDueIso,
+                daysRemaining: closureDaysRemaining,
+                status: 'OPEN',
+                sourceRef: `project_profiles/${projectId}`,
+                metadata: { expiryBasis: derivedClosureExpiry.expiryBasis },
+            });
+        } else if (closureDaysRemaining <= 180) {
+            const msg = `${closureLabel} vence en ${closureDaysRemaining} días (${closureDueIso}).`;
+            pushAlert({
+                alertId: `${pidKey}_closure_plan_expiring_180d`,
+                tenantId,
+                projectId,
+                category: 'TEMP_SUSPENSION_CLOSURE',
+                ruleCode: 'CLOSURE_PLAN_EXPIRING_180D',
+                severity: 'ATTENTION',
+                blocking: false,
+                remediationTab: 'INSTRUMENTO',
+                title: msg,
+                summary: `${msg} Planifique revisión preventiva del Plan de Cierre Ley 20.551 ante SERNAGEOMIN.`,
                 dueDate: closureDueIso,
                 daysRemaining: closureDaysRemaining,
                 status: 'OPEN',
@@ -2369,8 +2493,11 @@ export function evaluateProjectComplianceAlerts(
         docCategory?: unknown
     ): RemediationTab => {
         if (sourceKind === 'instrument_digest') return 'INSTRUMENTO';
-        if (sourceKind === 'commercial_offtake_digests') return 'PODERES_COMPRA';
         const cat = String(docCategory || '').trim().toUpperCase();
+        if (sourceKind === 'commercial_offtake_digests') {
+            if (cat.startsWith('ENAMI_')) return 'ENAMI';
+            return 'PODERES_COMPRA';
+        }
         if (cat === 'CDV') return 'DOMINIO';
         if (cat === 'PATENTE_TGR') return 'PATENTE';
         if (cat === 'CONTRATO_TERCERO') return 'TIPO_USO';
@@ -2468,14 +2595,17 @@ export function evaluateProjectComplianceAlerts(
     const offtakeDigests = Array.isArray(input.offtakeDigests) ? input.offtakeDigests : [];
     for (const digest of offtakeDigests) {
         if (Array.isArray(digest.data?.extractedDeadlines)) {
-            evaluateDeadlineList(digest.data.extractedDeadlines, 'commercial_offtake_digests', digest.id);
+            evaluateDeadlineList(
+                digest.data.extractedDeadlines,
+                'commercial_offtake_digests',
+                digest.id,
+                digest.data?.documentCategory
+            );
         }
     }
 
-    const { offtakeSummary, p6DigestTms, p7DigestTms } = computeOfftakeSummaryAndTms(
-        offtakeDigests,
-        todayUtcMs
-    );
+    const { offtakeSummary, enamiSummary, buyersSummary, p6DigestTms, p7DigestTms } =
+        computeOfftakeSummaryAndTms(offtakeDigests, todayUtcMs);
     const p6CommittedTms = enamiMonthlyTms > 0 ? enamiMonthlyTms : p6DigestTms;
     const totalCommittedCommercialTms = p6CommittedTms + p7DigestTms;
     if (
@@ -2722,6 +2852,8 @@ export function evaluateProjectComplianceAlerts(
         alertsSummary,
         effectiveLegalExpiryDate,
         offtakeSummary,
+        enamiSummary,
+        buyersSummary,
     };
 }
 
@@ -2815,6 +2947,8 @@ export async function reconcileProjectAlerts(
         alertsSummary,
         effectiveLegalExpiryDate,
         offtakeSummary,
+        enamiSummary,
+        buyersSummary,
     } = evaluateProjectComplianceAlerts({
         projectId: cleanProjectId,
         tenantId: cleanTenantId,
@@ -2906,6 +3040,8 @@ export async function reconcileProjectAlerts(
         operationalEligibility: resolvedEligibility,
         passiveModuleSnapshot,
         offtakeSummary,
+        enamiSummary,
+        buyersSummary,
         updatedAt: nowIso,
     };
     if (effectiveLegalExpiryDate !== null) {
@@ -2922,6 +3058,8 @@ export async function reconcileProjectAlerts(
         alertsSummary,
         effectiveLegalExpiryDate,
         offtakeSummary,
+        enamiSummary,
+        buyersSummary,
         evaluatedAtMs: nowMs,
     };
 }

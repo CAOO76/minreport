@@ -25,7 +25,7 @@ import {
     evaluateCdvFreshness,
     formatIsoToChileanDate,
     isIsoDateExpired,
-    isPrivateEconomicFact,
+    isPrivateCommercialFact,
     type FaenaTab,
 } from './faenasFormTypes';
 import { FaenaEmptyPillarState, FaenaSpecRow } from './FaenaSpecRow';
@@ -118,7 +118,14 @@ export const FaenaEnamiTab: React.FC<FaenaEnamiTabProps> = ({
     onUploadEnamiPdf,
     onNavigateTab,
 }) => {
-    const { t } = useTranslation();
+    const { t, i18n } = useTranslation();
+    const numberLocale =
+        i18n.language?.startsWith('en')
+            ? 'en-US'
+            : i18n.language?.startsWith('pt')
+              ? 'pt-BR'
+              : 'es-CL';
+    const formatNum = (n: number) => n.toLocaleString(numberLocale);
     const fileInputRef = useRef<HTMLInputElement>(null);
     const pendingCategoryRef = useRef<EnamiPadronDocumentCategory>('ENAMI_PADRON');
     const [selectedUploadCategory, setSelectedUploadCategory] =
@@ -215,7 +222,7 @@ export const FaenaEnamiTab: React.FC<FaenaEnamiTabProps> = ({
         for (const dig of enamiDigests) {
             const docTitle = dig.summaryTitle || dig.originalFilename || dig.buyerEntityName;
             for (const f of dig.criticalFacts || []) {
-                if (hidePrivateEconomicTerms && isPrivateEconomicFact(f.section, f.label)) {
+                if (hidePrivateEconomicTerms && isPrivateCommercialFact(f)) {
                     continue;
                 }
                 allFacts.push({ ...f, docSha: dig.casSha256, docTitle });
@@ -412,11 +419,13 @@ export const FaenaEnamiTab: React.FC<FaenaEnamiTabProps> = ({
                 })
               : quotaExceedsTpm
                 ? t('b2b_faenas.enami_chk_quota_exceeds', {
-                      enami: authorizedMonthlyTms?.toLocaleString('es-CL'),
-                      tpm: sernaTpm?.toLocaleString('es-CL'),
+                      enami: authorizedMonthlyTms !== null ? formatNum(authorizedMonthlyTms) : '',
+                      tpm: sernaTpm !== null ? formatNum(sernaTpm) : '',
                   })
                 : t('b2b_faenas.enami_chk_inst_ok', {
-                      tpm: sernaTpm ? `${sernaTpm.toLocaleString('es-CL')} t/mes` : 'OK',
+                      tpm: sernaTpm
+                          ? `${formatNum(sernaTpm)} ${t('b2b_faenas.unit_t_month')}`
+                          : t('b2b_faenas.status_ok_short'),
                   });
 
         // 5. Vigencia Sociedad / Poderes <= 90d (P6 / KYC1)
@@ -496,6 +505,14 @@ export const FaenaEnamiTab: React.FC<FaenaEnamiTabProps> = ({
     ]);
 
     const readyCheckCount = crossChecks.filter((c) => c.ok).length;
+    const presentDocCategories = useMemo(
+        () => new Set<EnamiPadronDocumentCategory>(uploadedDocs.map((d) => d.category)),
+        [uploadedDocs]
+    );
+    const coveredDocCount = ENAMI_UPLOAD_OPTIONS.filter((opt) =>
+        presentDocCategories.has(opt.category)
+    ).length;
+    const plantQuotas = padron?.plantQuotas || [];
     const undeclaredFallback = t('b2b_faenas.sites_empty');
 
     const compactUploadControls = !readOnly && onUploadEnamiPdf && (
@@ -613,10 +630,11 @@ export const FaenaEnamiTab: React.FC<FaenaEnamiTabProps> = ({
                                                   date: expiryChilean || '—',
                                               })
                                             : t('b2b_faenas.enami_quota_banner', {
-                                                  enami: authorizedMonthlyTms?.toLocaleString(
-                                                      'es-CL'
-                                                  ),
-                                                  tpm: sernaTpm?.toLocaleString('es-CL'),
+                                                  enami:
+                                                      authorizedMonthlyTms !== null
+                                                          ? formatNum(authorizedMonthlyTms)
+                                                          : '',
+                                                  tpm: sernaTpm !== null ? formatNum(sernaTpm) : '',
                                               })}
                                     </span>
                                 </div>
@@ -655,12 +673,56 @@ export const FaenaEnamiTab: React.FC<FaenaEnamiTabProps> = ({
                                     label={t('b2b_faenas.enami_monthly_quota')}
                                     value={
                                         authorizedMonthlyTms !== null
-                                            ? `${authorizedMonthlyTms.toLocaleString('es-CL')} TMS/mes`
+                                            ? `${formatNum(authorizedMonthlyTms)} ${t('b2b_faenas.unit_tms_month')}`
                                             : null
                                     }
                                     fallback={undeclaredFallback}
                                     exception={quotaExceedsTpm ? 'critical' : null}
                                 />
+                                {padron?.contractNumber && (
+                                    <FaenaSpecRow
+                                        label={t('b2b_faenas.enami_contract_number')}
+                                        value={padron.contractNumber}
+                                        copyable
+                                        fallback={undeclaredFallback}
+                                    />
+                                )}
+                                {(padron?.effectiveFrom || padron?.effectiveTo) && (
+                                    <FaenaSpecRow
+                                        label={t('b2b_faenas.enami_effective_range')}
+                                        value={
+                                            [
+                                                padron.effectiveFrom
+                                                    ? formatIsoToChileanDate(padron.effectiveFrom) ||
+                                                      padron.effectiveFrom
+                                                    : null,
+                                                padron.effectiveTo
+                                                    ? formatIsoToChileanDate(padron.effectiveTo) ||
+                                                      padron.effectiveTo
+                                                    : null,
+                                            ]
+                                                .filter(Boolean)
+                                                .join(' ➔ ') || null
+                                        }
+                                        fallback={undeclaredFallback}
+                                    />
+                                )}
+                                {padron?.renewalRule && (
+                                    <FaenaSpecRow
+                                        label={t('b2b_faenas.enami_renewal_rule')}
+                                        value={padron.renewalRule}
+                                        mono={false}
+                                        fallback={undeclaredFallback}
+                                    />
+                                )}
+                                {padron?.tariffScheduleRef && !hidePrivateEconomicTerms && (
+                                    <FaenaSpecRow
+                                        label={t('b2b_faenas.enami_tariff_ref')}
+                                        value={padron.tariffScheduleRef}
+                                        mono={false}
+                                        fallback={undeclaredFallback}
+                                    />
+                                )}
                                 <FaenaSpecRow
                                     label={t('b2b_faenas.enami_modality')}
                                     value={modalityLabel}
@@ -696,10 +758,10 @@ export const FaenaEnamiTab: React.FC<FaenaEnamiTabProps> = ({
                                         value={
                                             [
                                                 padron.corporateGoodStandingDate
-                                                    ? `Soc. ${formatIsoToChileanDate(padron.corporateGoodStandingDate)}`
+                                                    ? `${t('b2b_faenas.enami_corp_soc_prefix')} ${formatIsoToChileanDate(padron.corporateGoodStandingDate)}`
                                                     : null,
                                                 padron.legalRepPowersExpiryDate
-                                                    ? `Pod. ${formatIsoToChileanDate(padron.legalRepPowersExpiryDate)}`
+                                                    ? `${t('b2b_faenas.enami_corp_pod_prefix')} ${formatIsoToChileanDate(padron.legalRepPowersExpiryDate)}`
                                                     : null,
                                                 padron.coordsCertPre1983Attached
                                                     ? t('b2b_faenas.enami_coords_1983_yes')
@@ -723,6 +785,117 @@ export const FaenaEnamiTab: React.FC<FaenaEnamiTabProps> = ({
                             </div>
                         </>
                     )}
+                </section>
+
+                {/* Bloque A2: Cuotas por Planta / Poder (si existen) */}
+                {plantQuotas.length > 0 && (
+                    <section className="space-y-fib-8">
+                        <header className="pb-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
+                            <h3 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
+                                {t('b2b_faenas.enami_sec_plant_quotas')}
+                            </h3>
+                            <span className="font-mono text-data-dense font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
+                                {plantQuotas.length}
+                            </span>
+                        </header>
+                        <div className="overflow-x-auto">
+                            <table className="w-full text-left border-collapse">
+                                <thead>
+                                    <tr className="border-b border-[#E2E8F0] dark:border-[#12151C] font-mono text-data-dense uppercase text-[#475569] dark:text-[#94A3B8]">
+                                        <th className="py-fib-8 pr-fib-13">
+                                            {t('b2b_faenas.enami_col_plant')}
+                                        </th>
+                                        <th className="py-fib-8 pr-fib-13">
+                                            {t('b2b_faenas.enami_col_power')}
+                                        </th>
+                                        <th className="py-fib-8 pr-fib-13">
+                                            {t('b2b_faenas.enami_col_mineral')}
+                                        </th>
+                                        <th className="py-fib-8 text-right">
+                                            {t('b2b_faenas.enami_col_quota')}
+                                        </th>
+                                    </tr>
+                                </thead>
+                                <tbody className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
+                                    {plantQuotas.map((pq, idx) => (
+                                        <tr key={`${pq.plantName}_${idx}`}>
+                                            <td className="py-fib-13 pr-fib-13 text-body-main font-medium text-[#0F172A] dark:text-[#F3F4F6]">
+                                                {pq.plantName}
+                                            </td>
+                                            <td className="py-fib-13 pr-fib-13 text-body-main text-[#475569] dark:text-[#94A3B8]">
+                                                {pq.buyerPower || '—'}
+                                            </td>
+                                            <td className="py-fib-13 pr-fib-13 text-body-main text-[#475569] dark:text-[#94A3B8]">
+                                                {pq.mineralType || '—'}
+                                            </td>
+                                            <td className="py-fib-13 text-right font-mono text-body-main tabular-nums text-[#0F172A] dark:text-[#F3F4F6] whitespace-nowrap">
+                                                {typeof pq.monthlyTms === 'number'
+                                                    ? `${formatNum(pq.monthlyTms)} ${t('b2b_faenas.unit_tms_month')}`
+                                                    : '—'}
+                                            </td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+                )}
+
+                {/* Bloque B0: Cobertura compacta X/4 de documentos conocidos ENAMI */}
+                <section className="space-y-fib-8">
+                    <header className="pb-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
+                        <h3 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
+                            {t('b2b_faenas.enami_docs_checklist_title')}
+                        </h3>
+                        <span className="font-mono text-data-dense font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
+                            {coveredDocCount}/{ENAMI_UPLOAD_OPTIONS.length}
+                        </span>
+                    </header>
+                    <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
+                        {ENAMI_UPLOAD_OPTIONS.map((opt) => {
+                            const hasDoc = presentDocCategories.has(opt.category);
+                            return (
+                                <div
+                                    key={opt.category}
+                                    className={cn(
+                                        'pl-fib-13 py-fib-13 border-l-[3px] flex items-center justify-between gap-fib-8',
+                                        hasDoc ? 'border-l-[#00AEEF]' : 'border-l-transparent'
+                                    )}
+                                >
+                                    <div className="flex items-center gap-fib-8 min-w-0">
+                                        <span
+                                            aria-hidden="true"
+                                            className={cn(
+                                                'material-symbols-outlined text-[18px] shrink-0',
+                                                hasDoc
+                                                    ? 'text-[#00AEEF]'
+                                                    : 'text-[#64748B] dark:text-[#5A6072]'
+                                            )}
+                                        >
+                                            {hasDoc ? 'check' : 'remove'}
+                                        </span>
+                                        <span className="text-body-main text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                                            {t(opt.labelKey)}
+                                        </span>
+                                    </div>
+                                    {!hasDoc && !readOnly && onUploadEnamiPdf && (
+                                        <button
+                                            type="button"
+                                            disabled={uploading}
+                                            onClick={() => handleTriggerUpload(opt.category)}
+                                            title={t('b2b_faenas.enami_upload_btn_aria')}
+                                            aria-label={`${t('b2b_faenas.enami_upload_btn_aria')}: ${t(opt.labelKey)}`}
+                                            className={FLAT_ICON_BTN}
+                                        >
+                                            <span className="material-symbols-outlined text-[20px] text-[#C68346]">
+                                                upload_file
+                                            </span>
+                                        </button>
+                                    )}
+                                </div>
+                            );
+                        })}
+                    </div>
                 </section>
 
                 {/* Bloque B: Lista Limpia de Documentos Subidos */}
@@ -896,7 +1069,7 @@ export const FaenaEnamiTab: React.FC<FaenaEnamiTabProps> = ({
                                     <div className="font-mono text-data-dense font-bold uppercase text-[#0F172A] dark:text-[#F3F4F6]">
                                         {item.title}
                                     </div>
-                                    <p className="font-sans text-data-dense text-[#475569] dark:text-[#94A3B8] leading-snug">
+                                    <p className="font-sans text-body-main text-[#475569] dark:text-[#94A3B8] leading-snug">
                                         {item.detail}
                                     </p>
                                 </div>

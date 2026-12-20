@@ -128,6 +128,11 @@ import {
 } from '../core/mining/MiningLegalDocumentExtractorService';
 import { ProjectConsolidationEngine } from '../core/mining/ProjectConsolidationEngine';
 import {
+    isPrivateEconomicFact,
+    isPrivateEconomicSection,
+    isPrivateEconomicText,
+} from '../core/mining/pillars/privacy';
+import {
     parseChileanUtmFlexible,
     sanitizeUtmVerticesArray,
 } from '../core/mining/pillars/shared';
@@ -1440,12 +1445,6 @@ const LOCATION_HINT_DOC_CATEGORIES = new Set<MiningDocumentCategory>([
     'CONTRATO_TERCERO',
 ]);
 
-const PRIVATE_ECONOMIC_SECTION_OR_LABEL_REGEX =
-    /\b(precio|tarifa|usd\s*\/\s*tms?|clp\s*\/\s*tms?|tc\s*\/\s*rc|treatment\s+charge|refining\s+charge|cargo\s+de\s+fusi[oó]n|cargo\s+de\s+refinaci[oó]n|maquila|canon|renta\s+mensual|regal[ií]a|regalias|nsr|net\s+smelter\s+return|anticipo|adelanto|pr[eé]stamo|bono\s+precio|escala\s+de\s+pago|f[oó]rmula\s+de\s+precio|descuento\s+lme|cochilco|pagable|escalador|econom[ií]a|cl[aá]usulas?\s+econ[oó]micas?|t[eé]rminos?\s+financieros?|remuneraci[oó]n|honorario|comisi[oó]n|multa\s+pecuniaria)\b/i;
-
-const PRIVATE_ECONOMIC_CURRENCY_VALUE_REGEX =
-    /(?:\busd\b|\bclp\b|\buf\b|\$\s*\d|\bus\$\s*\d|usd\s*\/\s*tm|clp\s*\/\s*tm)/i;
-
 function extractPositivePageCount(raw: unknown): number | undefined {
     if (!raw || typeof raw !== 'object') return undefined;
     const obj = raw as Record<string, any>;
@@ -1459,38 +1458,7 @@ function extractPositivePageCount(raw: unknown): number | undefined {
 
 function isPrivateEconomicFactItem(fact: unknown): boolean {
     if (!fact || typeof fact !== 'object') return false;
-    const f = fact as Record<string, any>;
-    const sectionNorm = String(f.section || '')
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '');
-    const labelNorm = String(f.label || '')
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '');
-    const valueNorm = String(f.value || '')
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '');
-    const unitNorm = String(f.unit || '')
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '');
-
-    const isOperationalThreshold =
-        /\b(cupo|tonelaje|tms\/mes|tmh\/mes|ley\s+de\s+corte|ley\s+m[ií]nima|humedad|penalidad|impureza|pesaje|muestreo|dirimencia|entrega|planta|garant[ií]a|vigencia)\b/i.test(
-            labelNorm
-        ) &&
-        !PRIVATE_ECONOMIC_SECTION_OR_LABEL_REGEX.test(sectionNorm) &&
-        !PRIVATE_ECONOMIC_SECTION_OR_LABEL_REGEX.test(labelNorm) &&
-        !PRIVATE_ECONOMIC_CURRENCY_VALUE_REGEX.test(`${labelNorm} ${valueNorm} ${unitNorm}`);
-
-    if (isOperationalThreshold) return false;
-
-    if (
-        PRIVATE_ECONOMIC_SECTION_OR_LABEL_REGEX.test(sectionNorm) ||
-        PRIVATE_ECONOMIC_SECTION_OR_LABEL_REGEX.test(labelNorm)
-    ) {
-        return true;
-    }
-
-    return PRIVATE_ECONOMIC_CURRENCY_VALUE_REGEX.test(`${labelNorm} ${valueNorm} ${unitNorm}`);
+    return isPrivateEconomicFact(fact as Record<string, any>);
 }
 
 function segregateOfftakeFacts(
@@ -1515,6 +1483,7 @@ function segregateOfftakeFacts(
         privateEconomicFacts.push({
             ...(item as DynamicContractFact),
             value: value || String(item.value || ''),
+            isPrivateEconomic: true,
             hitlApproved: true,
         });
     };
@@ -1524,7 +1493,7 @@ function segregateOfftakeFacts(
     }
 
     for (const fact of facts) {
-        if (isPrivateEconomicFactItem(fact)) {
+        if (isPrivateEconomicFact(fact)) {
             pushPrivate(fact);
         } else {
             operationalCriticalFacts.push(fact);
@@ -1537,6 +1506,7 @@ function segregateOfftakeFacts(
 const OPERATIONS_STRIPPED_KEYS = new Set([
     'privateLegalRecords',
     'privateEconomicFacts',
+    'financialTerms',
     'dynamicFactsRefId',
     'tariffRates',
     'tariffs',
@@ -1561,6 +1531,59 @@ function sanitizePayloadForOperations<T>(value: T): T {
             out[key] = val
                 .filter((item) => !isPrivateEconomicFactItem(item))
                 .map((item) => sanitizePayloadForOperations(item));
+            continue;
+        }
+        if (key === 'dynamicSections' && Array.isArray(val)) {
+            out[key] = val
+                .filter(
+                    (sec) =>
+                        sec &&
+                        typeof sec === 'object' &&
+                        !isPrivateEconomicSection(sec as Record<string, any>)
+                )
+                .map((sec) => {
+                    const cleanSec = { ...(sec as Record<string, any>) };
+                    if (Array.isArray(cleanSec.items)) {
+                        cleanSec.items = cleanSec.items
+                            .filter((item: unknown) => !isPrivateEconomicFactItem(item))
+                            .map((item: unknown) => sanitizePayloadForOperations(item));
+                    }
+                    return sanitizePayloadForOperations(cleanSec);
+                });
+            continue;
+        }
+        if (key === 'keyClauses' && Array.isArray(val)) {
+            out[key] = val
+                .filter((cl) => {
+                    if (!cl || typeof cl !== 'object') return false;
+                    const c = cl as Record<string, any>;
+                    if (c.isPrivateEconomic === true) return false;
+                    return !isPrivateEconomicText(`${c.title || ''} ${c.summary || ''}`);
+                })
+                .map((cl) => sanitizePayloadForOperations(cl));
+            continue;
+        }
+        if (key === 'tables' && Array.isArray(val)) {
+            out[key] = val
+                .filter((tb) => {
+                    if (!tb || typeof tb !== 'object') return false;
+                    const t = tb as Record<string, any>;
+                    if (t.isPrivateEconomic === true) return false;
+                    const headersText = Array.isArray(t.headers) ? t.headers.join(' ') : '';
+                    return !isPrivateEconomicText(`${t.title || ''} ${headersText}`);
+                })
+                .map((tb) => sanitizePayloadForOperations(tb));
+            continue;
+        }
+        if (key === 'penalties' && Array.isArray(val)) {
+            out[key] = val
+                .filter((pn) => {
+                    if (!pn || typeof pn !== 'object') return false;
+                    const p = pn as Record<string, any>;
+                    if (p.isPrivateEconomic === true) return false;
+                    return !isPrivateEconomicText(`${p.trigger || ''} ${p.consequence || ''}`);
+                })
+                .map((pn) => sanitizePayloadForOperations(pn));
             continue;
         }
         out[key] = sanitizePayloadForOperations(val);
@@ -5071,6 +5094,8 @@ b2bProjectsRouter.get('/projects/assigned', async (req: B2BScopedRequest, res: R
                     sernageomin: p.sernageomin || null,
                     enamiPadron: resolvedEnamiPadron,
                     offtakeSummary: resolvedOfftakeSummary,
+                    enamiSummary: p.enamiSummary || null,
+                    buyersSummary: p.buyersSummary || null,
                     effectiveLegalExpiryDate: p.effectiveLegalExpiryDate || null,
                     tenures,
                     operationalDocuments: operationalDocs,
@@ -6253,6 +6278,9 @@ b2bProjectsRouter.post(
                 complianceAlerts,
                 pillarExtractions,
                 fieldProvenance,
+                enamiSummary: consolidated.enamiSummary,
+                buyersSummary: consolidated.buyersSummary,
+                offtakeSummary: consolidated.offtakeSummary,
                 effectiveLegalExpiryDate: consolidated.effectiveLegalExpiryDate,
                 locationPrecision: consolidated.locationPrecision,
                 hasExactLocation: consolidated.hasExactLocation,
@@ -6551,7 +6579,7 @@ b2bProjectsRouter.post(
                             documentCategory: item.documentCategory,
                             casSha256: item.casSha256,
                             status: 'SKIPPED',
-                            errorMessage: 'Blob CAS no disponible en almacenamiento privado.',
+                            errorMessage: 'Archivo no disponible en almacenamiento privado.',
                         });
                         continue;
                     }
@@ -6559,6 +6587,7 @@ b2bProjectsRouter.post(
                     const extraction = await MiningLegalDocumentExtractorService.extractFromPdfBuffer(
                         blob.buffer,
                         {
+                            db,
                             tenantId: resourceTenantId,
                             projectId,
                             actorUid: ctx.uid,
@@ -6786,6 +6815,9 @@ b2bProjectsRouter.post(
                     normalizeFieldProvenanceMap(consolidated.fieldProvenance) ||
                     finalProject.fieldProvenance ||
                     {},
+                enamiSummary: consolidated.enamiSummary,
+                buyersSummary: consolidated.buyersSummary,
+                offtakeSummary: consolidated.offtakeSummary,
             });
         } catch (err: any) {
             return sendSafePdfExtractionError(res, 'projects/reprocess-cas', err);
@@ -7123,6 +7155,7 @@ b2bProjectsRouter.post(
             const extraction = await MiningLegalDocumentExtractorService.extractFromPdfBuffer(
                 blob.buffer,
                 {
+                    db,
                     tenantId: resourceTenantId,
                     projectId,
                     actorUid: ctx.uid,
@@ -7223,7 +7256,7 @@ b2bProjectsRouter.post(
             const parsed = CommitHitlDocumentPayloadSchema.safeParse(rawBody);
             if (!parsed.success) {
                 return res.status(400).json({
-                    error: 'Payload de confirmación HITL documental inválido.',
+                    error: 'Payload de confirmación documental inválido.',
                     details: parsed.error.format(),
                 });
             }
@@ -7585,12 +7618,18 @@ b2bProjectsRouter.post(
                 );
 
                 // Confinar hechos financieros privados exclusivamente en `legal_private`
+                const digestFinancialTerms = Array.isArray((preValidatedDigestInput as any).financialTerms)
+                    ? (preValidatedDigestInput as any).financialTerms
+                    : Array.isArray(rawBody.digest?.financialTerms)
+                    ? rawBody.digest.financialTerms
+                    : [];
                 batch.set(projectRef.collection('legal_private').doc(nextDigestId), {
                     recordId: nextDigestId,
                     documentCategory: payload.documentCategory,
                     buyerEntityName: digestRecord.buyerEntityName,
                     casSha256: payload.casSha256,
                     privateEconomicFacts,
+                    ...(digestFinancialTerms.length > 0 ? { financialTerms: digestFinancialTerms } : {}),
                     stepUpChallengeId: stepUpRes.stepUpChallengeId,
                     createdAt: nowIso,
                     updatedAt: nowIso,
@@ -9017,7 +9056,9 @@ b2bProjectsRouter.post(
                 tenure: updatedTenureRecord,
                 registeredAlertIds: createdAlertIds,
                 alertsSummary: alertsResult?.alertsSummary ?? null,
-                offtakeSummary: alertsResult?.offtakeSummary ?? null,
+                offtakeSummary: alertsResult?.offtakeSummary ?? consolidationResult?.offtakeSummary ?? null,
+                enamiSummary: alertsResult?.enamiSummary ?? consolidationResult?.enamiSummary ?? null,
+                buyersSummary: alertsResult?.buyersSummary ?? consolidationResult?.buyersSummary ?? null,
                 operationalEligibility:
                     alertsResult?.alertsSummary?.operationalEligibility ??
                     freshProjectAfterCommit?.operationalEligibility ??
@@ -9034,7 +9075,7 @@ b2bProjectsRouter.post(
             });
         } catch (err: any) {
             return res.status(500).json({
-                error: err?.message || 'Error confirmando hechos documentales HITL.',
+                error: err?.message || 'Error confirmando hechos documentales.',
             });
         }
     }
@@ -9571,21 +9612,69 @@ b2bProjectsRouter.get(
             const padronDaysLeft = Number.isFinite(padronExpMs)
                 ? Math.floor((padronExpMs - nowMs) / (24 * 60 * 60 * 1000))
                 : null;
+            const enamiMonthlyTms =
+                typeof padron.authorizedMonthlyTms === 'number' && Number.isFinite(padron.authorizedMonthlyTms)
+                    ? padron.authorizedMonthlyTms
+                    : null;
+            const sernageominMonthlyTpm =
+                typeof projectData.sernageomin?.authorizedMonthlyTpm === 'number' &&
+                Number.isFinite(projectData.sernageomin.authorizedMonthlyTpm)
+                    ? projectData.sernageomin.authorizedMonthlyTpm
+                    : null;
+            const quotaExceedsSernageomin = Boolean(
+                enamiMonthlyTms !== null &&
+                    sernageominMonthlyTpm !== null &&
+                    sernageominMonthlyTpm > 0 &&
+                    enamiMonthlyTms > sernageominMonthlyTpm
+            );
+            const coordsCertPre1983Attached = Boolean(padron.coordsCertPre1983Attached);
+            const enabledPlants: string[] = Array.isArray(padron.enabledPlants)
+                ? padron.enabledPlants
+                : [];
+            const authorizedTransporters: string[] = Array.isArray(padron.authorizedTransporters)
+                ? padron.authorizedTransporters
+                : [];
+            const plantQuotas: unknown[] = Array.isArray(padron.plantQuotas)
+                ? padron.plantQuotas
+                : [];
+
+            const padronDetailParts: string[] = [];
+            if (padronReady) {
+                padronDetailParts.push(
+                    `Padrón ENAMI activo (${padron.padronNumber || 'EMPADRONADO'}, vence ${padronExp}).`
+                );
+            } else {
+                padronDetailParts.push('Padrón Minero ENAMI no registrado o vencido.');
+            }
+            if (quotaExceedsSernageomin) {
+                padronDetailParts.push(
+                    `Cupo ENAMI (${enamiMonthlyTms} TMS/mes) excede capacidad SERNAGEOMIN (${sernageominMonthlyTpm} tpm).`
+                );
+            }
+            if (!coordsCertPre1983Attached && padron.enrolled) {
+                padronDetailParts.push('Certificado pre-1983 no adjunto.');
+            }
+
             items.push({
                 key: 'ENAMI_PADRON_ACTIVE',
                 required: true,
-                ready: padronReady,
-                severity: !padronReady
-                    ? 'CRITICAL'
-                    : padronDaysLeft !== null && padronDaysLeft <= 30
-                    ? 'ATTENTION'
-                    : 'NOMINAL',
-                statusCode: !padron.enrolled ? 'NOT_ENROLLED' : padronReady ? 'ACTIVE' : 'EXPIRED',
+                ready: padronReady && !quotaExceedsSernageomin,
+                severity:
+                    !padronReady || quotaExceedsSernageomin
+                        ? 'CRITICAL'
+                        : padronDaysLeft !== null && padronDaysLeft <= 30
+                        ? 'ATTENTION'
+                        : 'NOMINAL',
+                statusCode: !padron.enrolled
+                    ? 'NOT_ENROLLED'
+                    : quotaExceedsSernageomin
+                    ? 'QUOTA_EXCEEDS_SERNAGEOMIN'
+                    : padronReady
+                    ? 'ACTIVE'
+                    : 'EXPIRED',
                 casSha256: ctx.canAdminB2B ? padron.padronCasSha256 || null : null,
                 expiryDate: padronExp,
-                detail: padronReady
-                    ? `Padrón ENAMI activo (${padron.padronNumber || 'EMPADRONADO'}, vence ${padronExp}).`
-                    : 'Padrón Minero ENAMI no registrado o vencido.',
+                detail: padronDetailParts.join(' ').slice(0, 300),
             });
 
             const requiredItems = items.filter((i) => i.required);
@@ -9604,6 +9693,15 @@ b2bProjectsRouter.get(
             return res.status(200).json({
                 success: true,
                 report,
+                quotaVsSernageomin: {
+                    enamiMonthlyTms,
+                    sernageominMonthlyTpm,
+                    exceedsCapacity: quotaExceedsSernageomin,
+                },
+                coordsCertPre1983Attached,
+                enabledPlants,
+                authorizedTransporters,
+                plantQuotas,
             });
         } catch (err: any) {
             return res.status(500).json({
@@ -9986,14 +10084,14 @@ b2bProjectsRouter.post(
                     tenantId: resourceTenantId,
                 });
                 if (!entry) {
-                    return res.status(404).json({ error: 'Archivo KMZ CAS no encontrado.', code: 'CAS_NOT_FOUND' });
+                    return res.status(404).json({ error: 'Archivo KMZ no encontrado.', code: 'FILE_NOT_FOUND' });
                 }
                 const blob = await CasStorageService.readCasBlob(entry.storagePath, {
                     scope: 'TENANT_PRIVATE',
                     tenantId: resourceTenantId,
                 });
                 if (!blob?.buffer?.length) {
-                    return res.status(404).json({ error: 'Binario KMZ CAS no disponible.' });
+                    return res.status(404).json({ error: 'Binario KMZ no disponible.' });
                 }
                 rawBuffer = blob.buffer;
                 fileName = String(req.body.fileName || entry.originalFilename || 'faena.kmz').slice(0, 240);

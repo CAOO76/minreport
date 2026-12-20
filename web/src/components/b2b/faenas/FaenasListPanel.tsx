@@ -375,7 +375,7 @@ export const FaenasListPanel: React.FC<FaenasListPanelProps> = ({
                                     alertMeta.cdvObsolete;
 
                                 const instrumentLabel = t(
-                                    `b2b_faenas.tab_instrumento_${instrumentCat}`
+                                    `b2b_faenas.instrument_subtype_${instrumentCat}`
                                 );
                                 const rolOrCode =
                                     ownership?.rolNacionalMinero || proj.projectCode || null;

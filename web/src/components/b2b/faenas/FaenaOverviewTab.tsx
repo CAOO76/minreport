@@ -18,7 +18,7 @@ import {
     FAENAS_PRIMARY_BTN,
     formatIsoToChileanDate,
     isIsoDateExpired,
-    isPrivateEconomicFact,
+    isPrivateCommercialFact,
     resolveInstrumentCategory,
     type FaenaTab,
     type GeneralFormState,
@@ -49,18 +49,6 @@ const EDIT_LABEL_CLS =
 
 const EDIT_INPUT_CLS =
     'w-full min-h-[48px] bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] px-fib-13 py-fib-8 text-body-main font-mono text-[#0F172A] dark:text-[#F3F4F6] focus:outline-none focus:border-[#C68346] rounded-none shadow-none transition-colors disabled:opacity-50 select-text';
-
-const PRIVATE_ECONOMIC_EXTRA_RE =
-    /PRECIO|TARIF|USD|CLP|ANTICIPO|TC\s*\/\s*RC|MAQUILA|CANON|REGAL|NSR|ROYALTY|BONO|PENALIDAD\s+ECON/i;
-
-function isPrivateCommercialFact(section?: string, label?: string, unit?: string): boolean {
-    return (
-        isPrivateEconomicFact(section, label) ||
-        PRIVATE_ECONOMIC_EXTRA_RE.test(section || '') ||
-        PRIVATE_ECONOMIC_EXTRA_RE.test(label || '') ||
-        /USD|CLP|\$/i.test(unit || '')
-    );
-}
 
 export function resolveAlertTargetTab(al: ComplianceAlert): FaenaTab | null {
     if (al.remediationTab) return al.remediationTab as FaenaTab;
@@ -618,9 +606,9 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
 
     // ── Bloque 04: Permiso SERNAGEOMIN (PEC / DM + Plan de Cierre Ley 20.551) ────
     const instrumentSummaryDisplay = useMemo(() => {
-        const catLabel = t(`b2b_faenas.tab_instrumento_${instrumentCat}`);
-        const res = effectiveResolution ? `Res. ${effectiveResolution}` : null;
-        const tpm = effectiveTpm !== null ? `${effectiveTpm.toLocaleString('es-CL')} t/mes` : null;
+        const catLabel = t(`b2b_faenas.instrument_subtype_${instrumentCat}`);
+        const res = effectiveResolution ? `${t('b2b_faenas.field_resolution_prefix')} ${effectiveResolution}` : null;
+        const tpm = effectiveTpm !== null ? `${effectiveTpm.toLocaleString('es-CL')} ${t('b2b_faenas.unit_t_month')}` : null;
         return [catLabel, res, tpm].filter(Boolean).join(' · ') || null;
     }, [effectiveResolution, effectiveTpm, instrumentCat, t]);
 
@@ -681,17 +669,28 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
 
     // ── Bloque 06 (Opcional): ENAMI ──────────────────────────────────────────────
     const enamiPadron = project.enamiPadron;
+    const enamiSummary = project.enamiSummary;
+    const enamiEffectiveTms =
+        typeof enamiPadron?.authorizedMonthlyTms === 'number'
+            ? enamiPadron.authorizedMonthlyTms
+            : typeof enamiSummary?.totalMonthlyTms === 'number'
+              ? enamiSummary.totalMonthlyTms
+              : null;
+    const enamiEffectiveExpiry =
+        enamiPadron?.expiryDate || enamiSummary?.earliestExpiryDate || null;
     const showEnamiBlock = Boolean(
         enamiPadron?.enrolled ||
             (enamiPadron?.documents?.length ?? 0) > 0 ||
-            Boolean(enamiPadron?.padronCasSha256)
+            Boolean(enamiPadron?.padronCasSha256) ||
+            (enamiSummary?.activeContractCount ?? 0) > 0
     );
-    const enamiExpired = isIsoDateExpired(enamiPadron?.expiryDate);
+    const enamiExpired = isIsoDateExpired(enamiEffectiveExpiry);
     const block06HasException =
         enamiExpired ||
         activeAlerts.some((a) => resolveAlertTargetTab(a) === 'ENAMI' && a.severity === 'CRITICAL');
 
     // ── Bloque 07 (Opcional): Compradores ────────────────────────────────────────
+    const buyersSummary = project.buyersSummary ?? project.offtakeSummary;
     const offtakeDigests = useMemo(
         () =>
             digests.filter(
@@ -702,10 +701,15 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
         [digests]
     );
     const showOfftakeBlock = Boolean(
-        (project.offtakeSummary?.activeContractCount ?? 0) > 0 || offtakeDigests.length > 0
+        (buyersSummary?.activeContractCount ?? 0) > 0 ||
+            (project.offtakeSummary?.activeContractCount ?? 0) > 0 ||
+            offtakeDigests.length > 0
     );
     const offtakeBuyersDisplay = useMemo(() => {
         const names = new Set<string>();
+        for (const b of buyersSummary?.buyers || []) {
+            if (b.trim()) names.add(b.trim());
+        }
         for (const b of project.offtakeSummary?.buyers || []) {
             if (b.trim()) names.add(b.trim());
         }
@@ -713,9 +717,19 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
             if (d.buyerEntityName?.trim()) names.add(d.buyerEntityName.trim());
         }
         return Array.from(names).join(', ') || null;
-    }, [offtakeDigests, project.offtakeSummary?.buyers]);
+    }, [buyersSummary?.buyers, offtakeDigests, project.offtakeSummary?.buyers]);
+
+    const buyersEffectiveTms =
+        typeof buyersSummary?.totalMonthlyTms === 'number'
+            ? buyersSummary.totalMonthlyTms
+            : typeof project.offtakeSummary?.totalMonthlyTms === 'number'
+              ? project.offtakeSummary.totalMonthlyTms
+              : null;
 
     const earliestOfftakeExpiry = useMemo(() => {
+        if (buyersSummary?.earliestExpiryDate) {
+            return buyersSummary.earliestExpiryDate;
+        }
         if (project.offtakeSummary?.earliestExpiryDate) {
             return project.offtakeSummary.earliestExpiryDate;
         }
@@ -725,16 +739,16 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
             .filter(Boolean)
             .sort();
         return dates[0] || null;
-    }, [offtakeDigests, project.offtakeSummary?.earliestExpiryDate]);
+    }, [buyersSummary?.earliestExpiryDate, offtakeDigests, project.offtakeSummary?.earliestExpiryDate]);
 
     const operationalOfftakeHighlights = useMemo(() => {
         const highlights: string[] = [];
         for (const d of offtakeDigests) {
             for (const f of d.criticalFacts || []) {
-                if (hidePrivateEconomicTerms && isPrivateCommercialFact(f.section, f.label, f.unit)) {
+                if (hidePrivateEconomicTerms && isPrivateCommercialFact(f)) {
                     continue;
                 }
-                if (isPrivateCommercialFact(f.section, f.label, f.unit)) {
+                if (isPrivateCommercialFact(f)) {
                     continue;
                 }
                 const val = f.editedValue || f.value;
@@ -1067,7 +1081,7 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
                         )}
                         targetTab="INSTRUMENTO"
                         onNavigateTab={onNavigateTab}
-                        jumpLabel={t(`b2b_faenas.tab_instrumento_${instrumentCat}`)}
+                        jumpLabel={t('b2b_faenas.tab_sernageomin')}
                         hasException={block04HasException}
                     />
                     <div>
@@ -1140,7 +1154,7 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
                                 value={
                                     [
                                         enamiPadron?.padronNumber?.trim() || null,
-                                        formatIsoToChileanDate(enamiPadron?.expiryDate),
+                                        formatIsoToChileanDate(enamiEffectiveExpiry),
                                     ]
                                         .filter(Boolean)
                                         .join(' · ') || null
@@ -1148,10 +1162,10 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
                                 copyable={Boolean(enamiPadron?.padronNumber?.trim())}
                                 exception={enamiExpired ? 'critical' : null}
                             />
-                            {typeof enamiPadron?.authorizedMonthlyTms === 'number' && (
+                            {enamiEffectiveTms !== null && (
                                 <FaenaSpecRow
                                     label={t('b2b_faenas.enami_quota_tms', 'Cuota Autorizada')}
-                                    value={`${enamiPadron.authorizedMonthlyTms.toLocaleString('es-CL')} TMS/mes`}
+                                    value={`${enamiEffectiveTms.toLocaleString('es-CL')} ${t('b2b_faenas.unit_tms_month')}`}
                                 />
                             )}
                         </div>
@@ -1175,10 +1189,10 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
                                 value={offtakeBuyersDisplay}
                                 mono={false}
                             />
-                            {typeof project.offtakeSummary?.totalMonthlyTms === 'number' && (
+                            {buyersEffectiveTms !== null && (
                                 <FaenaSpecRow
                                     label={t('b2b_faenas.offtake_quota_tms', 'Cuota Comprometida')}
-                                    value={`${project.offtakeSummary.totalMonthlyTms.toLocaleString('es-CL')} TMS/mes`}
+                                    value={`${buyersEffectiveTms.toLocaleString('es-CL')} ${t('b2b_faenas.unit_tms_month')}`}
                                 />
                             )}
                             {earliestOfftakeExpiry && (

@@ -75,7 +75,8 @@ export async function runP4InstrumentExtractor(params: {
                     '   - Reporta la altitud media de la faena en `elevationM` y `locationHints.elevationM` (ej. `1350` para `1.350 m.s.n.m.`) y el sector minero en `locationHints.siteSector` (ej. `SIERRA VALENZUELA`).',
                     '   - Reporta la coordenada UTM principal (Boca Mina o centro de faena) en `locationHints.eastingM`, `locationHints.northingM`, `locationHints.utmZone`, `locationHints.datum` y `locationHints.utmCoordinate`.',
                     '5. IDENTIFICACIÓN TÉCNICA Y CONCESIONAL: extrae `rolNacionalMinero` (ej. `02201-7468-9`), `surfaceHa` (hectáreas, ej. `52`), `cantidadPertenencias` (entero, ej. `14`), `concessionsCovered[]` (`{concessionName, rolNacionalMinero, surfaceHa}`), `projectCode` (ej. `RPM-19.1_12315`), `mineralTargets[]` (ej. `["Óxidos de cobre"]`), `authorizedMonthlyTpm`, `extractionMethod`, `resolutionNumber`, `resolutionDate`, `notificationDate`, `expiryDate`, `usefulLifeYears`, `rawExpiryText`, `rcaNumber` y `art21NoticeDate`.',
-                    '6. PLAN DE CIERRE LEY 20.551 (CRÍTICO): busca en Considerandos y Resuelvos toda referencia a Resolución Exenta que aprueba el Plan de Cierre (ej. `Resolución Exenta N° 063/2023`), extrayendo `closurePlanResolution`, `closurePlanResolutionDate` (`YYYY-MM-DD`), `closurePlanUsefulLifeYears` (años de vida útil del Plan de Cierre, ej. `2`), `closurePlanExpiryDate` (`YYYY-MM-DD` si se indica) y `closurePlanType` ("EXEMPT_DM"|"SIMPLIFIED"|"GENERAL"|"PENDING").',
+                    '6. PLAN DE CIERRE LEY 20.551 (CRÍTICO): busca en Considerandos y Resuelvos toda referencia a Resolución Exenta que aprueba el Plan de Cierre (ej. `Resolución Exenta N° 063/2023`), extrayendo `closurePlanResolution`, `closurePlanResolutionDate` (`YYYY-MM-DD`), `closurePlanUsefulLifeYears` (años de vida útil del Plan de Cierre, ej. `2`), `closurePlanExpiryDate` (`YYYY-MM-DD` si se indica), `closurePlanType` ("EXEMPT_DM"|"SIMPLIFIED"|"GENERAL"|"PENDING"), `closurePlanFinancialGuaranteeClpOrUf` (garantía financiera literal en CLP o UF si existe) y `closurePlanAuditDueDate` (`YYYY-MM-DD` si figura auditoría quinquenal/periódica).',
+                    '6b. MODIFICACIONES, PRÓRROGAS Y BASE DE VENCIMIENTO: extrae `amendments[]` (`{ resolutionNumber, resolutionDate, summary, newExpiryDate, newMonthlyTpm, sourcePage }`), `extensions[]` (`{ label, extendedUntilDate, resolutionNumber, sourcePage }`) y `expiryBasis` ("EXPLICITA_RESOLUCION" | "NOTIFICACION" | "INDEFINIDA_CONDICIONADA" | "EXPLICIT_DATE" | "COMPUTED_FROM_USEFUL_LIFE" | "RELATIVE_FROM_NOTIFICATION" | "UNVERIFIED").',
                     '7. COMUNA DECLARADA Y CONDICIONES RESOLUTORIAS: reporta en `siteCommuneDeclared` la comuna declarada en tablas técnicas/ubicación (aunque difiera de la cabecera, ej. `Mejillones` vs `Antofagasta`), y en `contractConditionNote` cualquier cláusula que condicione la vigencia del PEC/DM a la duración del contrato de arriendo o título de tercero.',
                     '8. Redacta `executiveSummary` técnico y conciso (máx. 6 líneas, cero marketing) sintetizando resolución, capacidad mensual/anual, método de explotación, vida útil, mineral objetivo, plan de cierre y condiciones operativas clave.',
                     '9. Captura en `criticalFacts[]` hechos operativos/regulatorios clave (dotación/experto DS 132, explosivos DGMN/polvorín, botaderos, canchas de acopio, taludes, RCA/SEIA, garantía financiera Ley 20.551, coordenadas UTM de labores, compromisos y restricciones técnicas) con `sourcePage` y `verbatimExcerpt`.',
@@ -148,7 +149,7 @@ export async function runP4InstrumentExtractor(params: {
     });
 
     const cleanExpDate = derivedExpiry.expiryDate;
-    const expiryBasis = derivedExpiry.expiryBasis;
+    const expiryBasis = hydrated.expiryBasis || derivedExpiry.expiryBasis;
 
     // Derivación determinista de expiración del Plan de Cierre Ley 20.551
     // Ej: Res. Ex. 063/2023 (`2023-02-07`) + `closurePlanUsefulLifeYears: 2` -> `2025-02-07`
@@ -187,10 +188,25 @@ export async function runP4InstrumentExtractor(params: {
             ? 'REGIMEN_GENERAL_MEDIANA'
             : 'PROYECTO_MINERO_PEQUENA');
 
+    const mediaIdsByPage = new Map<number, string[]>();
+    for (const m of visualHarvest.media || []) {
+        if (typeof m.sourcePage === 'number' && m.mediaId) {
+            const list = mediaIdsByPage.get(m.sourcePage) || [];
+            if (!list.includes(m.mediaId)) list.push(m.mediaId);
+            mediaIdsByPage.set(m.sourcePage, list);
+        }
+    }
+
     const criticalFacts: DynamicContractFact[] = enrichFactsWithEvidenceRef(
         hydrated.criticalFacts || [],
         'inst_fact'
-    );
+    ).map((f) => {
+        const linked = mediaIdsByPage.get(f.sourcePage);
+        if (linked && linked.length > 0 && (!f.linkedMediaIds || f.linkedMediaIds.length === 0)) {
+            return { ...f, linkedMediaIds: linked };
+        }
+        return f;
+    });
     const baseDeadlines: DynamicExtractedDeadline[] = enrichDeadlinesWithEvidenceRef(
         hydrated.extractedDeadlines || [],
         'inst_dl'
@@ -289,6 +305,15 @@ export async function runP4InstrumentExtractor(params: {
         projectCode: hydrated.projectCode || null,
         closurePlanResolution: hydrated.closurePlanResolution || null,
         closurePlanType: hydrated.closurePlanType || null,
+        closurePlanFinancialGuaranteeClpOrUf:
+            hydrated.closurePlanFinancialGuaranteeClpOrUf || null,
+        closurePlanAuditDueDate: normalizeIsoDateOrNull(hydrated.closurePlanAuditDueDate),
+        ...(Array.isArray(hydrated.amendments) && hydrated.amendments.length > 0
+            ? { amendments: hydrated.amendments }
+            : {}),
+        ...(Array.isArray(hydrated.extensions) && hydrated.extensions.length > 0
+            ? { extensions: hydrated.extensions }
+            : {}),
         rcaNumber: hydrated.rcaNumber || null,
         art21NoticeDate: cleanArt21Date,
         extractionMethod: hydrated.extractionMethod || null,
@@ -367,10 +392,8 @@ export async function runP4InstrumentExtractor(params: {
         });
     }
 
-    const effectiveLegalExpiryDate = computeEffectiveLegalExpiryDate(
-        computeEffectiveLegalExpiryDate(cleanExpDate, cleanClosureExpDate),
-        ctx.project?.effectiveLegalExpiryDate ?? null
-    );
+    // Aislamiento P4: sin cruce anticipado contra `ctx.project.effectiveLegalExpiryDate` (vive en P8).
+    const effectiveLegalExpiryDate = computeEffectiveLegalExpiryDate(cleanExpDate, cleanClosureExpDate);
 
     return {
         mode: 'HYBRID_SERNAGEOMIN_INSTRUMENT',
@@ -422,10 +445,22 @@ export async function runP4InstrumentExtractor(params: {
                         ? hydrated.closurePlanUsefulLifeYears
                         : undefined,
                 closurePlanType: hydrated.closurePlanType,
+                ...(hydrated.closurePlanFinancialGuaranteeClpOrUf
+                    ? { closurePlanFinancialGuaranteeClpOrUf: hydrated.closurePlanFinancialGuaranteeClpOrUf }
+                    : {}),
+                ...(normalizeIsoDateOrNull(hydrated.closurePlanAuditDueDate)
+                    ? { closurePlanAuditDueDate: normalizeIsoDateOrNull(hydrated.closurePlanAuditDueDate) }
+                    : {}),
+                ...(Array.isArray(hydrated.amendments) && hydrated.amendments.length > 0
+                    ? { amendments: hydrated.amendments }
+                    : {}),
+                ...(Array.isArray(hydrated.extensions) && hydrated.extensions.length > 0
+                    ? { extensions: hydrated.extensions }
+                    : {}),
                 rcaNumber: hydrated.rcaNumber,
                 siteCommuneDeclared: hydrated.siteCommuneDeclared || undefined,
                 contractConditionNote: hydrated.contractConditionNote || undefined,
-            },
+            } as any,
             ...(resolvedRol || resolvedSurfaceHa !== null || typeof hydrated.cantidadPertenencias === 'number'
                 ? {
                       tenure: {

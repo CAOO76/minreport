@@ -1,5 +1,9 @@
 import {
     computeEffectiveLegalExpiryDate,
+    type BuyersSummary,
+    type DynamicCrossCheckFlag,
+    type EnamiSummary,
+    type OfftakeSummary,
     type OperationalEligibility,
     type PassiveModuleSnapshot,
     type ProjectInstrumentSummary,
@@ -12,11 +16,13 @@ import {
     utmToWgs84WithDatum,
     type ChileanGeodeticDatum,
 } from '../geo/wgs84UtmProjection';
-import { deriveInstrumentExpiryDate } from './ChileanLegalDateParser';
+import { deriveInstrumentExpiryDate, parseChileanDateToIso } from './ChileanLegalDateParser';
 import {
     MiningComplianceAlertsEngine,
     type ReconcileProjectAlertsResult,
 } from './MiningComplianceAlertsEngine';
+import { evaluateOfftakeCrossCheckFlags } from './pillars/offtake-crosscheck';
+import { normalizePillarId } from './pillars/registry';
 import {
     parseChileanUtmFlexible,
     sanitizeUtmVerticesArray,
@@ -55,6 +61,7 @@ export type ConsolidationPillarSource =
     | 'P5_CLARIFICATION'
     | 'P6_ENAMI'
     | 'P7_OFFTAKE'
+    | 'P7_COMPRADORES'
     | 'SYSTEM_DERIVED';
 
 export interface FieldProvenanceEntry {
@@ -93,6 +100,10 @@ export interface ConsolidatedPureOutput {
     effectiveLegalExpirySource: 'INSTRUMENT' | 'CLOSURE_PLAN' | 'THIRD_PARTY_CONTRACT' | null;
     locationPrecision: 'EXACT_KMZ' | 'EXACT_UTM' | 'EXACT_GPS' | 'COMMUNE_CENTROID' | 'NONE';
     hasExactLocation: boolean;
+    enamiSummary: EnamiSummary;
+    buyersSummary: BuyersSummary;
+    offtakeSummary: OfftakeSummary;
+    offtakeCrossCheckFlags: DynamicCrossCheckFlag[];
     crossPillarEvidence: {
         rolByPillar: Record<string, string>;
         communeByPillar: Record<string, string>;
@@ -194,27 +205,49 @@ function parseTimestampMs(raw: unknown): number {
 
 function inferPillarFromDoc(doc: Record<string, any>): ConsolidationPillarSource | null {
     const explicit = stripAccentsUpper(doc.pillar || doc.sourcePillar || doc.slotHint);
-    if (explicit === 'P1_CDV' || explicit === 'CDV') return 'P1_CDV';
-    if (explicit === 'P2_TGR_CERT' || explicit === 'CERTIFICADO_PAGO') return 'P2_TGR_CERT';
-    if (explicit === 'P2_TGR_RECEIPT' || explicit === 'COMPROBANTE_TRANSACCION') return 'P2_TGR_RECEIPT';
-    if (explicit === 'P3_THIRD_PARTY' || explicit === 'CONTRATO_TERCERO') return 'P3_THIRD_PARTY';
-    if (
-        explicit === 'P4_INSTRUMENT' ||
-        explicit === 'PEC' ||
-        explicit === 'DECLARACION_MINERA' ||
-        explicit === 'RES_SERNAGEOMIN_PM' ||
-        explicit === 'RES_SERNAGEOMIN_DM'
-    ) {
-        return 'P4_INSTRUMENT';
+    if (explicit) {
+        try {
+            const canonical = normalizePillarId(explicit);
+            switch (canonical) {
+                case 'P1_CDV':
+                    return 'P1_CDV';
+                case 'P2_TGR': {
+                    if (explicit === 'P2_TGR_CERT' || explicit === 'CERTIFICADO_PAGO') {
+                        return 'P2_TGR_CERT';
+                    }
+                    if (explicit === 'P2_TGR_RECEIPT' || explicit === 'COMPROBANTE_TRANSACCION') {
+                        return 'P2_TGR_RECEIPT';
+                    }
+                    const sub = stripAccentsUpper(
+                        doc.documentSubtype ||
+                            doc.tgrDocumentSubtype ||
+                            doc.structuredProposal?.tgrPatent?.documentSubtype
+                    );
+                    return sub === 'COMPROBANTE_TRANSACCION' ? 'P2_TGR_RECEIPT' : 'P2_TGR_CERT';
+                }
+                case 'P3_THIRD_PARTY':
+                    return 'P3_THIRD_PARTY';
+                case 'P4_SERNAGEOMIN':
+                    return 'P4_INSTRUMENT';
+                case 'P5_KYC_CLARIFICATION':
+                    return 'P5_CLARIFICATION';
+                case 'P6_ENAMI':
+                    return 'P6_ENAMI';
+                case 'P7_COMPRADORES':
+                    return 'P7_OFFTAKE';
+                case 'P8_CONSOLIDATION':
+                    break;
+            }
+        } catch {
+            // Seguir con inferencia por `documentCategory`
+        }
     }
-    if (explicit === 'P5_CLARIFICATION' || explicit === 'ACLARACION_DOCUMENTAL') return 'P5_CLARIFICATION';
-    if (explicit === 'P6_ENAMI') return 'P6_ENAMI';
-    if (explicit === 'P7_OFFTAKE') return 'P7_OFFTAKE';
 
     const cat = stripAccentsUpper(doc.documentCategory);
     if (cat === 'CDV') return 'P1_CDV';
     if (cat === 'CONTRATO_TERCERO') return 'P3_THIRD_PARTY';
     if (cat === 'RES_SERNAGEOMIN_PM' || cat === 'RES_SERNAGEOMIN_DM') return 'P4_INSTRUMENT';
+    if (cat === 'CARPETA_SII' || cat === 'PODERES_RES_CBR' || cat === 'OTRO') return 'P5_CLARIFICATION';
     if (cat === 'PATENTE_TGR') {
         const sub = stripAccentsUpper(
             doc.documentSubtype ||
@@ -616,6 +649,13 @@ export function consolidateProjectStatePure(input: ConsolidatedPureInput): Conso
     const p2Receipt = latestByPillar('P2_TGR_RECEIPT');
     const p3ThirdParty = latestByPillar('P3_THIRD_PARTY');
     const p4Instrument = latestByPillar('P4_INSTRUMENT');
+    const p5Clarification = latestByPillar('P5_CLARIFICATION');
+    const p6EnamiRecords = records.filter((r) => r.pillar === 'P6_ENAMI');
+    const p7BuyerRecords = records.filter(
+        (r) => r.pillar === 'P7_OFFTAKE' || r.pillar === 'P7_COMPRADORES'
+    );
+    const p6Enami = p6EnamiRecords[0];
+    const p7Compradores = p7BuyerRecords[0];
 
     const projectPatch: Record<string, any> = {};
     const tenurePatch: Record<string, any> = {};
@@ -892,8 +932,36 @@ export function consolidateProjectStatePure(input: ConsolidatedPureInput): Conso
         if (derivedInstExp.expiryDate) {
             nextSern.expiryDate = derivedInstExp.expiryDate;
             nextDigest.expiryDate = derivedInstExp.expiryDate;
-            nextDigest.expiryBasis = derivedInstExp.expiryBasis;
+            nextDigest.expiryBasis = p4Digest?.expiryBasis || derivedInstExp.expiryBasis;
             setProv('sernageomin.expiryDate', 'P4_INSTRUMENT', p4Instrument.casSha256);
+        } else if (p4Digest?.expiryBasis) {
+            nextDigest.expiryBasis = p4Digest.expiryBasis;
+        }
+        if (p4Digest?.closurePlanFinancialGuaranteeClpOrUf || p4Sern?.closurePlanFinancialGuaranteeClpOrUf) {
+            const guar = cleanString(
+                p4Digest?.closurePlanFinancialGuaranteeClpOrUf || p4Sern?.closurePlanFinancialGuaranteeClpOrUf
+            );
+            if (guar) {
+                nextSern.closurePlanFinancialGuaranteeClpOrUf = guar;
+                nextDigest.closurePlanFinancialGuaranteeClpOrUf = guar;
+            }
+        }
+        if (p4Digest?.closurePlanAuditDueDate || p4Sern?.closurePlanAuditDueDate) {
+            const auditDue = cleanString(
+                p4Digest?.closurePlanAuditDueDate || p4Sern?.closurePlanAuditDueDate
+            );
+            if (auditDue) {
+                nextSern.closurePlanAuditDueDate = auditDue;
+                nextDigest.closurePlanAuditDueDate = auditDue;
+            }
+        }
+        if (Array.isArray(p4Digest?.amendments) && p4Digest!.amendments.length > 0) {
+            nextSern.amendments = p4Digest!.amendments;
+            nextDigest.amendments = p4Digest!.amendments;
+        }
+        if (Array.isArray(p4Digest?.extensions) && p4Digest!.extensions.length > 0) {
+            nextSern.extensions = p4Digest!.extensions;
+            nextDigest.extensions = p4Digest!.extensions;
         }
         const monthlyTpm = cleanPositiveNumber(
             p4Digest?.authorizedMonthlyTpm ?? p4Sern?.authorizedMonthlyTpm
@@ -1381,6 +1449,302 @@ export function consolidateProjectStatePure(input: ConsolidatedPureInput): Conso
         setProv('effectiveLegalExpiryDate', 'SYSTEM_DERIVED');
     }
 
+    // ── 9b. P5_CLARIFICATION, P6_ENAMI, P7_COMPRADORES y `offtakeDigests` ──
+    if (p5Clarification) {
+        setProv('clarification.latest', 'P5_CLARIFICATION', p5Clarification.casSha256);
+    }
+
+    const existingEnamiPadron =
+        projectData.enamiPadron && typeof projectData.enamiPadron === 'object'
+            ? (projectData.enamiPadron as Record<string, any>)
+            : null;
+
+    const p6StructuredEnami =
+        p6Enami?.structured?.enamiPadron && typeof p6Enami.structured.enamiPadron === 'object'
+            ? (p6Enami.structured.enamiPadron as Record<string, any>)
+            : null;
+
+    if (p6Enami) {
+        setProv('enamiPadron', 'P6_ENAMI', p6Enami.casSha256);
+    }
+    if (p7Compradores) {
+        setProv('buyers.latest', 'P7_OFFTAKE', p7Compradores.casSha256);
+    }
+
+    const isEnamiDigestDoc = (doc: Record<string, any>): boolean => {
+        const cat = stripAccentsUpper(doc.documentCategory);
+        return cat.startsWith('ENAMI_');
+    };
+
+    const extractDigestMonthlyTmsSafe = (d: Record<string, any>): number | null => {
+        for (const cand of [
+            d.monthlyVolumeLimitTms,
+            d.authorizedMonthlyTms,
+            d.monthlyTms,
+            d.committedMonthlyTms,
+        ]) {
+            const n = typeof cand === 'number' ? cand : Number(cand);
+            if (Number.isFinite(n) && n > 0) return n;
+        }
+        if (Array.isArray(d.criticalFacts)) {
+            for (const f of d.criticalFacts) {
+                if (!f || typeof f !== 'object') continue;
+                const label = stripAccentsUpper(f.label);
+                const unit = stripAccentsUpper(f.unit);
+                if (/\b(CUPO|TONELAJE|VOLUMEN|TMS\/MES|TMH\/MES|MENSUAL)\b/.test(label) || /\bTMS\b/.test(unit)) {
+                    const m = String(f.editedValue ?? f.value ?? '').replace(/\./g, '').replace(',', '.').match(/(\d+(?:\.\d+)?)/);
+                    if (m) {
+                        const n = Number(m[1]);
+                        if (Number.isFinite(n) && n > 0) return n;
+                    }
+                }
+            }
+        }
+        return null;
+    };
+
+    const extractDigestExpiryIsoSafe = (d: Record<string, any>): string | null => {
+        for (const cand of [
+            d.effectiveTo,
+            d.contractEndDate,
+            d.expiryDate,
+            d.endDate,
+            d.enamiExpiryDate,
+            d.effectiveDates?.endsAt,
+        ]) {
+            const iso = parseChileanDateToIso(cand);
+            if (iso) return iso;
+        }
+        if (Array.isArray(d.extractedDeadlines)) {
+            for (const dl of d.extractedDeadlines) {
+                const text = stripAccentsUpper(`${dl?.label || ''} ${dl?.consequence || ''}`);
+                if (/(VENCIM|EXPIR|TERMIN|FIN\s+DE\s+CONTRATO)/.test(text)) {
+                    const iso = parseChileanDateToIso(dl?.dueDate);
+                    if (iso) return iso;
+                }
+            }
+        }
+        return null;
+    };
+
+    const todayIsoUtc = new Date(nowMs).toISOString().slice(0, 10);
+    const todayUtcMs = Date.parse(`${todayIsoUtc}T00:00:00.000Z`);
+
+    const offtakeDigestsList = Array.isArray(input.offtakeDigests) ? input.offtakeDigests : [];
+    const seenEnamiBuyers = new Set<string>();
+    const enamiBuyers: string[] = [];
+    const seenEnamiPlants = new Set<string>();
+    const enamiPlants: string[] = [];
+    let enamiActiveCount = 0;
+    let enamiMonthlyTmsTotal = 0;
+    let enamiHasTms = false;
+    let enamiEarliestExpiry: string | null = null;
+
+    const seenPrivateBuyers = new Set<string>();
+    const privateBuyers: string[] = [];
+    let privateActiveCount = 0;
+    let privateMonthlyTmsTotal = 0;
+    let privateHasTms = false;
+    let privateEarliestExpiry: string | null = null;
+
+    const allBuyers: string[] = [];
+    const seenAllBuyers = new Set<string>();
+
+    const allCandidateCommercialEntries: Array<{ data: Record<string, any>; isEnami: boolean }> = [];
+    for (const item of offtakeDigestsList) {
+        const d = item.data || {};
+        allCandidateCommercialEntries.push({ data: d, isEnami: isEnamiDigestDoc(d) });
+    }
+
+    // Incorporar evidencia P6/P7 si aún no está reflejada en `offtakeDigests` por CAS SHA-256
+    const digestShaSet = new Set(
+        offtakeDigestsList.map((d) => cleanString(d.data?.casSha256).toLowerCase()).filter(Boolean)
+    );
+    for (const rec of p6EnamiRecords) {
+        if (rec.casSha256 && digestShaSet.has(rec.casSha256.toLowerCase())) continue;
+        allCandidateCommercialEntries.push({
+            data: {
+                ...(rec.raw || {}),
+                ...(rec.structured?.enamiPadron || {}),
+                documentCategory: rec.raw?.documentCategory || 'ENAMI_PADRON',
+                buyerEntityName: rec.raw?.buyerEntityName || 'ENAMI',
+            },
+            isEnami: true,
+        });
+    }
+    for (const rec of p7BuyerRecords) {
+        if (rec.casSha256 && digestShaSet.has(rec.casSha256.toLowerCase())) continue;
+        allCandidateCommercialEntries.push({
+            data: {
+                ...(rec.raw || {}),
+                documentCategory: rec.raw?.documentCategory || 'PRIVATE_BUYER_CONTRACT',
+            },
+            isEnami: false,
+        });
+    }
+
+    const pushUniqueString = (target: string[], seen: Set<string>, raw: unknown, max = 30) => {
+        const val = cleanString(raw);
+        if (!val) return;
+        const norm = stripAccentsUpper(val);
+        if (!norm || seen.has(norm) || target.length >= max) return;
+        seen.add(norm);
+        target.push(val.slice(0, 160));
+    };
+
+    for (const entry of allCandidateCommercialEntries) {
+        const d = entry.data;
+        const expiryIso = extractDigestExpiryIsoSafe(d);
+        const expiryMs = expiryIso ? Date.parse(`${expiryIso}T00:00:00.000Z`) : null;
+        if (expiryMs !== null && Number.isFinite(expiryMs) && expiryMs < todayUtcMs) {
+            continue;
+        }
+        const monthlyTms = extractDigestMonthlyTmsSafe(d);
+        const buyerName = cleanString(d.buyerEntityName) || (entry.isEnami ? 'ENAMI' : '');
+        pushUniqueString(allBuyers, seenAllBuyers, buyerName);
+
+        if (entry.isEnami) {
+            enamiActiveCount += 1;
+            pushUniqueString(enamiBuyers, seenEnamiBuyers, buyerName);
+            if (Array.isArray(d.enabledPlants)) {
+                for (const pl of d.enabledPlants) pushUniqueString(enamiPlants, seenEnamiPlants, pl, 30);
+            }
+            if (Array.isArray(d.enamiEnabledPlants)) {
+                for (const pl of d.enamiEnabledPlants) pushUniqueString(enamiPlants, seenEnamiPlants, pl, 30);
+            }
+            if (expiryIso) {
+                enamiEarliestExpiry = computeEffectiveLegalExpiryDate(enamiEarliestExpiry, expiryIso);
+            }
+            if (monthlyTms !== null && monthlyTms > 0) {
+                enamiHasTms = true;
+                enamiMonthlyTmsTotal += monthlyTms;
+            }
+        } else {
+            privateActiveCount += 1;
+            pushUniqueString(privateBuyers, seenPrivateBuyers, buyerName);
+            if (expiryIso) {
+                privateEarliestExpiry = computeEffectiveLegalExpiryDate(privateEarliestExpiry, expiryIso);
+            }
+            if (monthlyTms !== null && monthlyTms > 0) {
+                privateHasTms = true;
+                privateMonthlyTmsTotal += monthlyTms;
+            }
+        }
+    }
+
+    // Incorporar padrón ENAMI maestro en `projectData.enamiPadron` si aún no está contabilizado
+    const padronSource = p6StructuredEnami || existingEnamiPadron;
+    if (padronSource) {
+        if (Array.isArray(padronSource.enabledPlants)) {
+            for (const pl of padronSource.enabledPlants) {
+                pushUniqueString(enamiPlants, seenEnamiPlants, pl, 30);
+            }
+        }
+        if (enamiActiveCount === 0 && padronSource.enrolled === true) {
+            const pExp = parseChileanDateToIso(padronSource.expiryDate ?? padronSource.effectiveTo);
+            const pExpMs = pExp ? Date.parse(`${pExp}T00:00:00.000Z`) : null;
+            if (pExpMs === null || pExpMs >= todayUtcMs) {
+                enamiActiveCount = 1;
+                pushUniqueString(enamiBuyers, seenEnamiBuyers, 'ENAMI');
+                pushUniqueString(allBuyers, seenAllBuyers, 'ENAMI');
+                if (pExp) {
+                    enamiEarliestExpiry = computeEffectiveLegalExpiryDate(enamiEarliestExpiry, pExp);
+                }
+                const pTms = cleanPositiveNumber(padronSource.authorizedMonthlyTms);
+                if (pTms !== null) {
+                    enamiHasTms = true;
+                    enamiMonthlyTmsTotal += pTms;
+                }
+            }
+        }
+    }
+
+    const enamiSummary: EnamiSummary = {
+        activeContractCount: enamiActiveCount,
+        totalMonthlyTms: enamiHasTms ? Number(enamiMonthlyTmsTotal.toFixed(3)) : null,
+        earliestExpiryDate: enamiEarliestExpiry,
+        buyers: enamiBuyers,
+        enabledPlants: enamiPlants,
+    };
+
+    const buyersSummary: BuyersSummary = {
+        activeContractCount: privateActiveCount,
+        totalMonthlyTms: privateHasTms ? Number(privateMonthlyTmsTotal.toFixed(3)) : null,
+        earliestExpiryDate: privateEarliestExpiry,
+        buyers: privateBuyers,
+    };
+
+    const combinedMonthlyTms =
+        (enamiSummary.totalMonthlyTms ?? 0) + (buyersSummary.totalMonthlyTms ?? 0);
+    const offtakeSummary: OfftakeSummary = {
+        activeContractCount: enamiSummary.activeContractCount + buyersSummary.activeContractCount,
+        buyers: allBuyers,
+        totalMonthlyTms: enamiHasTms || privateHasTms ? Number(combinedMonthlyTms.toFixed(3)) : null,
+        earliestExpiryDate: computeEffectiveLegalExpiryDate(
+            enamiSummary.earliestExpiryDate,
+            buyersSummary.earliestExpiryDate
+        ),
+    };
+
+    projectPatch.enamiSummary = enamiSummary;
+    projectPatch.buyersSummary = buyersSummary;
+    projectPatch.offtakeSummary = offtakeSummary;
+
+    // Ejecutar cruces deterministas P8 (cupo ENAMI/COMPRADORES vs SERNAGEOMIN, vigencia arriendo P3 vs ENAMI/contratos)
+    const consolidatedProjectForCrossCheck = {
+        ...projectData,
+        ...projectPatch,
+        projectId: input.projectId,
+        tenantId: input.tenantId,
+        sernageomin: mergedSern,
+        effectiveLegalExpiryDate: effectiveLegalExpiryDate ?? projectData.effectiveLegalExpiryDate ?? null,
+    };
+    const mergedTenuresForCrossCheck = tenures.map((t, idx) =>
+        idx === 0 ? { ...t.data, ...tenurePatch } : t.data
+    );
+    if (mergedTenuresForCrossCheck.length === 0 && Object.keys(tenurePatch).length > 0) {
+        mergedTenuresForCrossCheck.push(tenurePatch);
+    }
+
+    const offtakeCrossCheckFlags: DynamicCrossCheckFlag[] = [];
+    const seenCrossCodes = new Set<string>();
+    const appendUniqueCrossFlag = (flag: DynamicCrossCheckFlag) => {
+        if (!seenCrossCodes.has(flag.flagCode)) {
+            seenCrossCodes.add(flag.flagCode);
+            offtakeCrossCheckFlags.push(flag);
+        }
+    };
+
+    if (enamiSummary.activeContractCount > 0 || buyersSummary.activeContractCount > 0) {
+        const evaluatedFlags = evaluateOfftakeCrossCheckFlags({
+            project: consolidatedProjectForCrossCheck as any,
+            existingTenures: mergedTenuresForCrossCheck as any,
+            contractEndDate: offtakeSummary.earliestExpiryDate,
+            monthlyVolumeLimitTms: offtakeSummary.totalMonthlyTms,
+        });
+        for (const fl of evaluatedFlags) {
+            appendUniqueCrossFlag(fl);
+        }
+        // También verificar específicamente si algún contrato/padrón individual supera el vencimiento legal P3/SERNAGEOMIN
+        for (const entry of allCandidateCommercialEntries) {
+            const singleExpiry = extractDigestExpiryIsoSafe(entry.data);
+            const singleTms = extractDigestMonthlyTmsSafe(entry.data);
+            if (!singleExpiry && !singleTms) continue;
+            const singleFlags = evaluateOfftakeCrossCheckFlags({
+                project: consolidatedProjectForCrossCheck as any,
+                existingTenures: mergedTenuresForCrossCheck as any,
+                contractEndDate: singleExpiry,
+                monthlyVolumeLimitTms: singleTms,
+                extractedDeadlines: Array.isArray(entry.data.extractedDeadlines)
+                    ? entry.data.extractedDeadlines
+                    : undefined,
+            });
+            for (const fl of singleFlags) {
+                appendUniqueCrossFlag(fl);
+            }
+        }
+    }
+
     // ── 10. Resúmenes O(1) (`ownershipSummary`, `instrumentSummary`, `passiveModuleSnapshot`, `crossPillarEvidence`) ──
     const titleType = (cleanString(mergedTenure.exploitationTitleType) || 'OWNED') as any;
     const isOwn = titleType === 'OWNED';
@@ -1458,6 +1822,10 @@ export function consolidateProjectStatePure(input: ConsolidatedPureInput): Conso
         effectiveLegalExpirySource,
         locationPrecision,
         hasExactLocation,
+        enamiSummary,
+        buyersSummary,
+        offtakeSummary,
+        offtakeCrossCheckFlags,
         crossPillarEvidence,
     };
 }

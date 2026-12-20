@@ -19,7 +19,8 @@ import FaenaDominioTab from './FaenaDominioTab';
 import FaenaPatenteTab, { type TgrUploadSlotHint } from './FaenaPatenteTab';
 import FaenaTipoUsoTab, { type ThirdPartyManualDraft } from './FaenaTipoUsoTab';
 import FaenaInstrumentoTab from './FaenaInstrumentoTab';
-import FaenaCommercialTab, { type CommercialSubTab } from './FaenaCommercialTab';
+import FaenaEnamiTab from './FaenaEnamiTab';
+import FaenaPoderesCompraTab from './FaenaPoderesCompraTab';
 import {
     extractCoordsFromProject,
     extractUtmFromProject,
@@ -66,7 +67,8 @@ type ShellTab =
     | 'PATENTE'
     | 'TIPO_USO'
     | 'INSTRUMENTO'
-    | 'COMERCIAL'
+    | 'ENAMI'
+    | 'PODERES_COMPRA'
     | 'UBICACION';
 
 type ContextualUploadKind =
@@ -137,7 +139,6 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
     const [uploadingDocKind, setUploadingDocKind] = useState<UploadingDocBucket>(null);
 
     const [activeTab, setActiveTab] = useState<ShellTab>('OVERVIEW');
-    const [commercialSubTab, setCommercialSubTab] = useState<CommercialSubTab>('ENAMI');
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
     const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
 
@@ -274,30 +275,26 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
         if (selectedProjectId) {
             setEditingGeneral(false);
             setActiveTab('OVERVIEW');
-            setCommercialSubTab('ENAMI');
             void loadProjectDetail(selectedProjectId);
         } else {
             setDetail(null);
         }
     }, [selectedProjectId, loadProjectDetail]);
 
-    const handleNavigateTab = useCallback((tab: FaenaTab | ShellTab) => {
-        if (tab === 'ENAMI') {
-            setActiveTab('COMERCIAL');
-            setCommercialSubTab('ENAMI');
-            return;
-        }
-        if (tab === 'PODERES_COMPRA') {
-            setActiveTab('COMERCIAL');
-            setCommercialSubTab('COMPRADORES');
-            return;
-        }
-        if (tab === 'COMERCIAL') {
-            setActiveTab('COMERCIAL');
-            return;
-        }
-        setActiveTab(tab);
-    }, []);
+    const handleNavigateTab = useCallback(
+        (tab: FaenaTab | ShellTab | 'SERNAGEOMIN' | 'COMPRADORES') => {
+            if (tab === 'SERNAGEOMIN') {
+                setActiveTab('INSTRUMENTO');
+                return;
+            }
+            if (tab === 'COMPRADORES') {
+                setActiveTab('PODERES_COMPRA');
+                return;
+            }
+            setActiveTab(tab);
+        },
+        []
+    );
 
     const eligibleUpgradeManagers = useMemo(() => {
         return members.filter((m) => {
@@ -762,11 +759,11 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                     []),
             ];
             const publicFacts: DynamicContractFact[] = rawCandidateFacts.filter(
-                (f) => !isPrivateEconomicFact(f.section, f.label)
+                (f) => !isPrivateEconomicFact(f)
             );
             const privateEconFacts: DynamicContractFact[] = [
                 ...(ext.privateEconomicFacts || []),
-                ...rawCandidateFacts.filter((f) => isPrivateEconomicFact(f.section, f.label)),
+                ...rawCandidateFacts.filter((f) => isPrivateEconomicFact(f)),
             ];
             const deadlines: DynamicExtractedDeadline[] =
                 ext.instrumentDigest?.extractedDeadlines ||
@@ -2000,8 +1997,7 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
         );
     }
 
-    // ── VISTA 2: FICHA FULL-BLEED DE FAENA (7 PESTAÑAS DE 1 PALABRA) ──────────
-    const instrumentCat = project ? resolveInstrumentCategory(project) : 'PROYECTO';
+    // ── VISTA 2: FICHA FULL-BLEED DE FAENA (8 PESTAÑAS DE PRIMER NIVEL) ──────
     const isDraft = project?.lifecycleState === 'DRAFT';
     const eligibility = project
         ? resolveProjectRealEligibility(project, projectAlerts)
@@ -2031,8 +2027,9 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
         { id: 'DOMINIO', label: t('b2b_faenas.tab_dominio') },
         { id: 'PATENTE', label: t('b2b_faenas.tab_patente') },
         { id: 'TIPO_USO', label: t('b2b_faenas.tab_tipo_uso') },
-        { id: 'INSTRUMENTO', label: t(`b2b_faenas.tab_instrumento_${instrumentCat}`) },
-        { id: 'COMERCIAL', label: t('b2b_faenas.tab_comercial') },
+        { id: 'INSTRUMENTO', label: t('b2b_faenas.tab_sernageomin') },
+        { id: 'ENAMI', label: t('b2b_faenas.tab_enami') },
+        { id: 'PODERES_COMPRA', label: t('b2b_faenas.tab_poderes_compra') },
         { id: 'UBICACION', label: t('b2b_faenas.tab_ubicacion') },
     ];
 
@@ -2175,31 +2172,33 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
 
             {project && !loadingDetail && (
                 <>
-                    {/* Barra de 7 Pestañas de 1 Palabra (cero truncamiento) */}
+                    {/* Barra de 8 Pestañas de 1 Palabra (cero truncamiento) */}
                     <nav
                         aria-label={project.projectName}
-                        className="shrink-0 min-h-[48px] px-fib-21 border-b border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000] flex items-center gap-fib-8 overflow-x-auto"
+                        className="shrink-0 min-h-[48px] px-fib-21 border-b border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000] overflow-x-auto"
                     >
-                        {tabs.map((tab) => {
-                            const isActive = activeTab === tab.id;
-                            return (
-                                <button
-                                    key={tab.id}
-                                    type="button"
-                                    role="tab"
-                                    aria-selected={isActive}
-                                    onClick={() => setActiveTab(tab.id)}
-                                    className={cn(
-                                        'min-h-[48px] px-fib-13 py-fib-8 font-mono text-data-dense uppercase whitespace-nowrap border-0 border-b-2 bg-transparent cursor-pointer rounded-none shadow-none transition-colors shrink-0',
-                                        isActive
-                                            ? 'border-[#C68346] text-[#0F172A] dark:text-[#F3F4F6] font-bold'
-                                            : 'border-transparent text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
-                                    )}
-                                >
-                                    {tab.label}
-                                </button>
-                            );
-                        })}
+                        <div role="tablist" className="flex items-center gap-fib-8 min-w-max">
+                            {tabs.map((tab) => {
+                                const isActive = activeTab === tab.id;
+                                return (
+                                    <button
+                                        key={tab.id}
+                                        type="button"
+                                        role="tab"
+                                        aria-selected={isActive}
+                                        onClick={() => setActiveTab(tab.id)}
+                                        className={cn(
+                                            'min-h-[48px] px-fib-13 py-fib-8 font-mono text-data-dense uppercase whitespace-nowrap border-0 border-b-2 bg-transparent cursor-pointer rounded-none shadow-none transition-colors shrink-0',
+                                            isActive
+                                                ? 'border-[#C68346] text-[#0F172A] dark:text-[#F3F4F6] font-bold'
+                                                : 'border-transparent text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
+                                        )}
+                                    >
+                                        {tab.label}
+                                    </button>
+                                );
+                            })}
+                        </div>
                     </nav>
 
                     {/* Lienzo Operativo Full-Bleed */}
@@ -2313,35 +2312,44 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                             />
                         )}
 
-                        {activeTab === 'COMERCIAL' && (
-                            <FaenaCommercialTab
+                        {activeTab === 'ENAMI' && (
+                            <FaenaEnamiTab
                                 project={project}
                                 accountId={accountId}
                                 tenures={detail?.tenures || []}
                                 legalDocuments={detail?.legalDocuments || []}
                                 digests={detail?.digests || []}
-                                privateLegalRecords={
-                                    readOnly ? [] : detail?.privateLegalRecords || []
-                                }
                                 readOnly={readOnly}
                                 hidePrivateEconomicTerms={readOnly}
-                                uploadingEnami={uploadingDocKind === 'ENAMI'}
-                                uploadingOfftake={uploadingDocKind === 'PODERES_COMPRA'}
-                                activeSubTab={commercialSubTab}
-                                onChangeSubTab={setCommercialSubTab}
+                                uploading={uploadingDocKind === 'ENAMI'}
                                 onUploadEnamiPdf={
                                     readOnly
                                         ? undefined
                                         : (file, category) =>
                                               handleContextualPdfUpload(category, file)
                                 }
+                                onNavigateTab={handleNavigateTab}
+                            />
+                        )}
+
+                        {activeTab === 'PODERES_COMPRA' && (
+                            <FaenaPoderesCompraTab
+                                project={project}
+                                accountId={accountId}
+                                digests={detail?.digests || []}
+                                privateLegalRecords={
+                                    readOnly ? [] : detail?.privateLegalRecords || []
+                                }
+                                legalDocuments={detail?.legalDocuments || []}
+                                readOnly={readOnly}
+                                hidePrivateEconomicTerms={readOnly}
+                                uploading={uploadingDocKind === 'PODERES_COMPRA'}
                                 onUploadOfftakePdf={
                                     readOnly
                                         ? undefined
                                         : (file, category) =>
                                               handleContextualPdfUpload(category, file)
                                 }
-                                onNavigateTab={handleNavigateTab}
                             />
                         )}
 

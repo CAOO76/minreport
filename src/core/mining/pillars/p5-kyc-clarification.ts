@@ -259,7 +259,7 @@ export async function runP5KycLegalExtractor(params: {
             crossCheckFlags.push({
                 flagCode: 'INVALID_CHILEAN_RUT_MOD11',
                 severity: 'ATTENTION',
-                message: `RUT detectado en ${chk.field} (${chk.value}) no supera validación Módulo-11; requiere revisión manual HITL.`,
+                message: `RUT detectado en ${chk.field} (${chk.value}) no supera validación Módulo-11; requiere verificación manual.`,
             });
         }
     }

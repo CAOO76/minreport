@@ -12,7 +12,7 @@ import { type ExtractedPdfPageText } from '../../media/PdfPageExtractor';
 import { type EphemeralLegalTokenizer } from '../../privacy/ConfidentialityAirlockService';
 import { type InlineMediaPart } from '../../resilient-ai-client';
 import {
-    LegalStructuredExtractionAiSchema,
+    P1CdvOnlyAiSchema,
     type ExtractedLocationHints,
     type LegalDeterministicValidationReport,
     type MiningDocumentExtractionContext,
@@ -77,7 +77,7 @@ export async function runP1CdvExtractor(params: {
         tokenizer,
         singlePassMedia,
         singlePassRawNativeText: rawNativeCombined,
-        zodSchema: LegalStructuredExtractionAiSchema,
+        zodSchema: P1CdvOnlyAiSchema,
         buildPrompt: ({ windowHeader, tokenizedNativeText, isPdfMultimodal }) =>
             [
                 'Actúa como Especialista Legal-Regulatorio Minero en Chile (Conservador de Minas, Código de Minería Ley 18.248). Pilar P1: CDV (Certificado de Dominio Vigente / Hipotecas / Mensura).',
@@ -106,25 +106,12 @@ export async function runP1CdvExtractor(params: {
 
     const hydrated = tokenizer.rehydrateValue(rawLegalData);
 
-    // Aislamiento estricto P1_CDV: jamás heredar bloques de TGR, Terceros, SERNAGEOMIN ni ENAMI
-    const rawTenure = hydrated.structuredProposal?.tenure
+    // Aislamiento estricto P1_CDV garantizado por `P1CdvOnlyAiSchema`: jamás hereda bloques de TGR, Terceros, SERNAGEOMIN ni ENAMI
+    const rawTenure: Record<string, any> = hydrated.structuredProposal?.tenure
         ? { ...hydrated.structuredProposal.tenure }
         : {};
-    delete rawTenure.exploitationTitleType;
-    delete rawTenure.customTitleLabel;
-    delete rawTenure.thirdPartyGrantorName;
-    delete rawTenure.thirdPartyGrantorTaxId;
-    delete rawTenure.thirdPartyStartDate;
-    delete rawTenure.thirdPartyEndDate;
-    delete rawTenure.isIndefinite;
-    delete rawTenure.notaryOrRegistryRef;
-    delete rawTenure.repertorioNumber;
-    delete rawTenure.notarizationDate;
-    delete rawTenure.hipotecasInscribed;
-    delete rawTenure.hasCommercialFacultyEnami;
-    delete rawTenure.patentPayerParty;
 
-    const rawCdv = hydrated.structuredProposal?.cdv
+    const rawCdv: Record<string, any> | undefined = hydrated.structuredProposal?.cdv
         ? { ...hydrated.structuredProposal.cdv }
         : rawTenure.concessionName
         ? {
@@ -187,7 +174,7 @@ export async function runP1CdvExtractor(params: {
 
     if (rawCdv) {
         if (Array.isArray(rawCdv.utmVertices)) {
-            rawCdv.utmVertices = rawCdv.utmVertices.map((v) => {
+            rawCdv.utmVertices = rawCdv.utmVertices.map((v: any) => {
                 const utmText = v.rawCoordinate || '';
                 const parsedUtm = utmText
                     ? parseChileanUtmFlexible(utmText, rawTenure.region || hydrated.locationHints?.region)
@@ -220,7 +207,7 @@ export async function runP1CdvExtractor(params: {
             });
         }
         if (Array.isArray(rawCdv.concessions)) {
-            rawCdv.concessions = rawCdv.concessions.map((c) => ({
+            rawCdv.concessions = rawCdv.concessions.map((c: any) => ({
                 ...c,
                 evidenceRef: {
                     sourcePage: c.sourcePage,
@@ -235,7 +222,7 @@ export async function runP1CdvExtractor(params: {
             }));
         }
         if (Array.isArray(rawCdv.gravamenes)) {
-            rawCdv.gravamenes = rawCdv.gravamenes.map((g) => ({
+            rawCdv.gravamenes = rawCdv.gravamenes.map((g: any) => ({
                 ...g,
                 evidenceRef: {
                     sourcePage: g.sourcePage,
@@ -255,13 +242,13 @@ export async function runP1CdvExtractor(params: {
     const cdvVertexHints = Array.isArray(rawCdv?.utmVertices)
         ? rawCdv.utmVertices
               .filter(
-                  (v) =>
+                  (v: any) =>
                       typeof v.eastingM === 'number' &&
                       typeof v.northingM === 'number' &&
                       v.eastingM > 0 &&
                       v.northingM > 0
               )
-              .map((v) => ({
+              .map((v: any) => ({
                   label: v.label,
                   kind: 'CDV_VERTEX',
                   eastingM: v.eastingM as number,
@@ -311,6 +298,9 @@ export async function runP1CdvExtractor(params: {
             ? {
                   cdv: {
                       ...rawCdv,
+                      concessions: Array.isArray(rawCdv.concessions) ? rawCdv.concessions : [],
+                      gravamenes: Array.isArray(rawCdv.gravamenes) ? rawCdv.gravamenes : [],
+                      utmVertices: Array.isArray(rawCdv.utmVertices) ? rawCdv.utmVertices : [],
                       ...(cdvIssueDate ? { cdvIssueDate } : {}),
                       ...(rawTenure.conservadorMinas && !rawCdv.conservadorMinas
                           ? { conservadorMinas: rawTenure.conservadorMinas }
@@ -375,7 +365,7 @@ export async function runP1CdvExtractor(params: {
             crossCheckFlags.push({
                 flagCode: 'INVALID_CHILEAN_RUT_MOD11',
                 severity: 'ATTENTION',
-                message: `RUT detectado en ${chk.field} (${chk.value}) no supera validación Módulo-11; requiere revisión manual HITL.`,
+                message: `RUT detectado en ${chk.field} (${chk.value}) no supera validación Módulo-11; requiere verificación manual.`,
             });
         }
     }
