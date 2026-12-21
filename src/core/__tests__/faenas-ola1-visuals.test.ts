@@ -220,12 +220,17 @@ async function testInMemoryDhashDedupAndFailClosedAndDualVariants(): Promise<voi
 
     const origGen = ResilientAIClient.generateStructured;
     const origDigest = CasStorageService.digestAndStore;
+    const origRegisterVariant = CasStorageService.registerMediaVariant;
     const origFindNear = CasStorageService.findNearDuplicateByPhash;
     const storeCalls: Array<{ profile: string; variant?: string }> = [];
+    const registeredVariants: Array<{ variant: string; format: string }> = [];
     let seq = 0;
 
     try {
         (CasStorageService as any).findNearDuplicateByPhash = async () => null;
+        (CasStorageService as any).registerMediaVariant = async (input: any) => {
+            registeredVariants.push({ variant: input.variant, format: input.format });
+        };
         (ResilientAIClient as any).generateStructured = async () => ({
             data: {
                 visuals: [
@@ -322,11 +327,17 @@ async function testInMemoryDhashDedupAndFailClosedAndDualVariants(): Promise<voi
         });
 
         assert.strictEqual(res.media.length, 1, 'Solo 1 plano único debe persistirse (duplicado descartado en memoria)');
-        assert.strictEqual(storeCalls.length, 2, 'Solo 1 par thumb+full (2 llamadas), 0 huérfanos por duplicado');
+        assert.ok(storeCalls.length >= 2 && storeCalls.length <= 3, 'Solo 1 plano único (thumb + full, y hd_cad si >1800px)');
         assert.strictEqual(storeCalls[0].variant, 'thumb');
         assert.strictEqual(storeCalls[0].profile, 'IMAGE_THUMBNAIL');
         assert.strictEqual(storeCalls[1].variant, 'full');
-        assert.strictEqual(storeCalls[1].profile, 'IMAGE_TECHNICAL_HD');
+        assert.strictEqual(storeCalls[1].profile, 'IMAGE_CAD_SHARP');
+        if (storeCalls.length === 3) {
+            assert.strictEqual(storeCalls[2].variant, 'hd_cad');
+            assert.strictEqual(storeCalls[2].profile, 'IMAGE_CAD_SHARP');
+            assert.strictEqual(registeredVariants.length, 1);
+            assert.strictEqual(registeredVariants[0].variant, 'hd_cad');
+        }
         assert.strictEqual(res.extractedTables.length, 1, 'Tabla debe extraerse como JSON estructurado');
         assert.strictEqual(res.extractedTables[0].rows[0].vertice, 'V1');
         assert.ok(res.media[0].thumbDownloadUrl?.includes('variant=thumb'));
@@ -349,6 +360,7 @@ async function testInMemoryDhashDedupAndFailClosedAndDualVariants(): Promise<voi
     } finally {
         (ResilientAIClient as any).generateStructured = origGen;
         (CasStorageService as any).digestAndStore = origDigest;
+        (CasStorageService as any).registerMediaVariant = origRegisterVariant;
         (CasStorageService as any).findNearDuplicateByPhash = origFindNear;
     }
 

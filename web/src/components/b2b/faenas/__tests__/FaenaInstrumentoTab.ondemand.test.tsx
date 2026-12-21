@@ -252,7 +252,7 @@ describe('FaenaInstrumentoTab & SecureCasThumbnail — Evidencia visual On Deman
         expect(screen.queryByText('[Información técnica no declarada en ficha]')).toBeNull();
     });
 
-    it('SecureCasThumbnail respeta variant=thumb/full, onDemandOnly y deferLoad', () => {
+    it('SecureCasThumbnail respeta variant=thumb/medium/full/hd_cad, onDemandOnly y deferLoad', () => {
         expect(
             resolveCasVariantUrl(`/api/media/blob/tenant/t1/${SHA_MAP}.webp`, {
                 variant: 'thumb',
@@ -267,7 +267,25 @@ describe('FaenaInstrumentoTab & SecureCasThumbnail — Evidencia visual On Deman
         ).toBe(`/api/media/blob/tenant/t1/${SHA_THUMB_MAP}.webp`);
 
         expect(
+            resolveCasVariantUrl(`/api/media/blob/tenant/t1/${SHA_MAP}.webp`, {
+                variant: 'medium',
+            })
+        ).toBe(`/api/media/blob/tenant/t1/${SHA_MAP}.webp?variant=medium`);
+
+        expect(
             resolveCasVariantUrl(`/api/media/blob/tenant/t1/${SHA_MAP}.webp?variant=thumb`, {
+                variant: 'full',
+            })
+        ).toBe(`/api/media/blob/tenant/t1/${SHA_MAP}.webp?variant=full`);
+
+        expect(
+            resolveCasVariantUrl(`/api/media/blob/tenant/t1/${SHA_MAP}.webp`, {
+                variant: 'hd_cad',
+            })
+        ).toBe(`/api/media/blob/tenant/t1/${SHA_MAP}.webp?variant=hd_cad`);
+
+        expect(
+            resolveCasVariantUrl(`/api/media/blob/tenant/t1/${SHA_MAP}.webp?variant=hd_cad`, {
                 variant: 'full',
             })
         ).toBe(`/api/media/blob/tenant/t1/${SHA_MAP}.webp?variant=full`);
@@ -290,5 +308,134 @@ describe('FaenaInstrumentoTab & SecureCasThumbnail — Evidencia visual On Deman
         );
 
         expect(fetchMock).toHaveBeenCalledTimes(0);
+    });
+
+    it('promueve lightbox de full a hd_cad al alcanzar zoom >= 2x con Accept AVIF/WebP y loading eager', async () => {
+        const project = buildSampleProject();
+        render(
+            <I18nextProvider i18n={i18n}>
+                <FaenaInstrumentoTab project={project} accountId="tenant-test-01" readOnly />
+            </I18nextProvider>
+        );
+
+        expect(fetchMock).toHaveBeenCalledTimes(0);
+
+        const docBtn = screen.getByTestId('doc-source-evidence-btn');
+        fireEvent.click(docBtn);
+
+        await waitFor(() => {
+            expect(fetchMock).toHaveBeenCalledTimes(1);
+        });
+
+        const firstCallUrl = String(fetchMock.mock.calls[0][0]);
+        const firstCallHeaders = (fetchMock.mock.calls[0][1]?.headers || {}) as Record<
+            string,
+            string
+        >;
+        expect(firstCallUrl).toContain(`${SHA_MAP}.webp`);
+        expect(firstCallUrl).not.toContain('variant=hd_cad');
+        expect(firstCallUrl).not.toContain('variant=thumb');
+        expect(firstCallHeaders['Accept']).toBe('image/avif,image/webp,*/*');
+
+        const dialog = screen.getByRole('dialog');
+        const img = await waitFor(() => {
+            const el = dialog.querySelector('img');
+            expect(el).not.toBeNull();
+            return el as HTMLImageElement;
+        });
+
+        // Lightbox debe usar carga eager (nunca "lazy")
+        expect(img.getAttribute('loading')).not.toBe('lazy');
+        expect(img.getAttribute('loading')).toBe('eager');
+        const initialSrc = img.getAttribute('src');
+
+        const zoomInBtn = screen.getByRole('button', { name: 'Acercar zoom' });
+
+        // 1.0x -> 1.5x: aún < 2x, no debe descargar hd_cad
+        fireEvent.click(zoomInBtn);
+        expect(dialog.textContent).toContain('150%');
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+
+        // 1.5x -> 2.0x: promueve a hd_cad
+        fireEvent.click(zoomInBtn);
+        expect(dialog.textContent).toContain('200%');
+
+        await waitFor(() => {
+            expect(fetchMock).toHaveBeenCalledTimes(2);
+        });
+
+        const hdCallUrl = String(fetchMock.mock.calls[1][0]);
+        const hdCallHeaders = (fetchMock.mock.calls[1][1]?.headers || {}) as Record<
+            string,
+            string
+        >;
+        expect(hdCallUrl).toContain(`${SHA_MAP}.webp`);
+        expect(hdCallUrl).toContain('variant=hd_cad');
+        expect(hdCallHeaders['Accept']).toBe('image/avif,image/webp,*/*');
+
+        await waitFor(() => {
+            expect(img.getAttribute('src')).not.toBe(initialSrc);
+        });
+        expect(img.getAttribute('loading')).toBe('eager');
+        expect(img.className).toContain('object-contain');
+
+        // Al alejar (2.0x -> 1.5x) conserva hd_cad sin volver a descargar ni parpadear
+        const zoomOutBtn = screen.getByRole('button', { name: 'Alejar zoom' });
+        fireEvent.click(zoomOutBtn);
+        expect(dialog.textContent).toContain('150%');
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+
+        // Al avanzar a la siguiente imagen reinicia zoom a 100% y pide full (no hd_cad)
+        const nextBtn = screen.getByRole('button', { name: 'Imagen siguiente' });
+        fireEvent.click(nextBtn);
+
+        await waitFor(() => {
+            expect(fetchMock).toHaveBeenCalledTimes(3);
+        });
+        const nextUrl = String(fetchMock.mock.calls[2][0]);
+        expect(nextUrl).toContain(`${SHA_PLAN}.webp`);
+        expect(nextUrl).not.toContain('variant=hd_cad');
+    });
+
+    it('mantiene imagen full visible sin parpadeo si hd_cad falla al hacer zoom >= 2x', async () => {
+        fetchMock.mockImplementation(async (url: string) => {
+            if (url.includes('variant=hd_cad')) {
+                return { ok: false, status: 404 };
+            }
+            return {
+                ok: true,
+                status: 200,
+                blob: async () => new Blob([`img-${url}`], { type: 'image/webp' }),
+            };
+        });
+
+        const project = buildSampleProject();
+        render(
+            <I18nextProvider i18n={i18n}>
+                <FaenaInstrumentoTab project={project} accountId="tenant-test-01" readOnly />
+            </I18nextProvider>
+        );
+
+        fireEvent.click(screen.getByTestId('doc-source-evidence-btn'));
+        const dialog = screen.getByRole('dialog');
+        const img = await waitFor(() => {
+            const el = dialog.querySelector('img');
+            expect(el).not.toBeNull();
+            return el as HTMLImageElement;
+        });
+        const fullSrc = img.getAttribute('src');
+
+        const zoomInBtn = screen.getByRole('button', { name: 'Acercar zoom' });
+        fireEvent.click(zoomInBtn);
+        fireEvent.click(zoomInBtn);
+
+        await waitFor(() => {
+            expect(fetchMock).toHaveBeenCalledTimes(2);
+        });
+
+        // La imagen full sigue montada y visible tras fallo de hd_cad
+        const imgAfter = dialog.querySelector('img');
+        expect(imgAfter).not.toBeNull();
+        expect(imgAfter?.getAttribute('src')).toBe(fullSrc);
     });
 });

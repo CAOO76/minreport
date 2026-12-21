@@ -50,9 +50,12 @@ export interface CandidateVisualPage {
     vectorDrawOps?: number;
     orthogonalSegments?: number;
     nonOrthogonalSegments?: number;
+    hasCadVectorDrawing?: boolean;
     isLikelyTableGrid?: boolean;
     textBlockCount?: number;
     isLandscapeSheet?: boolean;
+    pageWidthPt?: number;
+    pageHeightPt?: number;
     charCount: number;
     effectiveBodyChars?: number;
     keywordHits: number;
@@ -98,6 +101,56 @@ export const REPEATED_IMAGE_PAGE_THRESHOLD = 2;
 export const MIN_VISUAL_RENDER_DPI = 150;
 export const MAX_VISUAL_RENDER_DPI = 180;
 export const DEFAULT_VISUAL_RENDER_DPI = 160;
+export const CAD_SELECTIVE_MIN_DPI = 220;
+export const CAD_SELECTIVE_MAX_DPI = 240;
+export const MAX_CAD_RENDER_MEGAPIXELS = 12_000_000;
+export const HD_CAD_SOURCE_THRESHOLD_PX = 1800;
+
+/**
+ * Clases gráficas CAD / mapas / cortes / diagramas donde `.normalise()` está prohibido
+ * (quema trazos 1px y achurados) y corresponde codificación `IMAGE_CAD_SHARP`.
+ */
+export const CAD_SHARP_MEDIA_CLASSES = new Set<string>([
+    'MINE_LAYOUT_PLAN',
+    'SITE_LOCATION_MAP',
+    'CROSS_SECTION',
+    'CLOSURE_PLAN',
+    'PROCESS_DIAGRAM',
+]);
+
+export function isCadSharpMediaClass(mediaClass?: string | null): boolean {
+    return CAD_SHARP_MEDIA_CLASSES.has(String(mediaClass || '').trim().toUpperCase());
+}
+
+/**
+ * Calcula `renderDpi` selectivo `220–240 DPI` acotado por megapíxeles
+ * únicamente para láminas horizontales con dibujo vectorial CAD real.
+ */
+export function computeSelectiveRenderDpi(
+    cand: Pick<CandidateVisualPage, 'isLandscapeSheet' | 'hasCadVectorDrawing' | 'pageWidthPt' | 'pageHeightPt'>,
+    baseDpi: number = DEFAULT_VISUAL_RENDER_DPI
+): number {
+    const safeBase = Math.max(MIN_VISUAL_RENDER_DPI, Math.min(MAX_VISUAL_RENDER_DPI, Math.round(baseDpi)));
+    if (!cand.isLandscapeSheet || !cand.hasCadVectorDrawing) {
+        return safeBase;
+    }
+
+    const wPt = Number(cand.pageWidthPt || 0);
+    const hPt = Number(cand.pageHeightPt || 0);
+    if (!Number.isFinite(wPt) || !Number.isFinite(hPt) || wPt <= 0 || hPt <= 0) {
+        return CAD_SELECTIVE_MIN_DPI;
+    }
+
+    const areaPtSq = wPt * hPt;
+    const maxSafeDpi = Math.floor(Math.sqrt((MAX_CAD_RENDER_MEGAPIXELS * 72 * 72) / areaPtSq));
+    if (maxSafeDpi >= CAD_SELECTIVE_MAX_DPI) {
+        return CAD_SELECTIVE_MAX_DPI;
+    }
+    if (maxSafeDpi >= CAD_SELECTIVE_MIN_DPI) {
+        return maxSafeDpi;
+    }
+    return Math.max(safeBase, Math.min(CAD_SELECTIVE_MIN_DPI, maxSafeDpi));
+}
 export const MIN_VISUAL_CONFIDENCE = 0.75;
 export const MIN_CROP_AREA_RATIO = 0.06;
 export const MAX_CROP_AREA_RATIO = 0.88;
@@ -323,14 +376,16 @@ function classifyPathSegments(path: any): { orthogonal: number; nonOrthogonal: n
 /**
  * Recorta una región normalizada `box_2d` `[ymin, xmin, ymax, xmax]` (`0..1000`) desde una imagen de página:
  * - Valida área `0.06 <= area <= 0.88` (rechaza página completa `[0,0,1000,1000]` y micro-recortes).
- * - Aplica `rotate()` (auto-orientación), `trim()` (recorte de bordes planos), contraste si rango dinámico bajo
- *   y control de entropía/píxeles blancos para descartar regiones casi vacías o planas.
+ * - Aplica `rotate()` (auto-orientación), `trim()` (recorte de bordes planos), y control de entropía/píxeles blancos.
+ * - Omite `.normalise()` en clases CAD/mapa/corte/cierre/diagrama para preservar trazos 1px y texto UTM;
+ *   lo aplica únicamente en `SITE_PHOTO` de bajo contraste (`dynamicRange < 170`).
  */
 export async function cropBox2dFromImage(
     pageImageBuffer: Buffer,
     pageWidth: number,
     pageHeight: number,
-    box2d: [number, number, number, number]
+    box2d: [number, number, number, number],
+    mediaClass?: ExtractedProjectMediaClass | string
 ): Promise<Buffer | null> {
     if (!Buffer.isBuffer(pageImageBuffer) || pageImageBuffer.length === 0) return null;
     if (!Number.isFinite(pageWidth) || !Number.isFinite(pageHeight) || pageWidth < 100 || pageHeight < 100) {
@@ -392,8 +447,9 @@ export async function cropBox2dFromImage(
             return null;
         }
 
-        // Mejora leve de contraste solo cuando el escaneo está deslavado
-        if (metrics.dynamicRange < 170) {
+        // Omitir `.normalise()` en clases CAD/mapa/corte/cierre/diagrama; mantener solo en `SITE_PHOTO` de bajo contraste
+        const isSitePhoto = String(mediaClass || '').trim().toUpperCase() === 'SITE_PHOTO';
+        if (isSitePhoto && !isCadSharpMediaClass(mediaClass) && metrics.dynamicRange < 170) {
             candidate = await sharp(candidate).normalise({ lower: 1, upper: 99 }).png().toBuffer();
         }
 
@@ -413,6 +469,8 @@ interface RawPageInspection {
     nonOrthogonalSegments: number;
     textBlockCount: number;
     isLandscapeSheet: boolean;
+    pageWidthPt: number;
+    pageHeightPt: number;
     text: string;
     trimmedLen: number;
 }
@@ -611,6 +669,8 @@ export async function inspectPdfCandidateVisualPages(
                         nonOrthogonalSegments,
                         textBlockCount,
                         isLandscapeSheet,
+                        pageWidthPt: pageW,
+                        pageHeightPt: pageH,
                         text,
                         trimmedLen: text.trim().length,
                     });
@@ -755,9 +815,12 @@ export async function inspectPdfCandidateVisualPages(
                     vectorDrawOps,
                     orthogonalSegments: raw.orthogonalSegments,
                     nonOrthogonalSegments: raw.nonOrthogonalSegments,
+                    hasCadVectorDrawing,
                     isLikelyTableGrid,
                     textBlockCount: raw.textBlockCount,
                     isLandscapeSheet: raw.isLandscapeSheet,
+                    pageWidthPt: raw.pageWidthPt,
+                    pageHeightPt: raw.pageHeightPt,
                     charCount: raw.trimmedLen,
                     effectiveBodyChars,
                     keywordHits,
@@ -860,7 +923,8 @@ export class PdfVisualHarvester {
             const batch: Array<{ pageNumber: number; render: RenderedPdfPagePng }> = [];
             for (const cand of candidateBatch) {
                 try {
-                    const rendered = await renderPdfPageToPng(input.pdfBuffer, cand.pageIndex, renderDpi);
+                    const effectiveDpi = computeSelectiveRenderDpi(cand, renderDpi);
+                    const rendered = await renderPdfPageToPng(input.pdfBuffer, cand.pageIndex, effectiveDpi);
                     if (rendered && rendered.pngBuffer.length > 0) {
                         batch.push({ pageNumber: cand.pageNumber, render: rendered });
                         renderedPageNumbers.push(cand.pageNumber);
@@ -970,7 +1034,8 @@ export class PdfVisualHarvester {
                     batchEntry.render.pngBuffer,
                     batchEntry.render.width,
                     batchEntry.render.height,
-                    det.box_2d
+                    det.box_2d,
+                    normalized.mediaClass
                 );
                 if (!croppedPng || croppedPng.length === 0) continue;
 
@@ -1080,11 +1145,16 @@ export class PdfVisualHarvester {
                         thumbDesc = null;
                     }
 
-                    // 2) Variante `full` (1600px, q=82) enlazando la miniatura
+                    // 2) Variante `full`:
+                    //    - Clases CAD/mapa/corte/cierre/diagrama -> `IMAGE_CAD_SHARP` (+ `hd_cad` si max(origW, origH) > 1800px)
+                    //    - `SITE_PHOTO` -> `IMAGE_FIELD_EVIDENCE` (WebP q=78) + cola AVIF async si > 150 KB
+                    const isCadClass = isCadSharpMediaClass(normalized.mediaClass);
+                    const fullProfile = isCadClass ? 'IMAGE_CAD_SHARP' : 'IMAGE_FIELD_EVIDENCE';
+
                     const { descriptor } = await CasStorageService.digestAndStore(
                         croppedPng,
                         'image/png',
-                        'IMAGE_TECHNICAL_HD',
+                        fullProfile,
                         {
                             scope: 'TENANT_PRIVATE',
                             tenantId: cleanTenantId,
@@ -1102,6 +1172,72 @@ export class PdfVisualHarvester {
                             ...(thumbDesc?.storagePath ? { thumbStoragePath: thumbDesc.storagePath } : {}),
                         }
                     );
+
+                    // Variante `hd_cad` (2400w) en láminas CAD de alta resolución (> 1800px)
+                    if (isCadClass) {
+                        try {
+                            const cropMeta = await sharp(croppedPng).metadata();
+                            const maxOrigDim = Math.max(cropMeta.width || 0, cropMeta.height || 0);
+                            if (maxOrigDim > HD_CAD_SOURCE_THRESHOLD_PX) {
+                                const { descriptor: hdDesc } = await CasStorageService.digestAndStore(
+                                    croppedPng,
+                                    'image/png',
+                                    'IMAGE_CAD_SHARP',
+                                    {
+                                        scope: 'TENANT_PRIVATE',
+                                        tenantId: cleanTenantId,
+                                        actorUid: input.actorUid || 'system:pdf-visual-harvester',
+                                        accessTier,
+                                        projectId: input.projectId,
+                                        clientOriginalBytes: croppedPng.length,
+                                        originalFilename: `${stemName}_hd_cad.webp`,
+                                        enablePerceptualDedup: false,
+                                        variant: 'hd_cad',
+                                        mediaClass: normalized.mediaClass,
+                                        mediaOrigin: 'EXTRACTED_PROJECT_MEDIA',
+                                    }
+                                );
+                                if (hdDesc?.storagePath && descriptor?.storagePath) {
+                                    const hdExt = String(hdDesc.extension || 'webp')
+                                        .replace(/^\.+/, '')
+                                        .toLowerCase();
+                                    const hdFormat: 'webp' | 'png' =
+                                        hdExt === 'png' || hdDesc.mimeType === 'image/png' ? 'png' : 'webp';
+                                    await CasStorageService.registerMediaVariant({
+                                        sha256: descriptor.sha256,
+                                        scope: 'TENANT_PRIVATE',
+                                        tenantId: cleanTenantId,
+                                        variant: 'hd_cad',
+                                        format: hdFormat,
+                                        entry: {
+                                            sha256: hdDesc.sha256,
+                                            storagePath: hdDesc.storagePath,
+                                            downloadUrl: hdDesc.downloadUrl,
+                                            mimeType: hdDesc.mimeType,
+                                            extension: hdExt,
+                                            bytes: hdDesc.optimizedBytes,
+                                            ...(hdDesc.width ? { width: hdDesc.width } : {}),
+                                            ...(hdDesc.height ? { height: hdDesc.height } : {}),
+                                        },
+                                    }).catch(() => {});
+                                }
+                            }
+                        } catch {
+                            // No abortar la cosecha si `hd_cad` falla en una lámina puntual
+                        }
+                    } else if (
+                        normalized.mediaClass === 'SITE_PHOTO' &&
+                        descriptor.optimizedBytes > 150_000
+                    ) {
+                        await CasStorageService.enqueueAvifTranscodeIfEligible({
+                            sha256: descriptor.sha256,
+                            tenantId: cleanTenantId,
+                            variant: 'full',
+                            optimizedBytes: descriptor.optimizedBytes,
+                            mediaClass: normalized.mediaClass,
+                            mimeType: descriptor.mimeType,
+                        }).catch(() => {});
+                    }
 
                     const computedSavingsPct =
                         typeof descriptor.savingsPct === 'number'

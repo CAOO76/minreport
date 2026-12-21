@@ -100,6 +100,7 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
         index: number;
     } | null>(null);
     const [zoomScale, setZoomScale] = useState<number>(1);
+    const [hdPromotedKeys, setHdPromotedKeys] = useState<Record<string, boolean>>({});
     const [panOffset, setPanOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
     const dragStartRef = useRef<{ x: number; y: number; origX: number; origY: number } | null>(
         null
@@ -161,6 +162,25 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
         lightboxIdx !== null && lightboxIdx >= 0 && lightboxIdx < activeLightboxList.length
             ? activeLightboxList[lightboxIdx]
             : null;
+    const lightboxMediaKey = lightboxMedia
+        ? `${lightboxMedia.mediaId || lightboxMedia.casSha256 || lightboxMedia.downloadUrl}`
+        : null;
+    const lightboxVariant =
+        lightboxMediaKey && (zoomScale >= 2 || hdPromotedKeys[lightboxMediaKey])
+            ? 'hd_cad'
+            : 'full';
+
+    useEffect(() => {
+        if (!lightboxState) {
+            setHdPromotedKeys({});
+            return;
+        }
+        if (lightboxMediaKey && zoomScale >= 2) {
+            setHdPromotedKeys((prev) =>
+                prev[lightboxMediaKey] ? prev : { ...prev, [lightboxMediaKey]: true }
+            );
+        }
+    }, [lightboxState, lightboxMediaKey, zoomScale]);
 
     const resetZoomPan = () => {
         setZoomScale(1);
@@ -1480,7 +1500,8 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                             <SecureCasThumbnail
                                 src={lightboxMedia.downloadUrl}
                                 thumbUrl={lightboxMedia.thumbDownloadUrl}
-                                variant="full"
+                                variant={lightboxVariant}
+                                eager
                                 alt={lightboxMedia.caption}
                                 tenantId={accountId || project.tenantId}
                                 fallbackIcon="image"

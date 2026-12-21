@@ -60,6 +60,8 @@ jobs:
           npx ts-node src/core/__tests__/faenas-ola5-ai-adhoc.test.ts
           npx ts-node src/core/__tests__/faenas-p1-vertex-tasks.test.ts
           npx ts-node src/core/__tests__/faenas-p2-gcs-windows.test.ts
+          npx ts-node src/core/__tests__/faenas-p3-temporal-golden.test.ts
+          npx ts-node src/core/__tests__/faenas-p4-media-nextgen.test.ts
           node scripts/compliance/verify-prod-parity.mjs --offline
           npm run build
 

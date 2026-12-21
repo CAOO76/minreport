@@ -3,7 +3,7 @@ import { auth } from '../../config/firebase';
 import { getApiUrl } from '../../utils/network';
 import M3CircularProgress from './M3CircularProgress';
 
-export type SecureCasMediaVariant = 'thumb' | 'full';
+export type SecureCasMediaVariant = 'thumb' | 'medium' | 'full' | 'hd_cad';
 
 export interface SecureCasThumbnailProps {
     src?: string | null;
@@ -11,6 +11,7 @@ export interface SecureCasThumbnailProps {
     variant?: SecureCasMediaVariant;
     deferLoad?: boolean;
     onDemandOnly?: boolean;
+    eager?: boolean;
     alt: string;
     tenantId?: string;
     fallbackIcon?: string;
@@ -46,7 +47,8 @@ function resolveEffectiveVariant(
     explicit?: SecureCasMediaVariant
 ): SecureCasMediaVariant {
     if (explicit) return explicit;
-    if (/[?&]variant=thumb(&|$|#)/.test(effectiveSrc)) return 'thumb';
+    const match = effectiveSrc.match(/[?&]variant=(thumb|medium|full|hd_cad)(?:&|$|#)/);
+    if (match) return match[1] as SecureCasMediaVariant;
     return 'full';
 }
 
@@ -219,17 +221,24 @@ export function resolveCasVariantUrl(
 ): string {
     const cleanSrc = rawSrc.trim();
     const variant = options?.variant;
+    const isPdf = /\.pdf($|[?#])/i.test(cleanSrc);
+    const isGatewayMedia =
+        cleanSrc.includes('/api/media/blob/tenant/') || cleanSrc.includes('/api/media/cas/');
+
     if (variant === 'thumb') {
         const cleanThumb = options?.thumbUrl?.trim();
         if (cleanThumb) {
             return cleanThumb;
         }
-        const isPdf = /\.pdf($|[?#])/i.test(cleanSrc);
-        if (!isPdf && cleanSrc.includes('/api/media/blob/tenant/')) {
+        if (!isPdf && isGatewayMedia) {
             return appendVariantQuery(cleanSrc, 'thumb');
         }
+    } else if (variant === 'medium' || variant === 'hd_cad') {
+        if (!isPdf && isGatewayMedia) {
+            return appendVariantQuery(cleanSrc, variant);
+        }
     } else if (variant === 'full') {
-        if (/[?&]variant=thumb(&|$|#)/.test(cleanSrc)) {
+        if (/[?&]variant=[^&#]+/.test(cleanSrc)) {
             return appendVariantQuery(cleanSrc, 'full');
         }
     }
@@ -298,7 +307,11 @@ export async function fetchPrivateCasBlobUrl(
             return offlineObjectUrl;
         }
 
-        const headers = await getCasAuthHeaders(normalizedTenantId || undefined);
+        const authHeaders = await getCasAuthHeaders(normalizedTenantId || undefined);
+        const headers: Record<string, string> = {
+            Accept: 'image/avif,image/webp,*/*',
+            ...authHeaders,
+        };
         const res = await fetch(fullEndpoint, { method: 'GET', headers });
         if (!res.ok) {
             throw new Error(`HTTP ${res.status}`);
@@ -346,6 +359,7 @@ export const SecureCasThumbnail: React.FC<SecureCasThumbnailProps> = ({
     variant,
     deferLoad = false,
     onDemandOnly = false,
+    eager = false,
     alt,
     tenantId,
     fallbackIcon = 'image',
@@ -354,6 +368,7 @@ export const SecureCasThumbnail: React.FC<SecureCasThumbnailProps> = ({
     onResolvedUrl,
 }) => {
     const containerRef = useRef<HTMLDivElement | null>(null);
+    const resolvedIdentityRef = useRef<{ src: string; tenantId: string } | null>(null);
     const [resolvedUrl, setResolvedUrl] = useState<string | null>(null);
     const [isLoading, setIsLoading] = useState<boolean>(false);
     const [failed, setFailed] = useState<boolean>(false);
@@ -390,12 +405,14 @@ export const SecureCasThumbnail: React.FC<SecureCasThumbnailProps> = ({
         setFailed(false);
 
         if (onDemandOnly || !isVisible) {
+            resolvedIdentityRef.current = null;
             setIsLoading(false);
             setResolvedUrl(null);
             return;
         }
 
         if (!src || !src.trim()) {
+            resolvedIdentityRef.current = null;
             setIsLoading(false);
             setResolvedUrl(null);
             onResolvedUrl?.(null);
@@ -404,19 +421,29 @@ export const SecureCasThumbnail: React.FC<SecureCasThumbnailProps> = ({
 
         const effectiveSrc = resolveCasVariantUrl(src, { variant, thumbUrl });
         const isTenantPrivate = effectiveSrc.includes('/api/media/blob/tenant/');
+        const normalizedTenantId = normalizeTenantId(tenantId);
+        const identityMatchesCurrent =
+            resolvedIdentityRef.current?.src === src &&
+            resolvedIdentityRef.current?.tenantId === normalizedTenantId;
+
+        if (!identityMatchesCurrent) {
+            resolvedIdentityRef.current = null;
+            setResolvedUrl(null);
+        }
 
         if (!isTenantPrivate) {
             const pubUrl = resolveCasHref(effectiveSrc);
+            resolvedIdentityRef.current = { src, tenantId: normalizedTenantId };
             setIsLoading(false);
             setResolvedUrl(pubUrl);
             onResolvedUrl?.(pubUrl);
             return;
         }
 
-        const normalizedTenantId = normalizeTenantId(tenantId);
         const effectiveVariant = resolveEffectiveVariant(effectiveSrc, variant);
         const cached = readMemoryCachedBlobUrl(normalizedTenantId, effectiveVariant, effectiveSrc);
         if (cached) {
+            resolvedIdentityRef.current = { src, tenantId: normalizedTenantId };
             setIsLoading(false);
             setResolvedUrl(cached);
             onResolvedUrl?.(cached);
@@ -428,6 +455,7 @@ export const SecureCasThumbnail: React.FC<SecureCasThumbnailProps> = ({
         fetchPrivateCasBlobUrl(src, normalizedTenantId || undefined, { variant, thumbUrl })
             .then((objectUrl) => {
                 if (active) {
+                    resolvedIdentityRef.current = { src, tenantId: normalizedTenantId };
                     setResolvedUrl(objectUrl);
                     setIsLoading(false);
                     onResolvedUrl?.(objectUrl);
@@ -435,10 +463,12 @@ export const SecureCasThumbnail: React.FC<SecureCasThumbnailProps> = ({
             })
             .catch(() => {
                 if (active) {
-                    setFailed(true);
-                    setResolvedUrl(null);
                     setIsLoading(false);
-                    onResolvedUrl?.(null);
+                    if (!identityMatchesCurrent) {
+                        setFailed(true);
+                        setResolvedUrl(null);
+                        onResolvedUrl?.(null);
+                    }
                 }
             });
 
@@ -456,7 +486,7 @@ export const SecureCasThumbnail: React.FC<SecureCasThumbnailProps> = ({
                 <img
                     src={resolvedUrl}
                     alt={alt}
-                    loading="lazy"
+                    loading={eager ? 'eager' : 'lazy'}
                     draggable={false}
                     onError={() => setFailed(true)}
                     onContextMenu={(e) => e.preventDefault()}

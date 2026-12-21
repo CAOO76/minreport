@@ -1,4 +1,7 @@
+import { createHash } from 'crypto';
+import { CloudTasksClient } from '@google-cloud/tasks';
 import { FieldValue } from 'firebase-admin/firestore';
+import { env } from '../../config/env';
 import { db, storage } from '../../config/firebase';
 import type {
     CasStorageScope,
@@ -10,8 +13,115 @@ import {
     MediaDigestorServer,
     type DigestedBinaryOutput,
     type ExtendedMediaDigestionProfile,
+    type MediaImageVariant,
 } from './MediaDigestorServer';
 import { TenantMetricsService } from '../../services/tenant-metrics.service';
+
+export type CasMediaVariantKey = MediaImageVariant;
+export type CasMediaFormatKey = 'webp' | 'avif' | 'png';
+
+export interface CasVariantEntry {
+    sha256: string;
+    storagePath: string;
+    downloadUrl?: string;
+    mimeType: string;
+    extension: string;
+    bytes: number;
+    width?: number;
+    height?: number;
+}
+
+export type CasVariantsMap = Partial<
+    Record<CasMediaVariantKey, Partial<Record<CasMediaFormatKey, CasVariantEntry>>>
+>;
+
+export interface AvifTranscodeZeroPiiPayload {
+    sha256: string;
+    tenantId: string;
+    variant: CasMediaVariantKey;
+}
+
+export const AVIF_TRANSCODE_MIN_BYTES = 150_000;
+const AVIF_TRANSCODE_DISPATCH_DEADLINE_SECONDS = 300;
+const VALID_VARIANT_KEYS = new Set<CasMediaVariantKey>(['thumb', 'medium', 'full', 'hd_cad']);
+const VALID_FORMAT_KEYS = new Set<CasMediaFormatKey>(['webp', 'avif', 'png']);
+
+let avifTasksClient: Pick<CloudTasksClient, 'queuePath' | 'createTask'> | null = null;
+
+export function setAvifTasksClientForTests(
+    client: Pick<CloudTasksClient, 'queuePath' | 'createTask'> | null
+): void {
+    avifTasksClient = client;
+}
+
+export function buildZeroPiiAvifTranscodePayload(
+    sha256: string,
+    tenantId: string,
+    variant: CasMediaVariantKey
+): AvifTranscodeZeroPiiPayload {
+    return {
+        sha256: String(sha256 || '').trim().toLowerCase(),
+        tenantId: String(tenantId || '').trim(),
+        variant,
+    };
+}
+
+function isCloudTasksAlreadyExistsError(err: any): boolean {
+    if (!err) return false;
+    if (err.code === 6 || err.code === 'ALREADY_EXISTS') return true;
+    const msg = String(err.message || '').toUpperCase();
+    return msg.includes('ALREADY_EXISTS') || msg.includes('ALREADY EXISTS');
+}
+
+function sanitizeVariantsMap(raw: unknown): CasVariantsMap | undefined {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    const input = raw as Record<string, any>;
+    const out: CasVariantsMap = {};
+    let hasAny = false;
+    for (const variantKey of Object.keys(input)) {
+        if (!VALID_VARIANT_KEYS.has(variantKey as CasMediaVariantKey)) continue;
+        const formatObj = input[variantKey];
+        if (!formatObj || typeof formatObj !== 'object' || Array.isArray(formatObj)) continue;
+        const cleanFormats: Partial<Record<CasMediaFormatKey, CasVariantEntry>> = {};
+        let hasFormat = false;
+        for (const fmtKey of Object.keys(formatObj)) {
+            if (!VALID_FORMAT_KEYS.has(fmtKey as CasMediaFormatKey)) continue;
+            const entry = formatObj[fmtKey];
+            if (!entry || typeof entry !== 'object') continue;
+            const sha = String(entry.sha256 || '').trim().toLowerCase();
+            const storagePath = String(entry.storagePath || '').trim();
+            if (!/^[a-f0-9]{64}$/.test(sha) || !storagePath) continue;
+            cleanFormats[fmtKey as CasMediaFormatKey] = {
+                sha256: sha,
+                storagePath,
+                ...(typeof entry.downloadUrl === 'string' && entry.downloadUrl.trim()
+                    ? { downloadUrl: entry.downloadUrl.trim() }
+                    : {}),
+                mimeType: String(entry.mimeType || `image/${fmtKey}`).trim().toLowerCase(),
+                extension: String(entry.extension || fmtKey).replace(/^\.+/, '').toLowerCase(),
+                bytes: Math.max(0, Number(entry.bytes || 0)),
+                ...(typeof entry.width === 'number' && entry.width > 0 ? { width: Math.round(entry.width) } : {}),
+                ...(typeof entry.height === 'number' && entry.height > 0 ? { height: Math.round(entry.height) } : {}),
+            };
+            hasFormat = true;
+        }
+        if (hasFormat) {
+            out[variantKey as CasMediaVariantKey] = cleanFormats;
+            hasAny = true;
+        }
+    }
+    return hasAny ? out : undefined;
+}
+
+function resolveFormatFromExtensionOrMime(extension?: string, mimeType?: string): CasMediaFormatKey | undefined {
+    const ext = String(extension || '').replace(/^\.+/, '').trim().toLowerCase();
+    if (ext === 'webp' || ext === 'avif' || ext === 'png') return ext;
+    const mime = String(mimeType || '').trim().toLowerCase();
+    if (mime === 'image/webp') return 'webp';
+    if (mime === 'image/avif') return 'avif';
+    if (mime === 'image/png') return 'png';
+    return undefined;
+}
 
 /**
  * CAS STORAGE SERVICE v4.1 — Almacenamiento Direccionado por Contenido Multi-Tenant (SHA-256 + pHash 64-bit)
@@ -51,9 +161,11 @@ export function buildMediaRegistryDocId(
 }
 
 export type ExtendedDigestedMediaDescriptor = DigestedMediaDescriptor & {
+    digestionProfile?: ExtendedMediaDigestionProfile;
     projectIds?: string[];
     rawInputSha256?: string;
-    variant?: 'thumb' | 'full';
+    variant?: CasMediaVariantKey;
+    variants?: CasVariantsMap;
     mediaClass?: string;
     mediaOrigin?: string;
     thumbSha256?: string;
@@ -90,7 +202,8 @@ export interface PersistDigestedOptions {
     enablePerceptualDedup?: boolean;
     accessTier?: MediaAccessTier;
     projectId?: string;
-    variant?: 'thumb' | 'full';
+    variant?: CasMediaVariantKey;
+    variants?: CasVariantsMap;
     mediaClass?: string;
     mediaOrigin?: string;
     thumbSha256?: string;
@@ -144,7 +257,13 @@ export class CasStorageService {
             phashHex: data.phashHex || undefined,
             scope: data.scope,
             tenantId: data.tenantId || undefined,
-            profile: data.profile || 'IMAGE_FIELD_EVIDENCE',
+            profile:
+                data.profile === 'IMAGE_CAD_SHARP'
+                    ? 'IMAGE_TECHNICAL_HD'
+                    : data.profile || 'IMAGE_FIELD_EVIDENCE',
+            ...(data.digestionProfile === 'IMAGE_CAD_SHARP' || data.profile === 'IMAGE_CAD_SHARP'
+                ? { digestionProfile: 'IMAGE_CAD_SHARP' as ExtendedMediaDigestionProfile }
+                : {}),
             mimeType: data.mimeType || 'application/octet-stream',
             extension: data.extension || 'bin',
             originalFilename: data.originalFilename,
@@ -166,7 +285,8 @@ export class CasStorageService {
             ...(projectIds.length > 0 ? { projectIds } : {}),
             storagePath: data.storagePath,
             downloadUrl: data.downloadUrl,
-            ...(data.variant === 'thumb' || data.variant === 'full' ? { variant: data.variant } : {}),
+            ...(VALID_VARIANT_KEYS.has(data.variant) ? { variant: data.variant as CasMediaVariantKey } : {}),
+            ...(sanitizeVariantsMap(data.variants) ? { variants: sanitizeVariantsMap(data.variants) } : {}),
             ...(typeof data.mediaClass === 'string' && data.mediaClass.trim()
                 ? { mediaClass: data.mediaClass.trim() }
                 : {}),
@@ -334,40 +454,44 @@ export class CasStorageService {
         scope: CasStorageScope,
         sha256: string,
         extension: string,
-        tenantId?: string
+        tenantId?: string,
+        variant?: CasMediaVariantKey
     ): string {
         const cleanExt = extension.replace(/^\.+/, '').toLowerCase() || 'bin';
+        const suffix = variant && VALID_VARIANT_KEYS.has(variant) ? `_${variant}` : '';
         if (scope === 'SYMBOLOGY_MASTER') {
-            return `assets/symbology/cas/${sha256}.${cleanExt}`;
+            return `assets/symbology/cas/${sha256}${suffix}.${cleanExt}`;
         }
         if (scope === 'GLOBAL_OEM') {
-            return `cas_blobs/global_oem/${sha256}.${cleanExt}`;
+            return `cas_blobs/global_oem/${sha256}${suffix}.${cleanExt}`;
         }
         if (!tenantId || !tenantId.trim()) {
             throw new Error('tenantId es obligatorio para blobs TENANT_PRIVATE en CAS.');
         }
         const safeTenant = this.sanitizeTenantIdForPath(tenantId);
-        return `cas_blobs/tenants/${safeTenant}/${sha256}.${cleanExt}`;
+        return `cas_blobs/tenants/${safeTenant}/${sha256}${suffix}.${cleanExt}`;
     }
 
     public static buildGatewayUrl(
         scope: CasStorageScope,
         sha256: string,
         extension: string,
-        tenantId?: string
+        tenantId?: string,
+        variant?: CasMediaVariantKey
     ): string {
         const cleanExt = extension.replace(/^\.+/, '').toLowerCase() || 'bin';
+        const suffix = variant && VALID_VARIANT_KEYS.has(variant) ? `_${variant}` : '';
         if (scope === 'SYMBOLOGY_MASTER') {
-            return `/api/media/blob/symbology/${sha256}.${cleanExt}`;
+            return `/api/media/blob/symbology/${sha256}${suffix}.${cleanExt}`;
         }
         if (scope === 'GLOBAL_OEM') {
-            return `/api/media/blob/global_oem/${sha256}.${cleanExt}`;
+            return `/api/media/blob/global_oem/${sha256}${suffix}.${cleanExt}`;
         }
         if (!tenantId || !tenantId.trim()) {
             throw new Error('tenantId es obligatorio para URLs TENANT_PRIVATE en CAS.');
         }
         const safeTenant = encodeURIComponent(tenantId.trim());
-        return `/api/media/blob/tenant/${safeTenant}/${sha256}.${cleanExt}`;
+        return `/api/media/blob/tenant/${safeTenant}/${sha256}${suffix}.${cleanExt}`;
     }
 
     /**
@@ -483,7 +607,7 @@ export class CasStorageService {
         tenantId?: string,
         maxHamming: number = UNIFIED_PHASH_HAMMING_THRESHOLD,
         projectId?: string,
-        variant?: 'thumb' | 'full'
+        variant?: CasMediaVariantKey
     ): Promise<ExtendedDigestedMediaDescriptor | null> {
         const normalizedPhash = String(phashHex || '').trim().toLowerCase();
         if (!normalizedPhash || normalizedPhash.length !== 16) return null;
@@ -926,6 +1050,44 @@ export class CasStorageService {
         const initialProjectIds =
             options.scope === 'TENANT_PRIVATE' && cleanProjectId ? [cleanProjectId] : [];
         const registryDocId = buildMediaRegistryDocId(cleanHash, options.scope, options.tenantId);
+
+        const initialVariants: CasVariantsMap = {
+            ...(sanitizeVariantsMap(options.variants) || {}),
+        };
+        const selfFormat = resolveFormatFromExtensionOrMime(digested.extension, digested.mimeType);
+        if (options.variant && selfFormat) {
+            initialVariants[options.variant] = {
+                ...(initialVariants[options.variant] || {}),
+                [selfFormat]: {
+                    sha256: cleanHash,
+                    storagePath,
+                    downloadUrl,
+                    mimeType: digested.mimeType,
+                    extension: digested.extension,
+                    bytes: finalOptimizedBytes,
+                    ...(digested.width ? { width: digested.width } : {}),
+                    ...(digested.height ? { height: digested.height } : {}),
+                },
+            };
+        }
+        if (options.thumbSha256 && options.thumbStoragePath) {
+            initialVariants.thumb = {
+                ...(initialVariants.thumb || {}),
+                webp: {
+                    sha256: options.thumbSha256.toLowerCase(),
+                    storagePath: options.thumbStoragePath,
+                    ...(options.thumbDownloadUrl ? { downloadUrl: options.thumbDownloadUrl } : {}),
+                    mimeType: 'image/webp',
+                    extension: 'webp',
+                    bytes: 0,
+                },
+            };
+        }
+        const hasInitialVariants = Object.keys(initialVariants).length > 0;
+
+        const contractProfile =
+            digested.profile === 'IMAGE_CAD_SHARP' ? 'IMAGE_TECHNICAL_HD' : digested.profile;
+
         const registryDoc: Record<string, any> = {
             sha256: cleanHash,
             rawInputSha256: cleanRawInputHash || null,
@@ -936,7 +1098,8 @@ export class CasStorageService {
             accessTier: resolvedAccessTier || null,
             projectId: options.scope === 'TENANT_PRIVATE' && cleanProjectId ? cleanProjectId : null,
             projectIds: initialProjectIds,
-            profile: digested.profile,
+            profile: contractProfile,
+            ...(digested.profile === 'IMAGE_CAD_SHARP' ? { digestionProfile: 'IMAGE_CAD_SHARP' } : {}),
             mimeType: digested.mimeType,
             extension: digested.extension,
             originalFilename: (options.originalFilename || '').slice(0, 240),
@@ -952,6 +1115,7 @@ export class CasStorageService {
             storagePath,
             downloadUrl,
             ...(options.variant ? { variant: options.variant } : {}),
+            ...(hasInitialVariants ? { variants: initialVariants } : {}),
             ...(options.mediaClass ? { mediaClass: options.mediaClass } : {}),
             ...(options.mediaOrigin ? { mediaOrigin: options.mediaOrigin } : {}),
             ...(options.thumbSha256 ? { thumbSha256: options.thumbSha256 } : {}),
@@ -982,7 +1146,8 @@ export class CasStorageService {
             accessTier: resolvedAccessTier,
             projectId: options.scope === 'TENANT_PRIVATE' ? cleanProjectId : undefined,
             ...(initialProjectIds.length > 0 ? { projectIds: initialProjectIds } : {}),
-            profile: digested.profile,
+            profile: contractProfile,
+            ...(digested.profile === 'IMAGE_CAD_SHARP' ? { digestionProfile: 'IMAGE_CAD_SHARP' as ExtendedMediaDigestionProfile } : {}),
             mimeType: digested.mimeType,
             extension: digested.extension,
             originalFilename: options.originalFilename,
@@ -998,6 +1163,7 @@ export class CasStorageService {
             storagePath,
             downloadUrl,
             ...(options.variant ? { variant: options.variant } : {}),
+            ...(hasInitialVariants ? { variants: initialVariants } : {}),
             ...(options.mediaClass ? { mediaClass: options.mediaClass } : {}),
             ...(options.mediaOrigin ? { mediaOrigin: options.mediaOrigin } : {}),
             ...(options.thumbSha256 ? { thumbSha256: options.thumbSha256 } : {}),
@@ -1097,6 +1263,165 @@ export class CasStorageService {
             };
         } catch {
             return null;
+        }
+    }
+
+    /**
+     * Registra de forma atómica una variante derivada (`hd_cad`, `avif`, `medium`, etc.)
+     * en `media_registry.variants[variant][format]` preservando las demás entradas.
+     */
+    public static async registerMediaVariant(input: {
+        sha256: string;
+        scope: CasStorageScope;
+        tenantId?: string;
+        variant: CasMediaVariantKey;
+        format: CasMediaFormatKey;
+        entry: CasVariantEntry;
+    }): Promise<void> {
+        const cleanHash = String(input.sha256 || '').trim().toLowerCase();
+        if (!/^[a-f0-9]{64}$/.test(cleanHash)) {
+            throw new Error('SHA-256 inválido al registrar variante multimedia.');
+        }
+        const docId = buildMediaRegistryDocId(cleanHash, input.scope, input.tenantId);
+        await db
+            .collection(this.REGISTRY_COLLECTION)
+            .doc(docId)
+            .set(
+                {
+                    variants: {
+                        [input.variant]: {
+                            [input.format]: input.entry,
+                        },
+                    },
+                    lastReferencedAt: new Date().toISOString(),
+                },
+                { merge: true }
+            );
+    }
+
+    /**
+     * Encola transcodificación AVIF asíncrona (Cloud Tasks OIDC en `CLOUD_TASKS_LOCATION` = `southamerica-east1`)
+     * con payload ESTRICTAMENTE Zero-PII `{ sha256, tenantId, variant }`.
+     *
+     * Reglas:
+     * - Exclusivo para fotos no-CAD (`SITE_PHOTO`) con `optimizedBytes > 150_000` en formato `image/webp`.
+     * - CERO fallback silencioso `setImmediate` en producción (`NODE_ENV === 'production'`).
+     */
+    public static async enqueueAvifTranscodeIfEligible(input: {
+        sha256: string;
+        tenantId: string;
+        variant: CasMediaVariantKey;
+        optimizedBytes: number;
+        mediaClass?: string;
+        mimeType?: string;
+    }): Promise<{
+        enqueued: boolean;
+        mode: 'CLOUD_TASKS_OIDC' | 'SKIPPED_INELIGIBLE' | 'SKIPPED_NON_PROD';
+        reason?: string;
+        payload?: AvifTranscodeZeroPiiPayload;
+    }> {
+        const cleanSha = String(input.sha256 || '').trim().toLowerCase();
+        const cleanTenant = String(input.tenantId || '').trim();
+        const upperClass = String(input.mediaClass || '').trim().toUpperCase();
+        const lowerMime = String(input.mimeType || 'image/webp').trim().toLowerCase();
+
+        if (!/^[a-f0-9]{64}$/.test(cleanSha) || !cleanTenant) {
+            return { enqueued: false, mode: 'SKIPPED_INELIGIBLE', reason: 'INVALID_IDENTIFIER' };
+        }
+        if (upperClass && upperClass !== 'SITE_PHOTO') {
+            return { enqueued: false, mode: 'SKIPPED_INELIGIBLE', reason: 'NON_PHOTO_MEDIA_CLASS' };
+        }
+        if (lowerMime !== 'image/webp') {
+            return { enqueued: false, mode: 'SKIPPED_INELIGIBLE', reason: 'UNSUPPORTED_SOURCE_MIME' };
+        }
+        if (!Number.isFinite(input.optimizedBytes) || input.optimizedBytes <= AVIF_TRANSCODE_MIN_BYTES) {
+            return { enqueued: false, mode: 'SKIPPED_INELIGIBLE', reason: 'BELOW_SIZE_THRESHOLD' };
+        }
+
+        const payload = buildZeroPiiAvifTranscodePayload(cleanSha, cleanTenant, input.variant);
+        const nodeEnv = String(process.env.NODE_ENV || env.NODE_ENV || 'development').trim();
+
+        if (nodeEnv !== 'production' && !avifTasksClient) {
+            return {
+                enqueued: false,
+                mode: 'SKIPPED_NON_PROD',
+                reason: 'CLOUD_TASKS_DISABLED_NON_PROD',
+                payload,
+            };
+        }
+
+        const gcpProjectId = String(process.env.GCP_PROJECT_ID || env.GCP_PROJECT_ID || '').trim();
+        const cloudTasksLocation = String(
+            process.env.CLOUD_TASKS_LOCATION || env.CLOUD_TASKS_LOCATION || 'southamerica-east1'
+        ).trim();
+        const queueName = String(
+            process.env.MEDIA_TRANSCODE_QUEUE || env.PDF_INGESTION_QUEUE || 'pdf-ingestion-queue'
+        ).trim();
+        const workerServiceUrl = String(
+            process.env.WORKER_SERVICE_URL || env.WORKER_SERVICE_URL || ''
+        )
+            .trim()
+            .replace(/\/+$/, '');
+        const workerSaEmail = String(process.env.WORKER_SA_EMAIL || env.WORKER_SA_EMAIL || '').trim();
+
+        if (!gcpProjectId) {
+            throw new Error('[CasStorageService] GCP_PROJECT_ID ausente para encolar AVIF.');
+        }
+        if (!workerServiceUrl || !workerServiceUrl.startsWith('https://')) {
+            throw new Error(
+                '[CasStorageService] WORKER_SERVICE_URL inválido o ausente en producción (sin fallback local).'
+            );
+        }
+        if (!workerSaEmail) {
+            throw new Error(
+                '[CasStorageService] WORKER_SA_EMAIL ausente en producción (sin fallback local).'
+            );
+        }
+        if (!cloudTasksLocation || cloudTasksLocation.toLowerCase() === 'southamerica-west1') {
+            throw new Error(
+                `[CasStorageService] CLOUD_TASKS_LOCATION inválido (${cloudTasksLocation}); southamerica-west1 no soporta Cloud Tasks.`
+            );
+        }
+        if (!queueName) {
+            throw new Error('[CasStorageService] Cola de Cloud Tasks ausente para transcodificación AVIF.');
+        }
+
+        const client = avifTasksClient || (avifTasksClient = new CloudTasksClient());
+        const queuePath = client.queuePath(gcpProjectId, cloudTasksLocation, queueName);
+        const targetUrl = `${workerServiceUrl}/api/media/internal/transcode-avif`;
+        const nameHash = createHash('sha256')
+            .update(`avif|${payload.tenantId}|${payload.sha256}|${payload.variant}`)
+            .digest('hex')
+            .slice(0, 20);
+        const taskName = `${queuePath}/tasks/avif-${payload.sha256.slice(0, 12)}-${payload.variant}-${nameHash}`;
+
+        try {
+            await client.createTask({
+                parent: queuePath,
+                task: {
+                    name: taskName,
+                    dispatchDeadline: { seconds: AVIF_TRANSCODE_DISPATCH_DEADLINE_SECONDS },
+                    httpRequest: {
+                        httpMethod: 'POST',
+                        url: targetUrl,
+                        headers: { 'Content-Type': 'application/json' },
+                        body: Buffer.from(JSON.stringify(payload)).toString('base64'),
+                        oidcToken: {
+                            serviceAccountEmail: workerSaEmail,
+                            audience: workerServiceUrl,
+                        },
+                    },
+                },
+            });
+            return { enqueued: true, mode: 'CLOUD_TASKS_OIDC', payload };
+        } catch (err: any) {
+            if (isCloudTasksAlreadyExistsError(err)) {
+                return { enqueued: true, mode: 'CLOUD_TASKS_OIDC', reason: 'ALREADY_EXISTS', payload };
+            }
+            const errMsg = err instanceof Error ? err.message : String(err);
+            throw new Error(
+                `[CasStorageService] Error encolando AVIF en Cloud Tasks (${cloudTasksLocation}/${queueName}); fallback local prohibido en producción: ${errMsg}`
+            );
         }
     }
 

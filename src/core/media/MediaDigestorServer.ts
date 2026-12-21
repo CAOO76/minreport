@@ -19,7 +19,28 @@ import { importEsm } from '../esm-loader';
  * 4. Recorte óptico automático al canal alfa (`sharp.trim`) para simbología ISO/OEM.
  */
 
-export type ExtendedMediaDigestionProfile = MediaDigestionProfile | 'PDF_LEGAL_MINING';
+export type ExtendedMediaDigestionProfile =
+    | MediaDigestionProfile
+    | 'PDF_LEGAL_MINING'
+    | 'IMAGE_CAD_SHARP';
+
+export type MediaImageVariant = 'thumb' | 'medium' | 'full' | 'hd_cad';
+
+export const AVIF_MIN_SAVINGS_FACTOR = 0.85;
+
+/**
+ * Compuerta estricta para aceptar variante AVIF generada en background:
+ * solo se persiste cuando ahorra > 15% respecto del WebP existente.
+ */
+export function shouldAcceptAvifCandidate(avifBytes: number, webpBytes: number): boolean {
+    return (
+        Number.isFinite(avifBytes) &&
+        Number.isFinite(webpBytes) &&
+        avifBytes > 0 &&
+        webpBytes > 0 &&
+        avifBytes < webpBytes * AVIF_MIN_SAVINGS_FACTOR
+    );
+}
 
 export interface DigestedBinaryOutput {
     buffer: Buffer;
@@ -41,13 +62,41 @@ export interface DigestedBinaryOutput {
 }
 
 const IMAGE_PROFILE_SPECS: Record<
-    'IMAGE_TECHNICAL_HD' | 'IMAGE_FIELD_EVIDENCE' | 'IMAGE_THUMBNAIL' | 'IMAGE_ISO_SYMBOL',
-    { maxDim: number; quality: number; nearLossless?: boolean; autoTrimAlpha?: boolean }
+    | 'IMAGE_CAD_SHARP'
+    | 'IMAGE_TECHNICAL_HD'
+    | 'IMAGE_FIELD_EVIDENCE'
+    | 'IMAGE_THUMBNAIL'
+    | 'IMAGE_ISO_SYMBOL',
+    {
+        maxDim: number;
+        quality: number;
+        nearLossless?: boolean;
+        smartSubsample?: boolean;
+        effort?: number;
+        autoTrimAlpha?: boolean;
+    }
 > = {
-    IMAGE_TECHNICAL_HD: { maxDim: 1600, quality: 82 },
-    IMAGE_FIELD_EVIDENCE: { maxDim: 1280, quality: 76 },
-    IMAGE_THUMBNAIL: { maxDim: 320, quality: 65 },
-    IMAGE_ISO_SYMBOL: { maxDim: 512, quality: 92, nearLossless: true, autoTrimAlpha: true },
+    IMAGE_CAD_SHARP: {
+        maxDim: 2400,
+        quality: 75,
+        nearLossless: true,
+        smartSubsample: true,
+        effort: 4,
+    },
+    IMAGE_TECHNICAL_HD: { maxDim: 1600, quality: 82, effort: 4 },
+    IMAGE_FIELD_EVIDENCE: { maxDim: 1280, quality: 78, effort: 4 },
+    IMAGE_THUMBNAIL: { maxDim: 320, quality: 65, effort: 4 },
+    IMAGE_ISO_SYMBOL: { maxDim: 512, quality: 92, nearLossless: true, autoTrimAlpha: true, effort: 4 },
+};
+
+const VARIANT_SPECS: Record<
+    MediaImageVariant,
+    { maxDim: number; quality: number; profile: ExtendedMediaDigestionProfile; isCad?: boolean }
+> = {
+    thumb: { maxDim: 320, quality: 65, profile: 'IMAGE_THUMBNAIL' },
+    medium: { maxDim: 1024, quality: 78, profile: 'IMAGE_FIELD_EVIDENCE' },
+    full: { maxDim: 1600, quality: 82, profile: 'IMAGE_TECHNICAL_HD' },
+    hd_cad: { maxDim: 2400, quality: 75, profile: 'IMAGE_CAD_SHARP', isCad: true },
 };
 
 export interface ImageQualityMetrics {
@@ -244,16 +293,194 @@ export class MediaDigestorServer {
         return { full, thumb };
     }
 
-    public static async digestImageVariant(
+    /**
+     * Estima si una imagen corresponde a un dibujo vectorial/CAD de pocos colores (<= 64 tonos RGB cuantizados)
+     * para evaluar PNG-8 paletizado sin penalizar fotos ni escaneos complejos.
+     */
+    private static async isLowColorVectorCandidate(imageBuffer: Buffer): Promise<boolean> {
+        try {
+            const raw = await sharp(imageBuffer, { failOn: 'none' })
+                .resize({ width: 128, height: 128, fit: 'inside', withoutEnlargement: true })
+                .removeAlpha()
+                .raw()
+                .toBuffer();
+            const buckets = new Set<number>();
+            for (let i = 0; i + 2 < raw.length; i += 3) {
+                const r = raw[i] >> 4;
+                const g = raw[i + 1] >> 4;
+                const b = raw[i + 2] >> 4;
+                buckets.add((r << 8) | (g << 4) | b);
+                if (buckets.size > 64) {
+                    return false;
+                }
+            }
+            return buckets.size > 0;
+        } catch {
+            return false;
+        }
+    }
+
+    /**
+     * Perfil especializado para planos CAD, mapas, cortes geológicos y cierres SERNAGEOMIN:
+     * - `maxDim`: 2400px por defecto (o acotado si se solicita `full` 1600px)
+     * - WebP `{ nearLossless: true, quality: 75, smartSubsample: true, effort: 4 }`
+     * - Opción PNG-8 paletizado (64 colores) cuando es un dibujo vectorial de pocos colores y pesa menos.
+     */
+    public static async digestCadSharp(
         inputBuffer: Buffer,
-        variant: 'full' | 'thumb'
+        options?: { maxDim?: number; enablePng8Palette?: boolean }
     ): Promise<DigestedBinaryOutput> {
         const rawInputSha256 = this.computeSha256Hex(inputBuffer);
         const originalBytes = inputBuffer.length;
-        const maxDim = variant === 'thumb' ? 320 : 1600;
-        const quality = variant === 'thumb' ? 65 : 82;
-        const profile: ExtendedMediaDigestionProfile =
-            variant === 'thumb' ? 'IMAGE_THUMBNAIL' : 'IMAGE_TECHNICAL_HD';
+        const maxDim = Math.max(64, Math.min(4096, Math.floor(options?.maxDim ?? 2400)));
+        const enablePng8 = options?.enablePng8Palette ?? true;
+
+        const baseResized = await sharp(inputBuffer, { failOn: 'none' })
+            .rotate()
+            .resize({
+                width: maxDim,
+                height: maxDim,
+                fit: 'inside',
+                withoutEnlargement: true,
+            })
+            .png()
+            .toBuffer({ resolveWithObject: true });
+
+        const { data: webpBuffer, info: webpInfo } = await sharp(baseResized.data)
+            .webp({
+                nearLossless: true,
+                quality: 75,
+                smartSubsample: true,
+                effort: 4,
+            })
+            .toBuffer({ resolveWithObject: true });
+
+        let chosenBuffer = webpBuffer;
+        let chosenMime = 'image/webp';
+        let chosenExt = 'webp';
+        let chosenWidth = webpInfo.width;
+        let chosenHeight = webpInfo.height;
+
+        if (enablePng8 && (await this.isLowColorVectorCandidate(baseResized.data))) {
+            try {
+                const { data: png8Buffer, info: png8Info } = await sharp(baseResized.data)
+                    .png({
+                        palette: true,
+                        colours: 64,
+                        dither: 0,
+                        compressionLevel: 9,
+                        effort: 7,
+                    })
+                    .toBuffer({ resolveWithObject: true });
+                if (png8Buffer.length > 0 && png8Buffer.length < webpBuffer.length) {
+                    chosenBuffer = png8Buffer;
+                    chosenMime = 'image/png';
+                    chosenExt = 'png';
+                    chosenWidth = png8Info.width;
+                    chosenHeight = png8Info.height;
+                }
+            } catch {
+                // Conservar WebP nearLossless si PNG-8 paletizado falla en una entrada atípica
+            }
+        }
+
+        const phashHex = await this.computePerceptualHash64(chosenBuffer);
+        const sha256 = this.computeSha256Hex(chosenBuffer);
+        const optimizedBytes = chosenBuffer.length;
+        const savingsRatio =
+            originalBytes > 0
+                ? Math.max(0, Number(((originalBytes - optimizedBytes) / originalBytes).toFixed(4)))
+                : 0;
+        const savingsPct = Number((savingsRatio * 100).toFixed(1));
+
+        return {
+            buffer: chosenBuffer,
+            sha256,
+            rawInputSha256,
+            phashHex,
+            mimeType: chosenMime,
+            extension: chosenExt,
+            profile: 'IMAGE_CAD_SHARP',
+            originalBytes,
+            optimizedBytes,
+            savingsRatio,
+            savingsPct,
+            width: chosenWidth,
+            height: chosenHeight,
+        };
+    }
+
+    /**
+     * Genera un candidato AVIF (`4:2:0`, `effort: 2`, `quality: 52`) para uso EXCLUSIVO
+     * en worker background asíncrono (NUNCA en ruta HTTP síncrona de upload).
+     */
+    public static async digestAvifAsyncCandidate(
+        inputBuffer: Buffer,
+        maxDim: number = 1600
+    ): Promise<DigestedBinaryOutput> {
+        const rawInputSha256 = this.computeSha256Hex(inputBuffer);
+        const originalBytes = inputBuffer.length;
+        const safeMaxDim = Math.max(64, Math.min(4096, Math.floor(maxDim || 1600)));
+
+        const { data: avifBuffer, info } = await sharp(inputBuffer, { failOn: 'none' })
+            .rotate()
+            .resize({
+                width: safeMaxDim,
+                height: safeMaxDim,
+                fit: 'inside',
+                withoutEnlargement: true,
+            })
+            .avif({
+                quality: 52,
+                effort: 2,
+                chromaSubsampling: '4:2:0',
+            })
+            .toBuffer({ resolveWithObject: true });
+
+        const phashHex = await this.computePerceptualHash64(avifBuffer);
+        const sha256 = this.computeSha256Hex(avifBuffer);
+        const optimizedBytes = avifBuffer.length;
+        const savingsRatio =
+            originalBytes > 0
+                ? Math.max(0, Number(((originalBytes - optimizedBytes) / originalBytes).toFixed(4)))
+                : 0;
+        const savingsPct = Number((savingsRatio * 100).toFixed(1));
+
+        return {
+            buffer: avifBuffer,
+            sha256,
+            rawInputSha256,
+            phashHex,
+            mimeType: 'image/avif',
+            extension: 'avif',
+            profile: 'IMAGE_FIELD_EVIDENCE',
+            originalBytes,
+            optimizedBytes,
+            savingsRatio,
+            savingsPct,
+            width: info.width,
+            height: info.height,
+        };
+    }
+
+    public static async digestImageVariant(
+        inputBuffer: Buffer,
+        variant: MediaImageVariant,
+        options?: { isCad?: boolean; quality?: number }
+    ): Promise<DigestedBinaryOutput> {
+        const spec = VARIANT_SPECS[variant] || VARIANT_SPECS.full;
+        if (spec.isCad || (options?.isCad && (variant === 'full' || variant === 'hd_cad'))) {
+            return this.digestCadSharp(inputBuffer, { maxDim: spec.maxDim });
+        }
+
+        const rawInputSha256 = this.computeSha256Hex(inputBuffer);
+        const originalBytes = inputBuffer.length;
+        const maxDim = spec.maxDim;
+        const quality =
+            typeof options?.quality === 'number' && Number.isFinite(options.quality)
+                ? Math.max(10, Math.min(100, Math.floor(options.quality)))
+                : spec.quality;
+        const profile: ExtendedMediaDigestionProfile = spec.profile;
 
         const { data: webpBuffer, info } = await sharp(inputBuffer, { failOn: 'none' })
             .rotate()
@@ -414,15 +641,21 @@ export class MediaDigestorServer {
 
     /**
      * Optimiza imágenes fotográficas, esquemas técnicos o recortes ISO hacia WebP limpio sin EXIF
+     * (`IMAGE_CAD_SHARP` delega a `digestCadSharp` con nearLossless + opción PNG-8 paletizado).
      */
     public static async digestImage(
         inputBuffer: Buffer,
         profile:
+            | 'IMAGE_CAD_SHARP'
             | 'IMAGE_TECHNICAL_HD'
             | 'IMAGE_FIELD_EVIDENCE'
             | 'IMAGE_THUMBNAIL'
             | 'IMAGE_ISO_SYMBOL' = 'IMAGE_FIELD_EVIDENCE'
     ): Promise<DigestedBinaryOutput> {
+        if (profile === 'IMAGE_CAD_SHARP') {
+            return this.digestCadSharp(inputBuffer, { maxDim: 2400 });
+        }
+
         const rawInputSha256 = this.computeSha256Hex(inputBuffer);
         const originalBytes = inputBuffer.length;
         const spec = IMAGE_PROFILE_SPECS[profile] || IMAGE_PROFILE_SPECS.IMAGE_FIELD_EVIDENCE;
@@ -460,7 +693,8 @@ export class MediaDigestorServer {
             .webp({
                 quality: spec.quality,
                 nearLossless: Boolean(spec.nearLossless),
-                effort: 4,
+                smartSubsample: Boolean(spec.smartSubsample),
+                effort: spec.effort ?? 4,
             })
             .toBuffer({ resolveWithObject: true });
 
@@ -806,6 +1040,7 @@ export class MediaDigestorServer {
 
         if (lowerMime.startsWith('image/')) {
             const imgProfile =
+                requestedProfile === 'IMAGE_CAD_SHARP' ||
                 requestedProfile === 'IMAGE_TECHNICAL_HD' ||
                 requestedProfile === 'IMAGE_FIELD_EVIDENCE' ||
                 requestedProfile === 'IMAGE_THUMBNAIL' ||
