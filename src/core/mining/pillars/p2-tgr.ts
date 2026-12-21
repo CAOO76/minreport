@@ -1,5 +1,4 @@
 import {
-    computeEffectiveLegalExpiryDate,
     type DynamicContractFact,
     type DynamicCrossCheckFlag,
     type DynamicExtractedDeadline,
@@ -60,8 +59,11 @@ export async function runP2TgrDualExtractor(params: {
     } = params;
 
     const slotHintNormalized = normalizeTgrSlotHint(ctx.slotHint);
+    const truncatedCollections: string[] = Array.isArray(ctx.truncatedCollections)
+        ? [...ctx.truncatedCollections]
+        : [];
 
-    const { data: rawLegalData } = await runSegmentedOrSingleStructuredExtraction({
+    const { data: rawLegalData, windowStats } = await runSegmentedOrSingleStructuredExtraction({
         tenantId: ctx.tenantId,
         pages,
         pdfBuffer,
@@ -69,6 +71,11 @@ export async function runP2TgrDualExtractor(params: {
         singlePassMedia,
         singlePassRawNativeText: rawNativeCombined,
         zodSchema: P2TgrOnlyAiSchema,
+        gcsUri: ctx.gcsUri,
+        windowSize: ctx.windowSize,
+        overlap: ctx.overlap,
+        maxConcurrentWindows: ctx.maxConcurrentWindows,
+        truncatedCollections,
         buildPrompt: ({ windowHeader, tokenizedNativeText, isPdfMultimodal }) =>
             [
                 'Actúa como Especialista Tributario y Legal Minero en Chile (Tesorería General de la República TGR, Formulario 40 de Patente Minera, Código de Minería Art. 142-149). Pilar P2: PATENTE_TGR.',
@@ -103,20 +110,15 @@ export async function runP2TgrDualExtractor(params: {
 
     const hydrated = tokenizer.rehydrateValue(rawLegalData);
 
-    // Rescatar texto OCR desde el payload rehidratado cuando el PDF sea escaneado
-    const ocrRescuedText = [
-        rawNativeCombined,
-        hydrated.ocrTranscript || '',
-        hydrated.executiveSummary || '',
-        ...(hydrated.proposedFields || []).map((f) => `${f.label}: ${f.value}\n${f.verbatimExcerpt}`),
-        ...(hydrated.additionalFacts || []).map((f) => `${f.label}: ${f.value}\n${f.verbatimExcerpt}`),
-    ]
+    // Rescatar texto literal (nativo + OCR) SIN inyectar `executiveSummary` para preservar
+    // la inmunidad de subtipo `COMPROBANTE_TRANSACCION` ante menciones narrativas.
+    const primaryLiteralText = [rawNativeCombined, hydrated.ocrTranscript || '']
         .filter(Boolean)
         .join('\n');
 
     const enrichedPatent = enrichTgrPatentFromRawText(
         hydrated.structuredProposal?.tgrPatent,
-        ocrRescuedText,
+        primaryLiteralText,
         true,
         [...(hydrated.proposedFields || []), ...(hydrated.additionalFacts || [])],
         ctx.slotHint
@@ -148,10 +150,8 @@ export async function runP2TgrDualExtractor(params: {
         }
     }
 
-    const effectiveLegalExpiryDate = computeEffectiveLegalExpiryDate(
-        ctx.project?.sernageomin?.expiryDate ?? null,
-        null
-    );
+    // Aislamiento estricto P2: NO leer `ctx.project?.sernageomin?.expiryDate` (vive en P4/P8).
+    const effectiveLegalExpiryDate: string | null = null;
 
     const additionalFacts: DynamicContractFact[] = enrichFactsWithEvidenceRef(
         hydrated.additionalFacts || [],
@@ -161,6 +161,42 @@ export async function runP2TgrDualExtractor(params: {
         hydrated.extractedDeadlines || [],
         'tgr_dl'
     );
+
+    // Sintetizar hito anual legal 31-03 del período siguiente (Art. 143 Código de Minería)
+    const nextAnnualPatentYear =
+        typeof tgrProp?.latestPaidYear === 'number' &&
+        tgrProp.latestPaidYear >= 2000 &&
+        tgrProp.latestPaidYear <= 2099
+            ? tgrProp.latestPaidYear + 1
+            : tgrProp?.periodEndDate && /^\d{4}-\d{2}-\d{2}$/.test(tgrProp.periodEndDate)
+            ? Number(tgrProp.periodEndDate.slice(0, 4))
+            : null;
+    if (
+        nextAnnualPatentYear !== null &&
+        Number.isInteger(nextAnnualPatentYear) &&
+        nextAnnualPatentYear >= 2001 &&
+        nextAnnualPatentYear <= 2100
+    ) {
+        const nextAnnualDueIso = `${nextAnnualPatentYear}-03-31`;
+        const alreadyHasAnnual = extractedDeadlines.some(
+            (d) => d.dueDate === nextAnnualDueIso && /patente|tgr|anual|31[./-]03/i.test(d.label)
+        );
+        if (!alreadyHasAnnual) {
+            extractedDeadlines.push({
+                deadlineId: `tgr_dl_annual_${nextAnnualPatentYear}`,
+                label: `Vencimiento Patente Minera TGR ${nextAnnualPatentYear}`,
+                dueDate: nextAnnualDueIso,
+                leadAlertDays: 45,
+                consequence:
+                    'Pago anual de patente minera (Art. 143 Código de Minería); evitar recargo Art. 149 y nómina de remate.',
+                sourcePage: 1,
+                evidenceRef: {
+                    sourcePage: 1,
+                    verbatimExcerpt: `Patente acreditada período ${tgrProp?.latestPaidYear ?? nextAnnualPatentYear - 1}; próximo vencimiento legal 31-03-${nextAnnualPatentYear}.`,
+                },
+            });
+        }
+    }
 
     const rehydratedHints = rehydrateAndSanitizeLocationHints(
         hydrated.locationHints,
@@ -267,6 +303,13 @@ export async function runP2TgrDualExtractor(params: {
         );
     }
     const findings = deduplicatePillarFindings(rawFindings);
+    const mergedTruncatedCollections = Array.from(
+        new Set([
+            ...truncatedCollections,
+            ...(Array.isArray(hydrated.truncatedCollections) ? hydrated.truncatedCollections : []),
+            ...(Array.isArray(windowStats?.truncatedCollections) ? windowStats.truncatedCollections : []),
+        ])
+    );
 
     return {
         mode: 'LEGAL_REGULATORY_KYC',
@@ -290,6 +333,10 @@ export async function runP2TgrDualExtractor(params: {
         extractedDeadlines,
         crossCheckFlags,
         findings,
+        ...(windowStats ? { windowStats } : {}),
+        ...(mergedTruncatedCollections.length > 0
+            ? { truncatedCollections: mergedTruncatedCollections }
+            : {}),
         casMetadata,
         pageStats,
     } as MiningDocumentExtractionResult;

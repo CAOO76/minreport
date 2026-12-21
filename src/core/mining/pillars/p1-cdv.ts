@@ -1,5 +1,4 @@
 import {
-    computeEffectiveLegalExpiryDate,
     evaluateMiningTenureFlags,
     type CdvFreshnessStatus,
     type DynamicContractFact,
@@ -11,6 +10,7 @@ import { validateTaxId } from '../../../utils/taxIdValidator';
 import { type ExtractedPdfPageText } from '../../media/PdfPageExtractor';
 import { type EphemeralLegalTokenizer } from '../../privacy/ConfidentialityAirlockService';
 import { type InlineMediaPart } from '../../resilient-ai-client';
+import { formatIsoToChileanDateDdMmYyyy } from '../ChileanLegalDateParser';
 import {
     P1CdvOnlyAiSchema,
     type ExtractedLocationHints,
@@ -47,6 +47,8 @@ export function evaluateCdvFreshnessStatus(
 ): CdvFreshnessStatus {
     const issueMs = parseDateMs(cdvIssueDate);
     if (issueMs === null) return 'MISSING_DATE';
+    // Rechazar fechas futuras por error OCR (nunca clasificar como VALID)
+    if (issueMs > nowMs) return 'MISSING_DATE';
     const ageDays = Math.floor((nowMs - issueMs) / (24 * 60 * 60 * 1000));
     if (ageDays > 90) return 'OBSOLETE_90D';
     if (ageDays >= 76) return 'AGING_76_90';
@@ -77,7 +79,11 @@ export async function runP1CdvExtractor(params: {
         pageStats,
     } = params;
 
-    const { data: rawLegalData } = await runSegmentedOrSingleStructuredExtraction({
+    const truncatedCollections: string[] = Array.isArray(ctx.truncatedCollections)
+        ? [...ctx.truncatedCollections]
+        : [];
+
+    const { data: rawLegalData, windowStats } = await runSegmentedOrSingleStructuredExtraction({
         tenantId: ctx.tenantId,
         pages,
         pdfBuffer,
@@ -85,6 +91,11 @@ export async function runP1CdvExtractor(params: {
         singlePassMedia,
         singlePassRawNativeText: rawNativeCombined,
         zodSchema: P1CdvOnlyAiSchema,
+        gcsUri: ctx.gcsUri,
+        windowSize: ctx.windowSize,
+        overlap: ctx.overlap,
+        maxConcurrentWindows: ctx.maxConcurrentWindows,
+        truncatedCollections,
         buildPrompt: ({ windowHeader, tokenizedNativeText, isPdfMultimodal }) =>
             [
                 'Actúa como Especialista Legal-Regulatorio Minero en Chile (Conservador de Minas, Código de Minería Ley 18.248). Pilar P1: CDV (Certificado de Dominio Vigente / Hipotecas / Mensura).',
@@ -158,7 +169,49 @@ export async function runP1CdvExtractor(params: {
         : undefined;
 
     const primaryCdvConcession = Array.isArray(rawCdv?.concessions) ? rawCdv.concessions[0] : undefined;
+    if (!rawTenure.conservadorMinas && rawCdv?.conservadorMinas) {
+        rawTenure.conservadorMinas = rawCdv.conservadorMinas;
+    }
     if (primaryCdvConcession) {
+        if (!rawTenure.concessionName && primaryCdvConcession.concessionName) {
+            rawTenure.concessionName = primaryCdvConcession.concessionName;
+        }
+        if (!rawTenure.concessionType && primaryCdvConcession.concessionType) {
+            rawTenure.concessionType = primaryCdvConcession.concessionType;
+        }
+        if (!rawTenure.registroTipo && primaryCdvConcession.registroTipo) {
+            rawTenure.registroTipo = primaryCdvConcession.registroTipo;
+        }
+        if (!rawTenure.conservadorMinas && primaryCdvConcession.conservadorMinas) {
+            rawTenure.conservadorMinas = primaryCdvConcession.conservadorMinas;
+        }
+        if (!rawTenure.fojas && primaryCdvConcession.fojas) {
+            rawTenure.fojas = primaryCdvConcession.fojas;
+        }
+        if (rawTenure.vuelta === undefined && primaryCdvConcession.vuelta !== undefined) {
+            rawTenure.vuelta = primaryCdvConcession.vuelta;
+        }
+        if (!rawTenure.numero && primaryCdvConcession.numero) {
+            rawTenure.numero = primaryCdvConcession.numero;
+        }
+        if (rawTenure.anio === undefined && primaryCdvConcession.anio !== undefined) {
+            rawTenure.anio = primaryCdvConcession.anio;
+        }
+        if (!rawTenure.commune && primaryCdvConcession.commune) {
+            rawTenure.commune = primaryCdvConcession.commune;
+        }
+        if (!rawTenure.region && primaryCdvConcession.region) {
+            rawTenure.region = primaryCdvConcession.region;
+        }
+        if (!rawTenure.registeredOwnerName && primaryCdvConcession.registeredOwnerName) {
+            rawTenure.registeredOwnerName = primaryCdvConcession.registeredOwnerName;
+        }
+        if (!rawTenure.registeredOwnerTaxId && primaryCdvConcession.registeredOwnerTaxId) {
+            rawTenure.registeredOwnerTaxId = primaryCdvConcession.registeredOwnerTaxId;
+        }
+        if (!rawTenure.rolNacionalMinero && primaryCdvConcession.rolNacionalMinero) {
+            rawTenure.rolNacionalMinero = primaryCdvConcession.rolNacionalMinero;
+        }
         if (rawTenure.cantidadPertenencias === undefined && primaryCdvConcession.cantidadPertenencias !== undefined) {
             rawTenure.cantidadPertenencias = primaryCdvConcession.cantidadPertenencias;
         }
@@ -171,6 +224,12 @@ export async function runP1CdvExtractor(params: {
         if (!rawTenure.siteSector && primaryCdvConcession.siteSector) {
             rawTenure.siteSector = primaryCdvConcession.siteSector;
         }
+    }
+    if (!rawTenure.commune && hydrated.locationHints?.commune) {
+        rawTenure.commune = hydrated.locationHints.commune;
+    }
+    if (!rawTenure.region && hydrated.locationHints?.region) {
+        rawTenure.region = hydrated.locationHints.region;
     }
     if (!rawTenure.siteSector && rawCdv?.siteSector) {
         rawTenure.siteSector = rawCdv.siteSector;
@@ -291,11 +350,18 @@ export async function runP1CdvExtractor(params: {
               }
             : undefined);
 
-    const cdvIssueDate =
+    const nowMs = Date.now();
+    const rawCdvIssueDate =
         normalizeIsoDateOrNull(rawTenure.cdvIssueDate) ||
         normalizeIsoDateOrNull(rawCdv?.cdvIssueDate) ||
         undefined;
-    if (cdvIssueDate && !rawTenure.cdvIssueDate) {
+    const rawCdvIssueMs = rawCdvIssueDate ? parseDateMs(rawCdvIssueDate) : null;
+    const isFutureCdvIssueDate = Boolean(rawCdvIssueMs !== null && rawCdvIssueMs > nowMs);
+    const cdvIssueDate = isFutureCdvIssueDate ? undefined : rawCdvIssueDate;
+    if (isFutureCdvIssueDate) {
+        delete rawTenure.cdvIssueDate;
+        if (rawCdv) delete rawCdv.cdvIssueDate;
+    } else if (cdvIssueDate && !rawTenure.cdvIssueDate) {
         rawTenure.cdvIssueDate = cdvIssueDate;
     }
 
@@ -318,46 +384,76 @@ export async function runP1CdvExtractor(params: {
     };
 
     const taxIdChecks: LegalDeterministicValidationReport['taxIdChecks'] = [];
-    if (rawTenure.registeredOwnerTaxId?.trim()) {
-        const res = validateTaxId(rawTenure.registeredOwnerTaxId, 'CL');
+    const primaryTenureRutTrimmed =
+        typeof rawTenure.registeredOwnerTaxId === 'string'
+            ? rawTenure.registeredOwnerTaxId.trim()
+            : '';
+    const primaryTenureRutCheck = primaryTenureRutTrimmed
+        ? validateTaxId(primaryTenureRutTrimmed, 'CL')
+        : null;
+    if (primaryTenureRutTrimmed && primaryTenureRutCheck) {
         taxIdChecks.push({
             field: 'tenure.registeredOwnerTaxId',
-            value: rawTenure.registeredOwnerTaxId,
-            valid: res.valid,
-            normalized: res.normalized,
+            value: primaryTenureRutTrimmed,
+            valid: primaryTenureRutCheck.valid,
+            normalized: primaryTenureRutCheck.normalized,
+        });
+    }
+    if (Array.isArray(rawCdv?.concessions)) {
+        rawCdv.concessions.forEach((concession: any, idx: number) => {
+            const rawRut =
+                typeof concession?.registeredOwnerTaxId === 'string'
+                    ? concession.registeredOwnerTaxId.trim()
+                    : '';
+            if (!rawRut) return;
+            const res = validateTaxId(rawRut, 'CL');
+            if (
+                idx === 0 &&
+                primaryTenureRutCheck &&
+                (res.normalized || rawRut.toUpperCase()) ===
+                    (primaryTenureRutCheck.normalized || primaryTenureRutTrimmed.toUpperCase())
+            ) {
+                return;
+            }
+            taxIdChecks.push({
+                field: `cdv.concessions[${idx}].registeredOwnerTaxId`,
+                value: rawRut,
+                valid: res.valid,
+                normalized: res.normalized,
+            });
         });
     }
 
-    const cdvFreshnessStatus: CdvFreshnessStatus = evaluateCdvFreshnessStatus(cdvIssueDate);
+    const cdvFreshnessStatus: CdvFreshnessStatus = evaluateCdvFreshnessStatus(
+        rawCdvIssueDate,
+        nowMs
+    );
 
+    // Aislamiento estricto P1: NO forzar `exploitationTitleType: 'OWNED'` ni cruzar contra `ctx.accountTaxId` (vive en P8).
     const tenureFlags: MiningTenureEvaluationFlag[] =
         Object.keys(rawTenure).length > 0
             ? evaluateMiningTenureFlags(
                   {
                       concessionType: rawTenure.concessionType || 'EXPLOITATION',
                       registeredOwnerTaxId: rawTenure.registeredOwnerTaxId || '',
-                      exploitationTitleType: 'OWNED',
+                      exploitationTitleType: 'OTHER_NOTARIZED_TITLE',
                       thirdPartyContract: null,
                       cdvIssueDate: cdvIssueDate || '',
                       crsDatum: rawTenure.crsDatum || 'SIRGAS-Chile',
                   },
-                  ctx.accountTaxId
+                  null,
+                  nowMs
               )
             : [];
 
-    const effectiveLegalExpiryDate = computeEffectiveLegalExpiryDate(
-        ctx.project?.sernageomin?.expiryDate ?? null,
-        null
-    );
+    // Aislamiento estricto P1: NO leer `ctx.project?.sernageomin?.expiryDate` (vive en P4/P8).
+    const effectiveLegalExpiryDate: string | null = null;
 
-    const crossCheckFlags: DynamicCrossCheckFlag[] = tenureFlags.map((f) => ({
-        flagCode: f.code,
-        severity: f.severity,
-        message: f.message,
-        relatedEntity: ctx.projectId,
-    }));
+    const crossCheckFlags: DynamicCrossCheckFlag[] = [];
+    const flagFieldHints = new WeakMap<DynamicCrossCheckFlag, string>();
 
-    if (cdvFreshnessStatus === 'AGING_76_90' && !crossCheckFlags.some((f) => f.flagCode.startsWith('CDV_'))) {
+    // Evaluar CDV_AGING_76_90D (CRITICAL) y CDV_AGING_61_75D (ATTENTION) antes/sin bloqueo por CDV_AGING_ENAMI_WARNING.
+    if (cdvFreshnessStatus === 'AGING_76_90') {
         crossCheckFlags.push({
             flagCode: 'CDV_AGING_76_90D',
             severity: 'CRITICAL',
@@ -365,7 +461,7 @@ export async function runP1CdvExtractor(params: {
                 'CDV con antigüedad entre 76 y 90 días: renovación urgente requerida para trámites SERNAGEOMIN/ENAMI.',
             relatedEntity: ctx.projectId,
         });
-    } else if (cdvFreshnessStatus === 'AGING_61_75' && !crossCheckFlags.some((f) => f.flagCode.startsWith('CDV_'))) {
+    } else if (cdvFreshnessStatus === 'AGING_61_75') {
         crossCheckFlags.push({
             flagCode: 'CDV_AGING_61_75D',
             severity: 'ATTENTION',
@@ -375,13 +471,57 @@ export async function runP1CdvExtractor(params: {
         });
     }
 
+    for (const f of tenureFlags) {
+        if (
+            f.code === 'CDV_AGING_ENAMI_WARNING' &&
+            (cdvFreshnessStatus === 'AGING_76_90' || cdvFreshnessStatus === 'AGING_61_75')
+        ) {
+            continue;
+        }
+        crossCheckFlags.push({
+            flagCode: f.code,
+            severity: f.severity,
+            message: f.message,
+            relatedEntity: ctx.projectId,
+        });
+    }
+
+    const activeGravamenes = Array.isArray(rawCdv?.gravamenes)
+        ? rawCdv.gravamenes.filter((g: any) => g?.active === true)
+        : [];
+    if (activeGravamenes.length > 0) {
+        const kindsSummary = Array.from(
+            new Set(
+                activeGravamenes
+                    .map((g: any) => String(g?.kind || '').trim())
+                    .filter(Boolean)
+            )
+        )
+            .slice(0, 3)
+            .join(', ');
+        const firstSourcePage = activeGravamenes.find(
+            (g: any) => typeof g?.sourcePage === 'number' && g.sourcePage >= 1
+        )?.sourcePage;
+        const encumbranceFlag: DynamicCrossCheckFlag = {
+            flagCode: 'CDV_ACTIVE_ENCUMBRANCE',
+            severity: 'ATTENTION',
+            message: `CDV registra ${activeGravamenes.length} gravamen o anotación vigente (${kindsSummary || 'hipoteca, prohibición o litigio'}): requiere revisión legal.`,
+            relatedEntity: ctx.projectId,
+            ...(typeof firstSourcePage === 'number' ? { sourcePage: firstSourcePage } : {}),
+        };
+        flagFieldHints.set(encumbranceFlag, 'cdv.gravamenes');
+        crossCheckFlags.push(encumbranceFlag);
+    }
+
     for (const chk of taxIdChecks) {
         if (!chk.valid) {
-            crossCheckFlags.push({
+            const rutFlag: DynamicCrossCheckFlag = {
                 flagCode: 'INVALID_CHILEAN_RUT_MOD11',
                 severity: 'ATTENTION',
                 message: `RUT detectado en ${chk.field} (${chk.value}) no supera validación Módulo-11; requiere verificación manual.`,
-            });
+            };
+            flagFieldHints.set(rutFlag, chk.field);
+            crossCheckFlags.push(rutFlag);
         }
     }
 
@@ -399,14 +539,28 @@ export async function runP1CdvExtractor(params: {
             pillarId: 'P1_CDV',
             flag,
             defaultRemediationTab: 'DOMINIO',
+            defaultField: flagFieldHints.get(flag),
             casSha256: casMetadata.casSha256,
         })
     );
-    if (!cdvIssueDate) {
+    if (isFutureCdvIssueDate && rawCdvIssueDate) {
         rawFindings.push(
             buildMissingCriticalFinding({
                 pillarId: 'P1_CDV',
-                ruleCode: 'CDV_ISSUE_DATE_MISSING',
+                ruleCode: 'CDV_MISSING_DATE',
+                field: 'cdv.cdvIssueDate',
+                title: `Fecha de emisión del CDV (${formatIsoToChileanDateDdMmYyyy(rawCdvIssueDate)}) es futura y requiere verificación documental.`,
+                remediationTab: 'DOMINIO',
+                severity: 'ATTENTION',
+                kind: 'INVALID_FORMAT',
+                casSha256: casMetadata.casSha256,
+            })
+        );
+    } else if (!cdvIssueDate) {
+        rawFindings.push(
+            buildMissingCriticalFinding({
+                pillarId: 'P1_CDV',
+                ruleCode: 'CDV_MISSING_DATE',
                 field: 'cdv.cdvIssueDate',
                 title: 'CDV sin fecha de emisión declarada.',
                 remediationTab: 'DOMINIO',
@@ -468,6 +622,13 @@ export async function runP1CdvExtractor(params: {
         );
     }
     const findings = deduplicatePillarFindings(rawFindings);
+    const mergedTruncatedCollections = Array.from(
+        new Set([
+            ...truncatedCollections,
+            ...(Array.isArray(hydrated.truncatedCollections) ? hydrated.truncatedCollections : []),
+            ...(Array.isArray(windowStats?.truncatedCollections) ? windowStats.truncatedCollections : []),
+        ])
+    );
 
     return {
         mode: 'LEGAL_REGULATORY_KYC',
@@ -493,6 +654,10 @@ export async function runP1CdvExtractor(params: {
         extractedDeadlines,
         crossCheckFlags,
         findings,
+        ...(windowStats ? { windowStats } : {}),
+        ...(mergedTruncatedCollections.length > 0
+            ? { truncatedCollections: mergedTruncatedCollections }
+            : {}),
         casMetadata,
         pageStats,
     } as MiningDocumentExtractionResult;

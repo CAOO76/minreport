@@ -10,20 +10,65 @@ import {
 export type TgrDocSubtype = 'CERTIFICADO_PAGO' | 'COMPROBANTE_TRANSACCION';
 
 /**
+ * Elimina menciones de pie de página, llamados a la acción ("obtenga su Certificado de Pago")
+ * o frases negativas ("no es un Certificado de Pago") para evitar falsos positivos sobre
+ * `COMPROBANTE_TRANSACCION`.
+ */
+function stripNonTitleCertMentions(upper: string): string {
+    if (!upper) return '';
+    return upper
+        .replace(
+            /\b(?:NO\s+(?:ES|CONSTITUYE|CORRESPONDE\s+A|EQUIVALE\s+A|REEMPLAZA\s+AL?)|SIN|DISTINTO\s+(?:A|DE|AL))\s+(?:UN\s+|EL\s+)?CERTIFICADO\s+DE\s+PAGO\b/g,
+            ' '
+        )
+        .replace(
+            /\bESTE\s+(?:DOCUMENTO|COMPROBANTE)\s+NO\s+[^.\n]{0,90}CERTIFICADO\s+DE\s+PAGO\b/g,
+            ' '
+        )
+        .replace(
+            /\b(?:OBTENG[AE]|OBTENER|DESCARG(?:UE|AR)|SOLICIT(?:E|AR)|EMIT(?:A|IR)|CONSULT(?:E|AR)|REQUIR(?:A|IR)|REQUIER[EA]|NECESIT[AE]|VERIFIQ(?:UE|AR)|PUEDE\s+(?:OBTENER|DESCARGAR|SOLICITAR|EMITIR))\s+(?:SU\s+|EL\s+|UN\s+)?CERTIFICADO\s+DE\s+PAGO\b/g,
+            ' '
+        )
+        .replace(
+            /\bPARA\s+(?:OBTENER|DESCARGAR|SOLICITAR|EMITIR)\s+(?:SU\s+|EL\s+|UN\s+)?CERTIFICADO\s+DE\s+PAGO\b/g,
+            ' '
+        )
+        .replace(
+            /\bCERTIFICADO\s+DE\s+PAGO\s+(?:EN\s+(?:WWW\.|TGR\.CL|TESORERIA)|INGRESE|INGRESANDO|MEDIANTE|A\s+TRAVES)\b/g,
+            ' '
+        );
+}
+
+function collectDistinctCertMatrixCodes(upper: string): Set<string> {
+    const matches = upper.match(/(?:^|[\s|;:])(0009|0013|0016|0017|0029|0118)(?=$|[\s|;:])/g) || [];
+    const distinct = new Set<string>();
+    for (const m of matches) {
+        const code = m.replace(/[^0-9]/g, '');
+        if (code) distinct.add(code);
+    }
+    return distinct;
+}
+
+/**
  * Detecta determinísticamente si un texto TGR corresponde a:
  * - `CERTIFICADO_PAGO`: Certificado de Pago oficial (Formulario 40 con códigos 0003..0118 / `0013 ROL NACIONAL`).
  * - `COMPROBANTE_TRANSACCION`: Comprobante bancario de transacción TGR (`Rut - Rol`, `Institución Recaudadora`, `Identificador de Transacción`).
+ *
+ * Evalúa códigos de matriz oficial (`0013`/`0009`/`0017`...) y el título explícito `COMPROBANTE DE TRANSACCION`
+ * ANTES que menciones sueltas de "Certificado de pago" (inmunidad ante pies de página o frases negativas).
  */
 export function detectTgrDocumentSubtype(rawText: string): TgrDocSubtype | undefined {
     const upper = stripAccentsUpper(rawText);
     if (!upper) return undefined;
 
-    const hasCertTitle = /CERTIFICADO\s+DE\s+PAGO/.test(upper);
+    const cleanedForCertTitle = stripNonTitleCertMentions(upper);
+    const hasCertTitle = /\bCERTIFICADO\s+DE\s+PAGO\b/.test(cleanedForCertTitle);
     const hasRolNacionalCode =
         /ROL\s+NACIONAL/.test(upper) && /(?:^|[\s|;:])0013(?=$|[\s|;:])/.test(upper);
     const hasNroCertificado = /\bN(?:RO|°|º)?\.?\s*CERTIFICADO\b/.test(upper);
-    const matrixCodeMatches =
-        upper.match(/(?:^|[\s|;:])(0009|0016|0017|0029|0118)(?=$|[\s|;:])/g) || [];
+    const distinctMatrixCodes = collectDistinctCertMatrixCodes(upper);
+    const hasStrongCertMatrix =
+        hasRolNacionalCode || hasNroCertificado || distinctMatrixCodes.size >= 2;
 
     const hasCompTitle = /COMPROBANTE\s+DE\s+TRANSACCION/.test(upper);
     const hasBankOrTxId =
@@ -34,17 +79,32 @@ export function detectTgrDocumentSubtype(rawText: string): TgrDocSubtype | undef
         /\bFORMULARIO\b[\s:.\r\n]*40\b/.test(upper) &&
         !hasRolNacionalCode;
 
-    if (
-        hasCertTitle ||
-        hasRolNacionalCode ||
-        hasNroCertificado ||
-        matrixCodeMatches.length >= 2 ||
-        (matrixCodeMatches.length >= 1 && !hasCompTitle && !hasBankOrTxId)
-    ) {
+    // 1. Señales estructurales inequívocas de Certificado de Pago (matriz 0013/0009/0017 o Nro. certificado)
+    if (hasStrongCertMatrix) {
         return 'CERTIFICADO_PAGO';
     }
 
-    if (hasCompTitle || hasBankOrTxId || hasRutRolForm40) {
+    // 2. Título explícito COMPROBANTE DE TRANSACCION prevalece sobre menciones sueltas de "Certificado de pago"
+    if (hasCompTitle) {
+        return 'COMPROBANTE_TRANSACCION';
+    }
+
+    // 3. Señales bancarias/Rut-Rol Form 40 sin título limpio de Certificado
+    if ((hasBankOrTxId || hasRutRolForm40) && !hasCertTitle) {
+        return 'COMPROBANTE_TRANSACCION';
+    }
+
+    // 4. Título limpio de Certificado de Pago (ya depurado de pies y negaciones)
+    if (hasCertTitle) {
+        return 'CERTIFICADO_PAGO';
+    }
+
+    // 5. Fallback por código de matriz aislado sin señales de comprobante bancario
+    if (distinctMatrixCodes.size >= 1 && !hasBankOrTxId) {
+        return 'CERTIFICADO_PAGO';
+    }
+
+    if (hasBankOrTxId || hasRutRolForm40) {
         return 'COMPROBANTE_TRANSACCION';
     }
 
@@ -58,25 +118,168 @@ export function formatChileanRutIfValid(rawRut: string): string {
     return chk.valid ? chk.formatted : trimmed;
 }
 
+function compactTaxOrRol(raw?: string | null): string {
+    return String(raw || '')
+        .replace(/[\s.-]/g, '')
+        .toUpperCase();
+}
+
+/**
+ * Extrae y valida formato canónico de ROL Nacional Minero chileno:
+ * - Formato con guiones: `XXXXX-XXXX-D` (5 dígitos comuna - 4 dígitos rol - dígito/K).
+ * - Formato compacto TGR Formulario 40: `XXXXXXXXXD` o `XXXXXXXXX-D` (exactamente 10 caracteres alfanuméricos).
+ * Rechaza RUTs de 7-8 dígitos + DV, fechas `DD-MM-YYYY` y folios genéricos.
+ */
+export function extractCanonicalRolNacionalMinero(raw: string): string | undefined {
+    const trimmed = String(raw || '').trim().toUpperCase();
+    if (!trimmed) return undefined;
+    const dashed = trimmed.match(/(?:^|[^\d-])(\d{5}-\d{4}-[0-9K])(?![\dA-Z-])/);
+    if (dashed?.[1]) return dashed[1];
+    const compactDashed = trimmed.match(/(?:^|[^\d-])(\d{9}-[0-9K])(?![\dA-Z-])/);
+    if (compactDashed?.[1]) return compactDashed[1];
+    const compact10 = trimmed.match(/(?:^|[^\d-])(\d{9}[0-9K])(?![\dA-Z-])/);
+    if (compact10?.[1]) return compact10[1];
+    return undefined;
+}
+
+function isValidDistinctRolNacionalMinero(
+    candidate: string | undefined,
+    ownerTaxId: string | undefined
+): candidate is string {
+    if (!candidate) return false;
+    const compactCand = compactTaxOrRol(candidate);
+    const compactOwner = compactTaxOrRol(ownerTaxId);
+    if (compactOwner && compactCand === compactOwner) return false;
+    if (/^\d{7,8}-[0-9K]$/.test(candidate.trim().toUpperCase())) return false;
+    return true;
+}
+
+/**
+ * Corrimiento de día hábil según Art. 36 inc. 3° Código Tributario (D.L. 830):
+ * Si el vencimiento (ej. 31-03) cae sábado o domingo, el plazo se prorroga al primer lunes hábil siguiente.
+ */
+export function computeEffectiveArt36DueDate(dueDateIso: string): string {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dueDateIso || '').trim());
+    if (!m) return dueDateIso;
+    const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+    if (!Number.isFinite(dt.getTime())) return dueDateIso;
+    const dow = dt.getUTCDay(); // 0 = Domingo, 6 = Sábado
+    if (dow === 6) {
+        dt.setUTCDate(dt.getUTCDate() + 2);
+    } else if (dow === 0) {
+        dt.setUTCDate(dt.getUTCDate() + 1);
+    }
+    return dt.toISOString().slice(0, 10);
+}
+
+/**
+ * Evalúa si un pago TGR ocurrió fuera de plazo (mora Art. 149) respetando el corrimiento
+ * de día hábil del Art. 36 Código Tributario y la sanción explícita (`sancionArt149Clp`).
+ */
+export function isPaymentLateUnderArt36AndArt149(params: {
+    dueDate?: string | null;
+    paymentDate?: string | null;
+    sancionArt149Clp?: number;
+}): boolean | undefined {
+    if (typeof params.sancionArt149Clp === 'number' && params.sancionArt149Clp > 0) {
+        return true;
+    }
+    const due = typeof params.dueDate === 'string' ? params.dueDate.trim() : '';
+    const pay = typeof params.paymentDate === 'string' ? params.paymentDate.trim() : '';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(due) || !/^\d{4}-\d{2}-\d{2}$/.test(pay)) {
+        return undefined;
+    }
+    const effectiveDue = computeEffectiveArt36DueDate(due);
+    if (pay <= effectiveDue) {
+        return false;
+    }
+    // Caso excepcional: 31-mar cae viernes (posible Viernes Santo) y pago se realiza el lunes 03-abr con sanción $0
+    if (params.sancionArt149Clp === 0 && due.endsWith('-03-31')) {
+        const dueDt = new Date(Date.UTC(Number(due.slice(0, 4)), 2, 31));
+        if (dueDt.getUTCDay() === 5) {
+            const mondayIso = `${due.slice(0, 4)}-04-03`;
+            if (pay <= mondayIso) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/**
+ * Regla Art. 142 Código de Minería / Ley N° 21.649 (vigente desde 01-01-2024):
+ * - `1/30 UTM` / `UTM/30` / `0,033`: siempre tasa rebajada de pequeña minería (`true`).
+ * - `4/10 UTM` / `0,4` / `8/10` / `0,8` / `0,9` / `12 UTM`: tarifa general post-Ley 21.649 (`false`).
+ * - `1/10 UTM` / `UTM/10` / `0,1`:
+ *   - Pre-2024 (`taxYear < 2024`): era la tasa ordinaria general de explotación -> NO marcar como rebaja (`false`).
+ *   - Post-Ley 21.649 (`taxYear >= 2024`): es tasa rebajada con beneficio vigente frente a `4/10 UTM` -> `true`.
+ * - `1/50 UTM` / `UTM/50` / `0,02`: tasa ordinaria de exploración -> `false`.
+ */
+export function evaluateTgrReducedBenefitFromRate(params: {
+    tasaAnual?: string | null;
+    taxYear?: number;
+    combinedEvidenceText?: string;
+}): boolean | undefined {
+    const tasa = stripAccentsUpper(params.tasaAnual || '');
+    const evidence = String(params.combinedEvidenceText || '');
+
+    if (tasa) {
+        // 1/30 UTM / UTM/30 / 0,033 -> tasa rebajada pequeña minería (Art. 142) en cualquier año
+        if (/(?:^|[^\d])(?:1\s*\/\s*30|UTM\s*\/\s*30|0[.,]033\d*)(?!\d)/.test(tasa)) {
+            return true;
+        }
+        // Tarifa general post-Ley 21.649 (4/10 UTM, 0,4 UTM, progresivas 8/10, 0,9, 12 UTM) -> NO rebajada
+        if (
+            /(?:^|[^\d])(?:[48]\s*\/\s*10|0[.,][489]\d*|12\s*UTM)(?!\d)/.test(tasa) ||
+            /\b4\s*DECIMOS?\b/.test(tasa)
+        ) {
+            return false;
+        }
+        // Tarifa ordinaria de exploración (1/50 UTM / 0,02) -> NO es beneficio rebajado pequeña minería
+        if (/(?:^|[^\d])(?:1\s*\/\s*50|UTM\s*\/\s*50|0[.,]020*(?!\d))/.test(tasa)) {
+            return false;
+        }
+        // 1/10 UTM / UTM/10 / 0,1 -> depende del año tributario (antes vs desde Ley 21.649 en 2024)
+        if (/(?:^|[^\d])(?:1\s*\/\s*10|UTM\s*\/\s*10|0[.,]10*(?!\d))/.test(tasa)) {
+            if (typeof params.taxYear === 'number' && Number.isFinite(params.taxYear)) {
+                return params.taxYear >= 2024;
+            }
+            if (/(?:rebaj|142\s*(?:bis|ter)|21\.?649|pequeñ[ao]\s+miner)/i.test(`${tasa} ${evidence}`)) {
+                return true;
+            }
+            return undefined;
+        }
+        if (/\bREBAJ/.test(tasa)) {
+            return true;
+        }
+    }
+
+    if (/(?:1\s*\/\s*30\s*utm|utm\s*\/\s*30|0[.,]033\d*\s*utm)/i.test(evidence)) {
+        return true;
+    }
+
+    return undefined;
+}
+
 function parseTgrDateValue(raw: string): string | undefined {
     const clean = String(raw || '').trim();
     if (!clean) return undefined;
-    const iso = clean.match(/\b(20\d{2}|19\d{2})-(\d{2})-(\d{2})\b/);
+    const iso = clean.match(/\b(20\d{2}|19\d{2})[./-](\d{1,2})[./-](\d{1,2})\b/);
     if (iso) {
         const y = Number(iso[1]);
         const m = Number(iso[2]);
         const d = Number(iso[3]);
         if (m >= 1 && m <= 12 && d >= 1 && d <= daysInMonth(y, m)) {
-            return `${iso[1]}-${iso[2]}-${iso[3]}`;
+            return `${iso[1]}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
         }
     }
-    const cl = clean.match(/\b(\d{2})[/-](\d{2})[/-](20\d{2}|19\d{2})\b/);
+    const cl = clean.match(/\b(\d{1,2})[./-](\d{1,2})[./-](20\d{2}|19\d{2})\b/);
     if (cl) {
         const day = Number(cl[1]);
         const month = Number(cl[2]);
         const year = Number(cl[3]);
         if (month >= 1 && month <= 12 && day >= 1 && day <= daysInMonth(year, month)) {
-            return `${cl[3]}-${cl[2]}-${cl[1]}`;
+            return `${cl[3]}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
         }
     }
     return undefined;
@@ -218,7 +421,17 @@ function extractTgrCertCodeMap(rawText: string): Record<string, string> {
     const normalizedText = String(rawText || '')
         .normalize('NFD')
         .replace(/[\u0300-\u036f]/g, '');
-    const anchors: Array<{ code?: string; start: number; end: number }> = [];
+    const anchors: Array<{ code?: string; start: number; end: number; lineIndex: number }> = [];
+    const codeAnchorsPerLine = new Map<number, number>();
+    let scanPos = 0;
+    let currentLineIndex = 0;
+    const computeLineIndex = (offset: number): number => {
+        while (scanPos < offset) {
+            if (normalizedText.charCodeAt(scanPos) === 10) currentLineIndex++;
+            scanPos++;
+        }
+        return currentLineIndex;
+    };
     const re = new RegExp(TGR_CERT_BOUNDARY_REGEX.source, 'gi');
     let match: RegExpExecArray | null;
     while ((match = re.exec(normalizedText)) !== null) {
@@ -226,12 +439,15 @@ function extractTgrCertCodeMap(rawText: string): Record<string, string> {
         const leadingOffset = match[0].length - full.length;
         const start = match.index + leadingOffset;
         const end = start + full.length;
+        const lineIndex = computeLineIndex(start);
 
         const labelBeforeCodeMatch = full.match(
             /\s+(0003|0007|0008|0009|0012|0013|0014|0015|0016|0017|0018|0019|0028|0029|0031|0032|0070|0075|0077|0114|0118)$/
         );
         if (labelBeforeCodeMatch) {
-            anchors.push({ code: labelBeforeCodeMatch[1], start, end });
+            const code = labelBeforeCodeMatch[1];
+            anchors.push({ code, start, end, lineIndex });
+            codeAnchorsPerLine.set(lineIndex, (codeAnchorsPerLine.get(lineIndex) || 0) + 1);
             continue;
         }
 
@@ -243,9 +459,10 @@ function extractTgrCertCodeMap(rawText: string): Record<string, string> {
             const hasLabel = Boolean(spec && afterCode && spec.labelPattern.test(afterCode));
             const atLineStart = start === 0 || normalizedText[start - 1] === '\n';
             if (!hasLabel && !atLineStart) continue;
-            anchors.push({ code, start, end });
+            anchors.push({ code, start, end, lineIndex });
+            codeAnchorsPerLine.set(lineIndex, (codeAnchorsPerLine.get(lineIndex) || 0) + 1);
         } else {
-            anchors.push({ start, end });
+            anchors.push({ start, end, lineIndex });
         }
     }
 
@@ -253,8 +470,23 @@ function extractTgrCertCodeMap(rawText: string): Record<string, string> {
         const cur = anchors[i];
         if (!cur.code) continue;
         const nextStart = i + 1 < anchors.length ? anchors[i + 1].start : normalizedText.length;
-        let segment = normalizedText
-            .slice(cur.end, nextStart)
+        const rawSlice = normalizedText.slice(cur.end, nextStart);
+        // Evitar mezclar filas multi-columna cuando múltiples encabezados comparten línea
+        // y el bloque siguiente contiene columnas tabulares sin correspondencia 1-a-1.
+        const sameLineHeaders = codeAnchorsPerLine.get(cur.lineIndex) || 1;
+        if (sameLineHeaders >= 2 && /[\r\n]/.test(rawSlice)) {
+            const sliceLines = rawSlice
+                .split(/\r?\n/)
+                .map((l) => l.trim())
+                .filter(Boolean);
+            const hasMultiColumnRow = sliceLines.some(
+                (l) => l.split(/\t|\s{2,}/).filter(Boolean).length >= 2
+            );
+            if (hasMultiColumnRow) {
+                continue;
+            }
+        }
+        let segment = rawSlice
             .replace(/[\r\n]+/g, ' ')
             .replace(/^[|:\s-]+/, '')
             .replace(/[|\s]+$/, '')
@@ -336,29 +568,97 @@ function enrichComprobanteTransaccion(
         clean.folioNumber = cleanTgrFolioString(clean.folioNumber) || clean.folioNumber.trim();
     }
 
-    if (!clean.dueDate && text) {
-        const vencInline = text.match(
-            /\bVencimiento\s*[:.]?\s*(?:\r?\n\s*)?(\d{2}[/-]\d{2}[/-](?:20\d{2}|19\d{2}))\b/i
-        );
-        if (vencInline?.[1]) {
-            const parsed = parseTgrDateValue(vencInline[1]);
-            if (parsed) clean.dueDate = parsed;
-        } else if (/\bVencimiento\b/i.test(text)) {
-            const march31 = lines.find((l) => /^31[/-]03[/-]20\d{2}$/.test(l));
-            const fallbackDate = march31 || lines.find((l) => /^\d{2}[/-]\d{2}[/-]20\d{2}$/.test(l));
-            if (fallbackDate) {
-                const parsed = parseTgrDateValue(fallbackDate);
-                if (parsed) clean.dueDate = parsed;
+    // Soportar múltiples líneas/pagos de Formulario 40 en un mismo comprobante bancario TGR
+    const extractedDueDates: string[] = [];
+    const extractedRowAmounts: number[] = [];
+    const extractedRowFolios: string[] = [];
+    if (text) {
+        // 1) Coincidencias explícitas `Vencimiento <fecha>` (soporta 1 dígito y DD.MM.YYYY)
+        const vencGlobal =
+            /\bVencimiento\s*[:.]?\s*(?:\r?\n\s*)?(\d{1,2}[./-]\d{1,2}[./-](?:20\d{2}|19\d{2})|(?:20\d{2}|19\d{2})[./-]\d{1,2}[./-]\d{1,2})\b/gi;
+        let vm: RegExpExecArray | null;
+        while ((vm = vencGlobal.exec(text)) !== null) {
+            const parsed = parseTgrDateValue(vm[1]);
+            if (parsed && !extractedDueDates.includes(parsed)) {
+                extractedDueDates.push(parsed);
+            }
+        }
+
+        // 2) Filas tabulares multi-línea de Formulario 40 (ej. `11.111.111-1  40  7000001  31-03-2025  350.000`)
+        for (const line of lines) {
+            const rowMatch = line.match(
+                /(?:^|\s)40\s+(\d{1,3}(?:\.\d{3})+|\d{5,12})\s+(\d{1,2}[./-]\d{1,2}[./-](?:20\d{2}|19\d{2}))(?:\s+(?:CLP\s*|\$\s*)?(\d{1,3}(?:\.\d{3})+|\d{4,12}))?/i
+            );
+            if (!rowMatch) continue;
+            const rowFolio = cleanTgrFolioString(rowMatch[1]);
+            if (rowFolio && !extractedRowFolios.includes(rowFolio)) {
+                extractedRowFolios.push(rowFolio);
+            }
+            const rowDue = parseTgrDateValue(rowMatch[2]);
+            if (rowDue && !extractedDueDates.includes(rowDue)) {
+                extractedDueDates.push(rowDue);
+            }
+            if (rowMatch[3]) {
+                const rowAmt = coerceNumberValue(rowMatch[3], { nonnegative: true });
+                if (rowAmt !== undefined && rowAmt > 0) {
+                    extractedRowAmounts.push(rowAmt);
+                }
+            }
+        }
+
+        // 3) Formato por columnas verticales (etiquetas arriba, valores abajo):
+        //    SOLO aceptar fechas canónicas de vencimiento de patente (31-03 o corrimiento Art. 36 al 01/02-04);
+        //    prohibido tomar la primera fecha arbitraria del PDF (ej. fecha de impresión) como `dueDate`.
+        if (extractedDueDates.length === 0 && /\bVencimiento\b/i.test(text)) {
+            for (const line of lines) {
+                if (
+                    /^31[./-]0?3[./-]20\d{2}$/.test(line) ||
+                    /^0?[12][./-]0?4[./-]20\d{2}$/.test(line)
+                ) {
+                    const parsed = parseTgrDateValue(line);
+                    if (parsed && !extractedDueDates.includes(parsed)) {
+                        extractedDueDates.push(parsed);
+                    }
+                }
             }
         }
     }
-    if (clean.dueDate && clean.latestPaidYear === undefined) {
+
+    if (!clean.folioNumber && extractedRowFolios.length > 0) {
+        clean.folioNumber = extractedRowFolios[extractedRowFolios.length - 1];
+    }
+
+    if (extractedDueDates.length > 0) {
+        const sortedDueDates = [...extractedDueDates].sort();
+        clean.dueDate = sortedDueDates[sortedDueDates.length - 1];
+        const derivedYears = sortedDueDates
+            .map((d) => {
+                const dy = Number(d.slice(0, 4));
+                const dm = Number(d.slice(5, 7));
+                return dm <= 2 ? dy - 1 : dy;
+            })
+            .filter((yr) => Number.isInteger(yr) && yr >= 2000 && yr <= 2100);
+        if (derivedYears.length > 0) {
+            const uniqueYears = Array.from(new Set(derivedYears)).sort((a, b) => a - b);
+            clean.paidYears = uniqueYears;
+            clean.latestPaidYear = uniqueYears[uniqueYears.length - 1];
+            clean.periodStartDate = `${clean.latestPaidYear}-03-01`;
+            clean.periodEndDate = computeLeapAwareYearEndFebDate(clean.latestPaidYear + 1);
+        }
+    } else if (clean.dueDate && clean.latestPaidYear === undefined) {
         const dy = Number(String(clean.dueDate).slice(0, 4));
         const dm = Number(String(clean.dueDate).slice(5, 7));
         const derivedYear = dm <= 2 ? dy - 1 : dy;
         if (Number.isInteger(derivedYear) && derivedYear >= 2000 && derivedYear <= 2100) {
             clean.latestPaidYear = derivedYear;
         }
+    }
+    if (
+        clean.latestPaidYear === undefined &&
+        Array.isArray(clean.paidYears) &&
+        clean.paidYears.length > 0
+    ) {
+        clean.latestPaidYear = Math.max(...clean.paidYears.map((y: unknown) => Number(y)));
     }
     if (clean.latestPaidYear !== undefined) {
         const yr = Number(clean.latestPaidYear);
@@ -370,14 +670,14 @@ function enrichComprobanteTransaccion(
 
     if (!clean.paymentDate && text) {
         const payMatch = text.match(
-            /\bFecha\s+(?:de\s+)?Pago\s*[:.]?\s*(?:\r?\n\s*)?(\d{2}[/-]\d{2}[/-]20\d{2})\b/i
+            /\bFecha\s+(?:de\s+)?Pago\s*[:.]?\s*(?:\r?\n\s*)?(\d{1,2}[./-]\d{1,2}[./-]20\d{2}|20\d{2}[./-]\d{1,2}[./-]\d{1,2})\b/i
         );
         if (payMatch?.[1]) {
             const parsed = parseTgrDateValue(payMatch[1]);
             if (parsed) clean.paymentDate = parsed;
         } else if (/\bFecha\s+(?:de\s+)?Pago\b/i.test(text)) {
             const tsLine = lines.find((l) =>
-                /^\d{2}[/-]\d{2}[/-]20\d{2}\s+\d{2}:\d{2}(?::\d{2})?$/.test(l)
+                /^\d{1,2}[./-]\d{1,2}[./-]20\d{2}\s+\d{1,2}:\d{2}(?::\d{2})?$/.test(l)
             );
             if (tsLine) {
                 const parsed = parseTgrDateValue(tsLine);
@@ -403,6 +703,8 @@ function enrichComprobanteTransaccion(
         if (totalInline?.[1]) {
             const n = coerceNumberValue(totalInline[1], { nonnegative: true });
             if (n !== undefined) clean.totalPagadoClp = n;
+        } else if (extractedRowAmounts.length > 0) {
+            clean.totalPagadoClp = extractedRowAmounts.reduce((acc, v) => acc + v, 0);
         } else if (/\bTotal\s+Pagado\b/i.test(text)) {
             const amountLine = lines.find((l) => /^(?:\$\s*|CLP\s*)?\d{1,3}(?:\.\d{3})+$/.test(l));
             if (amountLine) {
@@ -411,6 +713,16 @@ function enrichComprobanteTransaccion(
                 });
                 if (n !== undefined) clean.totalPagadoClp = n;
             }
+        }
+    }
+
+    if (clean.sancionArt149Clp === undefined && text) {
+        const sancionMatch = text.match(
+            /\bSanci[oó]n\s+Art\.?\s*149(?:\s*\(?(?:C[oó]d\.?\s*)?93\)?)?\s*[:.]?\s*(?:\$\s*|CLP\s*)?(\d{1,3}(?:\.\d{3})+|\d+)\b/i
+        );
+        if (sancionMatch?.[1]) {
+            const n = coerceNumberValue(sancionMatch[1], { nonnegative: true, max: 100_000_000_000 });
+            if (n !== undefined) clean.sancionArt149Clp = n;
         }
     }
 
@@ -438,7 +750,7 @@ function enrichComprobanteTransaccion(
         }
         if (!clean.bankInstitution && /\bInstituci[oó]n\s+Recaudadora\b/i.test(text)) {
             const tsIdx = lines.findIndex((l) =>
-                /^\d{2}[/-]\d{2}[/-]20\d{2}\s+\d{2}:\d{2}(?::\d{2})?$/.test(l)
+                /^\d{1,2}[./-]\d{1,2}[./-]20\d{2}\s+\d{1,2}:\d{2}(?::\d{2})?$/.test(l)
             );
             if (tsIdx >= 0 && tsIdx + 1 < lines.length) {
                 const nextCand = lines[tsIdx + 1];
@@ -453,21 +765,32 @@ function enrichComprobanteTransaccion(
         }
     }
 
-    if (
-        clean.paymentDate &&
-        clean.dueDate &&
-        /^\d{4}-\d{2}-\d{2}$/.test(String(clean.paymentDate)) &&
-        /^\d{4}-\d{2}-\d{2}$/.test(String(clean.dueDate)) &&
-        String(clean.paymentDate) > String(clean.dueDate)
-    ) {
+    const lateEval = isPaymentLateUnderArt36AndArt149({
+        dueDate: clean.dueDate,
+        paymentDate: clean.paymentDate,
+        sancionArt149Clp: clean.sancionArt149Clp,
+    });
+    if (lateEval === true) {
         clean.latePaymentWithSurcharge = true;
+    } else if (lateEval === false) {
+        clean.latePaymentWithSurcharge = false;
     }
 
-    const hasRebajaMention = /(?:rebaj|142\s*(?:bis|ter)|pequeñ[ao]\s+miner|0[.,]1\s*utm)/i.test(
-        combinedEvidenceText
-    );
-    if (!hasRebajaMention) {
-        delete clean.reducedBenefit;
+    const rateBenefit = evaluateTgrReducedBenefitFromRate({
+        tasaAnual: clean.tasaAnual,
+        taxYear: typeof clean.latestPaidYear === 'number' ? clean.latestPaidYear : undefined,
+        combinedEvidenceText,
+    });
+    if (rateBenefit !== undefined) {
+        clean.reducedBenefit = rateBenefit;
+    } else {
+        const hasRebajaMention =
+            /(?:rebaj|142\s*(?:bis|ter)|21\.?649|pequeñ[ao]\s+miner|1\s*\/\s*30\s*utm|utm\s*\/\s*30|0[.,]033)/i.test(
+                combinedEvidenceText
+            );
+        if (!hasRebajaMention) {
+            delete clean.reducedBenefit;
+        }
     }
 
     return clean;
@@ -528,14 +851,22 @@ function enrichCertificadoPago(
         if (regCode) clean.regProvComunaCode = regCode;
     }
 
+    // Verificar que un `rolNacionalMinero` previo no sea copia del RUT del titular
+    if (
+        typeof clean.rolNacionalMinero === 'string' &&
+        !isValidDistinctRolNacionalMinero(clean.rolNacionalMinero, clean.ownerTaxId)
+    ) {
+        delete clean.rolNacionalMinero;
+    }
+
     const rol0013Raw =
         codeMap['0013'] ||
-        text.match(/(?:0013\s+ROL\s+NACIONAL|ROL\s+NACIONAL\s+0013|0013)\s*[:.]?\s*(?:\r?\n\s*)?([0-9][0-9.-]{5,20}[0-9Kk]?)/i)?.[1];
+        text.match(
+            /(?:0013\s+ROL\s+NACIONAL(?:\s+MINERO)?|ROL\s+NACIONAL(?:\s+MINERO)?\s+0013)\s*[:.]?\s*(?:\r?\n\s*)?([0-9][0-9.-]{8,14}[0-9Kk]?)/i
+        )?.[1];
     if (rol0013Raw) {
-        const rolToken =
-            rol0013Raw.match(/\b([0-9]{6,14}(?:-[0-9Kk])?|[0-9]{1,5}-[0-9]{3,8}-[0-9Kk])\b/)?.[1] ||
-            rol0013Raw.trim();
-        if (rolToken) {
+        const rolToken = extractCanonicalRolNacionalMinero(rol0013Raw);
+        if (isValidDistinctRolNacionalMinero(rolToken, clean.ownerTaxId)) {
             clean.rolNacionalMinero = rolToken.toUpperCase().slice(0, 64);
         }
     }
@@ -566,6 +897,18 @@ function enrichCertificadoPago(
             }
         }
     }
+    if (
+        clean.latestPaidYear === undefined &&
+        clean.periodStartDate &&
+        /^\d{4}-03-01$/.test(String(clean.periodStartDate))
+    ) {
+        const sy = Number(String(clean.periodStartDate).slice(0, 4));
+        if (sy >= 2000 && sy <= 2100) {
+            clean.latestPaidYear = sy;
+            const prevYears = Array.isArray(clean.paidYears) ? clean.paidYears : [];
+            clean.paidYears = Array.from(new Set([...prevYears, sy])).sort((a, b) => a - b);
+        }
+    }
 
     if (codeMap['0016']) {
         const n = coerceNumberValue(codeMap['0016'], { integer: true, positive: true, max: 10_000 });
@@ -585,9 +928,14 @@ function enrichCertificadoPago(
         const val28 = stripAccentsUpper(codeMap['0028']);
         if (val28 === 'D' || val28.startsWith('D ') || val28.includes('DESCUBR')) {
             clean.registroTipo = 'DESCUBRIMIENTOS';
+            clean.concessionType = 'EXPLORATION';
         } else if (val28 === 'P' || val28.startsWith('P ') || val28.includes('PROPIED')) {
             clean.registroTipo = 'PROPIEDAD';
+            clean.concessionType = 'EXPLOITATION';
         }
+    } else if (!clean.concessionType && clean.registroTipo) {
+        if (clean.registroTipo === 'PROPIEDAD') clean.concessionType = 'EXPLOITATION';
+        else if (clean.registroTipo === 'DESCUBRIMIENTOS') clean.concessionType = 'EXPLORATION';
     }
 
     if (codeMap['0029']) {
@@ -608,13 +956,26 @@ function enrichCertificadoPago(
     if (codeMap['0070']) {
         clean.tasaAnual = codeMap['0070'].slice(0, 64);
     }
-    if (clean.tasaAnual) {
-        if (/(?:utm\s*\/\s*10|0[.,]1|1\s*\/\s*10|rebaj)/i.test(String(clean.tasaAnual))) {
-            clean.reducedBenefit = true;
-        }
+    const certTaxYear =
+        typeof clean.latestPaidYear === 'number'
+            ? clean.latestPaidYear
+            : clean.dueDate && /^\d{4}-\d{2}-\d{2}$/.test(String(clean.dueDate))
+            ? Number(String(clean.dueDate).slice(0, 4))
+            : clean.periodStartDate && /^\d{4}-\d{2}-\d{2}$/.test(String(clean.periodStartDate))
+            ? Number(String(clean.periodStartDate).slice(0, 4))
+            : undefined;
+    const certReducedBenefit = evaluateTgrReducedBenefitFromRate({
+        tasaAnual: clean.tasaAnual,
+        taxYear: certTaxYear,
+        combinedEvidenceText,
+    });
+    if (certReducedBenefit !== undefined) {
+        clean.reducedBenefit = certReducedBenefit;
     } else if (
         clean.reducedBenefit === false &&
-        !/(?:rebaj|142\s*(?:bis|ter)|pequeñ[ao]\s+miner|0[.,]1\s*utm)/i.test(combinedEvidenceText)
+        !/(?:rebaj|142\s*(?:bis|ter)|21\.?649|pequeñ[ao]\s+miner|1\s*\/\s*30\s*utm|utm\s*\/\s*30|0[.,]033)/i.test(
+            combinedEvidenceText
+        )
     ) {
         delete clean.reducedBenefit;
     }
@@ -640,7 +1001,7 @@ function enrichCertificadoPago(
     }
 
     const fechaPagoMatch = text.match(
-        /\bFecha\s+(?:de\s+)?pago\s*[:.]?\s*(?:\r?\n\s*)?(\d{2}[/-]\d{2}[/-]20\d{2}|20\d{2}-\d{2}-\d{2})\b/i
+        /\bFecha\s+(?:de\s+)?pago\s*[:.]?\s*(?:\r?\n\s*)?(\d{1,2}[./-]\d{1,2}[./-]20\d{2}|20\d{2}[./-]\d{1,2}[./-]\d{1,2})\b/i
     );
     if (fechaPagoMatch?.[1]) {
         const parsed = parseTgrDateValue(fechaPagoMatch[1]);
@@ -669,7 +1030,18 @@ function enrichCertificadoPago(
         const n = coerceNumberValue(sancionMatch[1], { nonnegative: true, max: 100_000_000_000 });
         if (n !== undefined) {
             clean.sancionArt149Clp = n;
-            if (n > 0) clean.latePaymentWithSurcharge = true;
+            if (n > 0) {
+                clean.latePaymentWithSurcharge = true;
+            } else if (
+                n === 0 &&
+                isPaymentLateUnderArt36AndArt149({
+                    dueDate: clean.dueDate,
+                    paymentDate: clean.paymentDate,
+                    sancionArt149Clp: 0,
+                }) === false
+            ) {
+                clean.latePaymentWithSurcharge = false;
+            }
         }
     }
 
@@ -717,23 +1089,32 @@ function detectUnequivocalTgrSubtype(rawText: string): TgrDocSubtype | undefined
     const upper = stripAccentsUpper(rawText);
     if (!upper) return undefined;
 
-    const hasCertTitle = /CERTIFICADO\s+DE\s+PAGO/.test(upper);
+    const cleanedForCertTitle = stripNonTitleCertMentions(upper);
+    const hasCertTitle = /\bCERTIFICADO\s+DE\s+PAGO\b/.test(cleanedForCertTitle);
     const hasRolNacional0013 =
         /ROL\s+NACIONAL/.test(upper) && /(?:^|[\s|;:])0013(?=$|[\s|;:])/.test(upper);
     const hasNroCertificado = /\bN(?:RO|°|º)?\.?\s*CERTIFICADO\b/.test(upper);
-    const matrixCodes =
-        upper.match(/(?:^|[\s|;:])(0009|0016|0017|0029|0118)(?=$|[\s|;:])/g) || [];
+    const distinctMatrixCodes = collectDistinctCertMatrixCodes(upper);
+    const hasStrongCertMatrix =
+        hasRolNacional0013 || hasNroCertificado || distinctMatrixCodes.size >= 2;
 
     const hasCompTitle = /COMPROBANTE\s+DE\s+TRANSACCION/.test(upper);
     const hasBankAndTxId =
         /INSTITUCION\s+RECAUDADORA/.test(upper) &&
         /IDENTIFICADOR\s+DE\s+TRANSACCION/.test(upper);
+    const hasRutRolForm40 =
+        /\bRUT\s*[-–—/]\s*ROL\b/.test(upper) &&
+        /\bFORMULARIO\b[\s:.\r\n]*40\b/.test(upper) &&
+        !hasRolNacional0013;
 
-    if (hasCertTitle || hasRolNacional0013 || hasNroCertificado || matrixCodes.length >= 2) {
+    if (hasStrongCertMatrix) {
         return 'CERTIFICADO_PAGO';
     }
-    if (hasCompTitle || (hasBankAndTxId && !hasRolNacional0013 && !hasCertTitle)) {
+    if (hasCompTitle || (hasBankAndTxId && !hasStrongCertMatrix)) {
         return 'COMPROBANTE_TRANSACCION';
+    }
+    if (hasCertTitle && !hasRutRolForm40) {
+        return 'CERTIFICADO_PAGO';
     }
     return undefined;
 }
@@ -758,8 +1139,10 @@ export function enrichTgrPatentFromRawText(
     ].join('\n');
 
     const normalizedSlotHint = normalizeTgrSlotHint(slotHint);
+    const textUnequivocal = detectUnequivocalTgrSubtype(text);
     const unequivocalSubtype =
-        detectUnequivocalTgrSubtype(text) ?? detectUnequivocalTgrSubtype(combinedEvidenceText);
+        textUnequivocal ??
+        (text.trim().length < 40 ? detectUnequivocalTgrSubtype(combinedEvidenceText) : undefined);
     const detectedSubtype =
         detectTgrDocumentSubtype(text) ?? detectTgrDocumentSubtype(combinedEvidenceText);
 
@@ -802,7 +1185,7 @@ export function enrichTgrPatentFromRawText(
     }
     if (!clean.paymentDate && text) {
         const payMatch = text.match(
-            /\bFecha\s+(?:de\s+)?Pago\s*[:.]?\s*(?:\r?\n\s*)?(\d{2}[/-]\d{2}[/-]20\d{2})\b/i
+            /\bFecha\s+(?:de\s+)?Pago\s*[:.]?\s*(?:\r?\n\s*)?(\d{1,2}[./-]\d{1,2}[./-]20\d{2}|20\d{2}[./-]\d{1,2}[./-]\d{1,2})\b/i
         );
         if (payMatch?.[1]) {
             const parsed = parseTgrDateValue(payMatch[1]);
@@ -812,11 +1195,21 @@ export function enrichTgrPatentFromRawText(
     if (clean.ownerTaxId) {
         clean.ownerTaxId = formatChileanRutIfValid(String(clean.ownerTaxId));
     }
-    const hasRebajaMention = /(?:rebaj|142\s*(?:bis|ter)|pequeñ[ao]\s+miner|0[.,]1\s*utm)/i.test(
-        combinedEvidenceText
-    );
-    if (clean.reducedBenefit === false && !hasRebajaMention) {
-        delete clean.reducedBenefit;
+    const fallbackReduced = evaluateTgrReducedBenefitFromRate({
+        tasaAnual: clean.tasaAnual,
+        taxYear: typeof clean.latestPaidYear === 'number' ? clean.latestPaidYear : undefined,
+        combinedEvidenceText,
+    });
+    if (fallbackReduced !== undefined) {
+        clean.reducedBenefit = fallbackReduced;
+    } else {
+        const hasRebajaMention =
+            /(?:rebaj|142\s*(?:bis|ter)|21\.?649|pequeñ[ao]\s+miner|1\s*\/\s*30\s*utm|utm\s*\/\s*30|0[.,]033)/i.test(
+                combinedEvidenceText
+            );
+        if (clean.reducedBenefit === false && !hasRebajaMention) {
+            delete clean.reducedBenefit;
+        }
     }
 
     return clean;

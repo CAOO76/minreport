@@ -1,16 +1,15 @@
 import {
     computeEffectiveLegalExpiryDate,
+    type ConcessionExpiryEntry,
     type DynamicContractFact,
     type DynamicCrossCheckFlag,
     type DynamicExtractedDeadline,
-    type ExtractedProjectMedia,
-    type PillarFinding,
     type TemporalConflict,
 } from '../../../contracts/mining-projects.contracts';
 import { validateTaxId } from '../../../utils/taxIdValidator';
-import { type ExtractedPdfPageText } from '../../media/PdfPageExtractor';
 import { type EphemeralLegalTokenizer } from '../../privacy/ConfidentialityAirlockService';
 import { type InlineMediaPart } from '../../resilient-ai-client';
+import { formatIsoToChileanDateDdMmYyyy } from '../ChileanLegalDateParser';
 import { parseRelativeTermRuleMetadata } from './coercers';
 import { isPrivateEconomicFact } from './privacy';
 import {
@@ -23,11 +22,10 @@ import {
 import {
     buildFindingFromCrossCheckFlag,
     buildMissingCriticalFinding,
-    computePillarFindingId,
     deduplicatePillarFindings,
-    sanitizeFindingTitle,
 } from './registry';
 import {
+    canonicalizeConcessionsCovered,
     deriveEndDateFromRelativeRule,
     enrichDeadlinesWithEvidenceRef,
     enrichFactsWithEvidenceRef,
@@ -71,12 +69,32 @@ function cleanGrantorPlaceholder(raw?: string | null): string | undefined {
     if (
         norm === 'NO DECLARADO EN CONTRATO' ||
         norm === 'NO DECLARADO' ||
+        norm === 'NO ESPECIFICADO' ||
+        norm === 'NO ESPECIFICADO EN CONTRATO' ||
+        norm === 'NO INDICADO' ||
+        norm === 'NO CONSTA' ||
+        norm === 'DESCONOCIDO' ||
+        norm === 'SIN INFORMACION' ||
         norm === 'PENDIENTE' ||
         norm === 'N/A'
     ) {
         return undefined;
     }
     return trimmed;
+}
+
+/**
+ * Extrae uno o varios RUT chilenos desde un campo (soportando co-otorgantes concatenados
+ * como `"10.123.456-7 / 11.222.333-4"` sin romper la validación Módulo-11).
+ */
+function splitTaxIdCandidatesForValidation(raw: string): string[] {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return [];
+    const matches = trimmed.match(/\b\d{1,2}(?:\.?\d{3}){2}-[\dkK]\b|\b\d{7,8}-[\dkK]\b/g);
+    if (matches && matches.length >= 2) {
+        return Array.from(new Set(matches.map((m) => m.trim())));
+    }
+    return [trimmed];
 }
 
 export async function runP3ThirdPartyExtractor(params: {
@@ -102,7 +120,11 @@ export async function runP3ThirdPartyExtractor(params: {
         pageStats,
     } = params;
 
-    const { data: rawThirdParty } = await runSegmentedOrSingleStructuredExtraction({
+    const truncatedCollections: string[] = Array.isArray(ctx.truncatedCollections)
+        ? [...ctx.truncatedCollections]
+        : [];
+
+    const { data: rawThirdParty, windowStats } = await runSegmentedOrSingleStructuredExtraction({
         tenantId: ctx.tenantId,
         pages,
         pdfBuffer,
@@ -110,6 +132,11 @@ export async function runP3ThirdPartyExtractor(params: {
         singlePassMedia,
         singlePassRawNativeText: rawNativeCombined,
         zodSchema: HybridThirdPartyAiSchema,
+        gcsUri: ctx.gcsUri,
+        windowSize: ctx.windowSize,
+        overlap: ctx.overlap,
+        maxConcurrentWindows: ctx.maxConcurrentWindows,
+        truncatedCollections,
         buildPrompt: ({ windowHeader, tokenizedNativeText, isPdfMultimodal }) =>
             [
                 'Actúa como Abogado Especialista en Derecho Minero Chileno (Código de Minería Ley 18.248 Art. 169/171, DS 132 Art. 596, Reglamento ENAMI). Pilar P3: CONTRATO_TERCERO.',
@@ -118,8 +145,8 @@ export async function runP3ThirdPartyExtractor(params: {
                 '1. TOLERANCIA CERO A ALUCINACIONES Y AISLAMIENTO ABSOLUTO: extrae ÚNICAMENTE hechos reales verificables presentes en este PDF. JAMÁS uses fallback ni copies `grantorName` / `grantorTaxId` desde el CDV ni inventes el literal "NO DECLARADO EN CONTRATO".',
                 '2. Conserva EXACTAMENTE los marcadores de tokenización (`<<RUT_1>>`, `<<TEL_1>>`, `<<EMAIL_1>>`, `<<UTM_1>>`, `<<GPS_1>>`, `<<CONTRACT_1>>`).',
                 '3. Clasifica `contractType` entre: LEASE, SUBLEASE, CESSION, PURCHASE_SALE, PROMISE_OF_SALE, PURCHASE_OPTION_ART169, UNILATERAL_PURCHASE_OPTION, EXPLOITATION_CONTRACT, USUFRUCT, COMODATO, SPECIAL_MANDATE, MANDATE_OR_CESSION, OTHER_NOTARIZED_TITLE. Si es atípico o específico (ej. "Autorización y Ratificación Contrato de Arriendo"), pon el título exacto en `customTitleLabel`.',
-                '4. Extrae explícitamente las partes REALES firmantes/otorgantes/ratificantes del documento: `grantorName`, `grantorTaxId` (personas naturales o jurídicas que otorgan, arriendan, ceden o ratifican exactamente como figuran en comparecencia/firmas), `operatorName`, `operatorTaxId` (arrendatario/operador/cesionario/optante).',
-                '5. Extrae vigencia y solemnidades: `startDate`, `endDate`, `isIndefinite`, `relativeTermRule` (ej. "4 años renovables tácitamente" o "3 años contados desde la firma"), `notaryOrRegistryRef` (notaría, notario y/o Conservador de Minas), `repertorioNumber`, `notarizationDate`, `hipotecasInscribed` (true solo si consta inscripción en Registro de Hipotecas y Gravámenes), `hasCommercialFacultyEnami`, `patentPayerParty` ("GRANTOR"|"OPERATOR"|"SHARED"|"UNSPECIFIED").',
+                '4. Extrae explícitamente las partes REALES firmantes/otorgantes/ratificantes del documento: `grantorName`, `grantorTaxId` (otorgante principal), `grantors[]` (todos los co-otorgantes/comuneros/sucesión con `{name, taxId, role}`), `operatorName`, `operatorTaxId` (arrendatario/operador/cesionario/optante).',
+                '5. Extrae vigencia y solemnidades: `startDate`, `endDate`, `inscriptionDate` (fecha de inscripción en Conservador de Minas si consta), `notificationDate` (fecha de notificación si consta), `isIndefinite`, `relativeTermRule` (ej. "4 años renovables tácitamente" o "3 años contados desde la inscripción"), `renewable` (true si contempla renovación tácita/automática), `concessionsCovered[]` (`{concessionName, rolNacionalMinero, surfaceHa, expiryDate}`), `notaryOrRegistryRef` (notaría, notario y/o Conservador de Minas), `repertorioNumber`, `notarizationDate`, `hipotecasInscribed` (true solo si consta inscripción en Registro de Hipotecas y Gravámenes), `hasCommercialFacultyEnami`, `patentPayerParty` ("GRANTOR"|"OPERATOR"|"SHARED"|"UNSPECIFIED").',
                 '6. Redacta `executiveSummary` técnico y aséptico (máx. 5 líneas, cero marketing) resumiendo objeto, partes firmantes, vigencia y alcance operacional.',
                 '7. Separa ESTRICTAMENTE los hechos dinámicos en:',
                 '   - `criticalFacts[]`: hechos legales/operativos visibles para operación (concesiones cubiertas, ROL Nacional Minero, notaría/repertorio, facultades de explotar/vender ENAMI, responsable patente minera, restricciones técnicas, inscripción Hipotecas y Gravámenes, prórrogas, aviso de término), cada uno con `sourcePage` y `verbatimExcerpt`.',
@@ -134,31 +161,82 @@ export async function runP3ThirdPartyExtractor(params: {
                     ? '\nDOCUMENTO PDF ADJUNTO: analiza íntegramente todas las páginas de esta ventana (partes, cláusulas, anexos, notaría y timbre de inscripción).'
                     : '\nDOCUMENTO ESCANEADO: analiza las imágenes PNG adjuntas página por página.',
                 '\nDevuelve ÚNICAMENTE un único objeto JSON plano raíz {...} (NUNCA envuelto en un array [...], omite claves sin datos en vez de usar null):',
-                '{"summaryTitle":"...","executiveSummary":"...","contractType":"LEASE","customTitleLabel":"","grantorName":"...","grantorTaxId":"","operatorName":"...","operatorTaxId":"","startDate":"YYYY-MM-DD","endDate":"YYYY-MM-DD","isIndefinite":false,"relativeTermRule":"","notaryOrRegistryRef":"","repertorioNumber":"","notarizationDate":"YYYY-MM-DD","hipotecasInscribed":false,"hasCommercialFacultyEnami":true,"patentPayerParty":"OPERATOR","criticalFacts":[],"privateEconomicFacts":[],"extractedDeadlines":[],"locationHints":{}}',
+                '{"summaryTitle":"...","executiveSummary":"...","contractType":"LEASE","customTitleLabel":"","grantorName":"...","grantorTaxId":"","grantors":[{"name":"...","taxId":"","role":"ARRENDADOR"}],"operatorName":"...","operatorTaxId":"","startDate":"YYYY-MM-DD","endDate":"YYYY-MM-DD","inscriptionDate":"YYYY-MM-DD","notificationDate":"YYYY-MM-DD","isIndefinite":false,"relativeTermRule":"","renewable":false,"concessionsCovered":[],"notaryOrRegistryRef":"","repertorioNumber":"","notarizationDate":"YYYY-MM-DD","hipotecasInscribed":false,"hasCommercialFacultyEnami":true,"patentPayerParty":"OPERATOR","criticalFacts":[],"privateEconomicFacts":[],"extractedDeadlines":[],"locationHints":{}}',
             ].join('\n'),
     });
 
     const hydrated = tokenizer.rehydrateValue(rawThirdParty);
-    const cleanGrantorName = cleanGrantorPlaceholder(hydrated.grantorName);
-    const cleanGrantorTaxId = hydrated.grantorTaxId?.trim() || undefined;
+    const cleanGrantors = Array.isArray(hydrated.grantors)
+        ? hydrated.grantors
+              .map((g) => {
+                  const name = cleanGrantorPlaceholder(g?.name);
+                  if (!name) return null;
+                  const taxId = g?.taxId?.trim() || undefined;
+                  const role = g?.role?.trim() || undefined;
+                  return {
+                      name,
+                      ...(taxId ? { taxId } : {}),
+                      ...(role ? { role } : {}),
+                  };
+              })
+              .filter(
+                  (g): g is { name: string; taxId?: string; role?: string } => g !== null
+              )
+        : [];
+    const cleanGrantorName =
+        cleanGrantorPlaceholder(hydrated.grantorName) ?? cleanGrantors[0]?.name;
+    const cleanGrantorTaxId =
+        hydrated.grantorTaxId?.trim() || cleanGrantors[0]?.taxId || undefined;
+    const cleanOperatorName = cleanGrantorPlaceholder(hydrated.operatorName);
+    const cleanOperatorTaxId = hydrated.operatorTaxId?.trim() || undefined;
 
     const taxIdChecks: LegalDeterministicValidationReport['taxIdChecks'] = [];
+    const validatedGrantorRuts = new Set<string>();
     if (cleanGrantorTaxId) {
-        const chk = validateTaxId(cleanGrantorTaxId, 'CL');
-        taxIdChecks.push({
-            field: 'thirdPartyContract.grantorTaxId',
-            value: cleanGrantorTaxId,
-            valid: chk.valid,
-            normalized: chk.normalized,
+        const grantorRutParts = splitTaxIdCandidatesForValidation(cleanGrantorTaxId);
+        grantorRutParts.forEach((rutPart, idx) => {
+            const chk = validateTaxId(rutPart, 'CL');
+            const field =
+                grantorRutParts.length > 1
+                    ? `thirdPartyContract.grantors[${idx}].taxId`
+                    : 'thirdPartyContract.grantorTaxId';
+            taxIdChecks.push({
+                field,
+                value: rutPart,
+                valid: chk.valid,
+                normalized: chk.normalized,
+            });
+            validatedGrantorRuts.add(chk.normalized || rutPart.toUpperCase());
         });
     }
-    if (hydrated.operatorTaxId?.trim()) {
-        const chk = validateTaxId(hydrated.operatorTaxId, 'CL');
-        taxIdChecks.push({
-            field: 'thirdPartyContract.operatorTaxId',
-            value: hydrated.operatorTaxId,
-            valid: chk.valid,
-            normalized: chk.normalized,
+    cleanGrantors.forEach((grantor, idx) => {
+        if (!grantor.taxId) return;
+        for (const rutPart of splitTaxIdCandidatesForValidation(grantor.taxId)) {
+            const chk = validateTaxId(rutPart, 'CL');
+            const key = chk.normalized || rutPart.toUpperCase();
+            if (validatedGrantorRuts.has(key)) continue;
+            taxIdChecks.push({
+                field: `thirdPartyContract.grantors[${idx}].taxId`,
+                value: rutPart,
+                valid: chk.valid,
+                normalized: chk.normalized,
+            });
+            validatedGrantorRuts.add(key);
+        }
+    });
+    if (cleanOperatorTaxId) {
+        const opRutParts = splitTaxIdCandidatesForValidation(cleanOperatorTaxId);
+        opRutParts.forEach((rutPart, idx) => {
+            const chk = validateTaxId(rutPart, 'CL');
+            taxIdChecks.push({
+                field:
+                    opRutParts.length > 1
+                        ? `thirdPartyContract.operatorTaxId[${idx}]`
+                        : 'thirdPartyContract.operatorTaxId',
+                value: rutPart,
+                valid: chk.valid,
+                normalized: chk.normalized,
+            });
         });
     }
 
@@ -181,26 +259,70 @@ export async function runP3ThirdPartyExtractor(params: {
 
     const cleanStartDate = normalizeIsoDateOrNull(hydrated.startDate);
     const cleanNotarizationDate = normalizeIsoDateOrNull(hydrated.notarizationDate);
+    const cleanInscriptionDate = normalizeIsoDateOrNull(hydrated.inscriptionDate);
+    const cleanNotificationDate = normalizeIsoDateOrNull(hydrated.notificationDate);
     const explicitEndDateIso = normalizeIsoDateOrNull(hydrated.endDate);
     const relativeRuleMeta = parseRelativeTermRuleMetadata(hydrated.relativeTermRule);
     const hasIndefiniteVsEndDateConflict = Boolean(hydrated.isIndefinite && explicitEndDateIso);
 
-    // NUNCA borrar silenciosamente un endDate explícito cuando isIndefinite === true
-    let cleanEndDate: string | null =
+    // NUNCA borrar silenciosamente un endDate explícito cuando isIndefinite === true.
+    // Propagar `inscriptionDate` y `notificationDate` cuando existan en el contrato.
+    const cleanEndDate: string | null =
         explicitEndDateIso ??
         (hydrated.isIndefinite
             ? null
             : deriveEndDateFromRelativeRule(
                   cleanStartDate || cleanNotarizationDate,
-                  hydrated.relativeTermRule
+                  hydrated.relativeTermRule,
+                  {
+                      inscriptionDate: cleanInscriptionDate,
+                      notificationDate: cleanNotificationDate,
+                  }
               ));
 
+    const resolvedRenewable: boolean | undefined =
+        typeof hydrated.renewable === 'boolean'
+            ? hydrated.renewable
+            : relativeRuleMeta
+            ? relativeRuleMeta.renewable
+            : undefined;
+    const resolvedAnchorKind = hydrated.anchorKind ?? relativeRuleMeta?.anchorKind ?? undefined;
+
+    const normalizedCasSha = (casMetadata.casSha256 || '').toLowerCase();
     const temporalConflicts: TemporalConflict[] = Array.isArray(hydrated.temporalConflicts)
-        ? [...hydrated.temporalConflicts]
+        ? hydrated.temporalConflicts.map((tc) => ({
+              ...tc,
+              existing: {
+                  ...tc.existing,
+                  ...(tc.existing?.casSha256
+                      ? { casSha256: tc.existing.casSha256.toLowerCase() }
+                      : normalizedCasSha
+                      ? { casSha256: normalizedCasSha }
+                      : {}),
+              },
+              incoming: {
+                  ...tc.incoming,
+                  ...(tc.incoming?.casSha256
+                      ? { casSha256: tc.incoming.casSha256.toLowerCase() }
+                      : normalizedCasSha
+                      ? { casSha256: normalizedCasSha }
+                      : {}),
+              },
+          }))
         : [];
-    if (hasIndefiniteVsEndDateConflict && explicitEndDateIso) {
-        const endDateFact = criticalFacts.find((f) =>
-            /vigencia|t[eé]rmino|plazo|vencim/i.test(`${f.label} ${f.value}`) && f.value.includes(explicitEndDateIso.slice(0, 4))
+    if (
+        hasIndefiniteVsEndDateConflict &&
+        explicitEndDateIso &&
+        !temporalConflicts.some(
+            (c) =>
+                c.reason === 'INDEFINITE_VS_END_DATE' &&
+                c.field === 'thirdPartyContract.endDate'
+        )
+    ) {
+        const endDateFact = criticalFacts.find(
+            (f) =>
+                /vigencia|t[eé]rmino|plazo|vencim/i.test(`${f.label} ${f.value}`) &&
+                f.value.includes(explicitEndDateIso.slice(0, 4))
         );
         const indefFact = criticalFacts.find((f) =>
             /indefinid/i.test(`${f.label} ${f.value} ${f.verbatimExcerpt}`)
@@ -212,33 +334,99 @@ export async function runP3ThirdPartyExtractor(params: {
                 value: explicitEndDateIso,
                 effectiveDate: cleanStartDate ?? cleanNotarizationDate ?? null,
                 sourcePage: endDateFact?.sourcePage ?? 1,
-                casSha256: casMetadata.casSha256,
-                verbatimExcerpt: endDateFact?.verbatimExcerpt ?? `Fecha de término explícita: ${explicitEndDateIso}`,
+                ...(normalizedCasSha ? { casSha256: normalizedCasSha } : {}),
+                verbatimExcerpt:
+                    endDateFact?.verbatimExcerpt ??
+                    `Fecha de término explícita: ${explicitEndDateIso}`,
             },
             incoming: {
                 value: 'Indefinido',
                 effectiveDate: cleanStartDate ?? cleanNotarizationDate ?? null,
                 sourcePage: indefFact?.sourcePage ?? null,
-                casSha256: casMetadata.casSha256,
-                verbatimExcerpt: indefFact?.verbatimExcerpt ?? 'Cláusula declara plazo indefinido.',
+                ...(normalizedCasSha ? { casSha256: normalizedCasSha } : {}),
+                verbatimExcerpt:
+                    indefFact?.verbatimExcerpt ?? 'Cláusula declara plazo indefinido.',
             },
             status: 'OPEN',
         });
     }
 
+    // Sintetizar `cleanEndDate` (explícita o derivada) en `extractedDeadlines[]` si no está presente
+    if (cleanEndDate) {
+        const alreadyHasContractEnd = extractedDeadlines.some(
+            (d) =>
+                d.dueDate === cleanEndDate &&
+                /t[eé]rmino|vencimiento|contrato|vigencia|arriendo|opci[oó]n|renovaci[oó]n|t[ií]tulo/i.test(
+                    d.label
+                )
+        );
+        if (!alreadyHasContractEnd) {
+            const titleLabel = hydrated.customTitleLabel || hydrated.contractType;
+            extractedDeadlines.push({
+                deadlineId: `tp_dl_end_${extractedDeadlines.length + 1}`,
+                label: resolvedRenewable
+                    ? `Vencimiento ciclo renovable (${titleLabel})`.slice(0, 180)
+                    : `Vencimiento título tercero (${titleLabel})`.slice(0, 180),
+                dueDate: cleanEndDate,
+                leadAlertDays: 60,
+                consequence: resolvedRenewable
+                    ? 'Término de ciclo contractual con renovación tácita; requiere confirmación manual de continuidad.'
+                    : 'Expiración del título habilitante de explotación por terceros.',
+                sourcePage: 1,
+                evidenceRef: {
+                    sourcePage: 1,
+                    verbatimExcerpt: (
+                        hydrated.relativeTermRule ||
+                        hydrated.executiveSummary?.slice(0, 260) ||
+                        `Término acreditado: ${formatIsoToChileanDateDdMmYyyy(cleanEndDate)}`
+                    ).slice(0, 400),
+                },
+            });
+        }
+    }
+
     // P3 aislado: no cruzar anticipadamente contra `ctx.project.sernageomin.expiryDate` (vive en P8).
     const effectiveLegalExpiryDate = computeEffectiveLegalExpiryDate(null, cleanEndDate);
 
+    const isPurchaseSale = hydrated.contractType === 'PURCHASE_SALE';
+    const ratificationCorpus = [
+        hydrated.customTitleLabel,
+        hydrated.summaryTitle,
+        ctx.originalFilename,
+        hydrated.contractType === 'OTHER_NOTARIZED_TITLE' ? hydrated.executiveSummary : undefined,
+    ]
+        .filter(Boolean)
+        .join(' ');
+    const isRatification = /\bRATIFICACI[OÓ]N\b/i.test(ratificationCorpus);
+
     const crossCheckFlags: DynamicCrossCheckFlag[] = [];
+    const flagFieldHints = new WeakMap<DynamicCrossCheckFlag, string>();
+    let endDateDaysRemaining: number | undefined;
     if (cleanEndDate) {
         const endMs = Date.parse(`${cleanEndDate}T23:59:59.999Z`);
-        if (Number.isFinite(endMs) && Date.now() > endMs) {
-            crossCheckFlags.push({
-                flagCode: 'THIRD_PARTY_TITLE_EXPIRED',
-                severity: 'CRITICAL',
-                message: `El título habilitante de tercero venció el ${cleanEndDate}.`,
-                relatedEntity: ctx.projectId,
-            });
+        if (Number.isFinite(endMs)) {
+            const nowMs = Date.now();
+            endDateDaysRemaining = Math.ceil((endMs - nowMs) / (24 * 60 * 60 * 1000));
+            const ddMmYyyy = formatIsoToChileanDateDdMmYyyy(cleanEndDate);
+            if (resolvedRenewable === true && endDateDaysRemaining <= 60) {
+                const renewalFlag: DynamicCrossCheckFlag = {
+                    flagCode: 'RENEWAL_VERIFICATION_REQUIRED',
+                    severity: 'ATTENTION',
+                    message: `Renovación tácita pendiente de confirmación (ciclo ${ddMmYyyy}): confirme escribiendo "RENOVAR" y código dinámico por correo.`,
+                    relatedEntity: ctx.projectId,
+                };
+                flagFieldHints.set(renewalFlag, 'thirdPartyContract.endDate');
+                crossCheckFlags.push(renewalFlag);
+            } else if (nowMs > endMs) {
+                const expiredFlag: DynamicCrossCheckFlag = {
+                    flagCode: 'THIRD_PARTY_TITLE_EXPIRED',
+                    severity: 'CRITICAL',
+                    message: `El título habilitante de tercero venció el ${ddMmYyyy}.`,
+                    relatedEntity: ctx.projectId,
+                };
+                flagFieldHints.set(expiredFlag, 'thirdPartyContract.endDate');
+                crossCheckFlags.push(expiredFlag);
+            }
         }
     }
     if (hydrated.hasCommercialFacultyEnami === false) {
@@ -250,7 +438,7 @@ export async function runP3ThirdPartyExtractor(params: {
             relatedEntity: ctx.projectId,
         });
     }
-    if (hydrated.patentPayerParty === 'UNSPECIFIED') {
+    if (hydrated.patentPayerParty === 'UNSPECIFIED' && !isPurchaseSale && !isRatification) {
         crossCheckFlags.push({
             flagCode: 'MISSING_PATENT_PAYER_CLAUSE',
             severity: 'ATTENTION',
@@ -270,11 +458,13 @@ export async function runP3ThirdPartyExtractor(params: {
     }
     for (const chk of taxIdChecks) {
         if (!chk.valid) {
-            crossCheckFlags.push({
+            const rutFlag: DynamicCrossCheckFlag = {
                 flagCode: 'INVALID_CHILEAN_RUT_MOD11',
                 severity: 'ATTENTION',
                 message: `RUT detectado en ${chk.field} (${chk.value}) no supera validación Módulo-11; requiere verificación manual.`,
-            });
+            };
+            flagFieldHints.set(rutFlag, chk.field);
+            crossCheckFlags.push(rutFlag);
         }
     }
 
@@ -295,30 +485,50 @@ export async function runP3ThirdPartyExtractor(params: {
     );
     const thirdPartyRolSurface = extractRolAndSurfaceFromFacts(criticalFacts);
 
+    const concessionsCovered = canonicalizeConcessionsCovered(hydrated.concessionsCovered || []);
+    const resolvedExpiryByConcession: ConcessionExpiryEntry[] = Array.isArray(
+        hydrated.expiryByConcession
+    )
+        ? [...hydrated.expiryByConcession]
+        : [];
+    for (const cc of concessionsCovered) {
+        if (!cc.expiryDate) continue;
+        const alreadyListed = resolvedExpiryByConcession.some(
+            (e) =>
+                stripAccentsUpper(e.concessionName) === stripAccentsUpper(cc.concessionName) &&
+                e.expiryDate === cc.expiryDate
+        );
+        if (!alreadyListed) {
+            resolvedExpiryByConcession.push({
+                concessionName: cc.concessionName,
+                ...(cc.rolNacionalMinero ? { rolNacionalMinero: cc.rolNacionalMinero } : {}),
+                ...(typeof cc.surfaceHa === 'number' ? { surfaceHa: cc.surfaceHa } : {}),
+                expiryDate: cc.expiryDate,
+                ...(typeof cc.sourcePage === 'number' ? { sourcePage: cc.sourcePage } : {}),
+            });
+        }
+    }
+
     // Poblar `structuredProposal.thirdPartyContract` directamente + compatibilidad `tenure` SIN fallback a CDV
     const thirdPartyContractStructured = {
         contractType: hydrated.contractType,
         ...(hydrated.customTitleLabel ? { customTitleLabel: hydrated.customTitleLabel } : {}),
         ...(cleanGrantorName ? { grantorName: cleanGrantorName } : {}),
         ...(cleanGrantorTaxId ? { grantorTaxId: cleanGrantorTaxId } : {}),
-        ...(hydrated.operatorName ? { operatorName: hydrated.operatorName } : {}),
-        ...(hydrated.operatorTaxId ? { operatorTaxId: hydrated.operatorTaxId } : {}),
+        ...(cleanGrantors.length > 0 ? { grantors: cleanGrantors } : {}),
+        ...(cleanOperatorName ? { operatorName: cleanOperatorName } : {}),
+        ...(cleanOperatorTaxId ? { operatorTaxId: cleanOperatorTaxId } : {}),
         startDate: cleanStartDate,
         endDate: cleanEndDate,
+        ...(cleanInscriptionDate ? { inscriptionDate: cleanInscriptionDate } : {}),
+        ...(cleanNotificationDate ? { notificationDate: cleanNotificationDate } : {}),
         isIndefinite: Boolean(hydrated.isIndefinite),
         ...(hydrated.relativeTermRule ? { relativeTermRule: hydrated.relativeTermRule } : {}),
-        ...(typeof hydrated.renewable === 'boolean'
-            ? { renewable: hydrated.renewable }
-            : relativeRuleMeta
-            ? { renewable: relativeRuleMeta.renewable }
-            : {}),
-        ...(hydrated.anchorKind
-            ? { anchorKind: hydrated.anchorKind }
-            : relativeRuleMeta?.anchorKind
-            ? { anchorKind: relativeRuleMeta.anchorKind }
-            : {}),
-        ...(Array.isArray(hydrated.expiryByConcession) && hydrated.expiryByConcession.length > 0
-            ? { expiryByConcession: hydrated.expiryByConcession }
+        ...(typeof resolvedRenewable === 'boolean' ? { renewable: resolvedRenewable } : {}),
+        ...(resolvedAnchorKind ? { anchorKind: resolvedAnchorKind } : {}),
+        ...(concessionsCovered.length > 0 ? { concessionsCovered } : {}),
+        ...(resolvedExpiryByConcession.length > 0
+            ? { expiryByConcession: resolvedExpiryByConcession }
             : {}),
         ...(Array.isArray(hydrated.supersedes) && hydrated.supersedes.length > 0
             ? { supersedes: hydrated.supersedes }
@@ -355,14 +565,29 @@ export async function runP3ThirdPartyExtractor(params: {
         ...thirdPartyRolSurface,
     };
 
-    const rawFindings = crossCheckFlags.map((flag) =>
-        buildFindingFromCrossCheckFlag({
+    const rawFindings = crossCheckFlags.map((flag) => {
+        const isEndDateFlag =
+            flag.flagCode === 'THIRD_PARTY_TITLE_EXPIRED' ||
+            flag.flagCode === 'RENEWAL_VERIFICATION_REQUIRED';
+        const built = buildFindingFromCrossCheckFlag({
             pillarId: 'P3_THIRD_PARTY',
             flag,
             defaultRemediationTab: 'TIPO_USO',
+            defaultField: flagFieldHints.get(flag),
             casSha256: casMetadata.casSha256,
-        })
-    );
+            dueDate: isEndDateFlag ? cleanEndDate : undefined,
+            daysRemaining: isEndDateFlag ? endDateDaysRemaining : undefined,
+        });
+        if (flag.flagCode === 'RENEWAL_VERIFICATION_REQUIRED') {
+            return {
+                ...built,
+                kind: 'EXPIRY' as const,
+                severity: 'ATTENTION' as const,
+                blockingOperation: false,
+            };
+        }
+        return built;
+    });
     if (!cleanGrantorName) {
         rawFindings.push(
             buildMissingCriticalFinding({
@@ -376,7 +601,7 @@ export async function runP3ThirdPartyExtractor(params: {
             })
         );
     }
-    if (!hydrated.isIndefinite && !cleanEndDate) {
+    if (!hydrated.isIndefinite && !cleanEndDate && !isPurchaseSale) {
         rawFindings.push(
             buildMissingCriticalFinding({
                 pillarId: 'P3_THIRD_PARTY',
@@ -402,50 +627,16 @@ export async function runP3ThirdPartyExtractor(params: {
             })
         );
     }
-    if (hasIndefiniteVsEndDateConflict && explicitEndDateIso) {
-        const conflictSources: PillarFinding['sources'] = [
-            {
-                pillarId: 'P3_THIRD_PARTY',
-                casSha256: casMetadata.casSha256,
-                value: explicitEndDateIso,
-                sourcePage: temporalConflicts[temporalConflicts.length - 1]?.existing.sourcePage ?? 1,
-                verbatimExcerpt:
-                    temporalConflicts[temporalConflicts.length - 1]?.existing.verbatimExcerpt ??
-                    `Fecha de término explícita: ${explicitEndDateIso}`,
-            },
-            {
-                pillarId: 'P3_THIRD_PARTY',
-                casSha256: casMetadata.casSha256,
-                value: 'Indefinido',
-                sourcePage: temporalConflicts[temporalConflicts.length - 1]?.incoming.sourcePage ?? null,
-                verbatimExcerpt:
-                    temporalConflicts[temporalConflicts.length - 1]?.incoming.verbatimExcerpt ??
-                    'Cláusula declara plazo indefinido.',
-            },
-        ];
-        rawFindings.push({
-            findingId: computePillarFindingId({
-                pillarId: 'P3_THIRD_PARTY',
-                ruleCode: 'TEMPORAL_CONFLICT_AMBIGUOUS',
-                field: 'thirdPartyContract.endDate',
-                sources: conflictSources,
-            }),
-            kind: 'CONFLICT_TEMPORAL_AMBIGUOUS',
-            severity: 'CRITICAL',
-            ruleCode: 'TEMPORAL_CONFLICT_AMBIGUOUS',
-            pillarId: 'P3_THIRD_PARTY',
-            field: 'thirdPartyContract.endDate',
-            sources: conflictSources,
-            sourcePage: conflictSources[0].sourcePage ?? null,
-            remediationTab: 'TIPO_USO',
-            blockingOperation: true,
-            status: 'OPEN',
-            title: sanitizeFindingTitle(
-                'Conflicto temporal: contrato declara plazo indefinido y fecha de término explícita.'
-            ),
-        });
-    }
+    // Nota: `INDEFINITE_VS_END_DATE` queda registrado en `temporalConflicts[]` (con `casSha256.toLowerCase()`)
+    // para que `runPostExtractionVerifiersAndDedupe` lo verifique y emita `CONFLICT_TEMPORAL_AMBIGUOUS` sin duplicación.
     const findings = deduplicatePillarFindings(rawFindings);
+    const mergedTruncatedCollections = Array.from(
+        new Set([
+            ...truncatedCollections,
+            ...(Array.isArray(hydrated.truncatedCollections) ? hydrated.truncatedCollections : []),
+            ...(Array.isArray(windowStats?.truncatedCollections) ? windowStats.truncatedCollections : []),
+        ])
+    );
 
     return {
         mode: 'HYBRID_THIRD_PARTY_CONTRACT',
@@ -478,15 +669,14 @@ export async function runP3ThirdPartyExtractor(params: {
             ? { supersedes: hydrated.supersedes }
             : {}),
         ...(temporalConflicts.length > 0 ? { temporalConflicts } : {}),
-        ...(typeof hydrated.renewable === 'boolean'
-            ? { renewable: hydrated.renewable }
-            : relativeRuleMeta
-            ? { renewable: relativeRuleMeta.renewable }
+        ...(resolvedExpiryByConcession.length > 0
+            ? { expiryByConcession: resolvedExpiryByConcession }
             : {}),
-        ...(hydrated.anchorKind
-            ? { anchorKind: hydrated.anchorKind }
-            : relativeRuleMeta?.anchorKind
-            ? { anchorKind: relativeRuleMeta.anchorKind }
+        ...(typeof resolvedRenewable === 'boolean' ? { renewable: resolvedRenewable } : {}),
+        ...(resolvedAnchorKind ? { anchorKind: resolvedAnchorKind } : {}),
+        ...(windowStats ? { windowStats } : {}),
+        ...(mergedTruncatedCollections.length > 0
+            ? { truncatedCollections: mergedTruncatedCollections }
             : {}),
         casMetadata,
         pageStats,

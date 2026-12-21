@@ -33,6 +33,7 @@ import {
     extractElevationMetersFromText,
     extractRolAndSurfaceFromFacts,
     normalizeIsoDateOrNull,
+    parseDateMs,
     rehydrateAndSanitizeLocationHints,
     runSegmentedOrSingleStructuredExtraction,
     stripAccentsUpper,
@@ -45,6 +46,12 @@ const FACT_STOPWORDS = new Set([
     'resolución', 'resolucion', 'exenta', 'chile', 'sernageomin', 'general', 'anexo',
 ]);
 
+const CRITICAL_SHORT_TECH_TOKENS = new Set([
+    'utm', 'rol', 'pec', 'cu', 'au', 'ag',
+    'l1', 'l2', 'l3', 'l4', 'l5', 'l6',
+    'v1', 'v2', 'v3', 'v4', 'v5', 'v6', 'v7', 'v8', 'v9',
+]);
+
 function normalizeAffinityTokens(input: string): Set<string> {
     const tokens = String(input || '')
         .normalize('NFD')
@@ -52,8 +59,30 @@ function normalizeAffinityTokens(input: string): Set<string> {
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, ' ')
         .split(/\s+/)
-        .filter((t) => t.length >= 4 && !FACT_STOPWORDS.has(t));
+        .filter(
+            (t) =>
+                (t.length >= 4 || CRITICAL_SHORT_TECH_TOKENS.has(t)) &&
+                !FACT_STOPWORDS.has(t)
+        );
     return new Set(tokens);
+}
+
+function normalizeDeadlineLabelKey(label: string): string {
+    return stripAccentsUpper(label)
+        .replace(/[^A-Z0-9]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+function hasEquivalentDeadline(
+    deadlines: readonly DynamicExtractedDeadline[],
+    label: string,
+    dueDate: string
+): boolean {
+    const targetKey = normalizeDeadlineLabelKey(label);
+    return deadlines.some(
+        (d) => d.dueDate === dueDate && normalizeDeadlineLabelKey(d.label) === targetKey
+    );
 }
 
 const CLASS_AFFINITY_PATTERNS: Record<string, RegExp> = {
@@ -351,6 +380,10 @@ export async function runP4InstrumentExtractor(params: {
         pageStats,
     } = params;
 
+    const truncatedCollections: string[] = Array.isArray(ctx.truncatedCollections)
+        ? [...ctx.truncatedCollections]
+        : [];
+
     const [aiRes, visualHarvest] = await Promise.all([
         runSegmentedOrSingleStructuredExtraction({
             tenantId: ctx.tenantId,
@@ -360,6 +393,11 @@ export async function runP4InstrumentExtractor(params: {
             singlePassMedia,
             singlePassRawNativeText: rawNativeCombined,
             zodSchema: HybridInstrumentAiSchema,
+            gcsUri: ctx.gcsUri,
+            windowSize: ctx.windowSize,
+            overlap: ctx.overlap,
+            maxConcurrentWindows: ctx.maxConcurrentWindows,
+            truncatedCollections,
             buildPrompt: ({ windowHeader, tokenizedNativeText, isPdfMultimodal, isVisualFirst }) =>
                 [
                     'Actúa como Ingeniero de Minas Senior y Especialista SERNAGEOMIN / SEIA en Chile (DS 132 modificado por D.S. N° 1/2024, Ley 20.551 Cierre, DS 40 RSEIA). Pilar P4: Instrumento SERNAGEOMIN (PEC tradicional vs Declaración Minera D.S. N° 1/2024).',
@@ -467,8 +505,69 @@ export async function runP4InstrumentExtractor(params: {
         rawText: validityClauseText || null,
     });
 
-    const cleanExpDate = derivedExpiry.expiryDate;
-    const expiryBasis = derivedExpiry.expiryDate
+    const baseExpDate = derivedExpiry.expiryDate;
+    const baseResDateMs = parseDateMs(cleanResDate);
+
+    // Incorporar `amendments[].newExpiryDate` y `extensions[].extendedUntilDate` en la vigencia vigente
+    const validAmendments = (Array.isArray(hydrated.amendments) ? hydrated.amendments : [])
+        .map((a) => ({
+            raw: a,
+            newExpiryDate: normalizeIsoDateOrNull(a.newExpiryDate),
+            resolutionDateMs: parseDateMs(a.resolutionDate),
+        }))
+        .filter((a) => {
+            if (!a.newExpiryDate) return false;
+            if (
+                a.resolutionDateMs !== null &&
+                baseResDateMs !== null &&
+                a.resolutionDateMs < baseResDateMs
+            ) {
+                return false;
+            }
+            return true;
+        })
+        .sort((a, b) => {
+            const resDiff = (a.resolutionDateMs ?? -Infinity) - (b.resolutionDateMs ?? -Infinity);
+            if (resDiff !== 0) return resDiff;
+            return (a.newExpiryDate || '').localeCompare(b.newExpiryDate || '');
+        });
+
+    const validExtensions = (Array.isArray(hydrated.extensions) ? hydrated.extensions : [])
+        .map((ext) => ({
+            raw: ext,
+            extendedUntilDate: normalizeIsoDateOrNull(ext.extendedUntilDate),
+        }))
+        .filter((ext): ext is { raw: NonNullable<typeof hydrated.extensions>[number]; extendedUntilDate: string } =>
+            Boolean(ext.extendedUntilDate)
+        )
+        .sort((a, b) => a.extendedUntilDate.localeCompare(b.extendedUntilDate));
+
+    let cleanExpDate: string | null = baseExpDate;
+    let expirySupersededByModification = false;
+
+    if (validAmendments.length > 0) {
+        const latestAmendment = validAmendments[validAmendments.length - 1];
+        const amendDate = latestAmendment.newExpiryDate!;
+        const isStrictlyNewerResolution =
+            latestAmendment.resolutionDateMs !== null &&
+            baseResDateMs !== null &&
+            latestAmendment.resolutionDateMs > baseResDateMs;
+        if (!cleanExpDate || isStrictlyNewerResolution || amendDate > cleanExpDate) {
+            cleanExpDate = amendDate;
+            expirySupersededByModification = true;
+        }
+    }
+    if (validExtensions.length > 0) {
+        const latestExtDate = validExtensions[validExtensions.length - 1].extendedUntilDate;
+        if (!cleanExpDate || latestExtDate > cleanExpDate) {
+            cleanExpDate = latestExtDate;
+            expirySupersededByModification = true;
+        }
+    }
+
+    const expiryBasis = expirySupersededByModification
+        ? 'EXPLICIT_DATE'
+        : derivedExpiry.expiryDate
         ? derivedExpiry.expiryBasis
         : derivedExpiry.expiryBasis !== 'UNVERIFIED'
         ? derivedExpiry.expiryBasis
@@ -476,6 +575,7 @@ export async function runP4InstrumentExtractor(params: {
     const resolvedRenewable =
         typeof hydrated.renewable === 'boolean' ? hydrated.renewable : derivedExpiry.renewable;
     const resolvedAnchorKind = hydrated.anchorKind ?? derivedExpiry.anchorKind ?? undefined;
+    const cleanClosureAuditDueDate = normalizeIsoDateOrNull(hydrated.closurePlanAuditDueDate);
 
     // Derivación determinista de expiración del Plan de Cierre Ley 20.551
     // REGLA P3: NO heredar silenciosamente `cleanResDate` del instrumento principal si falta `closurePlanResolutionDate`.
@@ -538,14 +638,15 @@ export async function runP4InstrumentExtractor(params: {
     );
 
     const extractedDeadlines: DynamicExtractedDeadline[] = [...baseDeadlines];
-    if (cleanExpDate && !extractedDeadlines.some((d) => d.dueDate === cleanExpDate)) {
+    const primaryExpiryLabel = `Vencimiento ${inferredInstrumentCategory} SERNAGEOMIN`;
+    if (cleanExpDate && !hasEquivalentDeadline(extractedDeadlines, primaryExpiryLabel, cleanExpDate)) {
         const excerpt =
             hydrated.rawExpiryText ||
             hydrated.executiveSummary?.slice(0, 300) ||
             `${inferredInstrumentCategory} ${hydrated.resolutionNumber || ''} (${cleanResDate || ''})`.trim();
         extractedDeadlines.push({
             deadlineId: `inst_dl_${extractedDeadlines.length + 1}`,
-            label: `Vencimiento ${inferredInstrumentCategory} SERNAGEOMIN`,
+            label: primaryExpiryLabel,
             dueDate: cleanExpDate,
             leadAlertDays: 90,
             consequence: 'Expiración de autorización de explotación SERNAGEOMIN.',
@@ -557,10 +658,19 @@ export async function runP4InstrumentExtractor(params: {
         });
     }
 
-    if (cleanClosureExpDate && !extractedDeadlines.some((d) => d.dueDate === cleanClosureExpDate && /cierre/i.test(d.label))) {
+    const closureExpiryLabel = 'Vencimiento Plan de Cierre Ley 20.551';
+    if (
+        cleanClosureExpDate &&
+        !extractedDeadlines.some(
+            (d) =>
+                d.dueDate === cleanClosureExpDate &&
+                (/cierre/i.test(d.label) ||
+                    normalizeDeadlineLabelKey(d.label) === normalizeDeadlineLabelKey(closureExpiryLabel))
+        )
+    ) {
         extractedDeadlines.push({
             deadlineId: `inst_dl_${extractedDeadlines.length + 1}`,
-            label: 'Vencimiento Plan de Cierre Ley 20.551',
+            label: closureExpiryLabel,
             dueDate: cleanClosureExpDate,
             leadAlertDays: 90,
             consequence: 'Expiración del Plan de Cierre aprobado por SERNAGEOMIN (Ley 20.551).',
@@ -570,6 +680,75 @@ export async function runP4InstrumentExtractor(params: {
                 verbatimExcerpt: `${hydrated.closurePlanResolution || 'Plan de Cierre'} (${cleanClosureResDate || cleanResDate || ''}, vida útil ${hydrated.closurePlanUsefulLifeYears ?? ''} años)`.trim().slice(0, 400),
             },
         });
+    }
+
+    const closureAuditLabel = 'Auditoría Plan de Cierre Ley 20.551';
+    if (
+        cleanClosureAuditDueDate &&
+        !hasEquivalentDeadline(extractedDeadlines, closureAuditLabel, cleanClosureAuditDueDate)
+    ) {
+        extractedDeadlines.push({
+            deadlineId: `inst_dl_${extractedDeadlines.length + 1}`,
+            label: closureAuditLabel,
+            dueDate: cleanClosureAuditDueDate,
+            leadAlertDays: 60,
+            consequence: 'Auditoría periódica obligatoria del Plan de Cierre ante SERNAGEOMIN (Ley 20.551).',
+            sourcePage: 1,
+            evidenceRef: {
+                sourcePage: 1,
+                verbatimExcerpt: `Auditoría Plan de Cierre (${hydrated.closurePlanResolution || 'Ley 20.551'}): ${formatIsoToChileanDateDdMmYyyy(cleanClosureAuditDueDate)}`.slice(0, 400),
+            },
+        });
+    }
+
+    for (const amend of validAmendments) {
+        const dueDate = amend.newExpiryDate!;
+        const amendLabel = `Modificación ${amend.raw.resolutionNumber ? `${amend.raw.resolutionNumber} ` : ''}${inferredInstrumentCategory}`
+            .trim()
+            .slice(0, 180);
+        if (!hasEquivalentDeadline(extractedDeadlines, amendLabel, dueDate)) {
+            const page = amend.raw.sourcePage ?? 1;
+            extractedDeadlines.push({
+                deadlineId: `inst_dl_amend_${extractedDeadlines.length + 1}`,
+                label: amendLabel,
+                dueDate,
+                leadAlertDays: 90,
+                consequence: (
+                    amend.raw.summary ||
+                    `Nuevo vencimiento fijado por modificación ${inferredInstrumentCategory} SERNAGEOMIN.`
+                ).slice(0, 300),
+                sourcePage: page,
+                evidenceRef: {
+                    sourcePage: page,
+                    verbatimExcerpt: `${amend.raw.resolutionNumber || amendLabel}: ${amend.raw.summary || formatIsoToChileanDateDdMmYyyy(dueDate)}`.slice(0, 400),
+                },
+            });
+        }
+    }
+
+    for (const ext of validExtensions) {
+        const dueDate = ext.extendedUntilDate;
+        const extLabel = `Prórroga ${ext.raw.label || ext.raw.resolutionNumber || inferredInstrumentCategory}`
+            .trim()
+            .slice(0, 180);
+        if (!hasEquivalentDeadline(extractedDeadlines, extLabel, dueDate)) {
+            const page = ext.raw.sourcePage ?? 1;
+            extractedDeadlines.push({
+                deadlineId: `inst_dl_ext_${extractedDeadlines.length + 1}`,
+                label: extLabel,
+                dueDate,
+                leadAlertDays: 90,
+                consequence: `Vencimiento de prórroga ${ext.raw.resolutionNumber || ext.raw.label || inferredInstrumentCategory} ante SERNAGEOMIN.`.slice(
+                    0,
+                    300
+                ),
+                sourcePage: page,
+                evidenceRef: {
+                    sourcePage: page,
+                    verbatimExcerpt: `${extLabel} hasta ${formatIsoToChileanDateDdMmYyyy(dueDate)}`.slice(0, 400),
+                },
+            });
+        }
     }
 
     const instRolSurface = extractRolAndSurfaceFromFacts(criticalFacts);
@@ -698,7 +877,7 @@ export async function runP4InstrumentExtractor(params: {
         closurePlanType: resolvedClassification.closurePlanType,
         closurePlanFinancialGuaranteeClpOrUf:
             hydrated.closurePlanFinancialGuaranteeClpOrUf || null,
-        closurePlanAuditDueDate: normalizeIsoDateOrNull(hydrated.closurePlanAuditDueDate),
+        closurePlanAuditDueDate: cleanClosureAuditDueDate,
         ...(Array.isArray(hydrated.amendments) && hydrated.amendments.length > 0
             ? { amendments: hydrated.amendments }
             : {}),
@@ -928,8 +1107,8 @@ export async function runP4InstrumentExtractor(params: {
                 ...(hydrated.closurePlanFinancialGuaranteeClpOrUf
                     ? { closurePlanFinancialGuaranteeClpOrUf: hydrated.closurePlanFinancialGuaranteeClpOrUf }
                     : {}),
-                ...(normalizeIsoDateOrNull(hydrated.closurePlanAuditDueDate)
-                    ? { closurePlanAuditDueDate: normalizeIsoDateOrNull(hydrated.closurePlanAuditDueDate) }
+                ...(cleanClosureAuditDueDate
+                    ? { closurePlanAuditDueDate: cleanClosureAuditDueDate }
                     : {}),
                 ...(Array.isArray(hydrated.amendments) && hydrated.amendments.length > 0
                     ? { amendments: hydrated.amendments }
@@ -975,6 +1154,19 @@ export async function runP4InstrumentExtractor(params: {
             : {}),
         ...(typeof resolvedRenewable === 'boolean' ? { renewable: resolvedRenewable } : {}),
         ...(resolvedAnchorKind ? { anchorKind: resolvedAnchorKind } : {}),
+        ...(aiRes.windowStats ? { windowStats: aiRes.windowStats } : {}),
+        ...(() => {
+            const mergedTrunc = Array.from(
+                new Set([
+                    ...truncatedCollections,
+                    ...(Array.isArray(hydrated.truncatedCollections) ? hydrated.truncatedCollections : []),
+                    ...(Array.isArray(aiRes.windowStats?.truncatedCollections)
+                        ? aiRes.windowStats.truncatedCollections
+                        : []),
+                ])
+            );
+            return mergedTrunc.length > 0 ? { truncatedCollections: mergedTrunc } : {};
+        })(),
         casMetadata,
         pageStats,
     } as MiningDocumentExtractionResult;
