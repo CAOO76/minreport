@@ -30,16 +30,17 @@ import {
     stripAccentsUpper,
 } from './shared';
 
+const EXPLICIT_MONETARY_EXCERPT_REGEX =
+    /\b(?:c?USD|US\$|CLP|EUR)\s*[\d.,]+|\b\d[\d.,]*\s*(?:c?USD|US\$|USD\/TMS|USD\/t|CLP\/t|UF\/mes|¢\/lb)\b/i;
+
 function segregateEnamiFacts(
     critical: DynamicContractFact[],
     privateEcon: DynamicContractFact[]
 ): { criticalFacts: DynamicContractFact[]; privateEconomicFacts: DynamicContractFact[] } {
     const { publicFacts, privateFacts: detectedPrivate } = filterPublicFactsForOperations(critical);
     const cleanCritical: DynamicContractFact[] = [];
-    const combinedPrivate: DynamicContractFact[] = [...privateEcon];
-    const seenPrivate = new Set<string>(
-        combinedPrivate.map((f) => `${stripAccentsUpper(f.label)}|${stripAccentsUpper(f.value)}`)
-    );
+    const combinedPrivate: DynamicContractFact[] = [];
+    const seenPrivate = new Set<string>();
 
     const pushPrivate = (f: DynamicContractFact) => {
         const sig = `${stripAccentsUpper(f.label)}|${stripAccentsUpper(f.value)}`;
@@ -49,13 +50,23 @@ function segregateEnamiFacts(
         }
     };
 
+    for (const f of privateEcon) {
+        pushPrivate(f);
+    }
     for (const f of detectedPrivate) {
-        if (isPrivateEconomicFact(f)) {
-            pushPrivate(f);
-        }
+        pushPrivate(f);
     }
     for (const f of publicFacts) {
-        cleanCritical.push(f);
+        if (
+            isPrivateEconomicFact(f) ||
+            EXPLICIT_MONETARY_EXCERPT_REGEX.test(
+                `${f.label} ${f.value} ${f.unit || ''} ${f.verbatimExcerpt || ''}`
+            )
+        ) {
+            pushPrivate(f);
+        } else {
+            cleanCritical.push({ ...f, isPrivateEconomic: false });
+        }
     }
 
     return { criticalFacts: cleanCritical, privateEconomicFacts: combinedPrivate };
@@ -114,7 +125,7 @@ export async function runP6EnamiExtractor(params: {
                 `Actúa como Abogado Minero y Especialista Comercial ENAMI / Ventanilla Minera / Kairos en Chile. Pilar P6 (${effectiveCategory}).`,
                 'REGLAS INVIOLABLES DE AISLAMIENTO P6 ENAMI:',
                 '1. TOLERANCIA CERO A ALUCINACIONES: extrae ÚNICAMENTE hechos reales explícitamente presentes en el PDF.',
-                '2. Conserva EXACTAMENTE los marcadores de tokenización (`<<RUT_1>>`, `<<CONTRACT_1>>`, `<<EMAIL_1>>`, `<<TEL_1>>`, `<<UTM_1>>`, `<<GPS_1>>`).',
+                '2. Conserva EXACTAMENTE los marcadores de tokenización (`<<RUT_1>>`, `<<PPU_1>>`, `<<CONTRACT_1>>`, `<<EMAIL_1>>`, `<<TEL_1>>`, `<<UTM_1>>`, `<<GPS_1>>`).',
                 '3. Completa `enamiPadron` y los campos de Padrón/Contrato/Anexo ENAMI en el JSON raíz:',
                 '   - `enamiPadronNumber` / `enamiPadron.padronNumber`: número de padrón o código Kairos.',
                 '   - `enamiIssueDate` / `enamiPadron.issueDate` y `enamiExpiryDate` / `enamiPadron.expiryDate` (ISO `YYYY-MM-DD`).',
@@ -219,7 +230,10 @@ export async function runP6EnamiExtractor(params: {
     };
 
     const rawCritical = enrichFactsWithEvidenceRef(hydrated.criticalFacts || [], 'enami_fact');
-    const rawPrivate = enrichFactsWithEvidenceRef(hydrated.privateEconomicFacts || [], 'enami_econ');
+    const rawPrivate = enrichFactsWithEvidenceRef(
+        hydrated.privateEconomicFacts || [],
+        'enami_econ'
+    ).map((f) => ({ ...f, isPrivateEconomic: true }));
     const { criticalFacts, privateEconomicFacts } = segregateEnamiFacts(rawCritical, rawPrivate);
 
     const extractedDeadlines: DynamicExtractedDeadline[] = enrichDeadlinesWithEvidenceRef(

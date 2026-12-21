@@ -520,8 +520,11 @@ export class MiningLegalDocumentExtractorService {
                 ? tokenizer.tokenize(previewNativeText).tokenizedText
                 : '';
 
-            const filenameLine = params.originalFilename
+            const rawFilenameLine = params.originalFilename
                 ? `Nombre de archivo (referencial): ${params.originalFilename.slice(0, 120)}`
+                : '';
+            const filenameLine = rawFilenameLine
+                ? tokenizer.tokenize(rawFilenameLine).tokenizedText
                 : '';
             const inputText = [filenameLine, tokenizedPreview].filter(Boolean).join('\n\n').slice(0, 12_000);
 
@@ -605,8 +608,14 @@ export class MiningLegalDocumentExtractorService {
         const majorityVisualFirst = hasMajorityVisualFirstPages(pages);
 
         const rawNativeCombined = pages
-            .filter((p) => p.text.trim().length > 0)
-            .map((p) => `--- PAGINA ${p.pageNumber} ---\n${p.text}`)
+            .map((p) => {
+                const cleaned =
+                    repeatedLines.size > 0
+                        ? stripRepeatedInstitutionalLinesFromPageText(p.text, repeatedLines).cleanedText
+                        : p.text.trim();
+                return cleaned.length > 0 ? `--- PAGINA ${p.pageNumber} ---\n${cleaned}` : '';
+            })
+            .filter(Boolean)
             .join('\n\n');
 
         const willUseSegmentedWindows = shouldUseSegmentedPdfWindows(pages, rawNativeCombined.length);

@@ -276,7 +276,8 @@ export class SegmentedDocumentProcessorService {
     public static async searchLocalAssetCorpus(
         globalAssetId: string,
         queryText: string,
-        topK: number = 5
+        topK: number = 5,
+        options?: { tenantId?: string; bypassCache?: boolean }
     ): Promise<
         Array<{
             chunkId: string;
@@ -297,6 +298,8 @@ export class SegmentedDocumentProcessorService {
         try {
             queryVec = await ResilientAIClient.embedText(queryText, {
                 taskType: 'RETRIEVAL_QUERY',
+                ...(options?.tenantId ? { tenantId: options.tenantId } : {}),
+                ...(options?.bypassCache ? { bypassCache: true } : {}),
             });
         } catch {
             queryVec = null;
@@ -417,6 +420,9 @@ export class SegmentedDocumentProcessorService {
             input.originalFilename.toLowerCase().endsWith('.pdf');
         const isImage = input.mimeType.startsWith('image/');
         const casScope = input.visibilityScope === 'TENANT_ONLY' ? 'TENANT_PRIVATE' : 'GLOBAL_OEM';
+        const isTenantPrivateInference =
+            input.visibilityScope === 'TENANT_ONLY' ||
+            (!input.isPrivilegedCurator && Boolean(input.tenantId));
 
         // 1. Si es imagen aportada por cliente hacia COMMONS, aplicar esclusa óptica Zero-Trust (caras/patentes/logos)
         let workingBuffer = input.fileBuffer;
@@ -425,6 +431,14 @@ export class SegmentedDocumentProcessorService {
                 workingBuffer,
                 input.tenantId
             );
+            if (!sanitizedImg.safeForGlobalOem) {
+                const err: any = new Error(
+                    'AIRLOCK_OPTICAL_INSPECTION_FAILED: Imagen bloqueada para promoción a GLOBAL_OEM (fail-closed).'
+                );
+                err.code = 'AIRLOCK_OPTICAL_INSPECTION_FAILED';
+                err.statusCode = 503;
+                throw err;
+            }
             workingBuffer = sanitizedImg.cleanBuffer;
         }
 
@@ -527,7 +541,12 @@ export class SegmentedDocumentProcessorService {
                 const extracted = await this.analyzeVisualSheetWithSwarm(
                     makeModel,
                     digested.buffer,
-                    input.originalFilename
+                    input.originalFilename,
+                    {
+                        tenantId: input.tenantId,
+                        dataClassification: isTenantPrivateInference ? 'TENANT_PRIVATE' : 'GLOBAL_OEM',
+                        bypassCache: isTenantPrivateInference,
+                    }
                 );
 
                 baseFigure.figure_type = extracted.figureType || 'FOTO_COMPONENTE';
@@ -630,6 +649,9 @@ export class SegmentedDocumentProcessorService {
                         originalFilename: input.originalFilename,
                         windowPdfBuffer: windowPdfBytes,
                         windowPages,
+                        tenantId: input.tenantId,
+                        dataClassification: isTenantPrivateInference ? 'TENANT_PRIVATE' : 'GLOBAL_OEM',
+                        bypassCache: isTenantPrivateInference,
                     });
 
                     // 1. Recortar figuras técnicas detectadas (`box_2d` -> `mupdf` 240 DPI -> `sharp` -> CAS WebP)
@@ -1029,6 +1051,9 @@ export class SegmentedDocumentProcessorService {
         originalFilename: string;
         windowPdfBuffer: Buffer;
         windowPages: PageInspectionEntry[];
+        tenantId?: string;
+        dataClassification?: 'TENANT_PRIVATE' | 'GLOBAL_OEM' | 'SYMBOLOGY_MASTER';
+        bypassCache?: boolean;
     }): Promise<{
         chapters: ExtractedWindowChapter[];
         figuresToCrop: WindowFigureCropSpec[];
@@ -1096,6 +1121,11 @@ Responde ESTRICTAMENTE en JSON puro con esta estructura:
   "custom_oem_symbols": []
 }`;
 
+        const isTenantPrivate =
+            params.dataClassification === 'TENANT_PRIVATE' ||
+            Boolean(params.bypassCache) ||
+            (Boolean(params.tenantId) && params.dataClassification !== 'GLOBAL_OEM');
+
         try {
             const response = await ResilientAIClient.generate({
                 module: 'opermaq',
@@ -1103,6 +1133,11 @@ Responde ESTRICTAMENTE en JSON puro con esta estructura:
                 temperature: 0.05,
                 maxOutputTokens: 8192,
                 thinkingLevel: 'low',
+                ...(params.tenantId ? { tenantId: params.tenantId } : {}),
+                dataClassification: isTenantPrivate
+                    ? 'TENANT_PRIVATE'
+                    : params.dataClassification || 'GLOBAL_OEM',
+                bypassCache: isTenantPrivate ? true : Boolean(params.bypassCache),
                 media: [
                     {
                         mimeType: 'application/pdf',
@@ -1161,7 +1196,12 @@ Responde ESTRICTAMENTE en JSON puro con esta estructura:
     private static async analyzeVisualSheetWithSwarm(
         makeModel: string,
         webpBuffer: Buffer,
-        originalFilename: string
+        originalFilename: string,
+        options?: {
+            tenantId?: string;
+            dataClassification?: 'TENANT_PRIVATE' | 'GLOBAL_OEM' | 'SYMBOLOGY_MASTER';
+            bypassCache?: boolean;
+        }
     ): Promise<{
         figureType: ExtractedFigureRef['figure_type'];
         figureTitle: string;
@@ -1191,12 +1231,22 @@ Responde ESTRICTAMENTE en JSON puro:
   ]
 }`;
 
+        const isTenantPrivate =
+            options?.dataClassification === 'TENANT_PRIVATE' ||
+            Boolean(options?.bypassCache) ||
+            (Boolean(options?.tenantId) && options?.dataClassification !== 'GLOBAL_OEM');
+
         try {
             const resp = await ResilientAIClient.generate({
                 module: 'opermaq',
                 preferredTier: 'SECONDARY',
                 temperature: 0.05,
                 maxOutputTokens: 4096,
+                ...(options?.tenantId ? { tenantId: options.tenantId } : {}),
+                dataClassification: isTenantPrivate
+                    ? 'TENANT_PRIVATE'
+                    : options?.dataClassification || 'GLOBAL_OEM',
+                bypassCache: isTenantPrivate ? true : Boolean(options?.bypassCache),
                 media: [
                     {
                         mimeType: 'image/webp',
@@ -1513,6 +1563,9 @@ Responde ESTRICTAMENTE en JSON puro:
                 originalFilename: input.originalFilename,
                 windowPdfBuffer: windowPdfBytes,
                 windowPages,
+                tenantId: input.tenantId,
+                dataClassification: 'TENANT_PRIVATE',
+                bypassCache: true,
             });
 
             const croppedFiguresByIndex = new Map<number, ExtractedFigureRef>();
@@ -1606,7 +1659,8 @@ Responde ESTRICTAMENTE en JSON puro:
                 const corpusHits = await this.searchLocalAssetCorpus(
                     input.globalAssetId,
                     `${scrubbedTitle}\n${normalizedMarkdown.slice(0, 1800)}`,
-                    2
+                    2,
+                    { tenantId: input.tenantId, bypassCache: true }
                 );
                 if (corpusHits.length > 0 && corpusHits[0].score >= 0.91) {
                     skippedSemanticDuplicates++;
@@ -1842,6 +1896,9 @@ Responde ESTRICTAMENTE en JSON puro:
                             blob.buffer,
                             originTenantId
                         );
+                        if (!sanitized.safeForGlobalOem) {
+                            continue;
+                        }
                         const { descriptor: pubDesc } = await CasStorageService.digestAndStore(
                             sanitized.cleanBuffer,
                             'image/webp',
