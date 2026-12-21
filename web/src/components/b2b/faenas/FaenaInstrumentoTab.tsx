@@ -15,11 +15,15 @@ import type {
 } from '../../../contracts/mining-projects.contracts';
 import type { MiningProjectDetailResponse } from '../../../services/b2bProjectsService';
 import {
+    coalesceConcessionsCoveredDisplay,
     computeDaysUntilIso,
     deriveInstrumentExpiryLocal,
     formatCasTelemetry,
+    formatIsoDatesInTextToChilean,
     formatIsoToChileanDate,
     isIsoDateExpired,
+    isIssueStatusResolved,
+    mergeAndFormatPillarIssues,
     resolveInstrumentCategory,
     type FaenaTab,
     type PdfJobProgressView,
@@ -54,6 +58,11 @@ type ExtendedExtractedMedia = ExtractedProjectMedia & {
 
 type ExtendedInstrumentDigest = NonNullable<MiningProjectProfile['instrumentDigest']> & {
     visualPagesFailed?: Array<number | string>;
+    notificationDate?: string | null;
+};
+
+type ExtendedSernageominMetadata = NonNullable<MiningProjectProfile['sernageomin']> & {
+    notificationDate?: string | null;
 };
 
 const FLAT_LIGHTBOX_BTN =
@@ -63,10 +72,6 @@ function resolveEvidenceIcon(media: ExtendedExtractedMedia | null | undefined, c
     if (count > 1) return 'collections';
     if (media?.kind === 'LOCATION_MAP' || media?.mediaClass === 'SITE_LOCATION_MAP') return 'map';
     return 'image';
-}
-
-function isFindingActive(status?: string | null): boolean {
-    return status !== 'RESOLVED_BY_DOC' && status !== 'RESOLVED_AUTO' && status !== 'RESOLVED';
 }
 
 export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
@@ -115,7 +120,20 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
 
     const instrumentCat = resolveInstrumentCategory(project);
     const digest = (project.instrumentDigest as ExtendedInstrumentDigest | null | undefined) || null;
-    const serna = project.sernageomin;
+    const serna =
+        (project.sernageomin as ExtendedSernageominMetadata | null | undefined) || null;
+    const effectiveResolution = digest?.resolutionNumber || serna?.resolutionNumber || null;
+    const effectiveResDate = digest?.resolutionDate || serna?.resolutionDate || null;
+    const effectiveNotificationDate = digest?.notificationDate || serna?.notificationDate || null;
+    const effectiveArt21Date = digest?.art21NoticeDate || serna?.art21NoticeDate || null;
+    const derivedExpiry = deriveInstrumentExpiryLocal({
+        explicitExpiryDate: digest?.expiryDate || serna?.expiryDate,
+        resolutionDate: effectiveResDate,
+        notificationDate: effectiveNotificationDate,
+        usefulLifeYears: digest?.usefulLifeYears,
+    });
+    const effectiveExpiry =
+        digest?.expiryDate || serna?.expiryDate || derivedExpiry.expiryDate || null;
     const legalDoc =
         legalDocuments.find(
             (d) =>
@@ -280,26 +298,9 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
         legalDoc?.savingsPct
     );
 
-    const mergedIssues = [
-        ...findings.map((f) => ({
-            id: f.findingId,
-            title: f.title,
-            severity: f.severity,
-            status: f.status,
-            blocking: f.blockingOperation,
-            sourcePage: f.sourcePage ?? null,
-        })),
-        ...alerts
-            .filter((al) => !findings.some((f) => f.findingId === (al.findingId || al.alertId)))
-            .map((al) => ({
-                id: al.findingId || al.alertId,
-                title: al.title,
-                severity: al.severity,
-                status: al.status,
-                blocking: Boolean(al.blockingOperation ?? al.blocking),
-                sourcePage: al.sourcePage ?? null,
-            })),
-    ];
+    const mergedIssues = mergeAndFormatPillarIssues(findings, alerts, {
+        suppressInstrumentExpiryUnverified: Boolean(effectiveExpiry),
+    });
 
     const jobPct =
         pdfJobProgress && pdfJobProgress.pagesTotal > 0
@@ -461,7 +462,7 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                 </header>
                 <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
                     {mergedIssues.map((issue) => {
-                        const active = isFindingActive(issue.status);
+                        const active = !isIssueStatusResolved(issue.status);
                         const isFocused = Boolean(
                             focusedFindingId && focusedFindingId === issue.id
                         );
@@ -649,17 +650,6 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
     }
 
     // Caso 2: PEC o DECLARACIÓN MINERA (Macro-Layout Proporción Áurea 61.8% / 38.2%)
-    const effectiveResolution = digest?.resolutionNumber || serna?.resolutionNumber || null;
-    const effectiveResDate = digest?.resolutionDate || serna?.resolutionDate || null;
-    const effectiveArt21Date = digest?.art21NoticeDate || serna?.art21NoticeDate || null;
-    const derivedExpiry = deriveInstrumentExpiryLocal({
-        explicitExpiryDate: digest?.expiryDate || serna?.expiryDate,
-        resolutionDate: effectiveResDate,
-        notificationDate: effectiveArt21Date,
-        usefulLifeYears: digest?.usefulLifeYears,
-    });
-    const effectiveExpiry =
-        digest?.expiryDate || serna?.expiryDate || derivedExpiry.expiryDate || null;
     const effectiveTpm = digest?.authorizedMonthlyTpm ?? serna?.authorizedMonthlyTpm ?? null;
     const isExpired =
         isIsoDateExpired(effectiveExpiry) || Boolean(project.instrumentSummary?.isExpired);
@@ -670,9 +660,9 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
     const effectiveRol = digest?.rolNacionalMinero?.trim() || null;
     const effectiveSurfaceHa =
         typeof digest?.surfaceHa === 'number' && digest.surfaceHa > 0 ? digest.surfaceHa : null;
-    const concessionsCovered = Array.isArray(digest?.concessionsCovered)
-        ? digest.concessionsCovered
-        : [];
+    const concessionsCovered = coalesceConcessionsCoveredDisplay(
+        Array.isArray(digest?.concessionsCovered) ? digest.concessionsCovered : []
+    );
     const concessionsText =
         concessionsCovered.length > 0
             ? concessionsCovered
@@ -764,7 +754,7 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
     const instrumentDisplayLabel =
         instrumentCat === 'PEC' ? t('b2b_faenas.reg_opt_pec') : t('b2b_faenas.reg_opt_dm');
 
-    // Fusionar los 3 banners en 1 sola línea de excepción
+    // Fusionar motivos de excepción en 1 sola línea y añadir sufijo de inhabilitación una sola vez al final
     const exceptionParts: string[] = [];
     if (isExpired) {
         exceptionParts.push(
@@ -782,6 +772,9 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
         exceptionParts.push(
             t('b2b_faenas.closure_plan_expired_banner', { date: closureExpiryFormatted })
         );
+    }
+    if (isExpired || isClosurePlanExpired) {
+        exceptionParts.push(t('b2b_faenas.site_not_enabled_suffix'));
     }
     const singleExceptionLine = exceptionParts.length > 0 ? exceptionParts.join(' · ') : null;
 
@@ -1033,7 +1026,9 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                                     {digest?.executiveSummary && (
                                         <FaenaSpecRow
                                             label={t('b2b_faenas.field_executive_summary')}
-                                            value={digest.executiveSummary}
+                                            value={formatIsoDatesInTextToChilean(
+                                                digest.executiveSummary
+                                            )}
                                             mono={false}
                                         />
                                     )}
@@ -1067,7 +1062,9 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                                             .filter(Boolean)
                                             .join(' · ');
                                         const valueBits = [
-                                            am.summary,
+                                            am.summary
+                                                ? formatIsoDatesInTextToChilean(am.summary)
+                                                : null,
                                             am.newExpiryDate
                                                 ? `${t('b2b_faenas.field_new_expiry')}: ${formatIsoToChileanDate(am.newExpiryDate) || am.newExpiryDate.slice(0, 10)}`
                                                 : null,
@@ -1103,7 +1100,9 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                                             .filter(Boolean)
                                             .join(' · ');
                                         const valueBits = [
-                                            ex.label,
+                                            ex.label
+                                                ? formatIsoDatesInTextToChilean(ex.label)
+                                                : null,
                                             ex.extendedUntilDate
                                                 ? formatIsoToChileanDate(ex.extendedUntilDate) ||
                                                   ex.extendedUntilDate.slice(0, 10)
@@ -1150,7 +1149,7 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                                             <FaenaSpecRow
                                                 key={fact.factId || `${fact.label}_${idx}`}
                                                 label={`${fact.section} · ${fact.label}`}
-                                                value={`${fact.editedValue || fact.value}${fact.unit ? ` ${fact.unit}` : ''}`}
+                                                value={`${formatIsoDatesInTextToChilean(fact.editedValue || fact.value)}${fact.unit ? ` ${fact.unit}` : ''}`}
                                                 fallback={undeclaredFallback}
                                                 exception={
                                                     fact.severity === 'CRITICAL'
@@ -1188,7 +1187,7 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                     {isBusy ? (
                         <M3LinearProgress
                             indeterminate
-                            ariaLabel={t('b2b_faenas.tab_instrumento')}
+                            ariaLabel={t('b2b_faenas.tab_sernageomin')}
                         />
                     ) : (
                         <M3LinearProgress
@@ -1279,11 +1278,11 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                                             {renderPageRefButton(dl.sourcePage)}
                                         </div>
                                         <div className="text-body-main font-sans text-[#0F172A] dark:text-[#F3F4F6]">
-                                            {dl.label}
+                                            {formatIsoDatesInTextToChilean(dl.label)}
                                         </div>
                                         {dl.consequence && (
                                             <div className="font-mono text-data-dense text-[#475569] dark:text-[#94A3B8]">
-                                                {dl.consequence}
+                                                {formatIsoDatesInTextToChilean(dl.consequence)}
                                             </div>
                                         )}
                                     </div>

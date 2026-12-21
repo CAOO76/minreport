@@ -433,6 +433,344 @@ export function formatIsoToChileanDate(isoDate?: string | null): string | null {
     return `${m[3]}-${m[2]}-${m[1]}`;
 }
 
+export function formatIsoDatesInTextToChilean(text: string): string {
+    if (!text) return '';
+    return String(text).replace(
+        /\b(20\d{2}|19\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b/g,
+        '$3-$2-$1'
+    );
+}
+
+export function isIssueStatusResolved(status?: string | null): boolean {
+    const normalized = String(status || '').trim().toUpperCase();
+    return (
+        normalized === 'RESOLVED' ||
+        normalized === 'RESOLVED_BY_DOC' ||
+        normalized === 'RESOLVED_AUTO'
+    );
+}
+
+export interface MergedPillarIssue {
+    id: string;
+    title: string;
+    severity: PillarFinding['severity'];
+    status: string;
+    blocking: boolean;
+    sourcePage: number | null;
+    ruleCode: string;
+    dueDate: string | null;
+}
+
+export interface MergePillarIssuesOptions {
+    suppressInstrumentExpiryUnverified?: boolean;
+}
+
+const ISSUE_SEVERITY_RANK: Record<string, number> = {
+    CRITICAL: 3,
+    ATTENTION: 2,
+    NOMINAL: 1,
+};
+
+function extractNormalizedIssueDueDate(
+    explicitDueDate?: string | null,
+    title?: string | null
+): string | null {
+    const explicitClean = String(explicitDueDate || '').trim().slice(0, 10);
+    if (/^(20\d{2}|19\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(explicitClean)) {
+        return explicitClean;
+    }
+    const rawTitle = String(title || '');
+    const isoMatch = rawTitle.match(/\b(20\d{2}|19\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b/);
+    if (isoMatch) {
+        return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+    }
+    const clMatch = rawTitle.match(/\b(0[1-9]|[12]\d|3[01])-(0[1-9]|1[0-2])-(20\d{2}|19\d{2})\b/);
+    if (clMatch) {
+        return `${clMatch[3]}-${clMatch[2]}-${clMatch[1]}`;
+    }
+    return null;
+}
+
+function isTypedExpiryAlertRuleCode(ruleCode: string): boolean {
+    return (
+        ruleCode === 'INSTRUMENT_EXPIRED' ||
+        ruleCode === 'CLOSURE_PLAN_EXPIRED' ||
+        ruleCode === 'THIRD_PARTY_TITLE_EXPIRED' ||
+        ruleCode === 'THIRD_PARTY_CONTRACT_EXPIRED' ||
+        ruleCode === 'ENAMI_PADRON_EXPIRED' ||
+        ruleCode === 'INSTRUMENT_EXPIRING' ||
+        ruleCode.startsWith('INSTRUMENT_EXPIRING_') ||
+        ruleCode.startsWith('CLOSURE_PLAN_EXPIRING_') ||
+        ruleCode === 'THIRD_PARTY_TITLE_30D' ||
+        ruleCode === 'THIRD_PARTY_TITLE_90D' ||
+        ruleCode === 'THIRD_PARTY_CONTRACT_EXPIRING' ||
+        ruleCode.startsWith('ENAMI_PADRON_EXPIRING_')
+    );
+}
+
+function isGenericLegalDeadlineRuleCode(ruleCode: string): boolean {
+    return (
+        ruleCode === 'LEGAL_DEADLINE_EXPIRED' ||
+        ruleCode === 'LEGAL_DEADLINE_EXPIRING' ||
+        ruleCode.startsWith('LEGAL_DEADLINE_EXPIRING_') ||
+        ruleCode === 'LEGAL_DEADLINE_CRITICAL' ||
+        ruleCode === 'LEGAL_DEADLINE_UPCOMING'
+    );
+}
+
+export function mergeAndFormatPillarIssues(
+    findings: PillarFinding[] = [],
+    alerts: ComplianceAlert[] = [],
+    options?: MergePillarIssuesOptions
+): MergedPillarIssue[] {
+    const safeFindings = Array.isArray(findings) ? findings : [];
+    const safeAlerts = Array.isArray(alerts) ? alerts : [];
+    const rawItems: MergedPillarIssue[] = [];
+
+    for (const f of safeFindings) {
+        if (!f || isIssueStatusResolved(f.status)) continue;
+        const ruleCode = String(f.ruleCode || '').trim().toUpperCase();
+        const dueDate = extractNormalizedIssueDueDate(f.dueDate, f.title);
+        const sourcePage =
+            typeof f.sourcePage === 'number' && Number.isFinite(f.sourcePage) && f.sourcePage >= 1
+                ? Math.floor(f.sourcePage)
+                : null;
+        rawItems.push({
+            id: f.findingId,
+            title: formatIsoDatesInTextToChilean(String(f.title || '').trim()),
+            severity: f.severity,
+            status: String(f.status || 'OPEN'),
+            blocking: Boolean(f.blockingOperation),
+            sourcePage,
+            ruleCode,
+            dueDate,
+        });
+    }
+
+    for (const al of safeAlerts) {
+        if (!al || isIssueStatusResolved(al.status)) continue;
+        const ruleCode = String(al.ruleCode || '').trim().toUpperCase();
+        const dueDate = extractNormalizedIssueDueDate(al.dueDate, al.title);
+        const sourcePage =
+            typeof al.sourcePage === 'number' && Number.isFinite(al.sourcePage) && al.sourcePage >= 1
+                ? Math.floor(al.sourcePage)
+                : null;
+        rawItems.push({
+            id: al.findingId || al.alertId,
+            title: formatIsoDatesInTextToChilean(String(al.title || '').trim()),
+            severity: al.severity,
+            status: String(al.status || 'OPEN'),
+            blocking: Boolean(al.blockingOperation ?? al.blocking),
+            sourcePage,
+            ruleCode,
+            dueDate,
+        });
+    }
+
+    const deduped: MergedPillarIssue[] = [];
+    const byId = new Map<string, MergedPillarIssue>();
+    const bySemanticKey = new Map<string, MergedPillarIssue>();
+    const byRuleOnly = new Map<string, MergedPillarIssue>();
+
+    for (const item of rawItems) {
+        const semanticKey = item.ruleCode ? `${item.ruleCode}|${item.dueDate || ''}` : null;
+        const isGenericDeadline = isGenericLegalDeadlineRuleCode(item.ruleCode);
+        let existing =
+            (item.id ? byId.get(item.id) : undefined) ||
+            (semanticKey ? bySemanticKey.get(semanticKey) : undefined);
+
+        if (!existing && item.ruleCode && !isGenericDeadline) {
+            if (item.dueDate !== null) {
+                existing = bySemanticKey.get(`${item.ruleCode}|`);
+            } else {
+                existing = byRuleOnly.get(item.ruleCode);
+            }
+        }
+
+        if (!existing) {
+            const clone: MergedPillarIssue = { ...item };
+            deduped.push(clone);
+            if (clone.id) byId.set(clone.id, clone);
+            if (semanticKey) bySemanticKey.set(semanticKey, clone);
+            if (clone.ruleCode && !isGenericDeadline && !byRuleOnly.has(clone.ruleCode)) {
+                byRuleOnly.set(clone.ruleCode, clone);
+            }
+            continue;
+        }
+
+        if (
+            (ISSUE_SEVERITY_RANK[item.severity] ?? 0) >
+            (ISSUE_SEVERITY_RANK[existing.severity] ?? 0)
+        ) {
+            existing.severity = item.severity;
+        }
+        if (item.blocking && !existing.blocking) {
+            existing.blocking = true;
+        }
+        if (existing.sourcePage === null && item.sourcePage !== null) {
+            existing.sourcePage = item.sourcePage;
+        }
+        if (existing.dueDate === null && item.dueDate !== null) {
+            existing.dueDate = item.dueDate;
+            if (existing.ruleCode) {
+                bySemanticKey.set(`${existing.ruleCode}|${item.dueDate}`, existing);
+            }
+            const clDate = formatIsoToChileanDate(item.dueDate);
+            if (clDate && !existing.title.includes(clDate) && item.title.includes(clDate)) {
+                existing.title = item.title;
+            }
+        }
+        if (!existing.title && item.title) {
+            existing.title = item.title;
+        }
+        if (item.id && !byId.has(item.id)) {
+            byId.set(item.id, existing);
+        }
+    }
+
+    const typedDueDates = new Set<string>();
+    for (const item of deduped) {
+        if (isTypedExpiryAlertRuleCode(item.ruleCode) && item.dueDate) {
+            typedDueDates.add(item.dueDate);
+        }
+    }
+
+    const afterAbsorption = deduped.filter((item) => {
+        if (
+            isGenericLegalDeadlineRuleCode(item.ruleCode) &&
+            item.dueDate &&
+            typedDueDates.has(item.dueDate)
+        ) {
+            return false;
+        }
+        return true;
+    });
+
+    const hasActiveInstrumentExpiry = afterAbsorption.some(
+        (item) =>
+            item.ruleCode === 'INSTRUMENT_EXPIRED' ||
+            item.ruleCode === 'INSTRUMENT_EXPIRING' ||
+            item.ruleCode.startsWith('INSTRUMENT_EXPIRING_')
+    );
+
+    if (options?.suppressInstrumentExpiryUnverified || hasActiveInstrumentExpiry) {
+        return afterAbsorption.filter((item) => item.ruleCode !== 'INSTRUMENT_EXPIRY_UNVERIFIED');
+    }
+
+    return afterAbsorption;
+}
+
+function normalizeConcessionDisplayKey(rawName?: string | null): string {
+    const base = String(rawName || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toUpperCase()
+        .replace(/[.,;:/\-()[\]"'°º]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    if (!base) return '';
+    const stripped = base
+        .replace(
+            /^(?:(?:GRUPO\s+DE\s+)?(?:CONCESION(?:ES)?|PERTENENCIA(?:S)?|MINA(?:S)?)(?:\s+MINERA(?:S)?)?(?:\s+DE\s+(?:EXPLOTACION|EXPLORACION))?\s+)+/,
+            ''
+        )
+        .replace(/\b(?:DEL\s+)?(\d+)\s+AL\s+(\d+)\b/g, '$1 $2')
+        .replace(/\s+/g, ' ')
+        .trim();
+    return stripped || base;
+}
+
+function normalizeConcessionRolKey(rol?: string | null): string {
+    return String(rol || '')
+        .replace(/[^A-Z0-9]/gi, '')
+        .toUpperCase()
+        .trim();
+}
+
+function scoreConcessionDisplayEntry(item: {
+    concessionName: string;
+    rolNacionalMinero?: string | null;
+    surfaceHa?: number | null;
+}): number {
+    const hasRol = Boolean(String(item.rolNacionalMinero || '').trim());
+    const hasSurface =
+        typeof item.surfaceHa === 'number' &&
+        Number.isFinite(item.surfaceHa) &&
+        item.surfaceHa > 0;
+    return (hasRol ? 4 : 0) + (hasSurface ? 2 : 0);
+}
+
+function mergeConcessionDisplayEntries<
+    T extends {
+        concessionName: string;
+        rolNacionalMinero?: string | null;
+        surfaceHa?: number | null;
+    },
+>(primary: T, secondary: T): T {
+    const merged: Record<string, unknown> = { ...primary };
+    for (const [key, val] of Object.entries(secondary)) {
+        const cur = merged[key];
+        const curMissing =
+            cur === undefined ||
+            cur === null ||
+            (typeof cur === 'string' && !cur.trim()) ||
+            (key === 'surfaceHa' &&
+                (typeof cur !== 'number' || !Number.isFinite(cur) || cur <= 0));
+        const nextValid =
+            val !== undefined &&
+            val !== null &&
+            !(typeof val === 'string' && !val.trim()) &&
+            !(
+                key === 'surfaceHa' &&
+                (typeof val !== 'number' || !Number.isFinite(val) || val <= 0)
+            );
+        if (curMissing && nextValid) {
+            merged[key] = val;
+        }
+    }
+    return merged as T;
+}
+
+export function coalesceConcessionsCoveredDisplay<
+    T extends {
+        concessionName: string;
+        rolNacionalMinero?: string | null;
+        surfaceHa?: number | null;
+    },
+>(items: T[]): T[] {
+    if (!Array.isArray(items) || items.length === 0) return [];
+    const groups: Array<{ normName: string; normRol: string; entry: T }> = [];
+
+    for (const item of items) {
+        if (!item || !String(item.concessionName || '').trim()) continue;
+        const normName = normalizeConcessionDisplayKey(item.concessionName);
+        if (!normName) continue;
+        const normRol = normalizeConcessionRolKey(item.rolNacionalMinero);
+
+        const exactRolMatch = normRol
+            ? groups.find((g) => g.normName === normName && g.normRol === normRol)
+            : undefined;
+        const compatibleMatches = exactRolMatch
+            ? [exactRolMatch]
+            : groups.filter((g) => g.normName === normName && (!g.normRol || !normRol));
+        const match = compatibleMatches.length === 1 ? compatibleMatches[0] : exactRolMatch;
+
+        if (!match) {
+            groups.push({ normName, normRol, entry: { ...item } });
+            continue;
+        }
+
+        const incomingScore = scoreConcessionDisplayEntry(item);
+        const existingScore = scoreConcessionDisplayEntry(match.entry);
+        const [primary, secondary] =
+            incomingScore > existingScore ? [item, match.entry] : [match.entry, item];
+        match.entry = mergeConcessionDisplayEntries(primary, secondary);
+        match.normRol = normalizeConcessionRolKey(match.entry.rolNacionalMinero);
+    }
+
+    return groups.map((g) => g.entry);
+}
+
 export function cleanTaxIdSimple(raw?: string | null): string {
     return String(raw || '')
         .replace(/[\s.-]/g, '')
@@ -780,14 +1118,24 @@ export function resolveProjectRealEligibility(
     findings: PillarFinding[] = []
 ): OperationalEligibility {
     const isDraft = project.lifecycleState === 'DRAFT';
-    const activeAlerts = alerts.filter((a) => a.status !== 'RESOLVED');
-    const openFindings = findings.filter(
-        (f) => f.status !== 'RESOLVED_BY_DOC' && f.status !== 'RESOLVED_AUTO'
-    );
+    const activeAlerts = alerts.filter((a) => !isIssueStatusResolved(a.status));
+    const openFindings = findings.filter((f) => !isIssueStatusResolved(f.status));
     const summaryTop = Array.isArray(project.alertsSummary?.topAlerts)
         ? project.alertsSummary.topAlerts
         : [];
     const findingsSummary = project.findingsSummary ?? null;
+    const digestWithNotif = project.instrumentDigest as
+        | (NonNullable<MiningProjectProfile['instrumentDigest']> & {
+              notificationDate?: string | null;
+          })
+        | null
+        | undefined;
+    const sernaWithNotif = project.sernageomin as
+        | (NonNullable<MiningProjectProfile['sernageomin']> & {
+              notificationDate?: string | null;
+          })
+        | null
+        | undefined;
 
     const derivedExpiry = deriveInstrumentExpiryLocal({
         explicitExpiryDate:
@@ -800,8 +1148,8 @@ export function resolveProjectRealEligibility(
             project.sernageomin?.resolutionDate ||
             null,
         notificationDate:
-            project.instrumentDigest?.art21NoticeDate ||
-            project.sernageomin?.art21NoticeDate ||
+            digestWithNotif?.notificationDate ||
+            sernaWithNotif?.notificationDate ||
             null,
         usefulLifeYears: project.instrumentDigest?.usefulLifeYears ?? null,
     }).expiryDate;
