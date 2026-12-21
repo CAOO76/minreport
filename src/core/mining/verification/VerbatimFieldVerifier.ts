@@ -1,7 +1,11 @@
 import { z } from 'zod';
 import {
+    addMonthsPreservingEnd,
+    addYearsPreservingLeap,
+    extractRelativeDurationFromText,
     parseChileanDateToIso,
     parseChileanDecimalNumber,
+    parseSpanishInteger,
     sanitizeOcrDateText,
 } from '../ChileanLegalDateParser';
 import {
@@ -36,7 +40,8 @@ export type CriticalFieldKind =
     | 'ownerTaxId'
     | 'rolNacionalMinero'
     | 'monetaryAmount'
-    | 'usefulLifeYears';
+    | 'usefulLifeYears'
+    | 'surfaceHa';
 
 export type VerificationSkipReason =
     | 'NOT_CRITICAL'
@@ -188,8 +193,13 @@ function detectCurrencyCode(text: string): 'CLP' | 'USD' | null {
     return null;
 }
 
+const RUT_VALUE_SHAPE_REGEX = /\b\d{1,2}\.?\d{3}\.?\d{3}-[\dkK0-9]\b|^\d{7,8}-?[\dkK]$/;
+const DURATION_VALUE_SHAPE_REGEX =
+    /^(?:\d+(?:[.,]\d+)?|un|uno|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce|quince|veinte|treinta|cuarenta|cincuenta|sesenta)\s*(?:a[ñn]os?|mes(?:es)?)$/i;
+
 /**
  * Clasifica si un campo pertenece a la lista estricta de campos críticos verificables.
+ * Soporta tanto rutas camelCase canónicas como etiquetas/rutas en español emitidas en `criticalFacts[]`.
  */
 export function classifyCriticalFieldKind(
     field: Pick<VerbatimCandidateField, 'fieldPath' | 'label' | 'unit' | 'value'>
@@ -198,7 +208,13 @@ export function classifyCriticalFieldKind(
     const leaf = (pathClean.split('.').pop() || pathClean).replace(/\[\d+\]/g, '');
     const leafLower = leaf.toLowerCase();
     const pathLower = pathClean.toLowerCase();
+    const unitText = String(field.unit || '');
+    const labelText = String(field.label || '');
+    const valueText = String(field.value || '').trim();
+    const normContext = normalizeTextForComparison(`${pathClean} ${labelText}`);
+    const normLeaf = normalizeTextForComparison(leaf);
 
+    // 1. Rutas canónicas de fechas críticas
     if (
         leafLower === 'expirydate' ||
         leafLower === 'verifiedeffectiveexpirydate' ||
@@ -206,58 +222,72 @@ export function classifyCriticalFieldKind(
         leafLower === 'periodenddate' ||
         leafLower === 'duedate' ||
         leafLower === 'closureplanexpirydate' ||
+        leafLower === 'closureplanresolutiondate' ||
+        leafLower === 'closureplanauditduedate' ||
         leafLower === 'enddate' ||
         leafLower === 'enamiexpirydate' ||
+        leafLower === 'effectiveto' ||
         leafLower === 'resolutiondate' ||
         leafLower === 'notificationdate' ||
+        leafLower === 'cdvissuedate' ||
+        leafLower === 'legalreppowersexpirydate' ||
         pathLower.endsWith('.expirydate') ||
         pathLower.endsWith('.enddate') ||
         pathLower.endsWith('.closureplanexpirydate') ||
         pathLower.endsWith('.enamiexpirydate') ||
         pathLower.endsWith('.resolutiondate') ||
-        pathLower.endsWith('.notificationdate')
+        pathLower.endsWith('.notificationdate') ||
+        pathLower.endsWith('.verifiedeffectiveexpirydate')
     ) {
         return 'expiryDate';
     }
 
+    // 2. Vida útil (canónico y español)
     if (
         leafLower === 'usefullifeyears' ||
         leafLower === 'closureplanusefullifeyears' ||
         pathLower.endsWith('.usefullifeyears') ||
-        pathLower.endsWith('.closureplanusefullifeyears')
+        pathLower.endsWith('.closureplanusefullifeyears') ||
+        /\bVIDA\s+UTIL\b/.test(normContext) ||
+        /\bANOS\s+DE\s+VIDA\s+UTIL\b/.test(normContext)
     ) {
+        if (parseChileanDateToIso(valueText) !== null) {
+            return 'expiryDate';
+        }
         return 'usefulLifeYears';
     }
 
-    if (
-        leafLower === 'authorizedmonthlytpm' ||
-        leafLower === 'monthlytpm' ||
-        pathLower.includes('authorizedmonthlytpm')
-    ) {
-        return 'authorizedMonthlyTpm';
-    }
-
+    // 3. RUT / Tax ID (canónico y español, antes de ROL para no confundir Rol Único Tributario)
     if (
         leafLower === 'ownertaxid' ||
         leafLower === 'registeredownertaxid' ||
         leafLower === 'operatortaxid' ||
+        leafLower === 'grantortaxid' ||
+        leafLower === 'reptaxid' ||
         leafLower === 'ownerrut' ||
-        pathLower.endsWith('.ownertaxid')
+        leafLower === 'taxid' ||
+        pathLower.endsWith('.ownertaxid') ||
+        pathLower.endsWith('.taxid') ||
+        /\bR\.?U\.?T\.?\b/.test(normContext) ||
+        /\bROL\s+UNICO\s+TRIBUTARIO\b/.test(normContext) ||
+        (/\bTITULAR\b/.test(normContext) &&
+            (/\b(?:RUT|TAXID|TRIBUTARI[OA])\b/.test(normContext) || RUT_VALUE_SHAPE_REGEX.test(valueText)))
     ) {
         return 'ownerTaxId';
     }
 
+    // 4. ROL Nacional Minero (canónico y español)
     if (
         leafLower === 'rolnacionalminero' ||
         leafLower === 'rolminero' ||
-        pathLower.includes('rolnacionalminero')
+        pathLower.includes('rolnacionalminero') ||
+        /\bROL\s+NACIONAL(?:\s+MINERO)?\b/.test(normContext) ||
+        /\bROL\s+MINERO\b/.test(normContext)
     ) {
         return 'rolNacionalMinero';
     }
 
-    const unitText = String(field.unit || '');
-    const labelText = String(field.label || '');
-    const valueText = String(field.value || '');
+    // 5. Montos monetarios (evaluar antes de TPM/TMS para que tarifas "USD/TMS" clasifiquen como monto)
     const hasMonetaryUnit =
         MONETARY_UNIT_REGEX.test(unitText) ||
         /\b(?:CLP|USD|US\$)\b/i.test(valueText) ||
@@ -266,6 +296,70 @@ export function classifyCriticalFieldKind(
     if (hasMonetaryUnit || MONETARY_FIELD_NAME_REGEX.test(leafLower)) {
         if (hasMonetaryUnit || parseChileanDecimalNumber(valueText) !== null) {
             return 'monetaryAmount';
+        }
+    }
+
+    // 6. Capacidad / Tonelaje / Cuota mensual (TPM / TMS)
+    if (
+        leafLower === 'authorizedmonthlytpm' ||
+        leafLower === 'monthlytpm' ||
+        leafLower === 'authorizedmonthlytms' ||
+        leafLower === 'monthlytms' ||
+        leafLower === 'monthlyvolumelimittms' ||
+        leafLower === 'committedmonthlytms' ||
+        leafLower === 'newmonthlytpm' ||
+        pathLower.includes('authorizedmonthlytpm') ||
+        pathLower.includes('authorizedmonthlytms') ||
+        pathLower.includes('monthlyvolumelimittms') ||
+        /\b(?:CAPACIDAD|TONELAJE|CUOTA\s+MENSUAL|CUPO\s+(?:MENSUAL|ENAMI|AUTORIZADO|TMS)|VOLUMEN\s+MENSUAL|EXTRACCION\s+MENSUAL|PRODUCCION\s+MENSUAL|LIMITE\s+MENSUAL)\b/.test(
+            normContext
+        ) ||
+        /\b(?:TPM|TMS|T\/MES|TON\/MES)\b/i.test(unitText)
+    ) {
+        return 'authorizedMonthlyTpm';
+    }
+
+    // 7. Superficie en hectáreas (`surfaceHa` / español)
+    if (
+        leafLower === 'surfaceha' ||
+        leafLower === 'hectares' ||
+        leafLower === 'hectareas' ||
+        pathLower.endsWith('.surfaceha') ||
+        /\b(?:SUPERFICIE|HECTAREAS?|CABIDA)\b/.test(normContext) ||
+        /^(?:HA|HAS\.?|HECTAREAS?)$/i.test(unitText.trim())
+    ) {
+        return 'surfaceHa';
+    }
+
+    // 8. Fechas / vigencia / resolución / plan de cierre en español
+    if (
+        /\bFECHA\s+(?:DE\s+)?(?:VENCIMIENTO|TERMINO|EXPIRACION|CADUCIDAD|RESOLUCION|NOTIFICACION|EMISION|PAGO|VIGENCIA|CIERRE|AUDITORIA)\b/.test(
+            normContext
+        ) ||
+        /\bVENCIMIENTO\b/.test(normContext)
+    ) {
+        return 'expiryDate';
+    }
+
+    if (/\b(?:VIGENCIA|PLAZO\s+(?:MAXIMO|DE\s+VIGENCIA|DE\s+TERMINO|LIMITE|CONTRACTUAL))\b/.test(normContext)) {
+        if (parseChileanDateToIso(valueText) === null && DURATION_VALUE_SHAPE_REGEX.test(valueText)) {
+            return 'usefulLifeYears';
+        }
+        return 'expiryDate';
+    }
+
+    if (/\b(?:PLAN\s+DE\s+CIERRE|RESOLUCION)\b/.test(normContext)) {
+        if (/\b(?:FECHA|VENCIMIENTO|VIGENCIA|PLAZO|TERMINO|AUDITORIA)\b/.test(normContext)) {
+            if (parseChileanDateToIso(valueText) === null && DURATION_VALUE_SHAPE_REGEX.test(valueText)) {
+                return 'usefulLifeYears';
+            }
+            return 'expiryDate';
+        }
+        if (parseChileanDateToIso(valueText) !== null) {
+            return 'expiryDate';
+        }
+        if (DURATION_VALUE_SHAPE_REGEX.test(valueText) && /\bPLAN\s+DE\s+CIERRE\b/.test(normLeaf)) {
+            return 'usefulLifeYears';
         }
     }
 
@@ -312,10 +406,86 @@ function extractNumericMentions(excerpt: string): Array<{ raw: string; value: nu
     return out;
 }
 
+function extractRelativeDurationsFromExcerpt(
+    excerpt: string
+): Array<{ amount: number; unit: 'years' | 'months' }> {
+    const out: Array<{ amount: number; unit: 'years' | 'months' }> = [];
+    const seen = new Set<string>();
+    const add = (amount: number, unit: 'years' | 'months') => {
+        if (!Number.isFinite(amount) || amount <= 0 || amount > 200) return;
+        const key = `${amount}|${unit}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        out.push({ amount, unit });
+    };
+
+    const variants = [
+        excerpt,
+        excerpt.replace(/\([^)]*\)/g, ' '),
+        excerpt.replace(/[()]/g, ' '),
+    ];
+    for (const v of variants) {
+        const direct = extractRelativeDurationFromText(v);
+        if (direct) {
+            add(direct.amount, direct.unit);
+        }
+        const sanitized = sanitizeOcrDateText(v);
+        const tokenRegex =
+            /\b(\d+(?:[.,]\d+)?|(?:ciento\s+)?(?:treinta|cuarenta|cincuenta|sesenta|setenta|ochenta|noventa)(?:\s+y\s+(?:un|uno|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve))?|veinti(?:uno|un|una|dos|tr[eé]s|cuatro|cinco|s[eé]is|siete|ocho|nueve)|dieci(?:s[eé]is|siete|ocho|nueve)|veinte|diez|once|doce|trece|catorce|quince|cien|un|uno|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve)\s+(a[ñn]os?|mes(?:es)?)\b/gi;
+        for (const m of sanitized.matchAll(tokenRegex)) {
+            const rawNum = m[1];
+            const parsed =
+                parseChileanDecimalNumber(rawNum, { decimalMode: 'EXACT_DECIMAL' }) ??
+                parseSpanishInteger(rawNum);
+            if (parsed !== null) {
+                const unit = /^mes/i.test(m[2]) ? 'months' : 'years';
+                add(parsed, unit);
+            }
+        }
+    }
+    return out;
+}
+
 function numbersMatchWithinTolerance(expected: number, candidate: number): boolean {
     const diff = Math.abs(expected - candidate);
     const tol = Math.max(0.01, Math.abs(expected) * 0.005);
     return diff <= tol;
+}
+
+function valuesMatchNormalized(rawA: string, rawB: string): boolean {
+    const a = String(rawA || '').trim();
+    const b = String(rawB || '').trim();
+    if (!a || !b) return false;
+    if (normalizeTextForComparison(a) === normalizeTextForComparison(b)) {
+        return true;
+    }
+
+    const isoA = parseChileanDateToIso(a);
+    const isoB = parseChileanDateToIso(b);
+    if (isoA && isoB) {
+        return isoA === isoB;
+    }
+
+    const cleanNumericCandidate = (s: string): number | null => {
+        const stripped = s
+            .replace(
+                /\b(?:CLP|USD|US\$|TPM|TMS|T\/MES|TON\/MES|TONELADAS?\s*(?:POR\s*|\/)?\s*MES|HECT[AÁ]REAS?|HAS?\.?|A[ÑN]OS?|MESES?)\b|\$/gi,
+                ''
+            )
+            .trim();
+        if (!/^-?\d{1,3}(?:\.\d{3})+(?:,\d+)?$|^-?\d+(?:[.,]\d+)?$/.test(stripped)) {
+            return null;
+        }
+        return parseChileanDecimalNumber(stripped);
+    };
+
+    const numA = cleanNumericCandidate(a);
+    const numB = cleanNumericCandidate(b);
+    if (numA !== null && numB !== null) {
+        return Math.abs(numA - numB) <= 1e-6;
+    }
+
+    return false;
 }
 
 /**
@@ -361,6 +531,24 @@ export function runDeterministicExcerptCheck(
             };
         }
         if (excerptDates.length > 0) {
+            const durations = extractRelativeDurationsFromExcerpt(excerpt);
+            for (const baseDate of excerptDates) {
+                for (const dur of durations) {
+                    const derivedIso =
+                        dur.unit === 'months'
+                            ? addMonthsPreservingEnd(baseDate.iso, Math.round(dur.amount))
+                            : addYearsPreservingLeap(baseDate.iso, dur.amount);
+                    if (derivedIso && derivedIso === targetIso) {
+                        return {
+                            kind,
+                            status: 'MATCH',
+                            reasonCode: 'EXPIRY_DATE_DERIVED_FROM_EXCERPT',
+                            normalizedValue: targetIso,
+                            matchedExcerptToken: `${baseDate.raw} + ${dur.amount} ${dur.unit}`,
+                        };
+                    }
+                }
+            }
             return {
                 kind,
                 status: 'MISMATCH',
@@ -479,11 +667,16 @@ export function runDeterministicExcerptCheck(
         };
     }
 
-    // authorizedMonthlyTpm, usefulLifeYears y monetaryAmount
+    // authorizedMonthlyTpm, usefulLifeYears, surfaceHa y monetaryAmount
     const cleanedNumStr = rawValue
-        .replace(/\b(?:CLP|USD|US\$|TPM|TMS|T\/MES|A[ÑN]OS?|MESES?)\b|\$/gi, '')
+        .replace(
+            /\b(?:CLP|USD|US\$|TPM|TMS|T\/MES|TON\/MES|TONELADAS?\s*(?:POR\s*|\/)?\s*MES|HECT[AÁ]REAS?|HAS?\.?|A[ÑN]OS?|MESES?)\b|\$/gi,
+            ''
+        )
         .trim();
-    const targetNum = parseChileanDecimalNumber(cleanedNumStr);
+    const targetNum =
+        parseChileanDecimalNumber(cleanedNumStr) ??
+        (kind === 'usefulLifeYears' ? parseSpanishInteger(cleanedNumStr) : null);
     if (targetNum === null || !Number.isFinite(targetNum) || targetNum < 0) {
         return {
             kind,
@@ -493,6 +686,8 @@ export function runDeterministicExcerptCheck(
                     ? 'INVALID_TPM_NUMBER'
                     : kind === 'usefulLifeYears'
                     ? 'INVALID_USEFUL_LIFE_NUMBER'
+                    : kind === 'surfaceHa'
+                    ? 'INVALID_SURFACE_HA'
                     : 'INVALID_MONETARY_AMOUNT',
             normalizedValue: null,
             matchedExcerptToken: null,
@@ -523,6 +718,25 @@ export function runDeterministicExcerptCheck(
         };
     }
 
+    if (kind === 'usefulLifeYears') {
+        const durations = extractRelativeDurationsFromExcerpt(excerpt);
+        const matchedDuration = durations.find((d) =>
+            d.unit === 'years'
+                ? numbersMatchWithinTolerance(targetNum, d.amount)
+                : numbersMatchWithinTolerance(targetNum * 12, d.amount)
+        );
+        if (matchedDuration) {
+            return {
+                kind,
+                status: 'MATCH',
+                reasonCode: 'USEFUL_LIFE_CONFIRMED_IN_EXCERPT',
+                normalizedValue: String(targetNum),
+                matchedExcerptToken: `${matchedDuration.amount} ${matchedDuration.unit}`,
+                detectedCurrency: null,
+            };
+        }
+    }
+
     const mentions = extractNumericMentions(excerpt);
     const matched = mentions.find((m) => numbersMatchWithinTolerance(targetNum, m.value));
     if (matched) {
@@ -532,6 +746,10 @@ export function runDeterministicExcerptCheck(
             reasonCode:
                 kind === 'authorizedMonthlyTpm'
                     ? 'TPM_CONFIRMED_IN_EXCERPT'
+                    : kind === 'usefulLifeYears'
+                    ? 'USEFUL_LIFE_CONFIRMED_IN_EXCERPT'
+                    : kind === 'surfaceHa'
+                    ? 'SURFACE_HA_CONFIRMED_IN_EXCERPT'
                     : 'AMOUNT_CONFIRMED_IN_EXCERPT',
             normalizedValue: String(targetNum),
             matchedExcerptToken: matched.raw,
@@ -545,6 +763,10 @@ export function runDeterministicExcerptCheck(
             reasonCode:
                 kind === 'authorizedMonthlyTpm'
                     ? 'TPM_EXCERPT_MISMATCH'
+                    : kind === 'usefulLifeYears'
+                    ? 'USEFUL_LIFE_EXCERPT_MISMATCH'
+                    : kind === 'surfaceHa'
+                    ? 'SURFACE_HA_EXCERPT_MISMATCH'
                     : 'AMOUNT_EXCERPT_MISMATCH',
             normalizedValue: String(targetNum),
             matchedExcerptToken: mentions[0].raw,
@@ -557,6 +779,10 @@ export function runDeterministicExcerptCheck(
         reasonCode:
             kind === 'authorizedMonthlyTpm'
                 ? 'NO_TPM_NUMBER_IN_EXCERPT'
+                : kind === 'usefulLifeYears'
+                ? 'NO_USEFUL_LIFE_IN_EXCERPT'
+                : kind === 'surfaceHa'
+                ? 'NO_SURFACE_HA_IN_EXCERPT'
                 : 'NO_AMOUNT_IN_EXCERPT',
         normalizedValue: String(targetNum),
         matchedExcerptToken: null,
@@ -653,6 +879,41 @@ export class VerbatimFieldVerifier {
         }
 
         const deterministicCheck = runDeterministicExcerptCheck(field, gate.kind);
+
+        // Cortocircuito 0-tokens: MATCH o INVALID_FORMAT determinista retornan sin gastar llamada LLM
+        if (deterministicCheck.status === 'MATCH') {
+            return {
+                fieldPath: field.fieldPath,
+                fieldKind: gate.kind,
+                verdict: 'CONFIRMED',
+                triggered: true,
+                modelCalled: false,
+                skipReason: null,
+                requiresManualReview: false,
+                deterministicCheck,
+                modelVerdict: null,
+                suggestedValue: null,
+                reasonCode: deterministicCheck.reasonCode,
+                rationale: 'Valor confirmado determinísticamente contra la cita literal.',
+            };
+        }
+        if (deterministicCheck.status === 'INVALID_FORMAT') {
+            return {
+                fieldPath: field.fieldPath,
+                fieldKind: gate.kind,
+                verdict: 'DISCREPANCY',
+                triggered: true,
+                modelCalled: false,
+                skipReason: null,
+                requiresManualReview: true,
+                deterministicCheck,
+                modelVerdict: null,
+                suggestedValue: null,
+                reasonCode: deterministicCheck.reasonCode,
+                rationale: 'Formato inválido detectado determinísticamente en campo crítico.',
+            };
+        }
+
         const tokenizer = createEphemeralLegalTokenizer();
         let modelVerdict: VerbatimModelVerdict | null = null;
 
@@ -716,9 +977,8 @@ export class VerbatimFieldVerifier {
         }
 
         // Combinación fail-closed: un fallo determinista real nunca se degrada a CONFIRMED.
-        const deterministicFailed =
-            deterministicCheck.status === 'MISMATCH' ||
-            deterministicCheck.status === 'INVALID_FORMAT';
+        // Nota: MATCH e INVALID_FORMAT ya hicieron cortocircuito 0-tokens antes de invocar al modelo.
+        const deterministicFailed = deterministicCheck.status === 'MISMATCH';
 
         let finalVerdict: VerificationVerdict;
         let reasonCode: string;
@@ -732,10 +992,7 @@ export class VerbatimFieldVerifier {
             modelVerdict.excerptSupportsValue
         ) {
             finalVerdict = 'CONFIRMED';
-            reasonCode =
-                deterministicCheck.status === 'MATCH'
-                    ? deterministicCheck.reasonCode
-                    : 'MODEL_CONFIRMED_FROM_EXCERPT';
+            reasonCode = 'MODEL_CONFIRMED_FROM_EXCERPT';
         } else {
             finalVerdict = 'INSUFFICIENT_EVIDENCE';
             reasonCode = 'EXCERPT_INSUFFICIENT_FOR_CONFIRMATION';
@@ -816,7 +1073,7 @@ export class VerbatimFieldVerifier {
         const exVal = String(params.existing.value ?? '').trim();
         const inVal = String(params.incoming.value ?? '').trim();
 
-        if (exVal && inVal && exVal === inVal) {
+        if (exVal && inVal && valuesMatchNormalized(exVal, inVal)) {
             return {
                 verdict: 'CONFIRMED',
                 winner: 'EXISTING',
@@ -938,7 +1195,9 @@ export class VerbatimFieldVerifier {
 
             if (rawVerdict.verdict === 'CONFIRMED' && rawVerdict.excerptSupportsValue && rawVerdict.suggestedValue) {
                 const suggested = tokenizer.rehydrateString(rawVerdict.suggestedValue.trim());
-                if (suggested === inVal) {
+                const matchesIn = valuesMatchNormalized(suggested, inVal);
+                const matchesEx = valuesMatchNormalized(suggested, exVal);
+                if (matchesIn && !matchesEx) {
                     return {
                         verdict: 'CONFIRMED',
                         winner: 'INCOMING',
@@ -947,7 +1206,7 @@ export class VerbatimFieldVerifier {
                         modelCalled: true,
                     };
                 }
-                if (suggested === exVal) {
+                if (matchesEx && !matchesIn) {
                     return {
                         verdict: 'CONFIRMED',
                         winner: 'EXISTING',

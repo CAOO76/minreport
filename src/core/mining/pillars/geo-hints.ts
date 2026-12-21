@@ -159,14 +159,135 @@ export function parseChileanUtmFlexible(
     return null;
 }
 
+const HYPOBARIA_COMPARATIVE_PREFIX_REGEX =
+    /(?:\b(?:sobre(?:\s+los)?|por\s+sobre(?:\s+los)?|encima\s+de(?:\s+los)?|por\s+encima\s+de(?:\s+los)?|superior(?:es)?\s+a(?:\s+los)?|igual\s+o\s+superior\s+a(?:\s+los)?|mayor(?:es)?\s+(?:o\s+igual(?:es)?\s+)?a(?:\s+los)?|a\s+partir\s+de(?:\s+los)?|desde\s+los|bajo(?:\s+los)?|por\s+debajo\s+de(?:\s+los)?|inferior(?:es)?\s+a(?:\s+los)?|menor(?:es)?\s+a(?:\s+los)?|entre(?:\s+los)?|umbral\s+de)\s*|[<>]=?\s*|[≥≤]\s*)$/i;
+
+const HYPOBARIA_REGULATORY_CONTEXT_REGEX =
+    /\b(?:D\.?\s*S\.?\s*(?:N[°º]?\s*)?(?:594|28)\b|DECRETO\s+SUPREMO\s*(?:N[°º]?\s*)?(?:594|28)\b|HIPOBARI[AC]|GRAN\s+ALTITUD|EXTREMA\s+ALTITUD|GUIA\s+TECNICA\s+DE\s+HIPOBARIA|EXPOSICION\s+OCUPACIONAL\s+A\s+HIPOBARIA|MINSAL|ART(?:ICULO)?\.?\s*110\s*[AB]\b)/i;
+
+const HYPOBARIA_THRESHOLD_METERS = new Set<number>([3000, 5500]);
+
 export function extractElevationMetersFromText(raw?: string | null): number | undefined {
     if (typeof raw !== 'string' || !raw.trim()) return undefined;
-    const m = raw.match(
-        /(?:cota(?:\s+media)?|altitud(?:\s+media)?|altura(?:\s+media)?|elevaci[oó]n)?\s*[:=]?\s*(\d{1,2}\.\d{3}(?:,\d+)?|\d{3,4}(?:[.,]\d+)?)\s*(?:m\.?\s*s\.?\s*n\.?\s*m\.?|msnm)\b/i
-    );
-    if (!m?.[1]) return undefined;
-    const n = coerceNumberValue(m[1], { min: -500, max: 7000 });
-    return n !== undefined ? Math.round(n * 10) / 10 : undefined;
+    const elevRegex =
+        /(?:(cota(?:\s+media)?|altitud(?:\s+media)?|altura(?:\s+media)?|elevaci[oó]n)\s*[:=]?\s*)?(\d{1,2}\.\d{3}(?:,\d+)?|\d{2,4}(?:[.,]\d+)?)\s*(?:m\.?\s*s\.?\s*n\.?\s*m\.?|msnm)\b/gi;
+
+    for (const m of raw.matchAll(elevRegex)) {
+        const numStr = m[2];
+        if (!numStr) continue;
+        const matchIndex = m.index ?? 0;
+        const numOffsetInMatch = m[0].indexOf(numStr);
+        const absNumIndex = matchIndex + Math.max(0, numOffsetInMatch);
+
+        const immediatePrefix = raw.slice(Math.max(0, absNumIndex - 48), absNumIndex);
+        if (HYPOBARIA_COMPARATIVE_PREFIX_REGEX.test(immediatePrefix)) {
+            continue;
+        }
+
+        const n = coerceNumberValue(numStr, { min: -500, max: 7000 });
+        if (n === undefined) continue;
+        const rounded = Math.round(n * 10) / 10;
+
+        const surrounding = raw.slice(
+            Math.max(0, matchIndex - 140),
+            Math.min(raw.length, matchIndex + m[0].length + 100)
+        );
+        const normSurrounding = stripAccentsUpper(surrounding);
+        if (HYPOBARIA_REGULATORY_CONTEXT_REGEX.test(normSurrounding)) {
+            if (HYPOBARIA_THRESHOLD_METERS.has(rounded)) {
+                continue;
+            }
+            const immediateBeforeLabel = raw.slice(Math.max(0, matchIndex - 48), matchIndex);
+            if (HYPOBARIA_COMPARATIVE_PREFIX_REGEX.test(immediateBeforeLabel)) {
+                continue;
+            }
+        }
+
+        return rounded;
+    }
+
+    return undefined;
+}
+
+/**
+ * Parsea coordenadas geográficas en formato DMS (grados, minutos, segundos) y grados+minutos decimales
+ * para Chile (ej. `23°39'03" S, 70°23'51" W`, `23º39′03″ S, 70º23′51″ O`, `S 23°39'03" W 70°23'51"`),
+ * convirtiéndolas a grados decimales WGS84 válidos dentro de los límites geográficos de Chile.
+ */
+export function parseChileanDmsPair(raw?: string | null): { lat: number; lng: number } | null {
+    if (typeof raw !== 'string' || !raw.trim() || AIRLOCK_TOKEN_REGEX.test(raw)) {
+        return null;
+    }
+    if (!/[°º˚]/.test(raw)) return null;
+
+    const dmsTokenRegex =
+        /(?:\b(SUR|SOUTH|NORTE|NORTH|OESTE|WEST|ESTE|EAST|[SNW]|O(?=\s+\d))(?:\.|\s*[:=]?)\s+)?(-?)(\d{1,3})\s*[°º˚]\s*(\d{1,2}(?:[.,]\d+)?)\s*(?:'|′|’)(?:\s*(\d{1,2}(?:[.,]\d+)?)\s*(?:"|″|”|''|′′)?)?(?:\s*(SUR|SOUTH|NORTE|NORTH|OESTE|WEST|ESTE|EAST|[SNWOE])\b)?/gi;
+
+    let lat: number | null = null;
+    let lng: number | null = null;
+    const untagged: number[] = [];
+
+    for (const m of raw.matchAll(dmsTokenRegex)) {
+        const preHem = m[1] ? stripAccentsUpper(m[1]) : '';
+        const sign = m[2] === '-' ? -1 : 1;
+        const deg = Number(m[3]);
+        const min = Number(String(m[4]).replace(',', '.'));
+        const sec = m[5] !== undefined ? Number(String(m[5]).replace(',', '.')) : 0;
+        const postHem = m[6] ? stripAccentsUpper(m[6]) : '';
+
+        if (
+            !Number.isFinite(deg) ||
+            !Number.isFinite(min) ||
+            !Number.isFinite(sec) ||
+            deg < 0 ||
+            deg > 180 ||
+            min < 0 ||
+            min >= 60 ||
+            sec < 0 ||
+            sec >= 60
+        ) {
+            continue;
+        }
+
+        const absDecimal = deg + min / 60 + sec / 3600;
+        const roundedAbs = Math.round(absDecimal * 1_000_000) / 1_000_000;
+        const hem = postHem || preHem;
+
+        if (hem === 'S' || hem === 'SUR' || hem === 'SOUTH') {
+            const val = -roundedAbs;
+            if (lat === null && val >= -60 && val <= -15) {
+                lat = val;
+            }
+        } else if (hem === 'N' || hem === 'NORTE' || hem === 'NORTH') {
+            // Hemisferio norte es inválido para Chile
+            continue;
+        } else if (hem === 'W' || hem === 'O' || hem === 'OESTE' || hem === 'WEST') {
+            const val = -roundedAbs;
+            if (lng === null && val >= -80 && val <= -65) {
+                lng = val;
+            }
+        } else if (hem === 'E' || hem === 'ESTE' || hem === 'EAST') {
+            // Hemisferio este es inválido para Chile
+            continue;
+        } else if (sign === -1) {
+            untagged.push(-roundedAbs);
+        }
+    }
+
+    if (lat === null || lng === null) {
+        for (const val of untagged) {
+            if (lat === null && val >= -60 && val <= -15) {
+                lat = val;
+            } else if (lng === null && val >= -80 && val <= -65) {
+                lng = val;
+            }
+        }
+    }
+
+    if (lat !== null && lng !== null) {
+        return { lat, lng };
+    }
+    return null;
 }
 
 export function sanitizeUtmVerticesArray(
@@ -338,12 +459,22 @@ export function rehydrateAndSanitizeLocationHints(
     const src = isPlainObjectRecord(rehydratedHints) ? { ...rehydratedHints } : {};
     const effectiveRegion = coerceOptionalString(src.region, 100) || coerceOptionalString(regionHint, 100);
 
-    // 1. Parsear gpsCoordinate si viene rehidratado ("-23.6509, -70.3975")
-    const gpsSources = [src.gpsCoordinate, src.utmCoordinate, src.address].filter(
-        (v): v is string => typeof v === 'string' && v.trim().length > 0
+    // 1. Parsear gpsCoordinate si viene rehidratado ("-23.6509, -70.3975") o en formato DMS ("23°39'03\" S, 70°23'51\" W")
+    const rawLatLngPair =
+        typeof src.lat === 'string' && typeof src.lng === 'string'
+            ? `${src.lat} ${src.lng}`
+            : undefined;
+    const gpsSources = [
+        src.gpsCoordinate,
+        rawLatLngPair,
+        src.utmCoordinate,
+        src.address,
+        fallbackUtmText,
+    ].filter(
+        (v): v is string => typeof v === 'string' && v.trim().length > 0 && !AIRLOCK_TOKEN_REGEX.test(v)
     );
     for (const gpsStr of gpsSources) {
-        if (src.lat !== undefined && src.lng !== undefined) break;
+        if (typeof src.lat === 'number' && typeof src.lng === 'number') break;
         const m = gpsStr.match(/([-+]?\d{1,2}\.\d{3,})\s*[,;\s]\s*([-+]?\d{1,3}\.\d{3,})/);
         if (m) {
             const parsedLat = coerceNumberValue(m[1], { allowThousandsDot: false, min: -60, max: -15 });
@@ -351,7 +482,15 @@ export function rehydrateAndSanitizeLocationHints(
             if (parsedLat !== undefined && parsedLng !== undefined) {
                 src.lat = parsedLat;
                 src.lng = parsedLng;
+                break;
             }
+        }
+        const dms = parseChileanDmsPair(gpsStr);
+        if (dms) {
+            src.lat = dms.lat;
+            src.lng = dms.lng;
+            if (!src.datum) src.datum = 'WGS84';
+            break;
         }
     }
 

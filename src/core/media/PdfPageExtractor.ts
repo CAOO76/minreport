@@ -39,7 +39,58 @@ export interface RenderedPdfPagePng {
 
 export const DEFAULT_NATIVE_TEXT_THRESHOLD_CHARS = 160;
 export const DEFAULT_EFFECTIVE_BODY_THRESHOLD_CHARS = 250;
+export const DEFAULT_MIN_CLEAN_UNICODE_BODY_CHARS = 40;
 export const DEFAULT_LEGAL_SCAN_DPI = 180;
+
+/**
+ * Evalúa si el texto efectivo de una página corresponde a Unicode legible limpio
+ * (ej. comprobantes TGR, certificados cortos o carátulas limpias con >= 40 chars)
+ * o si presenta glifos corruptos / sin mapeo ToUnicode (`U+FFFD`, control, PUA o baja legibilidad).
+ */
+export function inspectUnicodeBodyQuality(effectiveBodyText: string): {
+    normalizedLength: number;
+    isGarbled: boolean;
+    hasCleanUnicodeBody: boolean;
+} {
+    const normalized = String(effectiveBodyText || '')
+        .replace(/\u00a0/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    const normalizedLength = normalized.length;
+    if (normalizedLength === 0) {
+        return { normalizedLength: 0, isGarbled: false, hasCleanUnicodeBody: false };
+    }
+
+    const nonWs = normalized.replace(/\s+/g, '');
+    const totalNonWs = nonWs.length;
+    if (totalNonWs === 0) {
+        return { normalizedLength: 0, isGarbled: false, hasCleanUnicodeBody: false };
+    }
+
+    const corruptMatches = nonWs.match(/[\uFFFD\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\uE000-\uF8FF]/g);
+    const corruptCount = corruptMatches ? corruptMatches.length : 0;
+    const readableMatches = nonWs.match(/[\p{L}\p{N}.,;:\-–—/()°ºª$%@#&+*=?!'"«»[\]]/gu);
+    const readableCount = readableMatches ? readableMatches.length : 0;
+    const alnumMatches = nonWs.match(/[\p{L}\p{N}]/gu);
+    const alnumCount = alnumMatches ? alnumMatches.length : 0;
+
+    const corruptRatio = corruptCount / totalNonWs;
+    const readableRatio = readableCount / totalNonWs;
+    const alnumRatio = alnumCount / totalNonWs;
+
+    const isGarbled =
+        corruptRatio >= 0.05 ||
+        (totalNonWs <= 100 && corruptCount >= 4) ||
+        readableRatio < 0.7 ||
+        alnumRatio < 0.35;
+
+    const hasCleanUnicodeBody =
+        !isGarbled &&
+        normalizedLength >= DEFAULT_MIN_CLEAN_UNICODE_BODY_CHARS &&
+        alnumCount >= 20;
+
+    return { normalizedLength, isGarbled, hasCleanUnicodeBody };
+}
 
 /**
  * Normaliza una línea de texto PDF para detección determinista de pies de página / encabezados
@@ -122,7 +173,10 @@ export function computeEffectivePageTexts(
                 : lines.filter((line) => line.trim().length > 0);
         const effectiveBodyText = bodyLines.join('\n').trim();
         const effectiveBodyChars = effectiveBodyText.length;
-        const isVisualFirst = effectiveBodyChars < DEFAULT_EFFECTIVE_BODY_THRESHOLD_CHARS;
+        const unicodeQuality = inspectUnicodeBodyQuality(effectiveBodyText);
+        // No marcar isVisualFirst=true en páginas breves (< 250 chars) cuando exista texto Unicode legible limpio (>= 40 chars).
+        // Reservar isVisualFirst=true para páginas realmente escaneadas (< 40 chars efectivos) o con glifos corruptos.
+        const isVisualFirst = unicodeQuality.isGarbled || !unicodeQuality.hasCleanUnicodeBody;
         const isScannedCandidate = isVisualFirst || effectiveBodyChars < safeThreshold;
 
         return {

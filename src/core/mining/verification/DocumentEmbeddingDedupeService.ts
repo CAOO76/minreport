@@ -99,6 +99,77 @@ function assertValidTenantId(tenantId: string): string {
     return clean;
 }
 
+function isValidNumericEmbedding(vec: unknown): vec is number[] {
+    return (
+        Array.isArray(vec) &&
+        vec.length > 0 &&
+        vec.every((n) => typeof n === 'number' && Number.isFinite(n))
+    );
+}
+
+/**
+ * Extrae el vector de embedding desde un documento `pillar_extraction_cache/{cacheDocId}`:
+ * lee consistentemente desde la raíz (`data.embedding`) con fallback retrocompatible a `data.result?.embedding`.
+ */
+export function extractCacheDocumentEmbedding(
+    data: Record<string, any> | null | undefined
+): number[] | null {
+    if (!data || typeof data !== 'object') return null;
+    if (isValidNumericEmbedding(data.embedding)) {
+        return data.embedding;
+    }
+    if (isValidNumericEmbedding(data.result?.embedding)) {
+        return data.result.embedding;
+    }
+    return null;
+}
+
+/**
+ * Construye el parche de persistencia en la raíz del documento `pillar_extraction_cache/{cacheDocId}`
+ * para garantizar que el embedding exista desde el primer documento (sin deadlock de arranque en frío).
+ */
+export function buildCacheRootEmbeddingPatch(
+    embedding: readonly number[] | null | undefined
+): { embedding?: number[] } {
+    if (!isValidNumericEmbedding(embedding)) return {};
+    return { embedding: [...embedding] };
+}
+
+/**
+ * Extrae los vectores del caché estrictamente acotados al `tenantId` indicado,
+ * leyendo `data.embedding` en raíz con fallback a `data.result?.embedding` para docs existentes.
+ */
+export function extractTenantVectorsFromCacheDocs(
+    tenantId: string,
+    docs: ReadonlyArray<{ id?: string; data?: () => Record<string, any> | undefined } | Record<string, any>>
+): TenantScopedDocumentVector[] {
+    const cleanTenantId = assertValidTenantId(tenantId);
+    if (!Array.isArray(docs) || docs.length === 0) return [];
+
+    const out: TenantScopedDocumentVector[] = [];
+    for (const d of docs) {
+        if (!d || typeof d !== 'object') continue;
+        const data = typeof (d as any).data === 'function' ? (d as any).data() : (d as Record<string, any>);
+        if (!data || typeof data !== 'object') continue;
+        if (String(data.tenantId || '').trim() !== cleanTenantId) continue;
+
+        const embedding = extractCacheDocumentEmbedding(data);
+        if (!embedding) continue;
+
+        const docId = String(data.casSha256 || (d as any).id || '').trim();
+        if (!docId) continue;
+
+        out.push({
+            documentId: docId,
+            tenantId: cleanTenantId,
+            title: data.result?.summaryTitle ?? data.summaryTitle ?? null,
+            category: data.documentCategory ?? data.result?.documentCategory ?? null,
+            embedding,
+        });
+    }
+    return out;
+}
+
 /**
  * Similitud coseno pura entre dos vectores numéricos.
  * Lanza `EMBEDDING_DIMENSION_MISMATCH` si los tamaños no coinciden.

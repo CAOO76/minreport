@@ -1,5 +1,7 @@
 import {
     MiningDocumentCategorySchema,
+    type GeoCandidate,
+    type GeoCandidateKind,
     type MiningDocumentCategory,
 } from '../../contracts/mining-projects.contracts';
 import type { MediaAccessTier } from '../../contracts/media.contracts';
@@ -30,13 +32,21 @@ import {
     type PillarId,
 } from './pillars/registry';
 import {
+    buildCacheRootEmbeddingPatch,
     DocumentEmbeddingDedupeService,
+    extractCacheDocumentEmbedding,
+    extractTenantVectorsFromCacheDocs,
     type TenantScopedDocumentVector,
 } from './verification/DocumentEmbeddingDedupeService';
 import {
     VerbatimFieldVerifier,
     type VerbatimCandidateField,
 } from './verification/VerbatimFieldVerifier';
+import {
+    parseChileanDateToIso,
+    parseChileanDecimalNumber,
+} from './ChileanLegalDateParser';
+import { parseChileanDmsPair } from './pillars/geo-hints';
 import type { PillarFinding, PillarFindingPillarId } from '../../contracts/mining-projects.contracts';
 import {
     BuyerContractAdaptiveAiSchema,
@@ -221,6 +231,361 @@ function mapFindingPillarToTab(
     return 'OVERVIEW';
 }
 
+function coerceWinningFieldValue(fieldName: string, rawVal: unknown, existingSample?: unknown): unknown {
+    if (rawVal === null || rawVal === undefined) return rawVal;
+    const str = String(rawVal).trim();
+    if (!str) return rawVal;
+
+    const leaf = (fieldName.split('.').pop() || fieldName).trim();
+    const leafLower = leaf.toLowerCase();
+
+    if (
+        typeof existingSample === 'boolean' ||
+        leafLower === 'isindefinite' ||
+        leafLower.startsWith('has') ||
+        leafLower === 'hipotecasinscribed' ||
+        leafLower === 'enrolled' ||
+        leafLower === 'coordscertpre1983attached' ||
+        leafLower === 'latepaymentwithsurcharge' ||
+        leafLower === 'reducedbenefit'
+    ) {
+        const up = str.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase();
+        if (up === 'TRUE' || up === 'SI' || up === 'YES' || up === 'INDEFINIDO' || up === 'INDEFINIDA') {
+            return true;
+        }
+        if (up === 'FALSE' || up === 'NO') {
+            return false;
+        }
+    }
+
+    if (
+        leafLower.endsWith('date') ||
+        leafLower === 'effectiveto' ||
+        leafLower === 'effectivefrom'
+    ) {
+        if (/^indefinid[oa]$/i.test(str)) {
+            return null;
+        }
+        const iso = parseChileanDateToIso(str);
+        if (iso) return iso;
+    }
+
+    if (
+        typeof existingSample === 'number' ||
+        leafLower.endsWith('tpm') ||
+        leafLower.endsWith('tms') ||
+        leafLower.endsWith('years') ||
+        leafLower === 'surfaceha' ||
+        leafLower === 'cantidadpertenencias' ||
+        leafLower === 'latestpaidyear' ||
+        leafLower === 'totalpagadoclp'
+    ) {
+        const cleaned = str
+            .replace(/\b(?:CLP|USD|TPM|TMS|T\/MES|HA|HAS|A[ÑN]OS?|MESES?)\b|\$/gi, '')
+            .trim();
+        const num = parseChileanDecimalNumber(cleaned);
+        if (num !== null && Number.isFinite(num)) return num;
+    }
+
+    return str;
+}
+
+function applyIncomingConflictWinner(
+    nextResult: MiningDocumentExtractionResult & Record<string, any>,
+    rawField: string,
+    rawIncomingValue: unknown
+): void {
+    const field = String(rawField || '').trim();
+    if (!field || rawIncomingValue === undefined) return;
+
+    const isIndefiniteWord =
+        typeof rawIncomingValue === 'string' && /^indefinid[oa]$/i.test(rawIncomingValue.trim());
+    const segments = field.split('.').filter(Boolean);
+    const leaf = segments[segments.length - 1] || field;
+
+    let applied = false;
+
+    const setOnObject = (target: Record<string, any>, key: string) => {
+        const coerced = coerceWinningFieldValue(key, rawIncomingValue, target[key]);
+        target[key] = coerced;
+        if (isIndefiniteWord && (key === 'endDate' || key === 'thirdPartyEndDate' || key === 'contractEndDate')) {
+            target.isIndefinite = true;
+        } else if (
+            !isIndefiniteWord &&
+            typeof coerced === 'string' &&
+            (key === 'endDate' || key === 'thirdPartyEndDate' || key === 'contractEndDate') &&
+            'isIndefinite' in target
+        ) {
+            target.isIndefinite = false;
+        }
+        applied = true;
+    };
+
+    const ensureStructuredProposalClone = (): Record<string, any> | null => {
+        if (!nextResult.structuredProposal || typeof nextResult.structuredProposal !== 'object') {
+            return null;
+        }
+        const cloned: Record<string, any> = { ...nextResult.structuredProposal };
+        nextResult.structuredProposal = cloned as any;
+        return cloned;
+    };
+
+    if (segments.length >= 2) {
+        const head = segments[0];
+        if (head === 'instrumentDigest' && nextResult.instrumentDigest && typeof nextResult.instrumentDigest === 'object') {
+            const nextDigest: Record<string, any> = { ...nextResult.instrumentDigest };
+            setOnObject(nextDigest, leaf);
+            nextResult.instrumentDigest = nextDigest as any;
+        } else if (
+            head === 'structuredProposal' &&
+            nextResult.structuredProposal &&
+            typeof nextResult.structuredProposal === 'object'
+        ) {
+            const sp = ensureStructuredProposalClone();
+            if (sp) {
+                if (segments.length === 2) {
+                    setOnObject(sp, leaf);
+                } else {
+                    const subKey = segments[1];
+                    if (sp[subKey] && typeof sp[subKey] === 'object') {
+                        const subObj: Record<string, any> = { ...sp[subKey] };
+                        setOnObject(subObj, leaf);
+                        sp[subKey] = subObj;
+                    }
+                }
+            }
+        } else if (
+            nextResult.structuredProposal &&
+            typeof nextResult.structuredProposal === 'object' &&
+            (nextResult.structuredProposal as Record<string, any>)[head] &&
+            typeof (nextResult.structuredProposal as Record<string, any>)[head] === 'object'
+        ) {
+            const sp = ensureStructuredProposalClone();
+            if (sp) {
+                const subObj: Record<string, any> = { ...sp[head] };
+                setOnObject(subObj, leaf);
+                sp[head] = subObj;
+            }
+        } else if (nextResult[head] && typeof nextResult[head] === 'object') {
+            const subObj: Record<string, any> = { ...nextResult[head] };
+            setOnObject(subObj, leaf);
+            nextResult[head] = subObj;
+        }
+    }
+
+    if (leaf in nextResult) {
+        setOnObject(nextResult, leaf);
+    }
+
+    const instrumentFields = new Set([
+        'expiryDate',
+        'expiryBasis',
+        'resolutionDate',
+        'resolutionNumber',
+        'notificationDate',
+        'usefulLifeYears',
+        'authorizedMonthlyTpm',
+        'closurePlanExpiryDate',
+        'closurePlanResolution',
+        'closurePlanResolutionDate',
+        'closurePlanUsefulLifeYears',
+        'closurePlanType',
+        'closurePlanAuditDueDate',
+    ]);
+    if (instrumentFields.has(leaf)) {
+        if (nextResult.instrumentDigest && typeof nextResult.instrumentDigest === 'object') {
+            const nextDigest: Record<string, any> = { ...nextResult.instrumentDigest };
+            setOnObject(nextDigest, leaf);
+            nextResult.instrumentDigest = nextDigest as any;
+        }
+        if (
+            nextResult.structuredProposal?.sernageomin &&
+            typeof nextResult.structuredProposal.sernageomin === 'object'
+        ) {
+            const sp = ensureStructuredProposalClone();
+            if (sp) {
+                const nextSern: Record<string, any> = { ...sp.sernageomin };
+                setOnObject(nextSern, leaf);
+                sp.sernageomin = nextSern;
+            }
+        }
+    }
+
+    const thirdPartyFields = new Set([
+        'endDate',
+        'startDate',
+        'isIndefinite',
+        'notarizationDate',
+        'hipotecasInscribed',
+        'hasCommercialFacultyEnami',
+        'patentPayerParty',
+    ]);
+    if (thirdPartyFields.has(leaf) || leaf === 'thirdPartyEndDate' || leaf === 'contractEndDate') {
+        if (
+            nextResult.structuredProposal?.thirdPartyContract &&
+            typeof nextResult.structuredProposal.thirdPartyContract === 'object'
+        ) {
+            const sp = ensureStructuredProposalClone();
+            if (sp) {
+                const nextTp: Record<string, any> = { ...sp.thirdPartyContract };
+                const tpKey = leaf === 'thirdPartyEndDate' || leaf === 'contractEndDate' ? 'endDate' : leaf;
+                setOnObject(nextTp, tpKey);
+                sp.thirdPartyContract = nextTp;
+            }
+        }
+        if (
+            nextResult.structuredProposal?.tenure &&
+            typeof nextResult.structuredProposal.tenure === 'object' &&
+            (leaf === 'endDate' || leaf === 'thirdPartyEndDate' || leaf === 'isIndefinite' || leaf === 'contractEndDate')
+        ) {
+            const sp = ensureStructuredProposalClone();
+            if (sp) {
+                const nextTenure: Record<string, any> = { ...sp.tenure };
+                const tenureKey = leaf === 'endDate' || leaf === 'contractEndDate' ? 'thirdPartyEndDate' : leaf;
+                setOnObject(nextTenure, tenureKey);
+                sp.tenure = nextTenure;
+            }
+        }
+    }
+
+    const enamiFields = new Set([
+        'expiryDate',
+        'enamiExpiryDate',
+        'effectiveTo',
+        'effectiveFrom',
+        'authorizedMonthlyTms',
+        'monthlyVolumeLimitTms',
+        'corporateGoodStandingDate',
+        'legalRepPowersExpiryDate',
+    ]);
+    if (enamiFields.has(leaf)) {
+        if (
+            nextResult.structuredProposal?.enamiPadron &&
+            typeof nextResult.structuredProposal.enamiPadron === 'object'
+        ) {
+            const sp = ensureStructuredProposalClone();
+            if (sp) {
+                const nextEnami: Record<string, any> = { ...sp.enamiPadron };
+                const enamiKey =
+                    leaf === 'enamiExpiryDate'
+                        ? 'expiryDate'
+                        : leaf === 'monthlyVolumeLimitTms'
+                        ? 'authorizedMonthlyTms'
+                        : leaf;
+                setOnObject(nextEnami, enamiKey);
+                sp.enamiPadron = nextEnami;
+            }
+        }
+        if (nextResult.offtakeDigest && typeof nextResult.offtakeDigest === 'object') {
+            const nextOff: Record<string, any> = { ...nextResult.offtakeDigest };
+            const offKey =
+                leaf === 'expiryDate' && 'enamiExpiryDate' in nextOff
+                    ? 'enamiExpiryDate'
+                    : leaf;
+            if (
+                offKey in nextOff ||
+                leaf === 'contractEndDate' ||
+                leaf === 'effectiveTo' ||
+                leaf === 'enamiExpiryDate'
+            ) {
+                setOnObject(nextOff, offKey);
+                nextResult.offtakeDigest = nextOff as any;
+            }
+        }
+    }
+
+    if (
+        leaf === 'verifiedEffectiveExpiryDate' &&
+        nextResult.clarificationDigest &&
+        typeof nextResult.clarificationDigest === 'object'
+    ) {
+        const nextClarif: Record<string, any> = { ...nextResult.clarificationDigest };
+        setOnObject(nextClarif, 'verifiedEffectiveExpiryDate');
+        nextResult.clarificationDigest = nextClarif as any;
+    }
+
+    if (!applied) {
+        setOnObject(nextResult, leaf);
+    }
+}
+
+function normalizeGeoCandidateKind(rawKind?: string, rawLabel?: string): GeoCandidateKind {
+    const combined = `${rawKind || ''} ${rawLabel || ''}`
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toUpperCase();
+    if (/BOCA\s*MINA|PORTAL|ACCESO|LABOR/.test(combined)) return 'BOCA_MINA';
+    if (/CAMPAMENTO|PLANTA|INSTALACION/.test(combined)) return 'CAMPAMENTO';
+    if (/CENTROID/.test(combined)) return 'CENTROID';
+    if (/VERTEX|VERTICE|POLIGONO|CONCESION|^(?:L|V|H|P)\s*\d+$/.test(combined.trim())) return 'VERTEX';
+    return 'OTHER';
+}
+
+function mapUtmVerticesToGeoCandidates(vertices: ReadonlyArray<Record<string, any>>): GeoCandidate[] {
+    const out: GeoCandidate[] = [];
+    for (const v of vertices) {
+        if (
+            !v ||
+            typeof v.eastingM !== 'number' ||
+            !Number.isFinite(v.eastingM) ||
+            typeof v.northingM !== 'number' ||
+            !Number.isFinite(v.northingM)
+        ) {
+            continue;
+        }
+        out.push({
+            ...(typeof v.label === 'string' && v.label.trim() ? { label: v.label.trim().slice(0, 120) } : {}),
+            kind: normalizeGeoCandidateKind(v.kind, v.label),
+            eastingM: v.eastingM,
+            northingM: v.northingM,
+            ...(typeof v.zone === 'string' && v.zone.trim() ? { zone: v.zone.trim().slice(0, 16) } : {}),
+            ...(typeof v.datum === 'string' && v.datum.trim() ? { datum: v.datum.trim().slice(0, 40) } : {}),
+            ...(typeof v.elevationM === 'number' && Number.isFinite(v.elevationM)
+                ? { elevationM: v.elevationM }
+                : {}),
+            ...(typeof v.sourcePage === 'number' && Number.isInteger(v.sourcePage) && v.sourcePage >= 1
+                ? { sourcePage: v.sourcePage }
+                : {}),
+        });
+    }
+    return out;
+}
+
+export function resolveCategoryWithSlotRescue(params: {
+    predictedCategory: MiningDocumentCategory;
+    confidence: number;
+    hintCategory?: MiningDocumentCategory;
+    slotHint?: string | null;
+    rescueOtroMaxConfidence?: number;
+}): MiningDocumentCategory {
+    const { predictedCategory, confidence, hintCategory, slotHint } = params;
+    const isThirdPartySlot =
+        hintCategory === 'CONTRATO_TERCERO' ||
+        Boolean(slotHint && /P3_THIRD_PARTY|CONTRATO_TERCERO|TIPO_USO/i.test(slotHint));
+    const isTgrSlot =
+        hintCategory === 'PATENTE_TGR' ||
+        Boolean(slotHint && /P2_TGR|PATENTE_TGR|CERTIFICADO_PAGO|COMPROBANTE_TRANSACCION/i.test(slotHint));
+
+    if (predictedCategory === 'PODERES_RES_CBR' && isThirdPartySlot && confidence < 0.85) {
+        return 'CONTRATO_TERCERO';
+    }
+    if (predictedCategory === 'CARPETA_SII' && isTgrSlot && confidence < 0.85) {
+        return 'PATENTE_TGR';
+    }
+    if (predictedCategory === 'OTRO') {
+        const otroThreshold = params.rescueOtroMaxConfidence ?? Infinity;
+        if (confidence < otroThreshold) {
+            if (hintCategory) return hintCategory;
+            if (isTgrSlot) return 'PATENTE_TGR';
+            if (isThirdPartySlot) return 'CONTRATO_TERCERO';
+        }
+    }
+    return predictedCategory;
+}
+
+const COVER_OR_OFICIO_SIGNAL_REGEX =
+    /\b(?:CAR[AÁ]TULA|OFICIO\s+(?:ORD|CONDUCTOR|N[°º])|[IÍ]NDICE|TABLA\s+DE\s+CONTENIDOS?|REMITE\s+ANTECEDENTES|PORTADA|PROVE[IÍ]DO|CERTIFICO\s+QUE\s+LA\s+COPIA|COMPARECEN?|EN\s+ANTOFAGASTA.*COMPARECE|MAT\.?\s*:|ANT\.?\s*:|REF\.?\s*:)\b/i;
+
 /**
  * Ejecuta las 2 pasadas soberanas antes de persistir en caché:
  * 1) `DocumentEmbeddingDedupeService.findVersionAndAffinityMatches` (estrictamente por `tenantId`).
@@ -247,7 +612,7 @@ export async function runPostExtractionVerifiersAndDedupe(params: {
     const pillarId = mapAgentIdToFindingPillarId(params.agentId);
     const remediationTab = mapFindingPillarToTab(pillarId);
 
-    // Pasada 1: Deduplicación y afinidad semántica de versiones (strict tenantId)
+    // Pasada 1: Deduplicación y afinidad semántica de versiones (strict tenantId, sin deadlock de arranque en frío)
     try {
         const dedupeService = params.dedupeService ?? new DocumentEmbeddingDedupeService();
         let existingVectors: TenantScopedDocumentVector[] = Array.isArray(params.existingDocumentVectors)
@@ -263,68 +628,51 @@ export async function runPostExtractionVerifiersAndDedupe(params: {
                 .get()
                 .catch(() => null);
             if (snap && !snap.empty && Array.isArray(snap.docs)) {
-                existingVectors = snap.docs
-                    .map((d: any) => {
-                        const data = d.data?.();
-                        if (
-                            !data ||
-                            data.tenantId !== params.tenantId ||
-                            !Array.isArray(data.embedding) ||
-                            data.embedding.length === 0
-                        ) {
-                            return null;
-                        }
-                        return {
-                            documentId: String(data.casSha256 || d.id),
-                            tenantId: data.tenantId,
-                            title: data.result?.summaryTitle ?? null,
-                            category: data.documentCategory ?? null,
-                            embedding: data.embedding as number[],
-                        } as TenantScopedDocumentVector;
-                    })
-                    .filter((x: TenantScopedDocumentVector | null): x is TenantScopedDocumentVector => x !== null);
+                existingVectors = extractTenantVectorsFromCacheDocs(params.tenantId, snap.docs);
             }
         }
 
-        if (existingVectors.length > 0) {
-            const candidateText = [
-                nextResult.summaryTitle || '',
-                nextResult.executiveSummary || '',
-                (nextResult.criticalFacts || []).slice(0, 10).map((f) => `${f.label}: ${f.value}`).join('\n'),
-            ]
-                .filter(Boolean)
-                .join('\n')
-                .trim();
+        const candidateText = [
+            nextResult.summaryTitle || '',
+            nextResult.executiveSummary || '',
+            (nextResult.criticalFacts || []).slice(0, 10).map((f) => `${f.label}: ${f.value}`).join('\n'),
+            (nextResult.proposedFields || []).slice(0, 10).map((f) => `${f.label}: ${f.value}`).join('\n'),
+        ]
+            .filter(Boolean)
+            .join('\n')
+            .trim();
 
-            const candidateVector: TenantScopedDocumentVector | null =
-                Array.isArray(params.candidateEmbedding) && params.candidateEmbedding.length > 0
-                    ? {
-                          documentId: params.casSha256,
+        // Generar y persistir embedding desde el primer documento (sin condicionar a existingVectors.length > 0)
+        const candidateVector: TenantScopedDocumentVector | null =
+            Array.isArray(params.candidateEmbedding) && params.candidateEmbedding.length > 0
+                ? {
+                      documentId: params.casSha256,
+                      tenantId: params.tenantId,
+                      title: nextResult.summaryTitle || null,
+                      category: params.documentCategory,
+                      embedding: params.candidateEmbedding,
+                  }
+                : candidateText && params.allowModelVerification !== false
+                ? await dedupeService
+                      .embedDocument({
                           tenantId: params.tenantId,
+                          documentId: params.casSha256,
+                          text: candidateText,
                           title: nextResult.summaryTitle || null,
                           category: params.documentCategory,
-                          embedding: params.candidateEmbedding,
-                      }
-                    : candidateText && params.allowModelVerification !== false
-                    ? await dedupeService
-                          .embedDocument({
-                              tenantId: params.tenantId,
-                              documentId: params.casSha256,
-                              text: candidateText,
-                              title: nextResult.summaryTitle || null,
-                              category: params.documentCategory,
-                          })
-                          .catch(() => null)
-                    : null;
+                      })
+                      .catch(() => null)
+                : null;
 
-            if (candidateVector) {
+        if (candidateVector) {
+            nextResult.embedding = candidateVector.embedding;
+            if (existingVectors.length > 0) {
                 const matches = dedupeService.findVersionAndAffinityMatches({
                     tenantId: params.tenantId,
                     candidate: candidateVector,
                     existing: existingVectors,
                 });
                 nextResult.versionAffinityMatches = matches;
-                nextResult.embedding = candidateVector.embedding;
             }
         }
     } catch {
@@ -413,6 +761,11 @@ export async function runPostExtractionVerifiersAndDedupe(params: {
                 if (pairVerdict.verdict === 'CONFIRMED' && pairVerdict.winner) {
                     updatedConflicts.push({ ...conflict, status: 'RESOLVED' });
                     if (pairVerdict.winner === 'INCOMING') {
+                        applyIncomingConflictWinner(
+                            nextResult,
+                            conflict.field,
+                            conflict.incoming?.value
+                        );
                         supersedes.push({
                             field: conflict.field,
                             previousValue: conflict.existing?.value ?? null,
@@ -488,6 +841,7 @@ export class MiningLegalDocumentExtractorService {
         scannedPreviewMedia: InlineMediaPart[];
         originalFilename?: string;
         hintCategory?: MiningDocumentCategory | 'ACLARACION_DOCUMENTAL';
+        slotHint?: string | null;
     }): Promise<{
         category: MiningDocumentCategory;
         confidence: number;
@@ -498,17 +852,49 @@ export class MiningLegalDocumentExtractorService {
                 ? params.hintCategory
                 : undefined;
         const repeatedLines = detectRepeatedInstitutionalLines(params.pages);
-        const previewNativeText = params.pages
-            .slice(0, 4)
-            .map((p) => {
-                if (isPageVisualFirst(p, repeatedLines, params.pages.length)) {
-                    return '';
-                }
-                const cleaned =
-                    repeatedLines.size > 0
-                        ? stripRepeatedInstitutionalLinesFromPageText(p.text, repeatedLines).cleanedText
-                        : p.text;
-                return cleaned.trim() ? `[PAG ${p.pageNumber}]\n${cleaned.slice(0, 2200)}` : '';
+
+        const cleanPageTextForClassify = (p: ExtractedPdfPageText): string => {
+            if (isPageVisualFirst(p, repeatedLines, params.pages.length)) {
+                return '';
+            }
+            const cleaned =
+                repeatedLines.size > 0
+                    ? stripRepeatedInstitutionalLinesFromPageText(p.text, repeatedLines).cleanedText
+                    : p.text;
+            return cleaned.trim();
+        };
+
+        const firstFour = params.pages.slice(0, 4);
+        const firstFourCleanTexts = firstFour.map((p) => cleanPageTextForClassify(p));
+        const firstFourCombined = firstFourCleanTexts.filter(Boolean).join('\n');
+        const briefPagesInFirstFour = firstFourCleanTexts.filter((t) => t.length < 400).length;
+        const shouldSampleMidAndTail =
+            params.pages.length > 6 &&
+            (firstFourCombined.length < 1800 ||
+                briefPagesInFirstFour >= 2 ||
+                COVER_OR_OFICIO_SIGNAL_REGEX.test(firstFourCombined));
+
+        const sampledIndices = shouldSampleMidAndTail
+            ? Array.from(
+                  new Set([
+                      0,
+                      1,
+                      2,
+                      3,
+                      Math.floor(params.pages.length / 2),
+                      params.pages.length - 1,
+                  ])
+              )
+                  .filter((idx) => idx >= 0 && idx < params.pages.length)
+                  .sort((a, b) => a - b)
+            : params.pages.slice(0, 4).map((_, idx) => idx);
+
+        const perPageMaxChars = sampledIndices.length > 4 ? 1800 : 2200;
+        const previewNativeText = sampledIndices
+            .map((idx) => {
+                const p = params.pages[idx];
+                const cleaned = cleanPageTextForClassify(p);
+                return cleaned ? `[PAG ${p.pageNumber}]\n${cleaned.slice(0, perPageMaxChars)}` : '';
             })
             .filter(Boolean)
             .join('\n\n')
@@ -560,15 +946,15 @@ export class MiningLegalDocumentExtractorService {
                 const parsedCat = MiningDocumentCategorySchema.safeParse(answer.choice);
                 if (parsedCat.success) {
                     const conf = Number(answer.confidence || 0);
-                    if (parsedCat.data === 'OTRO' && safeHintCategory && conf < 0.65) {
-                        return {
-                            category: safeHintCategory,
-                            confidence: conf,
-                            engineUsed: decisionRes.engineUsed,
-                        };
-                    }
+                    const rescuedCat = resolveCategoryWithSlotRescue({
+                        predictedCategory: parsedCat.data,
+                        confidence: conf,
+                        hintCategory: safeHintCategory,
+                        slotHint: params.slotHint,
+                        rescueOtroMaxConfidence: 0.65,
+                    });
                     return {
-                        category: parsedCat.data,
+                        category: rescuedCat,
                         confidence: conf,
                         engineUsed: decisionRes.engineUsed,
                     };
@@ -659,6 +1045,7 @@ export class MiningLegalDocumentExtractorService {
                   scannedPreviewMedia: renderedScannedMedia,
                   originalFilename: ctx.originalFilename,
                   hintCategory: ctx.hintCategory,
+                  slotHint: ctx.slotHint,
               });
 
         const documentCategory = classification.category;
@@ -695,13 +1082,39 @@ export class MiningLegalDocumentExtractorService {
                 if (res.documentCategory === 'PATENTE_TGR') {
                     return res;
                 }
+                const syncInstrumentDigestVertices = (
+                    baseRes: MiningDocumentExtractionResult,
+                    verticesSource: ReadonlyArray<Record<string, any>> | undefined
+                ): MiningDocumentExtractionResult => {
+                    if (
+                        !baseRes.instrumentDigest ||
+                        (Array.isArray(baseRes.instrumentDigest.concessionVerticesUtm) &&
+                            baseRes.instrumentDigest.concessionVerticesUtm.length > 0) ||
+                        !Array.isArray(verticesSource) ||
+                        verticesSource.length === 0
+                    ) {
+                        return baseRes;
+                    }
+                    const mapped = mapUtmVerticesToGeoCandidates(verticesSource);
+                    if (mapped.length === 0) return baseRes;
+                    return {
+                        ...baseRes,
+                        instrumentDigest: {
+                            ...baseRes.instrumentDigest,
+                            concessionVerticesUtm: mapped,
+                        },
+                    };
+                };
+
                 const hints = res.locationHints;
                 const hasExactCoords = Boolean(
                     (typeof hints?.eastingM === 'number' && typeof hints?.northingM === 'number') ||
                         (typeof hints?.lat === 'number' && typeof hints?.lng === 'number') ||
                         (Array.isArray(hints?.utmVertices) && hints.utmVertices.length > 0)
                 );
-                if (hasExactCoords) return res;
+                if (hasExactCoords) {
+                    return syncInstrumentDigestVertices(res, hints?.utmVertices);
+                }
 
                 const cleanCorpus = [
                     majorityVisualFirst ? '' : rawNativeCombined,
@@ -758,10 +1171,11 @@ export class MiningLegalDocumentExtractorService {
                 }
 
                 const parsedSingle = parseChileanUtmFlexible(cleanCorpus, regionHint);
+                const parsedDms = parseChileanDmsPair(cleanCorpus);
                 const rescuedElevation =
                     hints?.elevationM ?? extractElevationMetersFromText(cleanCorpus) ?? null;
 
-                if (!parsedSingle && rescuedVertices.length === 0 && rescuedElevation === null) {
+                if (!parsedSingle && !parsedDms && rescuedVertices.length === 0 && rescuedElevation === null) {
                     return res;
                 }
 
@@ -779,6 +1193,12 @@ export class MiningLegalDocumentExtractorService {
                                           : parsedSingle.datum,
                               }
                             : {}),
+                        ...(parsedDms
+                            ? {
+                                  lat: parsedDms.lat,
+                                  lng: parsedDms.lng,
+                              }
+                            : {}),
                         ...(rescuedVertices.length > 0 ? { utmVertices: rescuedVertices } : {}),
                         ...(rescuedElevation !== null ? { elevationM: rescuedElevation } : {}),
                     },
@@ -786,7 +1206,9 @@ export class MiningLegalDocumentExtractorService {
                     cleanCorpus
                 );
 
-                return nextHints ? { ...res, locationHints: nextHints } : res;
+                if (!nextHints) return res;
+                const withHints: MiningDocumentExtractionResult = { ...res, locationHints: nextHints };
+                return syncInstrumentDigestVertices(withHints, nextHints.utmVertices);
             };
 
             const hintCat: MiningDocumentCategory | undefined =
@@ -794,14 +1216,12 @@ export class MiningLegalDocumentExtractorService {
                     ? ctx.hintCategory
                     : undefined;
 
-            const resolvedCategory: MiningDocumentCategory =
-                documentCategory === 'OTRO' && hintCat
-                    ? hintCat
-                    : ctx.slotHint &&
-                      /CERTIFICADO_PAGO|COMPROBANTE_TRANSACCION|P2_TGR/i.test(ctx.slotHint) &&
-                      documentCategory === 'OTRO'
-                    ? 'PATENTE_TGR'
-                    : documentCategory;
+            const resolvedCategory: MiningDocumentCategory = resolveCategoryWithSlotRescue({
+                predictedCategory: documentCategory,
+                confidence: classification.confidence,
+                hintCategory: hintCat,
+                slotHint: ctx.slotHint,
+            });
 
             const isClarificationDocument =
                 isClarificationHint ||
@@ -859,6 +1279,10 @@ export class MiningLegalDocumentExtractorService {
                 });
                 if (!cacheRef) return result;
                 try {
+                    const rootEmbedding = extractCacheDocumentEmbedding({
+                        embedding: (result as Record<string, any>).embedding,
+                        result,
+                    });
                     await cacheRef.set(
                         {
                             tenantId: ctx.tenantId,
@@ -871,6 +1295,7 @@ export class MiningLegalDocumentExtractorService {
                             windowingVersion: SEGMENTED_WINDOWING_VERSION,
                             schemaName: agentMeta.schemaName,
                             cachedAt: new Date().toISOString(),
+                            ...buildCacheRootEmbeddingPatch(rootEmbedding),
                             result,
                         },
                         { merge: true }

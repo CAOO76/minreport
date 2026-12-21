@@ -238,8 +238,8 @@ export function shouldUseSegmentedPdfWindows(
     let explicitOrFooterVisualCount = 0;
     for (const p of pages) {
         const anyPage = p as PdfPageTextLike & { isVisualFirst?: boolean; effectiveBodyChars?: number };
-        if (anyPage.isVisualFirst === true) {
-            explicitOrFooterVisualCount += 1;
+        if (typeof anyPage.isVisualFirst === 'boolean') {
+            if (anyPage.isVisualFirst) explicitOrFooterVisualCount += 1;
             continue;
         }
         if (typeof anyPage.effectiveBodyChars === 'number' && anyPage.effectiveBodyChars < VISUAL_FIRST_EFFECTIVE_BODY_THRESHOLD) {
@@ -488,12 +488,12 @@ export async function buildSegmentedPdfWindows(params: {
                 visualPagesInWindow += 1;
                 continue;
             }
-            const { cleanedText, effectiveBodyChars } = stripRepeatedInstitutionalLinesFromPageText(
+            const { cleanedText } = stripRepeatedInstitutionalLinesFromPageText(
                 p.text,
                 repeatedLines
             );
             const textToUse = repeatedLines.size > 0 ? cleanedText : p.text.trim();
-            if (textToUse.length > 0 && (repeatedLines.size === 0 || effectiveBodyChars >= VISUAL_FIRST_EFFECTIVE_BODY_THRESHOLD)) {
+            if (textToUse.length > 0) {
                 cleanNativeParts.push(`--- PAGINA ${p.pageNumber} ---\n${textToUse}`);
             }
         }
@@ -713,6 +713,7 @@ function deduplicateObjectsBySignature(arr: any[], keyBuilder: (item: any) => st
 
 const MUTABLE_CHRONOLOGICAL_FIELDS = new Set<string>([
     'expiryDate',
+    'verifiedEffectiveExpiryDate',
     'rawExpiryText',
     'expiryBasis',
     'authorizedMonthlyTpm',
@@ -819,6 +820,14 @@ function extractFieldExcerpt(obj: Record<string, any>, fieldKey: string): string
     return null;
 }
 
+const SYNTHETIC_TEMPORAL_META_KEYS = new Set<string>([
+    '_windowStartPage',
+    '_windowEndPage',
+    '_syntheticEffectiveDocDateIso',
+    '_syntheticIsAmendment',
+    '_syntheticSourcePage',
+]);
+
 function extractChronologicalSignal(
     obj: Record<string, any>,
     windowOrderIndex: number
@@ -888,6 +897,11 @@ function extractChronologicalSignal(
         }
     }
 
+    if (effectiveCandidates.length === 0 && typeof obj._syntheticEffectiveDocDateIso === 'string') {
+        const inheritedIso = normalizeIsoDateOrNull(obj._syntheticEffectiveDocDateIso);
+        if (inheritedIso) effectiveCandidates.push(inheritedIso);
+    }
+
     let bestEffIso: string | null = null;
     let bestEffMs: number | null = null;
     for (const iso of effectiveCandidates) {
@@ -914,11 +928,15 @@ function extractChronologicalSignal(
     const summaryText = stripAccentsUpper(obj.executiveSummary || '');
     const isAmendment =
         obj.isAmendmentWindow === true ||
+        obj._syntheticIsAmendment === true ||
         hasAmendmentList ||
         AMENDMENT_SIGNAL_REGEX.test(titleText) ||
         AMENDMENT_SUMMARY_REGEX.test(summaryText);
 
-    const directPage = coerceNumberValue(obj._windowStartPage ?? obj.sourcePage, { integer: true, min: 1 });
+    const directPage = coerceNumberValue(
+        obj._windowStartPage ?? obj.sourcePage ?? obj._syntheticSourcePage,
+        { integer: true, min: 1 }
+    );
     const rawExcerpt =
         typeof obj.verbatimExcerpt === 'string' && obj.verbatimExcerpt.trim()
             ? obj.verbatimExcerpt.trim().slice(0, 800)
@@ -979,14 +997,15 @@ function shouldIncomingSupersede(
         if (incomingMeta.isAmendment !== existingMeta.isAmendment) {
             return incomingMeta.isAmendment ? { action: 'SUPERSEDE' } : { action: 'KEEP_EXISTING' };
         }
-        return incomingMeta.orderIndex >= existingMeta.orderIndex
-            ? { action: 'SUPERSEDE' }
-            : { action: 'KEEP_EXISTING' };
+        // Sin adenda ni fecha posterior probada, preservar el valor ya extraído en Ventana 1
+        return { action: 'KEEP_EXISTING' };
     }
 
-    // 2. Adenda SIN fecha contra documento CON fecha explícita: NUNCA pisar -> registrar temporalConflict
+    // 2. Ventana SIN fecha contra documento CON fecha explícita:
+    //    Activar UNDATED_AMENDMENT estrictamente SOLO cuando la ventana entrante es adenda (`incomingMeta.isAmendment === true`).
+    //    En ventanas normales de un mismo PDF > 12 págs (donde resolutionDate solo aparece en Ventana 1), preservar Ventana 1.
     if (incomingMeta.effectiveDocDateMs === null && existingMeta.effectiveDocDateMs !== null) {
-        if (isTemporalSensitive) {
+        if (isTemporalSensitive && incomingMeta.isAmendment === true) {
             return { action: 'AMBIGUOUS_CONFLICT', reason: 'UNDATED_AMENDMENT' };
         }
         return { action: 'KEEP_EXISTING' };
@@ -1001,7 +1020,7 @@ function shouldIncomingSupersede(
     }
 
     // 4. Ninguno tiene effectiveDocDateMs
-    if (incomingMeta.isAmendment && !existingMeta.isAmendment && isTemporalSensitive) {
+    if (incomingMeta.isAmendment === true && !existingMeta.isAmendment && isTemporalSensitive) {
         return { action: 'AMBIGUOUS_CONFLICT', reason: 'UNDATED_AMENDMENT' };
     }
     if (isTemporalSensitive) {
@@ -1010,9 +1029,8 @@ function shouldIncomingSupersede(
     if (incomingMeta.isAmendment !== existingMeta.isAmendment) {
         return incomingMeta.isAmendment ? { action: 'SUPERSEDE' } : { action: 'KEEP_EXISTING' };
     }
-    return incomingMeta.orderIndex >= existingMeta.orderIndex
-        ? { action: 'SUPERSEDE' }
-        : { action: 'KEEP_EXISTING' };
+    // Sin adenda ni fecha posterior probada, preservar el valor ya extraído en Ventana 1 (no sobrescribir por orderIndex)
+    return { action: 'KEEP_EXISTING' };
 }
 
 /**
@@ -1096,7 +1114,7 @@ export function mergeRawObjectsConservatively(
         const incomingBaseMeta = extractChronologicalSignal(obj, idx);
 
         for (const [key, val] of Object.entries(obj)) {
-            if (val === undefined || key === '_windowStartPage' || key === '_windowEndPage') continue;
+            if (val === undefined || SYNTHETIC_TEMPORAL_META_KEYS.has(key)) continue;
             const existing = merged[key];
 
             if (key === 'supersedes' && Array.isArray(val)) {
@@ -1140,21 +1158,22 @@ export function mergeRawObjectsConservatively(
                             {
                                 ...existing,
                                 ...(prevMeta.effectiveDocDateIso
-                                    ? { resolutionDate: existing.resolutionDate ?? prevMeta.effectiveDocDateIso }
+                                    ? { _syntheticEffectiveDocDateIso: prevMeta.effectiveDocDateIso }
                                     : {}),
+                                ...(prevMeta.isAmendment ? { _syntheticIsAmendment: true } : {}),
+                                ...(prevMeta.sourcePage ? { _syntheticSourcePage: prevMeta.sourcePage } : {}),
                             },
                             {
                                 ...val,
                                 ...(incomingBaseMeta.effectiveDocDateIso
-                                    ? { resolutionDate: val.resolutionDate ?? incomingBaseMeta.effectiveDocDateIso }
+                                    ? { _syntheticEffectiveDocDateIso: incomingBaseMeta.effectiveDocDateIso }
                                     : {}),
+                                ...(incomingBaseMeta.isAmendment ? { _syntheticIsAmendment: true } : {}),
+                                ...(incomingBaseMeta.sourcePage ? { _syntheticSourcePage: incomingBaseMeta.sourcePage } : {}),
                             },
                         ],
                         opts
                     );
-                    if (!('resolutionDate' in existing) && !('resolutionDate' in val) && childMerged.resolutionDate) {
-                        delete childMerged.resolutionDate;
-                    }
                     merged[key] = childMerged;
                     if (
                         (incomingBaseMeta.effectiveDocDateMs ?? -Infinity) >
@@ -1260,10 +1279,64 @@ export function mergeRawObjectsConservatively(
         );
     }
     if (Array.isArray(merged.dynamicSections)) {
-        merged.dynamicSections = deduplicateObjectsBySignature(
-            merged.dynamicSections,
-            (s) => `${normSig(s?.kind)}|${normSig(s?.heading)}`
-        );
+        const buildSectionItemSig = (item: any): string => {
+            if (!isPlainObjectRecord(item)) return JSON.stringify(item);
+            const labelNorm = normSig(item.label);
+            const valueNorm = normSig(item.value);
+            if (!labelNorm && !valueNorm) return JSON.stringify(item);
+            return `${normSig(item.section)}|${labelNorm}|${valueNorm}`;
+        };
+        const mergedSections: any[] = [];
+        const sectionByHeading = new Map<string, any>();
+
+        for (const rawSection of merged.dynamicSections) {
+            if (!isPlainObjectRecord(rawSection)) {
+                mergedSections.push(rawSection);
+                continue;
+            }
+            const headingKey = normSig(rawSection.heading ?? rawSection.title ?? rawSection.titulo);
+            const rawItems = Array.isArray(rawSection.items)
+                ? rawSection.items
+                : Array.isArray(rawSection.facts)
+                ? rawSection.facts
+                : [];
+            const dedupedIncomingItems = deduplicateObjectsBySignature(rawItems, buildSectionItemSig);
+
+            if (!headingKey) {
+                mergedSections.push({ ...rawSection, items: dedupedIncomingItems });
+                continue;
+            }
+
+            const existingSection = sectionByHeading.get(headingKey);
+            if (!existingSection) {
+                const cloned = { ...rawSection, items: dedupedIncomingItems };
+                sectionByHeading.set(headingKey, cloned);
+                mergedSections.push(cloned);
+            } else {
+                const combinedItems = deduplicateObjectsBySignature(
+                    [...(Array.isArray(existingSection.items) ? existingSection.items : []), ...dedupedIncomingItems],
+                    buildSectionItemSig
+                );
+                existingSection.items = combinedItems;
+                existingSection.isPrivateEconomic = Boolean(
+                    existingSection.isPrivateEconomic || rawSection.isPrivateEconomic
+                );
+                if (
+                    (!existingSection.kind || normSig(existingSection.kind) === 'OTHER') &&
+                    rawSection.kind &&
+                    normSig(rawSection.kind) !== 'OTHER'
+                ) {
+                    existingSection.kind = rawSection.kind;
+                }
+                if (!existingSection.sectionId && rawSection.sectionId) {
+                    existingSection.sectionId = rawSection.sectionId;
+                }
+                if (!existingSection.evidenceRef && rawSection.evidenceRef) {
+                    existingSection.evidenceRef = rawSection.evidenceRef;
+                }
+            }
+        }
+        merged.dynamicSections = mergedSections;
     }
     if (Array.isArray(merged.keyClauses)) {
         merged.keyClauses = deduplicateObjectsBySignature(
@@ -1278,10 +1351,61 @@ export function mergeRawObjectsConservatively(
         );
     }
     if (Array.isArray(merged.tables)) {
-        merged.tables = deduplicateObjectsBySignature(
-            merged.tables,
-            (t) => `${normSig(t?.title)}|${Array.isArray(t?.headers) ? t.headers.map(normSig).join(',') : ''}`
-        );
+        const buildTableRowSig = (row: any): string => {
+            if (Array.isArray(row)) {
+                return row.map((cell) => normSig(cell)).join('\u001f');
+            }
+            return normSig(row);
+        };
+        const mergedTables: any[] = [];
+        const tableBySig = new Map<string, any>();
+
+        for (const rawTable of merged.tables) {
+            if (!isPlainObjectRecord(rawTable)) {
+                mergedTables.push(rawTable);
+                continue;
+            }
+            const titleKey = normSig(rawTable.title ?? rawTable.titulo);
+            const headersKey = Array.isArray(rawTable.headers)
+                ? rawTable.headers.map(normSig).join(',')
+                : '';
+            const tableKey = titleKey || headersKey ? `${titleKey}|${headersKey}` : '';
+            const incomingRows = Array.isArray(rawTable.rows)
+                ? deduplicateObjectsBySignature(rawTable.rows, buildTableRowSig)
+                : [];
+
+            if (!tableKey) {
+                mergedTables.push({ ...rawTable, rows: incomingRows });
+                continue;
+            }
+
+            const existingTable = tableBySig.get(tableKey);
+            if (!existingTable) {
+                const cloned = { ...rawTable, rows: incomingRows };
+                tableBySig.set(tableKey, cloned);
+                mergedTables.push(cloned);
+            } else {
+                const combinedRows = deduplicateObjectsBySignature(
+                    [...(Array.isArray(existingTable.rows) ? existingTable.rows : []), ...incomingRows],
+                    buildTableRowSig
+                );
+                existingTable.rows = combinedRows;
+                existingTable.isPrivateEconomic = Boolean(
+                    existingTable.isPrivateEconomic || rawTable.isPrivateEconomic
+                );
+                if (
+                    (!Array.isArray(existingTable.headers) || existingTable.headers.length === 0) &&
+                    Array.isArray(rawTable.headers) &&
+                    rawTable.headers.length > 0
+                ) {
+                    existingTable.headers = [...rawTable.headers];
+                }
+                if (existingTable.sourcePage === undefined && rawTable.sourcePage !== undefined) {
+                    existingTable.sourcePage = rawTable.sourcePage;
+                }
+            }
+        }
+        merged.tables = mergedTables;
     }
     if (Array.isArray(merged.deliverables)) {
         merged.deliverables = deduplicateObjectsBySignature(
@@ -1465,10 +1589,110 @@ export function mergeRawObjectsConservatively(
         }
         merged.expiryByConcession = coalescedExpiry;
     }
+    const buildUtmVertexSig = (v: any): string => {
+        if (!isPlainObjectRecord(v)) return '';
+        const label = normSig(v.label ?? v.vertex ?? v.name ?? v.hito);
+        const eNum = typeof v.eastingM === 'number' && Number.isFinite(v.eastingM) ? Math.round(v.eastingM) : null;
+        const nNum = typeof v.northingM === 'number' && Number.isFinite(v.northingM) ? Math.round(v.northingM) : null;
+        if (eNum !== null && nNum !== null) {
+            return `${label}|${eNum}|${nNum}`;
+        }
+        const rawCoord = normSig(v.rawCoordinate ?? v.utmCoordinate);
+        if (rawCoord) {
+            return `${label}|RAW:${rawCoord}`;
+        }
+        return label ? `${label}|P:${v.sourcePage ?? ''}` : '';
+    };
+
+    const deduplicateCdvConcessions = (rawList: any[]): any[] => {
+        const out: any[] = [];
+        for (const item of rawList) {
+            if (!isPlainObjectRecord(item)) {
+                out.push(item);
+                continue;
+            }
+            const nameCanon = normalizeConcessionNameCanonical(item.concessionName ?? item.name);
+            const rolCompact = normalizeCompactRolNacional(item.rolNacionalMinero);
+            const fojasNorm = normSig(item.fojas);
+            const numeroNorm = normSig(item.numero);
+            const anioNorm = item.anio !== undefined && item.anio !== null ? String(item.anio) : '';
+            const hasInscription = Boolean(fojasNorm || numeroNorm || anioNorm);
+
+            const match = out.find((existing) => {
+                if (!isPlainObjectRecord(existing)) return false;
+                const exNameCanon = normalizeConcessionNameCanonical(existing.concessionName ?? existing.name);
+                const exRolCompact = normalizeCompactRolNacional(existing.rolNacionalMinero);
+                const exFojas = normSig(existing.fojas);
+                const exNumero = normSig(existing.numero);
+                const exAnio = existing.anio !== undefined && existing.anio !== null ? String(existing.anio) : '';
+                const exHasInscription = Boolean(exFojas || exNumero || exAnio);
+
+                if (hasInscription && exHasInscription) {
+                    const sameInscription =
+                        fojasNorm === exFojas && numeroNorm === exNumero && anioNorm === exAnio;
+                    if (!sameInscription) {
+                        return false;
+                    }
+                    return Boolean(
+                        (rolCompact && exRolCompact && rolCompact === exRolCompact) ||
+                            (nameCanon && exNameCanon && nameCanon === exNameCanon)
+                    );
+                }
+                if (rolCompact && exRolCompact) {
+                    return rolCompact === exRolCompact;
+                }
+                return Boolean(nameCanon && exNameCanon && nameCanon === exNameCanon);
+            });
+
+            if (!match) {
+                out.push({ ...item });
+            } else {
+                for (const [k, v] of Object.entries(item)) {
+                    if (v === undefined || v === null || v === '') continue;
+                    if (isEmptyRawScalar(match[k])) {
+                        match[k] = v;
+                    }
+                }
+            }
+        }
+        return out;
+    };
+
+    const deduplicateCdvGravamenes = (rawList: any[]): any[] =>
+        deduplicateObjectsBySignature(
+            rawList,
+            (g) =>
+                `${normSig(g?.kind ?? g?.tipo)}|${normSig(g?.fojas)}|${normSig(g?.numero)}|${String(
+                    g?.anio ?? ''
+                )}|${normSig(g?.description ?? g?.detalle).slice(0, 120)}`
+        );
+
+    if (Array.isArray(merged.concessions)) {
+        merged.concessions = deduplicateCdvConcessions(merged.concessions);
+    }
+    if (Array.isArray(merged.gravamenes)) {
+        merged.gravamenes = deduplicateCdvGravamenes(merged.gravamenes);
+    }
+    if (Array.isArray(merged.utmVertices)) {
+        merged.utmVertices = deduplicateObjectsBySignature(merged.utmVertices, buildUtmVertexSig);
+    }
+    if (isPlainObjectRecord(merged.cdv)) {
+        const nextCdv = { ...merged.cdv };
+        if (Array.isArray(nextCdv.concessions)) {
+            nextCdv.concessions = deduplicateCdvConcessions(nextCdv.concessions);
+        }
+        if (Array.isArray(nextCdv.gravamenes)) {
+            nextCdv.gravamenes = deduplicateCdvGravamenes(nextCdv.gravamenes);
+        }
+        if (Array.isArray(nextCdv.utmVertices)) {
+            nextCdv.utmVertices = deduplicateObjectsBySignature(nextCdv.utmVertices, buildUtmVertexSig);
+        }
+        merged.cdv = nextCdv;
+    }
     if (Array.isArray(merged.concessionVerticesUtm)) {
         merged.concessionVerticesUtm = deduplicateObjectsBySignature(
             merged.concessionVerticesUtm,
-            (v) => `${normSig(v?.label)}|${Math.round(Number(v?.eastingM || 0))}|${Math.round(Number(v?.northingM || 0))}`
+            buildUtmVertexSig
         );
     }
     if (isPlainObjectRecord(merged.locationHints) && Array.isArray(merged.locationHints.utmVertices)) {
@@ -1476,7 +1700,7 @@ export function mergeRawObjectsConservatively(
             ...merged.locationHints,
             utmVertices: deduplicateObjectsBySignature(
                 merged.locationHints.utmVertices,
-                (v) => `${normSig(v?.label)}|${Math.round(Number(v?.eastingM || 0))}|${Math.round(Number(v?.northingM || 0))}`
+                buildUtmVertexSig
             ),
         };
     }
