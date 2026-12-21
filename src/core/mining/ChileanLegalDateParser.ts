@@ -59,6 +59,8 @@ const SPANISH_MONTHS: Record<string, number> = {
 
 const SPANISH_UNITS: Record<string, number> = {
     cero: 0,
+    primer: 1,
+    '1er': 1,
     primero: 1,
     uno: 1,
     un: 1,
@@ -252,9 +254,25 @@ export function parseSpanishInteger(rawPhrase: string): number | null {
 }
 
 /**
- * Parsea fechas en formato ISO (`YYYY-MM-DD`), chileno (`DD-MM-YYYY`, `DD/MM/YYYY`, `DD/MM/YY`),
+ * Formatea una fecha ISO (`YYYY-MM-DD` o `YYYY-MM-DDTHH:mm:ss...`) a formato chileno `DD-MM-YYYY`.
+ * Si la entrada está vacía/nula retorna `''`; si no es una fecha válida retorna el string limpio original.
+ */
+export function formatIsoToChileanDateDdMmYyyy(iso?: string | null): string {
+    if (typeof iso !== 'string') return '';
+    const trimmed = iso.trim();
+    if (!trimmed) return '';
+    const parsedIso = parseChileanDateToIso(trimmed);
+    if (!parsedIso) return trimmed;
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(parsedIso);
+    if (!match) return trimmed;
+    return `${match[3]}-${match[2]}-${match[1]}`;
+}
+
+/**
+ * Parsea fechas en formato ISO (`YYYY-MM-DD`, `YYYY/MM/DD`), chileno (`DD-MM-YYYY`, `DD/MM/YYYY`, `DD/MM/YY`,
+ * timestamps TGR `DD-MM-YYYY HH:MM:SS`, separadores con espacios `07 / 02 / 2023`, cierres notariales `2023.-`),
  * sellos notariales (`"07. FEB. 2023"`), saneamiento OCR acotado (`O`/`0`, `l`/`1`, `"dosmil"`, `"de2026"`),
- * o texto legal español chileno con dígitos o palabras (`"7 de febrero de 2023"`,
+ * o texto legal español chileno con dígitos o palabras (`"7 de febrero de 2023"`, `"7 de febrero, 2023"`,
  * `"siete de febrero de dos mil veintitrés"`).
  */
 export function parseChileanDateToIso(raw: unknown): string | null {
@@ -267,16 +285,26 @@ export function parseChileanDateToIso(raw: unknown): string | null {
     const rawTrimmed = raw.trim();
     if (!rawTrimmed) return null;
 
-    const trimmed = sanitizeOcrDateText(rawTrimmed).trim();
+    const trimmed = sanitizeOcrDateText(rawTrimmed)
+        .trim()
+        .replace(/(?:\.\s*[-–—]+|[.,;]+)+$/g, '')
+        .trim();
+    if (!trimmed) return null;
 
-    // 1. ISO YYYY-MM-DD (con o sin componente horaria T...)
-    const isoMatch = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s].*)?$/.exec(trimmed);
+    // 1. ISO YYYY-MM-DD / YYYY/MM/DD (con espacios opcionales o componente horaria T... / HH:MM:SS)
+    const isoMatch =
+        /^(\d{4})\s*([\/\-.])\s*(\d{1,2})\s*\2\s*(\d{1,2})(?:(?:T\S*|\s+\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?(?:\s*(?:hrs?\.?|h|UTC|GMT|CLT|CLST))?))?$/i.exec(
+            trimmed
+        );
     if (isoMatch) {
-        return formatValidIsoDate(Number(isoMatch[1]), Number(isoMatch[2]), Number(isoMatch[3]));
+        return formatValidIsoDate(Number(isoMatch[1]), Number(isoMatch[3]), Number(isoMatch[4]));
     }
 
-    // 2. Formato numérico chileno DD-MM-YYYY / DD/MM/YYYY / DD.MM.YYYY
-    const clNumericMatch = /^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{4})$/.exec(trimmed);
+    // 2. Formato numérico chileno DD-MM-YYYY / DD/MM/YYYY / DD.MM.YYYY (con espacios y timestamp TGR HH:MM:SS opcional)
+    const clNumericMatch =
+        /^(\d{1,2})\s*[\/\-.]\s*(\d{1,2})\s*[\/\-.]\s*(\d{4})(?:(?:\s+|T)\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?(?:\s*(?:hrs?\.?|h|UTC|GMT|CLT|CLST))?)?$/i.exec(
+            trimmed
+        );
     if (clNumericMatch) {
         return formatValidIsoDate(
             Number(clNumericMatch[3]),
@@ -285,8 +313,11 @@ export function parseChileanDateToIso(raw: unknown): string | null {
         );
     }
 
-    // 2b. Formato numérico corto DD/MM/YY / DD-MM-YY / DD.MM.YY
-    const clShortYearMatch = /^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2})$/.exec(trimmed);
+    // 2b. Formato numérico corto DD/MM/YY / DD-MM-YY / DD.MM.YY (con espacios y hora opcional)
+    const clShortYearMatch =
+        /^(\d{1,2})\s*[\/\-.]\s*(\d{1,2})\s*[\/\-.]\s*(\d{2})(?:(?:\s+|T)\d{1,2}:\d{2}(?::\d{2})?)?$/i.exec(
+            trimmed
+        );
     if (clShortYearMatch) {
         return formatValidIsoDate(
             resolveTwoDigitYear(Number(clShortYearMatch[3])),
@@ -300,10 +331,10 @@ export function parseChileanDateToIso(raw: unknown): string | null {
         .replace(/\u00a0/g, ' ')
         .replace(/[°º]/g, '')
         .replace(/\s+/g, ' ')
-        .replace(/[.,;]+$/g, '')
+        .replace(/(?:\.\s*[-–—]+|[.,;]+)+$/g, '')
         .trim();
 
-    const shortMonthMatch = /^(\d{1,2})\.?[\s\-/]+([a-z]{3,10})\.?[\s\-/]+(\d{2,4})$/.exec(normalized);
+    const shortMonthMatch = /^(\d{1,2})\.?[\s\-/]+([a-z]{3,10})\.?[\s\-/,]+(\d{2,4})$/.exec(normalized);
     if (shortMonthMatch) {
         const month = SPANISH_MONTHS[shortMonthMatch[2]];
         if (month) {
@@ -314,12 +345,12 @@ export function parseChileanDateToIso(raw: unknown): string | null {
     }
 
     // 4. Texto legal español chileno (dígitos o palabras):
-    //    Ej: "7 de febrero de 2023", "07 de febrero del 2023",
-    //        "siete de febrero de dos mil veintitrés",
+    //    Ej: "7 de febrero de 2023", "7 de febrero, 2023", "07 de febrero del 2023",
+    //        "siete de febrero de dos mil veintitrés", "primer día de marzo de 2024",
     //        "a veintinueve dias del mes de diciembre de dos mil veintidos"
     const monthNamesPattern = Object.keys(SPANISH_MONTHS).join('|');
     const spanishRegex = new RegExp(
-        `^(?:.*?(?:,|\\ba\\b)\\s+)?(.+?)\\s+(?:dias\\s+del\\s+mes\\s+de|de)\\s+(${monthNamesPattern})\\.?\\s+(?:de(?:l)?(?:\\s+ano)?)\\s+(.+?)$`
+        `^(?:.*?(?:,|\\ba\\b)\\s+)?(.+?)\\s+(?:dias?\\s+del\\s+mes\\s+de|de)\\s+(${monthNamesPattern})\\.?(?:\\s*,\\s*(?:de(?:l)?(?:\\s+ano)?\\s+)?|\\s+(?:de(?:l)?(?:\\s+ano)?\\s+)?)\\s*(.+?)$`
     );
     const spanishMatch = spanishRegex.exec(normalized);
     if (spanishMatch) {
@@ -406,6 +437,128 @@ const SIGNING_ANCHOR_REGEX =
 const RESOLUTION_ANCHOR_REGEX =
     /(?:desde|a\s+contar\s+de|a\s+partir\s+de)\s+(?:la\s+)?(?:fecha\s+de\s+)?(?:la\s+)?(?:presente\s+)?(?:resolucion|dictacion)/;
 
+const LEGAL_ABBREV_BEFORE_DOT = new Set([
+    'art',
+    'arts',
+    'res',
+    'ex',
+    'ds',
+    'dl',
+    'd',
+    's',
+    'l',
+    'n',
+    'nro',
+    'num',
+    'inc',
+    'lit',
+    'pag',
+    'sr',
+    'sra',
+    'dr',
+    'ing',
+    'min',
+    'reg',
+    'ap',
+    'v',
+    'f',
+    'fs',
+    'cta',
+    'pte',
+    'ant',
+    'ref',
+    'stgo',
+    'ltda',
+    'spa',
+    'sa',
+]);
+
+function isSentenceEndPeriod(text: string, dotIndex: number): boolean {
+    if (text[dotIndex] !== '.') return false;
+    const nextChar = text[dotIndex + 1];
+    if (nextChar !== undefined && nextChar !== ' ' && nextChar !== '\n' && nextChar !== '\r') {
+        return false;
+    }
+    let start = dotIndex - 1;
+    while (start >= 0 && /[a-z0-9]/.test(text[start])) {
+        start -= 1;
+    }
+    const prevWord = text.slice(start + 1, dotIndex);
+    if (!prevWord) return false;
+    if (LEGAL_ABBREV_BEFORE_DOT.has(prevWord)) return false;
+    if (/^\d+$/.test(prevWord) && prevWord.length <= 2) return false;
+    return true;
+}
+
+function splitLegalSentences(normText: string): string[] {
+    if (!normText) return [];
+    const sentences: string[] = [];
+    let segStart = 0;
+    for (let i = 0; i < normText.length; i++) {
+        if (normText[i] === '\n' || isSentenceEndPeriod(normText, i)) {
+            const piece = normText.slice(segStart, i + 1).trim();
+            if (piece) sentences.push(piece);
+            segStart = i + 1;
+        }
+    }
+    const tail = normText.slice(segStart).trim();
+    if (tail) sentences.push(tail);
+    return sentences;
+}
+
+function extractSameSentenceWindow(
+    normText: string,
+    matchStart: number,
+    matchEnd: number,
+    maxRadius: number = 120
+): string {
+    let winStart = Math.max(0, matchStart - maxRadius);
+    let winEnd = Math.min(normText.length, matchEnd + maxRadius);
+
+    for (let i = matchStart - 1; i >= winStart; i--) {
+        if (normText[i] === '\n' || isSentenceEndPeriod(normText, i)) {
+            winStart = i + 1;
+            break;
+        }
+    }
+    for (let i = matchEnd; i < winEnd; i++) {
+        if (normText[i] === '\n' || isSentenceEndPeriod(normText, i)) {
+            winEnd = i + 1;
+            break;
+        }
+    }
+    return normText.slice(winStart, winEnd).trim();
+}
+
+const ADMIN_APPEAL_DAYS_ANCHOR_REGEX =
+    /\b(?:\d+|un|uno|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce|quince|veinte|treinta|sesenta)\s+dias(?:\s+(?:habiles|corridos))?\s*(?:contad[oa]s?\s+)?(?:desde|a\s+contar\s+de|a\s+partir\s+de)\s+(?:la\s+)?(?:fecha\s+de\s+)?(?:su\s+)?(?:notificacion|inscripcion|publicacion|dictacion|resolucion)\b/gi;
+
+const ADMIN_APPEAL_SENTENCE_REGEX =
+    /\b(?:recurso\s+de\s+reposicion|recurso\s+jerarquico|recursos?\s+administrativos?|art(?:iculo)?\.?\s*59\b|ley\s*(?:n[°º]?\s*)?19\.?880\b|impugnacion|reclamacion\s+administrativa)\b/i;
+
+const VALIDITY_DURATION_SENTENCE_GUARD_REGEX =
+    /\b(?:vida\s+util|plazo\s+de\s+vigencia|vigencia\s+(?:del\s+proyecto|de\s+la\s+resolucion|del\s+permiso|del\s+contrato)|anos?|mes(?:es)?)\b/i;
+
+/**
+ * Elimina boilerplate administrativo de recursos (ej. Art. 59 Ley 19.880 "5 días hábiles contados
+ * desde su notificación") para que jamás dispare fail-closed sobre la vigencia del instrumento.
+ */
+function stripAdministrativeAppealClauses(normText: string): string {
+    if (!normText) return '';
+    const withoutDayAnchors = normText.replace(ADMIN_APPEAL_DAYS_ANCHOR_REGEX, ' ');
+    const sentences = splitLegalSentences(withoutDayAnchors);
+    const kept = sentences.filter((sentence) => {
+        if (
+            ADMIN_APPEAL_SENTENCE_REGEX.test(sentence) &&
+            !VALIDITY_DURATION_SENTENCE_GUARD_REGEX.test(sentence)
+        ) {
+            return false;
+        }
+        return true;
+    });
+    return kept.join(' ').replace(/\s+/g, ' ').trim();
+}
+
 function detectAnchorKind(normText: string): TemporalAnchorKind | null {
     if (NOTIFICATION_ANCHOR_REGEX.test(normText)) return 'NOTIFICATION';
     if (INSCRIPTION_ANCHOR_REGEX.test(normText)) return 'INSCRIPTION';
@@ -414,11 +567,97 @@ function detectAnchorKind(normText: string): TemporalAnchorKind | null {
     return null;
 }
 
+function detectAnchorNearValidityClause(normText: string): TemporalAnchorKind | null {
+    if (!normText) return null;
+    const validityKeywordRegex =
+        /\b(?:vida\s+util(?:\s+estimada)?|plazo\s+de\s+vigencia|vigencia|duracion)\b/g;
+    let m: RegExpExecArray | null;
+    while ((m = validityKeywordRegex.exec(normText)) !== null) {
+        const localWindow = extractSameSentenceWindow(
+            normText,
+            m.index,
+            m.index + m[0].length,
+            120
+        );
+        const anchor = detectAnchorKind(localWindow);
+        if (anchor) return anchor;
+    }
+    return null;
+}
+
+function parseDurationScalar(token: string): number | null {
+    return (
+        parseChileanDecimalNumber(token, { decimalMode: 'EXACT_DECIMAL' }) ??
+        parseSpanishInteger(token)
+    );
+}
+
 export function extractRelativeDurationFromText(rawText?: string | null): RelativeDurationMatch | null {
     if (typeof rawText !== 'string' || !rawText.trim()) return null;
-    const norm = stripAccentsLower(sanitizeOcrDateText(rawText)).replace(/\s+/g, ' ').trim();
-    const renewable = RENEWABLE_TERM_REGEX.test(norm);
-    const detectedAnchor = detectAnchorKind(norm);
+    const normRaw = stripAccentsLower(sanitizeOcrDateText(rawText)).replace(/\s+/g, ' ').trim();
+    const norm = stripAdministrativeAppealClauses(normRaw);
+    if (!norm) return null;
+
+    const localMetaForMatch = (matchIndex: number, matchLen: number) => {
+        const localWindow = extractSameSentenceWindow(norm, matchIndex, matchIndex + matchLen, 120);
+        const anchorKind = detectAnchorKind(localWindow);
+        const renewable = RENEWABLE_TERM_REGEX.test(localWindow);
+        return { anchorKind, renewable };
+    };
+
+    // 0a. Plazo compuesto años + meses (ej. "2 años y 6 meses", "dos años y seis meses", "2 años 6 meses")
+    const compoundYmRegex = new RegExp(
+        `${SPANISH_NUMERAL_UP_TO_200_PATTERN}\\s+anos?(?:\\s*,\\s*|\\s+y\\s+|\\s+)${SPANISH_NUMERAL_UP_TO_200_PATTERN}\\s+mes(?:es)?\\b`
+    );
+    const compoundYmMatch = compoundYmRegex.exec(norm);
+    if (compoundYmMatch) {
+        const yearsVal = parseDurationScalar(compoundYmMatch[1]);
+        const monthsVal = parseDurationScalar(compoundYmMatch[2]);
+        if (
+            yearsVal !== null &&
+            monthsVal !== null &&
+            yearsVal > 0 &&
+            yearsVal <= 200 &&
+            monthsVal > 0 &&
+            monthsVal < 120
+        ) {
+            const totalMonths = Math.round(yearsVal * 12 + monthsVal);
+            const { anchorKind, renewable } = localMetaForMatch(
+                compoundYmMatch.index,
+                compoundYmMatch[0].length
+            );
+            return {
+                amount: totalMonths,
+                unit: 'months',
+                fromNotification: anchorKind === 'NOTIFICATION',
+                renewable,
+                anchorKind,
+            };
+        }
+    }
+
+    // 0b. Plazo compuesto "<N> año(s) y medio" (ej. "un año y medio", "2 años y medio")
+    const compoundHalfRegex = new RegExp(
+        `${SPANISH_NUMERAL_UP_TO_200_PATTERN}\\s+anos?\\s+y\\s+medi[oa]\\b`
+    );
+    const compoundHalfMatch = compoundHalfRegex.exec(norm);
+    if (compoundHalfMatch) {
+        const yearsVal = parseDurationScalar(compoundHalfMatch[1]);
+        if (yearsVal !== null && yearsVal > 0 && yearsVal <= 200) {
+            const totalMonths = Math.round(yearsVal * 12 + 6);
+            const { anchorKind, renewable } = localMetaForMatch(
+                compoundHalfMatch.index,
+                compoundHalfMatch[0].length
+            );
+            return {
+                amount: totalMonths,
+                unit: 'months',
+                fromNotification: anchorKind === 'NOTIFICATION',
+                renewable,
+                anchorKind,
+            };
+        }
+    }
 
     // 1. Plazo explícito contado desde la notificación
     const notifRegex = new RegExp(
@@ -426,10 +665,10 @@ export function extractRelativeDurationFromText(rawText?: string | null): Relati
     );
     const notifMatch = notifRegex.exec(norm);
     if (notifMatch) {
-        const parsedAmount =
-            parseChileanDecimalNumber(notifMatch[1]) ?? parseSpanishInteger(notifMatch[1]);
+        const parsedAmount = parseDurationScalar(notifMatch[1]);
         if (parsedAmount !== null && parsedAmount > 0 && parsedAmount <= 200) {
             const unit = notifMatch[2].startsWith('mes') ? 'months' : 'years';
+            const { renewable } = localMetaForMatch(notifMatch.index, notifMatch[0].length);
             return { amount: parsedAmount, unit, fromNotification: true, renewable, anchorKind: 'NOTIFICATION' };
         }
     }
@@ -440,43 +679,45 @@ export function extractRelativeDurationFromText(rawText?: string | null): Relati
     );
     const inscMatch = inscRegex.exec(norm);
     if (inscMatch) {
-        const parsedAmount =
-            parseChileanDecimalNumber(inscMatch[1]) ?? parseSpanishInteger(inscMatch[1]);
+        const parsedAmount = parseDurationScalar(inscMatch[1]);
         if (parsedAmount !== null && parsedAmount > 0 && parsedAmount <= 200) {
             const unit = inscMatch[2].startsWith('mes') ? 'months' : 'years';
+            const { renewable } = localMetaForMatch(inscMatch.index, inscMatch[0].length);
             return { amount: parsedAmount, unit, fromNotification: false, renewable, anchorKind: 'INSCRIPTION' };
         }
     }
 
     // 1c. Plazo explícito contado desde la firma / suscripción / presente contrato
     const signRegex = new RegExp(
-        `${SPANISH_NUMERAL_UP_TO_200_PATTERN}\\s+(anos?|mes(?:es)?)(?:\\s+(?:renovables?|prorrogables?))?\\s+(?:contad[oa]s?\\s+)?(?:desde|a\\s+contar\\s+de|a\\s+partir\\s+de)\\s+(?:la\\s+)?(?:fecha\s+de\s+)?(?:la\s+)?(?:firma|suscripcion|otorgamiento|presente\s+contrato|esta\s+escritura)`
+        `${SPANISH_NUMERAL_UP_TO_200_PATTERN}\\s+(anos?|mes(?:es)?)(?:\\s+(?:renovables?|prorrogables?))?\\s+(?:contad[oa]s?\\s+)?(?:desde|a\\s+contar\\s+de|a\\s+partir\\s+de)\\s+(?:la\\s+)?(?:fecha\\s+de\\s+)?(?:la\\s+)?(?:firma|suscripcion|otorgamiento|presente\\s+contrato|esta\\s+escritura)`
     );
     const signMatch = signRegex.exec(norm);
     if (signMatch) {
-        const parsedAmount =
-            parseChileanDecimalNumber(signMatch[1]) ?? parseSpanishInteger(signMatch[1]);
+        const parsedAmount = parseDurationScalar(signMatch[1]);
         if (parsedAmount !== null && parsedAmount > 0 && parsedAmount <= 200) {
             const unit = signMatch[2].startsWith('mes') ? 'months' : 'years';
+            const { renewable } = localMetaForMatch(signMatch.index, signMatch[0].length);
             return { amount: parsedAmount, unit, fromNotification: false, renewable, anchorKind: 'SIGNING' };
         }
     }
 
-    // 2. Vida útil / vigencia / duración en años o meses
+    // 2. Vida útil / vigencia / duración en años o meses (ancla evaluada SOLO en la misma oración / ventana local ±120 chars)
     const lifeRegex = new RegExp(
         `(?:vida\\s+util(?:\\s+estimada)?|plazo\\s+de\\s+vigencia|vigencia|duracion)(?:\\s+(?:de|del\\s+proyecto\\s+de|estimada\\s+de))?\\s+${SPANISH_NUMERAL_UP_TO_200_PATTERN}\\s+(anos?|mes(?:es)?)`
     );
     const lifeMatch = lifeRegex.exec(norm);
     if (lifeMatch) {
-        const parsedAmount =
-            parseChileanDecimalNumber(lifeMatch[1]) ?? parseSpanishInteger(lifeMatch[1]);
+        const parsedAmount = parseDurationScalar(lifeMatch[1]);
         if (parsedAmount !== null && parsedAmount > 0 && parsedAmount <= 200) {
             const unit = lifeMatch[2].startsWith('mes') ? 'months' : 'years';
-            const fromNotification = NOTIFICATION_ANCHOR_REGEX.test(norm);
-            const anchorKind: TemporalAnchorKind | null = fromNotification
-                ? 'NOTIFICATION'
-                : detectedAnchor;
-            return { amount: parsedAmount, unit, fromNotification, renewable, anchorKind };
+            const { anchorKind, renewable } = localMetaForMatch(lifeMatch.index, lifeMatch[0].length);
+            return {
+                amount: parsedAmount,
+                unit,
+                fromNotification: anchorKind === 'NOTIFICATION',
+                renewable,
+                anchorKind,
+            };
         }
     }
 
@@ -486,10 +727,10 @@ export function extractRelativeDurationFromText(rawText?: string | null): Relati
     );
     const resMatch = resRegex.exec(norm);
     if (resMatch) {
-        const parsedAmount =
-            parseChileanDecimalNumber(resMatch[1]) ?? parseSpanishInteger(resMatch[1]);
+        const parsedAmount = parseDurationScalar(resMatch[1]);
         if (parsedAmount !== null && parsedAmount > 0 && parsedAmount <= 200) {
             const unit = resMatch[2].startsWith('mes') ? 'months' : 'years';
+            const { renewable } = localMetaForMatch(resMatch.index, resMatch[0].length);
             return { amount: parsedAmount, unit, fromNotification: false, renewable, anchorKind: 'RESOLUTION' };
         }
     }
@@ -500,17 +741,16 @@ export function extractRelativeDurationFromText(rawText?: string | null): Relati
     );
     const simpleMatch = simpleRegex.exec(norm);
     if (simpleMatch) {
-        const parsedAmount =
-            parseChileanDecimalNumber(simpleMatch[1]) ?? parseSpanishInteger(simpleMatch[1]);
+        const parsedAmount = parseDurationScalar(simpleMatch[1]);
         if (parsedAmount !== null && parsedAmount > 0 && parsedAmount <= 200) {
             const unit = simpleMatch[2].startsWith('mes') ? 'months' : 'years';
-            const fromNotification = NOTIFICATION_ANCHOR_REGEX.test(norm);
+            const { anchorKind, renewable } = localMetaForMatch(simpleMatch.index, simpleMatch[0].length);
             return {
                 amount: parsedAmount,
                 unit,
-                fromNotification,
+                fromNotification: anchorKind === 'NOTIFICATION',
                 renewable,
-                anchorKind: fromNotification ? 'NOTIFICATION' : detectedAnchor,
+                anchorKind,
             };
         }
     }
@@ -533,6 +773,8 @@ export function deriveInstrumentExpiryDate(input: {
     inscriptionDate?: unknown;
     signingDate?: unknown;
     usefulLifeYears?: unknown;
+    anchorKind?: TemporalAnchorKind | null;
+    rawExpiryText?: string | null;
     rawText?: string | null;
 }): {
     expiryDate: string | null;
@@ -540,17 +782,39 @@ export function deriveInstrumentExpiryDate(input: {
     renewable?: boolean;
     anchorKind?: TemporalAnchorKind | null;
 } {
+    const rawExpiryStr = typeof input.rawExpiryText === 'string' ? input.rawExpiryText : '';
+    const normRawExpiry = rawExpiryStr
+        ? stripAdministrativeAppealClauses(
+              stripAccentsLower(sanitizeOcrDateText(rawExpiryStr)).replace(/\s+/g, ' ').trim()
+          )
+        : '';
     const rawTextStr = typeof input.rawText === 'string' ? input.rawText : '';
-    const normRawText = rawTextStr ? stripAccentsLower(sanitizeOcrDateText(rawTextStr)).replace(/\s+/g, ' ') : '';
-    const textDuration = extractRelativeDurationFromText(input.rawText);
+    const normRawText = rawTextStr
+        ? stripAdministrativeAppealClauses(
+              stripAccentsLower(sanitizeOcrDateText(rawTextStr)).replace(/\s+/g, ' ').trim()
+          )
+        : '';
+
+    const combinedDurationText = [rawExpiryStr, rawTextStr].filter(Boolean).join('\n') || null;
+    const textDuration = extractRelativeDurationFromText(combinedDurationText);
     const renewable =
         typeof textDuration?.renewable === 'boolean'
             ? textDuration.renewable
+            : normRawExpiry
+            ? RENEWABLE_TERM_REGEX.test(normRawExpiry)
             : normRawText
             ? RENEWABLE_TERM_REGEX.test(normRawText)
             : false;
-    const explicitAnchorFromText = normRawText ? detectAnchorKind(normRawText) : null;
-    const anchorKind: TemporalAnchorKind | null = textDuration?.anchorKind ?? explicitAnchorFromText;
+
+    // Ancla estrictamente local (NUNCA escaneo global del texto completo)
+    const explicitAnchorFromRawExpiry = normRawExpiry ? detectAnchorKind(normRawExpiry) : null;
+    const localAnchorFromRawText =
+        !textDuration && normRawText ? detectAnchorNearValidityClause(normRawText) : null;
+    const anchorKind: TemporalAnchorKind | null =
+        input.anchorKind ??
+        textDuration?.anchorKind ??
+        explicitAnchorFromRawExpiry ??
+        localAnchorFromRawText;
 
     const explicitIso = parseChileanDateToIso(input.explicitExpiryDate);
     if (explicitIso) {
@@ -567,12 +831,14 @@ export function deriveInstrumentExpiryDate(input: {
     const inscriptionIso = parseChileanDateToIso(input.inscriptionDate);
     const signingIso = parseChileanDateToIso(input.signingDate);
 
-    // FAIL-CLOSED: Si el texto exige "desde la notificación" y falta notificationDate,
+    // FAIL-CLOSED: Si la cláusula de vigencia exige "desde la notificación" y falta notificationDate,
     // JAMÁS caer silenciosamente a resolutionIso.
     const requiresNotificationAnchor =
+        input.anchorKind === 'NOTIFICATION' ||
         textDuration?.fromNotification === true ||
         textDuration?.anchorKind === 'NOTIFICATION' ||
-        (normRawText !== '' && NOTIFICATION_ANCHOR_REGEX.test(normRawText));
+        explicitAnchorFromRawExpiry === 'NOTIFICATION' ||
+        localAnchorFromRawText === 'NOTIFICATION';
 
     if (requiresNotificationAnchor && !notificationIso) {
         return {
@@ -583,10 +849,12 @@ export function deriveInstrumentExpiryDate(input: {
         };
     }
 
-    // FAIL-CLOSED: Si el texto exige "desde la inscripción" y falta inscriptionDate
+    // FAIL-CLOSED: Si la cláusula de vigencia exige "desde la inscripción" y falta inscriptionDate
     const requiresInscriptionAnchor =
+        input.anchorKind === 'INSCRIPTION' ||
         textDuration?.anchorKind === 'INSCRIPTION' ||
-        (normRawText !== '' && INSCRIPTION_ANCHOR_REGEX.test(normRawText));
+        explicitAnchorFromRawExpiry === 'INSCRIPTION' ||
+        localAnchorFromRawText === 'INSCRIPTION';
 
     if (requiresInscriptionAnchor && !inscriptionIso) {
         return {
@@ -597,7 +865,9 @@ export function deriveInstrumentExpiryDate(input: {
         };
     }
 
-    const parsedUsefulLife = parseChileanDecimalNumber(input.usefulLifeYears);
+    const parsedUsefulLife = parseChileanDecimalNumber(input.usefulLifeYears, {
+        decimalMode: 'EXACT_DECIMAL',
+    });
 
     if (parsedUsefulLife !== null && parsedUsefulLife > 0 && parsedUsefulLife <= 200) {
         if (requiresNotificationAnchor && notificationIso) {
@@ -624,6 +894,18 @@ export function deriveInstrumentExpiryDate(input: {
             }
         }
 
+        if (signingIso && anchorKind === 'SIGNING') {
+            const computed = addYearsPreservingLeap(signingIso, parsedUsefulLife);
+            if (computed) {
+                return {
+                    expiryDate: computed,
+                    expiryBasis: 'COMPUTED_FROM_USEFUL_LIFE',
+                    renewable,
+                    anchorKind: 'SIGNING',
+                };
+            }
+        }
+
         if (resolutionIso) {
             const computed = addYearsPreservingLeap(resolutionIso, parsedUsefulLife);
             if (computed) {
@@ -636,14 +918,14 @@ export function deriveInstrumentExpiryDate(input: {
             }
         }
 
-        if (signingIso && anchorKind === 'SIGNING') {
+        if (signingIso) {
             const computed = addYearsPreservingLeap(signingIso, parsedUsefulLife);
             if (computed) {
                 return {
                     expiryDate: computed,
                     expiryBasis: 'COMPUTED_FROM_USEFUL_LIFE',
                     renewable,
-                    anchorKind: 'SIGNING',
+                    anchorKind: anchorKind ?? 'SIGNING',
                 };
             }
         }
@@ -662,7 +944,8 @@ export function deriveInstrumentExpiryDate(input: {
     }
 
     if (textDuration) {
-        if (textDuration.fromNotification) {
+        const effectiveAnchor = textDuration.anchorKind ?? anchorKind;
+        if (textDuration.fromNotification || effectiveAnchor === 'NOTIFICATION') {
             if (notificationIso) {
                 const computed =
                     textDuration.unit === 'months'
@@ -677,7 +960,7 @@ export function deriveInstrumentExpiryDate(input: {
                     };
                 }
             }
-        } else if (textDuration.anchorKind === 'INSCRIPTION') {
+        } else if (effectiveAnchor === 'INSCRIPTION') {
             if (inscriptionIso) {
                 const computed =
                     textDuration.unit === 'months'
@@ -694,7 +977,7 @@ export function deriveInstrumentExpiryDate(input: {
             }
         } else {
             const baseIso =
-                textDuration.anchorKind === 'SIGNING'
+                effectiveAnchor === 'SIGNING'
                     ? signingIso ?? resolutionIso ?? notificationIso
                     : resolutionIso ?? signingIso ?? notificationIso;
             if (baseIso) {
@@ -711,7 +994,7 @@ export function deriveInstrumentExpiryDate(input: {
                                 : 'COMPUTED_FROM_USEFUL_LIFE',
                         renewable,
                         anchorKind:
-                            textDuration.anchorKind ??
+                            effectiveAnchor ??
                             (resolutionIso ? 'RESOLUTION' : signingIso ? 'SIGNING' : 'NOTIFICATION'),
                     };
                 }
@@ -727,6 +1010,12 @@ export function deriveInstrumentExpiryDate(input: {
     };
 }
 
+export interface ParseChileanDecimalOptions {
+    decimalMode?: 'EXACT_DECIMAL' | 'CHILEAN_THOUSANDS';
+    /** Retrocompatibilidad con `allowThousandsDot: false` (equivale a `decimalMode: 'EXACT_DECIMAL'`) */
+    allowThousandsDot?: boolean;
+}
+
 /**
  * Parsea números decimales y enteros en notación chilena e internacional sin perder decimales:
  * - `"12.5"` -> `12.5`
@@ -734,8 +1023,12 @@ export function deriveInstrumentExpiryDate(input: {
  * - `"1.250,5"` -> `1250.5`
  * - `"6.971.234"` -> `6971234`
  * - `"880"` -> `880`
+ * - `"5.200"` con `{ decimalMode: 'EXACT_DECIMAL' }` -> `5.2` (evita corrupción ×1000)
  */
-export function parseChileanDecimalNumber(raw: unknown): number | null {
+export function parseChileanDecimalNumber(
+    raw: unknown,
+    opts?: ParseChileanDecimalOptions
+): number | null {
     if (typeof raw === 'number') {
         return Number.isFinite(raw) ? raw : null;
     }
@@ -753,6 +1046,9 @@ export function parseChileanDecimalNumber(raw: unknown): number | null {
 
     const hasDot = unsigned.includes('.');
     const hasComma = unsigned.includes(',');
+    const exactDecimal =
+        opts?.decimalMode === 'EXACT_DECIMAL' ||
+        (opts?.decimalMode === undefined && opts?.allowThousandsDot === false);
 
     let normalizedNumeric: string;
 
@@ -784,8 +1080,8 @@ export function parseChileanDecimalNumber(raw: unknown): number | null {
         const parts = unsigned.split('.');
         if (parts.length === 2) {
             const [intPart, fracPart] = parts;
-            // Si el entero es "0", más de 3 dígitos enteros, o fracción != 3 dígitos ("12.5", "12.50", "-23.6509") => decimal
-            if (intPart === '0' || intPart.length > 3 || fracPart.length !== 3) {
+            // En modo EXACT_DECIMAL (o entero "0", >3 dígitos enteros, o fracción != 3 dígitos) => decimal exacto
+            if (exactDecimal || intPart === '0' || intPart.length > 3 || fracPart.length !== 3) {
                 normalizedNumeric = unsigned;
             } else {
                 // Exactamente 1..3 dígitos no cero + punto + 3 dígitos exactos (ej. "1.250", "350.000") => miles chilenos

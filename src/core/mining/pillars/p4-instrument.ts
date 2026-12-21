@@ -12,7 +12,10 @@ import { type ExtractedPdfPageText } from '../../media/PdfPageExtractor';
 import { PdfVisualHarvester } from '../../media/PdfVisualHarvester';
 import { type EphemeralLegalTokenizer } from '../../privacy/ConfidentialityAirlockService';
 import { type InlineMediaPart } from '../../resilient-ai-client';
-import { deriveInstrumentExpiryDate } from '../ChileanLegalDateParser';
+import {
+    deriveInstrumentExpiryDate,
+    formatIsoToChileanDateDdMmYyyy,
+} from '../ChileanLegalDateParser';
 import {
     HybridInstrumentAiSchema,
     type MiningDocumentExtractionContext,
@@ -24,6 +27,7 @@ import {
     deduplicatePillarFindings,
 } from './registry';
 import {
+    canonicalizeConcessionsCovered,
     enrichDeadlinesWithEvidenceRef,
     enrichFactsWithEvidenceRef,
     extractElevationMetersFromText,
@@ -64,18 +68,23 @@ const CLASS_AFFINITY_PATTERNS: Record<string, RegExp> = {
 };
 
 /**
- * Elimina referencias normativas históricas (ej. D.S. 132/2004, D.S. N° 1/2024, Ley 20.551,
- * Ley 18.248, D.S. 40) para evitar que sus fechas contaminen la vigencia propia del instrumento.
+ * Elimina referencias normativas históricas (ej. D.S. 132/2004, D.S. 72/1985, D.S. 248/2006,
+ * D.S. 41/2012, D.S. N° 1/2024, Ley 20.551, Ley 18.248, Ley 19.880, Ley 17.798, D.L. 3.525/1980, D.S. 40)
+ * para evitar que sus fechas contaminen la vigencia propia del instrumento.
  */
 export function stripHistoricalStatutoryCitations(rawText: string): string {
     if (!rawText) return '';
     return String(rawText)
         .replace(
-            /\b(?:D\.?\s*S\.?|Decreto\s+Supremo)\s*(?:N[°º]?\s*)?(?:132|1|40|594|148)\s*(?:\/\s*\d{2,4}|\s+de(?:l)?\s+\d{4})?(?:\s+del?\s+Ministerio\s+de\s+Miner[ií]a)?/gi,
+            /\b(?:D\.?\s*S\.?|Decreto\s+Supremo)\s*(?:N[°º]?\s*)?(?:132|72|248|41|1|40|594|148)\s*(?:\/\s*\d{2,4}|\s+de(?:l)?\s+\d{4})?(?:\s+del?\s+Ministerio\s+de\s+Miner[ií]a)?/gi,
             '[NORMA_CITADA]'
         )
         .replace(
-            /\bLey\s*(?:N[°º]?\s*)?(?:20\.?551|18\.?248|19\.?300|20\.?659|21\.?719|19\.?628)(?:\s*(?:\/\s*\d{2,4}|\s+de(?:l)?\s+\d{4}))?/gi,
+            /\b(?:D\.?\s*L\.?|Decreto\s+Ley)\s*(?:N[°º]?\s*)?(?:3\.?525)(?:\s*(?:\/\s*\d{2,4}|\s+de(?:l)?\s+\d{4}))?/gi,
+            '[DECRETO_LEY_CITADO]'
+        )
+        .replace(
+            /\bLey\s*(?:N[°º]?\s*)?(?:20\.?551|18\.?248|19\.?300|19\.?880|17\.?798|20\.?659|21\.?719|19\.?628)(?:\s*(?:\/\s*\d{2,4}|\s+de(?:l)?\s+\d{4}))?/gi,
             '[LEY_CITADA]'
         )
         .replace(
@@ -150,14 +159,23 @@ export function computeLinkedMediaIdsForFact(
 }
 
 const EXPLICIT_PEC_REGEX =
-    /\b(?:PLAN\s+DE\s+EXPLOTACION(?:\s+Y\s+CIERRE)?|PROYECTO\s+DE\s+EXPLOTACION(?:\s+Y\s+CIERRE)?|PROYECTO\s+MINERO(?:\s+MENOR)?|METODO\s+DE\s+EXPLOTACION|PLAN\s+DE\s+CIERRE\s+SIMPLIFICADO|PEC|P\.E\.C\.?)\b/;
+    /\b(?:PLAN\s+DE\s+EXPLOTACION(?:\s+Y\s+CIERRE)?|PROYECTO\s+DE\s+EXPLOTACION(?:\s+Y\s+CIERRE)?|PROYECTO\s+MINERO(?:\s+MENOR)?|METODO\s+DE\s+EXPLOTACION|PEC|P\.E\.C\.?)\b/;
 
 export function hasPositiveExplicitDeclaracionMinera(rawText: string): boolean {
     if (!rawText) return false;
-    const normalized = stripAccentsUpper(rawText).replace(
-        /\bNO\s+(?:CORRESPONDE\s+A|CONSTITUYE|ES|SE\s+ACOGE\s+A)\s+(?:UNA\s+)?DECLARACION\s+MINERA\b/g,
-        ' '
-    );
+    const normalized = stripAccentsUpper(rawText)
+        .replace(
+            /\bNO\s+(?:CORRESPONDE\s+A|CONSTITUYE|ES|SE\s+ACOGE\s+A)\s+(?:UNA\s+)?DECLARACION\s+MINERA\b/g,
+            ' '
+        )
+        .replace(
+            /\b(?:D\.?\s*S\.?|DECRETO\s+SUPREMO)\s*(?:N[°º]?\s*)?1\s*(?:\/\s*2024|\s+DE(?:L)?\s+2024)[^.\n;]{0,120}\b(?:REGULA|ESTABLECE|CREA|INCORPORA|INTRODUCE|DEFINE|NORMA|REGLAMENTA)\s+(?:LA\s+|EL\s+REGIMEN\s+DE\s+(?:LA\s+)?)?DECLARACION\s+MINERA\b/g,
+            ' '
+        )
+        .replace(
+            /\bQUE\s+(?:REGULA|ESTABLECE|CREA|INCORPORA|INTRODUCE|DEFINE|NORMA|REGLAMENTA)\s+(?:LA\s+|EL\s+REGIMEN\s+DE\s+(?:LA\s+)?)?DECLARACION\s+MINERA\b/g,
+            ' '
+        );
     return /\bDECLARACION\s+MINERA\b/.test(normalized);
 }
 
@@ -286,7 +304,7 @@ export function resolveDocumentInstrumentClassification(params: {
         params.aiClosurePlanType ?? null;
     if (instrumentCategory === 'PEC' && closurePlanType === 'EXEMPT_DM') {
         closurePlanType = cleanClosureRes
-            ? tpm !== null && tpm > 5000
+            ? tpm !== null && tpm > 10000
                 ? 'GENERAL'
                 : 'SIMPLIFIED'
             : 'PENDING';
@@ -346,18 +364,18 @@ export async function runP4InstrumentExtractor(params: {
                 [
                     'Actúa como Ingeniero de Minas Senior y Especialista SERNAGEOMIN / SEIA en Chile (DS 132 modificado por D.S. N° 1/2024, Ley 20.551 Cierre, DS 40 RSEIA). Pilar P4: Instrumento SERNAGEOMIN (PEC tradicional vs Declaración Minera D.S. N° 1/2024).',
                     'REGLAS INVIOLABLES DE AISLAMIENTO P4 (LECTURA VISUAL-FIRST SERNAGEOMIN):',
-                    '1. TOLERANCIA CERO A ALUCINACIONES: extrae ÚNICAMENTE hechos reales presentes en el PDF. IGNORA domicilios institucionales de SERNAGEOMIN en pies de página (ej. "Antonino Toro 956 - Antofagasta").',
+                    '1. TOLERANCIA CERO A ALUCINACIONES: extrae ÚNICAMENTE hechos reales presentes en el PDF. IGNORA domicilios institucionales de SERNAGEOMIN en pies de página (ej. "Av. Institucional 100 - Ciudad Regional").',
                     '2. Conserva EXACTAMENTE los marcadores de tokenización (`<<RUT_1>>`, `<<TEL_1>>`, `<<EMAIL_1>>`, `<<UTM_1>>`, `<<GPS_1>>`, `<<CONTRACT_1>>`).',
-                    '3. Clasifica `instrumentCategory` ESTRICTAMENTE por la figura jurídica explícita en el documento: "PEC" cubre todo PEC tradicional (Plan de Explotación y Cierre), Proyecto de Explotación, Proyecto Minero o Método de Explotación de CUALQUIER tonelaje, incluidos <= 1.000 t/mes (ej. 880 t/mes). Usa "DECLARACION_MINERA" (nueva figura D.S. N° 1/2024) ÚNICAMENTE cuando el documento diga textualmente "Declaración Minera", NUNCA solo porque `authorizedMonthlyTpm <= 1000`. Para `regulatoryStage`, usa "DECLARACION_MINERA" solo para DM explícita; para PEC usa "PROYECTO_MINERO_PEQUENA" (<= 5.000 t/mes) o "REGIMEN_GENERAL_MEDIANA" (> 5.000 t/mes). Declara el nombre oficial del instrumento en `originalDocumentTitle` y el sub-régimen en `regulatorySubRegime`.',
+                    '3. Clasifica `instrumentCategory` ESTRICTAMENTE por la figura jurídica explícita en el documento: "PEC" cubre todo PEC tradicional (Plan de Explotación y Cierre), Proyecto de Explotación, Proyecto Minero o Método de Explotación de CUALQUIER tonelaje, incluidos <= 1.000 t/mes (ej. 500 t/mes). Usa "DECLARACION_MINERA" (nueva figura D.S. N° 1/2024) ÚNICAMENTE cuando el documento diga textualmente "Declaración Minera", NUNCA solo porque `authorizedMonthlyTpm <= 1000`. Para `regulatoryStage`, usa "DECLARACION_MINERA" solo para DM explícita; para PEC usa "PROYECTO_MINERO_PEQUENA" (<= 5.000 t/mes) o "REGIMEN_GENERAL_MEDIANA" (> 5.000 t/mes). Declara el nombre oficial del instrumento en `originalDocumentTitle` y el sub-régimen en `regulatorySubRegime`.',
                     '4. TABLA DE COORDENADAS UTM Y ALTITUD (LECTURA VISUAL EXHAUSTIVA):',
                     '   - Inspecciona visualmente TODAS las páginas y tablas de ubicación/coordenadas: extrae Boca Mina, vértices del polígono de la concesión (`L1..L6`, `V1..Vn`), campamento, polvorín, botadero, acopio.',
                     '   - Reporta cada punto en `concessionVerticesUtm[]` y `locationHints.utmVertices[]` con `{ label, kind ("BOCA_MINA"|"VERTEX"|"CAMPAMENTO"|"POLVORIN"|"BOTADERO"|"ACOPIO"), eastingM (6 dígitos 100000..900000), northingM (7 dígitos 1000000..10000000), zone ("19S"|"18S"), datum ("PSAD56"|"SAD69"|"WGS84"|"SIRGAS-Chile"; mapea "LA CANOA" a "PSAD56"), elevationM, sourcePage }`.',
-                    '   - Reporta la altitud media de la faena en `elevationM` y `locationHints.elevationM` (ej. `1350` para `1.350 m.s.n.m.`) y el sector minero en `locationHints.siteSector` (ej. `SIERRA VALENZUELA`).',
+                    '   - Reporta la altitud media de la faena en `elevationM` y `locationHints.elevationM` (ej. `1000` para `1.000 m.s.n.m.`) y el sector minero en `locationHints.siteSector` (ej. `SECTOR_EJEMPLO`).',
                     '   - Reporta la coordenada UTM principal (Boca Mina o centro de faena) en `locationHints.eastingM`, `locationHints.northingM`, `locationHints.utmZone`, `locationHints.datum` y `locationHints.utmCoordinate`.',
-                    '5. IDENTIFICACIÓN TÉCNICA Y CONCESIONAL: extrae `rolNacionalMinero` (ej. `02201-7468-9`), `surfaceHa` (hectáreas, ej. `52`), `cantidadPertenencias` (entero, ej. `14`), `concessionsCovered[]` (`{concessionName, rolNacionalMinero, surfaceHa}`), `projectCode` (ej. `RPM-19.1_12315`), `mineralTargets[]` (ej. `["Óxidos de cobre"]`), `authorizedMonthlyTpm`, `extractionMethod`, `resolutionNumber`, `resolutionDate`, `notificationDate`, `expiryDate`, `usefulLifeYears`, `rawExpiryText`, `rcaNumber` y `art21NoticeDate`.',
-                    '6. PLAN DE CIERRE LEY 20.551 (CRÍTICO): busca en Considerandos y Resuelvos toda referencia a Resolución Exenta que aprueba el Plan de Cierre (ej. `Resolución Exenta N° 063/2023`), extrayendo `closurePlanResolution`, `closurePlanResolutionDate` (`YYYY-MM-DD`), `closurePlanUsefulLifeYears` (años de vida útil del Plan de Cierre, ej. `2`), `closurePlanExpiryDate` (`YYYY-MM-DD` si se indica), `closurePlanType` ("EXEMPT_DM"|"SIMPLIFIED"|"GENERAL"|"PENDING" — usa "EXEMPT_DM" ÚNICAMENTE si es una `DECLARACION_MINERA` explícita, nunca para un PEC tradicional), `closurePlanFinancialGuaranteeClpOrUf` (garantía financiera literal en CLP o UF si existe) y `closurePlanAuditDueDate` (`YYYY-MM-DD` si figura auditoría quinquenal/periódica).',
+                    '5. IDENTIFICACIÓN TÉCNICA Y CONCESIONAL: extrae `rolNacionalMinero` (ej. `00000-0000-0`), `surfaceHa` (hectáreas, ej. `100`), `cantidadPertenencias` (entero, ej. `10`), `concessionsCovered[]` (`{concessionName, rolNacionalMinero, surfaceHa}`), `projectCode` (ej. `RPM-00.0_00000`), `mineralTargets[]` (ej. `["Óxidos de cobre"]`), `authorizedMonthlyTpm`, `extractionMethod`, `resolutionNumber`, `resolutionDate`, `notificationDate`, `expiryDate`, `usefulLifeYears`, `rawExpiryText`, `rcaNumber` y `art21NoticeDate`.',
+                    '6. PLAN DE CIERRE LEY 20.551 (CRÍTICO): busca en Considerandos y Resuelvos toda referencia a Resolución Exenta que aprueba el Plan de Cierre (ej. `Res. Ex. 001/2020`), extrayendo `closurePlanResolution`, `closurePlanResolutionDate` (`YYYY-MM-DD`), `closurePlanUsefulLifeYears` (años de vida útil del Plan de Cierre, ej. `2`), `closurePlanExpiryDate` (`YYYY-MM-DD` si se indica), `closurePlanType` ("EXEMPT_DM"|"SIMPLIFIED"|"GENERAL"|"PENDING" — usa "EXEMPT_DM" ÚNICAMENTE si es una `DECLARACION_MINERA` explícita, nunca para un PEC tradicional; en Ley 20.551 Procedimiento Simplificado aplica hasta `<= 10.000 t/mes` y `GENERAL` sobre `> 10.000 t/mes`), `closurePlanFinancialGuaranteeClpOrUf` (garantía financiera literal en CLP o UF si existe) y `closurePlanAuditDueDate` (`YYYY-MM-DD` si figura auditoría quinquenal/periódica).',
                     '6b. MODIFICACIONES, PRÓRROGAS Y BASE DE VENCIMIENTO: extrae `amendments[]` (`{ resolutionNumber, resolutionDate, summary, newExpiryDate, newMonthlyTpm, sourcePage }`), `extensions[]` (`{ label, extendedUntilDate, resolutionNumber, sourcePage }`) y `expiryBasis` ("EXPLICITA_RESOLUCION" | "NOTIFICACION" | "INDEFINIDA_CONDICIONADA" | "EXPLICIT_DATE" | "COMPUTED_FROM_USEFUL_LIFE" | "RELATIVE_FROM_NOTIFICATION" | "UNVERIFIED").',
-                    '7. COMUNA DECLARADA Y CONDICIONES RESOLUTORIAS: reporta en `siteCommuneDeclared` la comuna declarada en tablas técnicas/ubicación (aunque difiera de la cabecera, ej. `Mejillones` vs `Antofagasta`), y en `contractConditionNote` cualquier cláusula que condicione la vigencia del PEC/DM a la duración del contrato de arriendo o título de tercero.',
+                    '7. COMUNA DECLARADA Y CONDICIONES RESOLUTORIAS: reporta en `siteCommuneDeclared` la comuna declarada en tablas técnicas/ubicación (aunque difiera de la cabecera, ej. `COMUNA_A` vs `COMUNA_B`), y en `contractConditionNote` cualquier cláusula que condicione la vigencia del PEC/DM a la duración del contrato de arriendo o título de tercero.',
                     '8. Redacta `executiveSummary` técnico y conciso (máx. 6 líneas, cero marketing) sintetizando resolución, capacidad mensual/anual, método de explotación, vida útil, mineral objetivo, plan de cierre y condiciones operativas clave.',
                     '9. Captura en `criticalFacts[]` hechos operativos/regulatorios clave (dotación/experto DS 132, explosivos DGMN/polvorín, botaderos, canchas de acopio, taludes, RCA/SEIA, garantía financiera Ley 20.551, coordenadas UTM de labores, compromisos y restricciones técnicas) con `sourcePage` y `verbatimExcerpt`.',
                     '10. Extrae en `extractedDeadlines[]` todos los vencimientos (fin vida útil PEC/DM, vencimiento Plan de Cierre Ley 20.551, tope 60 meses DM, renovación resolución, auditorías quinquenales, reportes SIMIN, garantía financiera) en formato ISO `YYYY-MM-DD`, con `sourcePage` y `consequence`.',
@@ -373,7 +391,7 @@ export async function runP4InstrumentExtractor(params: {
                         ? '\nDOCUMENTO PDF ADJUNTO: analiza visual e íntegramente todas las páginas y tablas de esta ventana.'
                         : '\nDOCUMENTO ESCANEADO: analiza las imágenes PNG adjuntas página por página.',
                     '\nDevuelve ÚNICAMENTE un único objeto JSON plano raíz {...} (NUNCA envuelto en un array [...], omite claves sin datos en vez de usar null):',
-                    '{"summaryTitle":"...","executiveSummary":"...","instrumentCategory":"PEC","regulatoryStage":"PROYECTO_MINERO_PEQUENA","regulatorySubRegime":"...","originalDocumentTitle":"...","projectCode":"RPM-...","rolNacionalMinero":"02201-7468-9","surfaceHa":52,"cantidadPertenencias":14,"concessionsCovered":[{"concessionName":"...","rolNacionalMinero":"...","surfaceHa":52}],"resolutionNumber":"...","resolutionDate":"YYYY-MM-DD","notificationDate":"YYYY-MM-DD","expiryDate":"YYYY-MM-DD","rawExpiryText":"","authorizedMonthlyTpm":880,"usefulLifeYears":3,"extractionMethod":"Subterránea / Rajo abierto","closurePlanResolution":"Res. Ex. 063/2023","closurePlanResolutionDate":"YYYY-MM-DD","closurePlanUsefulLifeYears":2,"closurePlanExpiryDate":"YYYY-MM-DD","closurePlanType":"SIMPLIFIED","elevationM":1350,"siteCommuneDeclared":"...","contractConditionNote":"...","concessionVerticesUtm":[{"label":"Boca Mina","kind":"BOCA_MINA","eastingM":375930,"northingM":7416719,"zone":"19S","datum":"PSAD56","elevationM":1350,"sourcePage":4}],"rcaNumber":"","art21NoticeDate":"YYYY-MM-DD","mineralTargets":["Óxidos de cobre"],"criticalFacts":[],"extractedDeadlines":[],"locationHints":{"utmCoordinate":"7.416.719 N - 375.931 E PSAD56 Huso 19","eastingM":375931,"northingM":7416719,"utmZone":19,"datum":"PSAD56","elevationM":1350,"siteSector":"SIERRA VALENZUELA","commune":"...","region":"...","utmVertices":[]}}',
+                    '{"summaryTitle":"...","executiveSummary":"...","instrumentCategory":"PEC","regulatoryStage":"PROYECTO_MINERO_PEQUENA","regulatorySubRegime":"...","originalDocumentTitle":"...","projectCode":"RPM-00.0_00000","rolNacionalMinero":"00000-0000-0","surfaceHa":100,"cantidadPertenencias":10,"concessionsCovered":[{"concessionName":"NOMBRE_CONCESION","rolNacionalMinero":"00000-0000-0","surfaceHa":100}],"resolutionNumber":"Res. Ex. 001/2020","resolutionDate":"YYYY-MM-DD","notificationDate":"YYYY-MM-DD","expiryDate":"YYYY-MM-DD","rawExpiryText":"","authorizedMonthlyTpm":500,"usefulLifeYears":3,"extractionMethod":"Subterránea / Rajo abierto","closurePlanResolution":"Res. Ex. 001/2020","closurePlanResolutionDate":"YYYY-MM-DD","closurePlanUsefulLifeYears":2,"closurePlanExpiryDate":"YYYY-MM-DD","closurePlanType":"SIMPLIFIED","elevationM":1000,"siteCommuneDeclared":"COMUNA_EJEMPLO","contractConditionNote":"...","concessionVerticesUtm":[{"label":"Boca Mina","kind":"BOCA_MINA","eastingM":300000,"northingM":7000000,"zone":"19S","datum":"PSAD56","elevationM":1000,"sourcePage":1}],"rcaNumber":"","art21NoticeDate":"YYYY-MM-DD","mineralTargets":["Óxidos de cobre"],"criticalFacts":[],"extractedDeadlines":[],"locationHints":{"utmCoordinate":"7.000.000 N - 300.000 E PSAD56 Huso 19","eastingM":300000,"northingM":7000000,"utmZone":19,"datum":"PSAD56","elevationM":1000,"siteSector":"SECTOR_EJEMPLO","commune":"COMUNA_EJEMPLO","region":"REGION_EJEMPLO","utmVertices":[]}}',
                 ].join('\n'),
         }),
         ctx.harvestVisuals !== false
@@ -416,27 +434,45 @@ export async function runP4InstrumentExtractor(params: {
     const cleanClosureResDate = normalizeIsoDateOrNull(hydrated.closurePlanResolutionDate);
 
     // Derivación determinista de expiración vía `ChileanLegalDateParser.deriveInstrumentExpiryDate`
-    // Aísla citas históricas (D.S. 132/2004, Ley 20.551, etc.) de la vigencia propia del instrumento.
-    const sanitizedValidityRawText = stripHistoricalStatutoryCitations(
-        [
-            hydrated.rawExpiryText,
-            hydrated.executiveSummary,
-            rawNativeCombined,
-            ...(hydrated.criticalFacts || []).map((f) => `${f.label}: ${f.value} ${f.verbatimExcerpt}`),
-        ]
-            .filter(Boolean)
-            .join('\n')
+    // Pasa ÚNICAMENTE `validityClauseText` acotado (rawExpiryText + hechos de vigencia/vida útil/plazo del permiso),
+    // excluyendo texto completo del documento, recursos Ley 19.880 y hechos del Plan de Cierre Ley 20.551.
+    const validityFactIncludeRegex =
+        /\b(?:vigencia|vida\s+[uú]til|plazo(?:\s+de\s+(?:vigencia|explotaci[oó]n|operaci[oó]n|permiso|autorizaci[oó]n))?|vencimiento|duraci[oó]n|t[eé]rmino\s+de\s+vigencia)\b/i;
+    const validityFactExcludeRegex =
+        /\b(?:plan\s+de\s+cierre|cierre\s+de\s+faena|ley\s*(?:n[°º]?\s*)?20\.?551|recurso\s+de\s+reposici[oó]n|recurso\s+jer[aá]rquico|impugnaci[oó]n|art(?:[ií]culo)?\.?\s*59|ley\s*(?:n[°º]?\s*)?19\.?880)\b/i;
+
+    const validityFactsText = (hydrated.criticalFacts || [])
+        .filter((f) => {
+            const header = `${f.section || ''} ${f.label || ''}`;
+            const full = `${header} ${f.value || ''} ${f.verbatimExcerpt || ''}`;
+            return validityFactIncludeRegex.test(header) && !validityFactExcludeRegex.test(full);
+        })
+        .map((f) => `${f.label}: ${f.value} ${f.verbatimExcerpt}`)
+        .join('\n');
+
+    const sanitizedRawExpiryText = hydrated.rawExpiryText
+        ? stripHistoricalStatutoryCitations(hydrated.rawExpiryText)
+        : null;
+    const validityClauseText = stripHistoricalStatutoryCitations(
+        [hydrated.rawExpiryText, validityFactsText].filter(Boolean).join('\n')
     );
+
     const derivedExpiry = deriveInstrumentExpiryDate({
         explicitExpiryDate: hydrated.expiryDate,
         resolutionDate: cleanResDate,
         notificationDate: cleanNotificationDate,
         usefulLifeYears: hydrated.usefulLifeYears,
-        rawText: sanitizedValidityRawText,
+        anchorKind: hydrated.anchorKind ?? null,
+        rawExpiryText: sanitizedRawExpiryText,
+        rawText: validityClauseText || null,
     });
 
     const cleanExpDate = derivedExpiry.expiryDate;
-    const expiryBasis = hydrated.expiryBasis || derivedExpiry.expiryBasis;
+    const expiryBasis = derivedExpiry.expiryDate
+        ? derivedExpiry.expiryBasis
+        : derivedExpiry.expiryBasis !== 'UNVERIFIED'
+        ? derivedExpiry.expiryBasis
+        : hydrated.expiryBasis || derivedExpiry.expiryBasis;
     const resolvedRenewable =
         typeof hydrated.renewable === 'boolean' ? hydrated.renewable : derivedExpiry.renewable;
     const resolvedAnchorKind = hydrated.anchorKind ?? derivedExpiry.anchorKind ?? undefined;
@@ -445,7 +481,7 @@ export async function runP4InstrumentExtractor(params: {
     // REGLA P3: NO heredar silenciosamente `cleanResDate` del instrumento principal si falta `closurePlanResolutionDate`.
     const closureFactsText = stripHistoricalStatutoryCitations(
         (hydrated.criticalFacts || [])
-            .filter((f) => /cierre|063/i.test(`${f.section} ${f.label} ${f.value}`))
+            .filter((f) => /cierre|20\.?551/i.test(`${f.section} ${f.label} ${f.value}`))
             .map((f) => `${f.label}: ${f.value} ${f.verbatimExcerpt}`)
             .join('\n')
     );
@@ -574,13 +610,66 @@ export async function runP4InstrumentExtractor(params: {
         criticalFacts.map((f) => f.value).join(' ')
     );
 
-    const parsedBaseDigest = InstrumentDigestSchema.parse({
+    const rawCanonicalConcessions = canonicalizeConcessionsCovered(hydrated.concessionsCovered || []);
+    const concessionsCovered =
+        rawCanonicalConcessions.length === 1
+            ? [
+                  {
+                      ...rawCanonicalConcessions[0],
+                      ...(!rawCanonicalConcessions[0].rolNacionalMinero && resolvedRol
+                          ? { rolNacionalMinero: resolvedRol }
+                          : {}),
+                      ...((rawCanonicalConcessions[0].surfaceHa === undefined ||
+                          rawCanonicalConcessions[0].surfaceHa === null) &&
+                      resolvedSurfaceHa !== null
+                          ? { surfaceHa: resolvedSurfaceHa }
+                          : {}),
+                  },
+              ]
+            : rawCanonicalConcessions;
+
+    const normalizedConcessionVertices = Array.isArray(rehydratedLocationHints?.utmVertices)
+        ? rehydratedLocationHints.utmVertices.map((v: any) => {
+              const rawKind = stripAccentsUpper(v.kind);
+              const kind: 'BOCA_MINA' | 'VERTEX' | 'CAMPAMENTO' | 'CENTROID' | 'OTHER' | undefined =
+                  rawKind === 'BOCA_MINA' ||
+                  rawKind === 'VERTEX' ||
+                  rawKind === 'CAMPAMENTO' ||
+                  rawKind === 'CENTROID' ||
+                  rawKind === 'OTHER'
+                      ? (rawKind as 'BOCA_MINA' | 'VERTEX' | 'CAMPAMENTO' | 'CENTROID' | 'OTHER')
+                      : rawKind.includes('BOCA')
+                      ? 'BOCA_MINA'
+                      : rawKind.includes('VERT')
+                      ? 'VERTEX'
+                      : rawKind.includes('CAMP')
+                      ? 'CAMPAMENTO'
+                      : rawKind.includes('CENTR')
+                      ? 'CENTROID'
+                      : rawKind
+                      ? 'OTHER'
+                      : undefined;
+              return {
+                  ...(v.label ? { label: v.label } : {}),
+                  ...(kind ? { kind } : {}),
+                  eastingM: v.eastingM,
+                  northingM: v.northingM,
+                  ...(v.zone ? { zone: v.zone } : {}),
+                  ...(v.datum ? { datum: v.datum } : {}),
+                  ...(v.elevationM !== undefined ? { elevationM: v.elevationM } : {}),
+                  ...(v.sourcePage !== undefined ? { sourcePage: v.sourcePage } : {}),
+              };
+          })
+        : [];
+
+    const instrumentDigest: InstrumentDigest = InstrumentDigestSchema.parse({
         instrumentCategory: inferredInstrumentCategory,
         regulatorySubRegime: resolvedClassification.regulatorySubRegime,
         originalDocumentTitle:
             hydrated.originalDocumentTitle || hydrated.summaryTitle || ctx.originalFilename || null,
         resolutionNumber: hydrated.resolutionNumber || null,
         resolutionDate: cleanResDate,
+        notificationDate: cleanNotificationDate,
         expiryDate: cleanExpDate,
         expiryBasis,
         ...(typeof resolvedRenewable === 'boolean' ? { renewable: resolvedRenewable } : {}),
@@ -591,13 +680,21 @@ export async function runP4InstrumentExtractor(params: {
             typeof hydrated.usefulLifeYears === 'number' ? hydrated.usefulLifeYears : null,
         rolNacionalMinero: resolvedRol,
         surfaceHa: resolvedSurfaceHa,
-        concessionsCovered: hydrated.concessionsCovered || [],
+        ...(typeof hydrated.cantidadPertenencias === 'number'
+            ? { cantidadPertenencias: hydrated.cantidadPertenencias }
+            : {}),
+        concessionsCovered,
         ...(Array.isArray(hydrated.expiryByConcession) && hydrated.expiryByConcession.length > 0
             ? { expiryByConcession: hydrated.expiryByConcession }
             : {}),
         mineralTargets: hydrated.mineralTargets || [],
         projectCode: hydrated.projectCode || null,
         closurePlanResolution: hydrated.closurePlanResolution || null,
+        ...(cleanClosureResDate ? { closurePlanResolutionDate: cleanClosureResDate } : {}),
+        ...(cleanClosureExpDate ? { closurePlanExpiryDate: cleanClosureExpDate } : {}),
+        ...(typeof hydrated.closurePlanUsefulLifeYears === 'number'
+            ? { closurePlanUsefulLifeYears: hydrated.closurePlanUsefulLifeYears }
+            : {}),
         closurePlanType: resolvedClassification.closurePlanType,
         closurePlanFinancialGuaranteeClpOrUf:
             hydrated.closurePlanFinancialGuaranteeClpOrUf || null,
@@ -613,6 +710,14 @@ export async function runP4InstrumentExtractor(params: {
             : {}),
         ...(Array.isArray(hydrated.temporalConflicts) && hydrated.temporalConflicts.length > 0
             ? { temporalConflicts: hydrated.temporalConflicts }
+            : {}),
+        ...(normalizedConcessionVertices.length > 0
+            ? { concessionVerticesUtm: normalizedConcessionVertices }
+            : {}),
+        ...(resolvedElevationM !== null ? { elevationM: resolvedElevationM } : {}),
+        ...(hydrated.siteCommuneDeclared ? { siteCommuneDeclared: hydrated.siteCommuneDeclared } : {}),
+        ...(hydrated.contractConditionNote
+            ? { contractConditionNote: hydrated.contractConditionNote }
             : {}),
         rcaNumber: hydrated.rcaNumber || null,
         art21NoticeDate: cleanArt21Date,
@@ -630,26 +735,6 @@ export async function runP4InstrumentExtractor(params: {
         savingsPct: casMetadata.savingsPct,
     });
 
-    const instrumentDigest: InstrumentDigest = {
-        ...parsedBaseDigest,
-        ...(cleanClosureResDate ? { closurePlanResolutionDate: cleanClosureResDate } : {}),
-        ...(cleanClosureExpDate ? { closurePlanExpiryDate: cleanClosureExpDate } : {}),
-        ...(typeof hydrated.closurePlanUsefulLifeYears === 'number'
-            ? { closurePlanUsefulLifeYears: hydrated.closurePlanUsefulLifeYears }
-            : {}),
-        ...(resolvedElevationM !== null ? { elevationM: resolvedElevationM } : {}),
-        ...(hydrated.siteCommuneDeclared ? { siteCommuneDeclared: hydrated.siteCommuneDeclared } : {}),
-        ...(typeof hydrated.cantidadPertenencias === 'number'
-            ? { cantidadPertenencias: hydrated.cantidadPertenencias }
-            : {}),
-        ...(rehydratedLocationHints?.utmVertices && rehydratedLocationHints.utmVertices.length > 0
-            ? { concessionVerticesUtm: rehydratedLocationHints.utmVertices }
-            : {}),
-        ...(hydrated.contractConditionNote
-            ? { contractConditionNote: hydrated.contractConditionNote }
-            : {}),
-    } as InstrumentDigest;
-
     const crossCheckFlags: DynamicCrossCheckFlag[] = [];
     if (cleanExpDate) {
         const expMs = Date.parse(`${cleanExpDate}T23:59:59.999Z`);
@@ -657,7 +742,7 @@ export async function runP4InstrumentExtractor(params: {
             crossCheckFlags.push({
                 flagCode: 'INSTRUMENT_EXPIRED',
                 severity: 'CRITICAL',
-                message: `${inferredInstrumentCategory} vencido el ${cleanExpDate}. Requiere renovación inmediata ante SERNAGEOMIN.`,
+                message: `${inferredInstrumentCategory} vencido el ${formatIsoToChileanDateDdMmYyyy(cleanExpDate)}. Requiere renovación inmediata ante SERNAGEOMIN.`,
                 relatedEntity: ctx.projectId,
             });
         }
@@ -675,7 +760,7 @@ export async function runP4InstrumentExtractor(params: {
             crossCheckFlags.push({
                 flagCode: 'CLOSURE_PLAN_EXPIRED',
                 severity: 'CRITICAL',
-                message: `Plan de Cierre Ley 20.551 (${hydrated.closurePlanResolution || 'SERNAGEOMIN'}) vencido el ${cleanClosureExpDate}.`,
+                message: `Plan de Cierre Ley 20.551 (${hydrated.closurePlanResolution || 'SERNAGEOMIN'}) vencido el ${formatIsoToChileanDateDdMmYyyy(cleanClosureExpDate)}.`,
                 relatedEntity: ctx.projectId,
             });
         }
@@ -744,7 +829,11 @@ export async function runP4InstrumentExtractor(params: {
             })
         );
     }
-    if (!hydrated.closurePlanResolution && resolvedClassification.closurePlanType !== 'EXEMPT_DM') {
+    const isClosureExemptDm =
+        resolvedClassification.closurePlanType === 'EXEMPT_DM' ||
+        (inferredInstrumentCategory === 'DECLARACION_MINERA' &&
+            resolvedClassification.closurePlanType === null);
+    if (!hydrated.closurePlanResolution && !isClosureExemptDm) {
         rawFindings.push(
             buildMissingCriticalFinding({
                 pillarId: 'P4_SERNAGEOMIN',
@@ -816,6 +905,7 @@ export async function runP4InstrumentExtractor(params: {
                 originalDocumentTitle: hydrated.originalDocumentTitle,
                 resolutionNumber: hydrated.resolutionNumber,
                 resolutionDate: cleanResDate || undefined,
+                notificationDate: cleanNotificationDate || undefined,
                 expiryDate: cleanExpDate || undefined,
                 authorizedMonthlyTpm:
                     typeof hydrated.authorizedMonthlyTpm === 'number'

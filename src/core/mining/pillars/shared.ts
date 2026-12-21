@@ -32,6 +32,10 @@ export {
     sanitizeDynamicFactsArray,
     sanitizeExtractedDeadlinesArray,
     sanitizeCrossCheckFlagsArray,
+    type CanonicalConcessionCoveredItem,
+    normalizeConcessionNameCanonical,
+    normalizeCompactRolNacional,
+    canonicalizeConcessionsCovered,
     sanitizeConcessionsCoveredArray,
 } from './coercers';
 

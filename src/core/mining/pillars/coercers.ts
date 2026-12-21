@@ -121,6 +121,7 @@ export function coerceNumberValue(
     opts?: {
         integer?: boolean;
         allowThousandsDot?: boolean;
+        decimalMode?: 'EXACT_DECIMAL' | 'CHILEAN_THOUSANDS';
         min?: number;
         max?: number;
         positive?: boolean;
@@ -137,17 +138,18 @@ export function coerceNumberValue(
             .trim()
             .replace(/\s+/g, '');
         if (!s) return undefined;
-        s = s.replace(/(ha|mts|m|tpm|tms|anos|ano|%|sur|norte|s|n)$/i, '');
+        s = s.replace(
+            /(?:toneladas\/mes|ton\/mes|t\/mes|tpm|tms|hectareas|hectarea|has\.?|ha\.?|m\.?s\.?n\.?m\.?|msnm|mts\.?|m\.?|pertenencias|pertenencia|pert\.?|clp|usd|uf|utm|meses|mes|anos|ano|%|sur|norte|s|n)$/i,
+            ''
+        );
         if (!s) return undefined;
 
-        if (opts?.allowThousandsDot === false && /^-?\d+\.\d+$/.test(s)) {
-            const n = Number(s);
-            if (Number.isFinite(n)) parsed = n;
-        } else {
-            const n = parseChileanDecimalNumber(s);
-            if (n !== null && Number.isFinite(n)) {
-                parsed = n;
-            }
+        const n = parseChileanDecimalNumber(s, {
+            decimalMode: opts?.decimalMode,
+            allowThousandsDot: opts?.allowThousandsDot,
+        });
+        if (n !== null && Number.isFinite(n)) {
+            parsed = n;
         }
     }
 
@@ -186,7 +188,7 @@ export function sanitizeOptionalDateField(
     }
     const str = coerceOptionalString(val);
     if (!str) return undefined;
-    return normalizeIsoDateString(str) ?? str;
+    return normalizeIsoDateString(str);
 }
 
 export function normalizeIsoDateOrNull(raw?: string | null): string | null {
@@ -194,8 +196,16 @@ export function normalizeIsoDateOrNull(raw?: string | null): string | null {
     if (!clean) return null;
     const parsed = parseChileanDateToIso(clean);
     if (parsed) return parsed;
-    const match = clean.match(/^(\d{4}-\d{2}-\d{2})/);
-    return match ? match[1] : null;
+    const match = clean.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (match) {
+        const year = Number(match[1]);
+        const month = Number(match[2]);
+        const day = Number(match[3]);
+        if (month >= 1 && month <= 12 && day >= 1 && day <= daysInMonth(year, month)) {
+            return `${match[1]}-${match[2]}-${match[3]}`;
+        }
+    }
+    return null;
 }
 
 export function parseDateMs(raw?: string | null): number | null {
@@ -471,12 +481,14 @@ export function sanitizeStringArray(
     const seen = new Set<string>();
     for (const item of raw) {
         const s = coerceOptionalString(item, maxItemLen);
-        if (s && !seen.has(s.toLowerCase())) {
+        if (!s) continue;
+        const key = stripAccentsUpper(s).replace(/\s+/g, ' ');
+        if (!seen.has(key)) {
             if (out.length >= maxItems) {
                 if (collectionName) recordTruncatedCollection(truncatedCollections, collectionName);
                 break;
             }
-            seen.add(s.toLowerCase());
+            seen.add(key);
             out.push(s);
         }
     }
@@ -566,6 +578,7 @@ export function sanitizeDynamicFactsArray(
         const factId = coerceOptionalString(item.factId, 80);
         const editedValue = coerceOptionalString(item.editedValue, 500);
         const hitlApproved = coerceBooleanValue(item.hitlApproved);
+        const isPrivateEconomic = coerceBooleanValue(item.isPrivateEconomic);
         const sourcePage = clampPageNumber(item.sourcePage ?? item.evidenceRef?.sourcePage);
         const verbatimExcerpt =
             coerceOptionalString(item.verbatimExcerpt ?? item.evidenceRef?.verbatimExcerpt, 800) ||
@@ -584,6 +597,7 @@ export function sanitizeDynamicFactsArray(
         if (factId) clean.factId = factId;
         if (unit) clean.unit = unit;
         if (hitlApproved !== undefined) clean.hitlApproved = hitlApproved;
+        if (isPrivateEconomic !== undefined) clean.isPrivateEconomic = isPrivateEconomic;
         if (editedValue) clean.editedValue = editedValue;
         out.push(clean);
     }
@@ -668,49 +682,164 @@ export function sanitizeCrossCheckFlagsArray(
     return out;
 }
 
-export function sanitizeConcessionsCoveredArray(
-    raw: unknown,
-    truncatedCollections?: string[],
-    collectionName: string = 'concessionsCovered'
-): Array<{
+export interface CanonicalConcessionCoveredItem {
     concessionName: string;
     rolNacionalMinero?: string;
     surfaceHa?: number | null;
     expiryDate?: string | null;
     sourcePage?: number | null;
-}> {
+}
+
+export function normalizeConcessionNameCanonical(raw?: string | null): string {
+    const base = stripAccentsUpper(raw);
+    if (!base) return '';
+    let s = base;
+    let prev = '';
+    while (s !== prev) {
+        prev = s;
+        s = s
+            .replace(
+                /^(?:CONCESION(?:ES)?(?:\s+MINERA(?:S)?)?(?:\s+DE\s+(?:EXPLOTACION|EXPLORACION))?|PERTENENCIA(?:S)?(?:\s+MINERA(?:S)?)?|MINA(?:S)?)\b[\s:.\-–—"]*/i,
+                ''
+            )
+            .trim();
+    }
+    s = s
+        .replace(/["'`“”‘’()[\]{},.;:]+/g, ' ')
+        .replace(/\s*[-–—/]\s*/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    return s || base.replace(/[^A-Z0-9]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+export function normalizeCompactRolNacional(raw?: string | null): string {
+    const s = stripAccentsUpper(raw);
+    if (!s) return '';
+    return s.replace(/[\s\-–—./_]+/g, '');
+}
+
+/**
+ * Canonicaliza y fusiona entradas de `concessionsCovered[]`:
+ * - Normaliza nombres (`stripAccentsUpper`, sin prefijos `MINA`/`PERTENENCIA(S)`/`CONCESION` ni puntuación redundante)
+ *   y ROL compacto (sin guiones/espacios).
+ * - Fusiona entradas que coincidan por ROL canónico o donde una entrada sin ROL coincida por nombre canónico
+ *   con otra (con o sin ROL), conservando el registro más completo (`rolNacionalMinero`, `surfaceHa`, `expiryDate`, `sourcePage`).
+ */
+export function canonicalizeConcessionsCovered<T extends CanonicalConcessionCoveredItem>(
+    items: readonly T[]
+): T[] {
+    if (!Array.isArray(items) || items.length === 0) return [];
+    const entries: Array<{ item: T; canonName: string; compactRol: string }> = [];
+
+    const mergeInto = (
+        targetEntry: { item: T; canonName: string; compactRol: string },
+        incoming: T,
+        incomingCanonName: string,
+        incomingCompactRol: string
+    ) => {
+        const target = targetEntry.item;
+        const targetHadRol = Boolean(targetEntry.compactRol);
+        // Preferir ROL con formato oficial (ej. con guiones) si el destino no tiene o viene compacto
+        if (incoming.rolNacionalMinero) {
+            if (
+                !target.rolNacionalMinero ||
+                (incoming.rolNacionalMinero.includes('-') && !target.rolNacionalMinero.includes('-'))
+            ) {
+                target.rolNacionalMinero = incoming.rolNacionalMinero;
+            }
+            if (!targetEntry.compactRol && incomingCompactRol) {
+                targetEntry.compactRol = incomingCompactRol;
+            }
+        }
+        // Conservar el nombre más descriptivo cuando el destino carecía de ROL y el entrante sí lo aporta
+        if (
+            incoming.concessionName &&
+            (!target.concessionName ||
+                (!targetHadRol &&
+                    incomingCompactRol &&
+                    incoming.concessionName.length > target.concessionName.length))
+        ) {
+            target.concessionName = incoming.concessionName;
+        }
+        if (!targetEntry.canonName && incomingCanonName) {
+            targetEntry.canonName = incomingCanonName;
+        }
+        if (
+            (target.surfaceHa === undefined || target.surfaceHa === null) &&
+            typeof incoming.surfaceHa === 'number' &&
+            Number.isFinite(incoming.surfaceHa)
+        ) {
+            target.surfaceHa = incoming.surfaceHa;
+        }
+        if (!target.expiryDate && incoming.expiryDate) {
+            target.expiryDate = incoming.expiryDate;
+        }
+        if (
+            (target.sourcePage === undefined || target.sourcePage === null) &&
+            typeof incoming.sourcePage === 'number' &&
+            incoming.sourcePage >= 1
+        ) {
+            target.sourcePage = incoming.sourcePage;
+        }
+    };
+
+    for (const rawItem of items) {
+        if (!rawItem || typeof rawItem !== 'object') continue;
+        const concessionName = coerceOptionalString(rawItem.concessionName, 180);
+        if (!concessionName) continue;
+        const clone = { ...rawItem, concessionName } as T;
+        const canonName = normalizeConcessionNameCanonical(concessionName);
+        const compactRol = normalizeCompactRolNacional(clone.rolNacionalMinero);
+
+        let match: { item: T; canonName: string; compactRol: string } | undefined;
+
+        if (compactRol) {
+            match = entries.find((e) => e.compactRol && e.compactRol === compactRol);
+            if (!match && canonName) {
+                match = entries.find((e) => e.canonName === canonName && !e.compactRol);
+            }
+        } else if (canonName) {
+            const nameMatches = entries.filter((e) => e.canonName === canonName);
+            if (nameMatches.length === 1) {
+                match = nameMatches[0];
+            } else if (nameMatches.length > 1) {
+                match = nameMatches.find((e) => !e.compactRol);
+            }
+        }
+
+        if (match) {
+            mergeInto(match, clone, canonName, compactRol);
+        } else {
+            entries.push({ item: clone, canonName, compactRol });
+        }
+    }
+
+    return entries.map((e) => e.item);
+}
+
+export function sanitizeConcessionsCoveredArray(
+    raw: unknown,
+    truncatedCollections?: string[],
+    collectionName: string = 'concessionsCovered'
+): Array<CanonicalConcessionCoveredItem> {
     if (!Array.isArray(raw)) return [];
-    const out: Array<{
-        concessionName: string;
-        rolNacionalMinero?: string;
-        surfaceHa?: number | null;
-        expiryDate?: string | null;
-        sourcePage?: number | null;
-    }> = [];
+    const sanitized: Array<CanonicalConcessionCoveredItem> = [];
     for (const item of raw) {
         if (typeof item === 'string') {
             const name = coerceOptionalString(item, 180);
             if (name) {
-                if (out.length >= 60) {
-                    recordTruncatedCollection(truncatedCollections, collectionName);
-                    break;
-                }
-                out.push({ concessionName: name });
+                sanitized.push({ concessionName: name });
             }
             continue;
         }
         if (!isPlainObjectRecord(item)) continue;
         const concessionName = coerceOptionalString(item.concessionName ?? item.name, 180);
         if (!concessionName) continue;
-        if (out.length >= 60) {
-            recordTruncatedCollection(truncatedCollections, collectionName);
-            break;
-        }
         const rolNacionalMinero = coerceOptionalString(item.rolNacionalMinero ?? item.rol, 64);
         const surfaceHa = coerceNumberValue(item.surfaceHa, { nonnegative: true, max: 1_000_000 });
         const expiryDate = normalizeIsoDateString(item.expiryDate);
         const sourcePage = coerceNumberValue(item.sourcePage, { integer: true, min: 1 });
-        out.push({
+        sanitized.push({
             concessionName,
             ...(rolNacionalMinero ? { rolNacionalMinero } : {}),
             ...(surfaceHa !== undefined ? { surfaceHa } : {}),
@@ -718,6 +847,11 @@ export function sanitizeConcessionsCoveredArray(
             ...(sourcePage !== undefined ? { sourcePage } : {}),
         });
     }
-    return out;
+    const canonical = canonicalizeConcessionsCovered(sanitized);
+    if (canonical.length > 60) {
+        recordTruncatedCollection(truncatedCollections, collectionName);
+        return canonical.slice(0, 60);
+    }
+    return canonical;
 }
 

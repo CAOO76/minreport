@@ -8,10 +8,13 @@ import {
     type InlineMediaPart,
 } from '../../resilient-ai-client';
 import {
+    canonicalizeConcessionsCovered,
     clampPageNumber,
     coerceNumberValue,
     isEmptyRawScalar,
     isPlainObjectRecord,
+    normalizeCompactRolNacional,
+    normalizeConcessionNameCanonical,
     normalizeIsoDateOrNull,
     parseDateMs,
     sanitizeStringArray,
@@ -1335,50 +1338,60 @@ export function mergeRawObjectsConservatively(
         );
     }
     if (Array.isArray(merged.concessionsCovered)) {
-        // Merge por clave (concessionName|rolNacionalMinero) preservando superficie y vencimiento de todas las pertenencias
-        const mergedConcessions: Array<Record<string, any>> = [];
-        const byKey = new Map<string, Record<string, any>>();
-        for (const rawC of merged.concessionsCovered) {
-            if (!isPlainObjectRecord(rawC)) continue;
-            const k = `${normSig(rawC.concessionName)}|${normSig(rawC.rolNacionalMinero)}`;
-            const existingC = byKey.get(k);
-            if (!existingC) {
-                const clone = { ...rawC };
-                byKey.set(k, clone);
-                mergedConcessions.push(clone);
-            } else {
-                if ((existingC.surfaceHa === undefined || existingC.surfaceHa === null) && rawC.surfaceHa !== undefined && rawC.surfaceHa !== null) {
-                    existingC.surfaceHa = rawC.surfaceHa;
-                }
-                if (!existingC.expiryDate && rawC.expiryDate) {
-                    existingC.expiryDate = rawC.expiryDate;
-                } else if (existingC.expiryDate && rawC.expiryDate && existingC.expiryDate !== rawC.expiryDate) {
-                    // Distintos vencimientos para la misma pertenencia -> conservar ambos en expiryByConcession
-                    if (!Array.isArray(merged.expiryByConcession)) merged.expiryByConcession = [];
-                    merged.expiryByConcession.push({
-                        concessionName: existingC.concessionName,
-                        ...(existingC.rolNacionalMinero ? { rolNacionalMinero: existingC.rolNacionalMinero } : {}),
-                        ...(existingC.surfaceHa !== undefined ? { surfaceHa: existingC.surfaceHa } : {}),
-                        expiryDate: existingC.expiryDate,
-                        ...(existingC.sourcePage ? { sourcePage: existingC.sourcePage } : {}),
-                    });
-                    merged.expiryByConcession.push({
-                        concessionName: rawC.concessionName,
-                        ...(rawC.rolNacionalMinero ? { rolNacionalMinero: rawC.rolNacionalMinero } : {}),
-                        ...(rawC.surfaceHa !== undefined ? { surfaceHa: rawC.surfaceHa } : {}),
-                        expiryDate: rawC.expiryDate,
-                        ...(rawC.sourcePage ? { sourcePage: rawC.sourcePage } : {}),
-                    });
-                }
-                if (!existingC.sourcePage && rawC.sourcePage) {
-                    existingC.sourcePage = rawC.sourcePage;
-                }
+        const rawRecords = merged.concessionsCovered
+            .filter(
+                (rawC: any) =>
+                    isPlainObjectRecord(rawC) &&
+                    typeof rawC.concessionName === 'string' &&
+                    rawC.concessionName.trim().length > 0
+            )
+            .map((rawC: any) => ({ ...rawC, concessionName: String(rawC.concessionName).trim() }));
+
+        const canonicalConcessions = canonicalizeConcessionsCovered(rawRecords);
+
+        // Si distintas ventanas reportaron vencimientos diferentes para la misma concesión canónica,
+        // preservar ambos en expiryByConcession[]
+        for (const rawC of rawRecords) {
+            if (!rawC.expiryDate) continue;
+            const rawCompactRol = normalizeCompactRolNacional(rawC.rolNacionalMinero);
+            const rawCanonName = normalizeConcessionNameCanonical(rawC.concessionName);
+            const matchedCanon = canonicalConcessions.find((cc) => {
+                const ccRol = normalizeCompactRolNacional(cc.rolNacionalMinero);
+                const ccName = normalizeConcessionNameCanonical(cc.concessionName);
+                if (rawCompactRol && ccRol) return rawCompactRol === ccRol;
+                return Boolean(rawCanonName && ccName && rawCanonName === ccName);
+            });
+            if (matchedCanon && matchedCanon.expiryDate && matchedCanon.expiryDate !== rawC.expiryDate) {
+                if (!Array.isArray(merged.expiryByConcession)) merged.expiryByConcession = [];
+                merged.expiryByConcession.push({
+                    concessionName: matchedCanon.concessionName,
+                    ...(matchedCanon.rolNacionalMinero
+                        ? { rolNacionalMinero: matchedCanon.rolNacionalMinero }
+                        : {}),
+                    ...(matchedCanon.surfaceHa !== undefined ? { surfaceHa: matchedCanon.surfaceHa } : {}),
+                    expiryDate: matchedCanon.expiryDate,
+                    ...(matchedCanon.sourcePage ? { sourcePage: matchedCanon.sourcePage } : {}),
+                });
+                merged.expiryByConcession.push({
+                    concessionName: rawC.concessionName,
+                    ...(rawC.rolNacionalMinero || matchedCanon.rolNacionalMinero
+                        ? { rolNacionalMinero: rawC.rolNacionalMinero || matchedCanon.rolNacionalMinero }
+                        : {}),
+                    ...(rawC.surfaceHa !== undefined
+                        ? { surfaceHa: rawC.surfaceHa }
+                        : matchedCanon.surfaceHa !== undefined
+                        ? { surfaceHa: matchedCanon.surfaceHa }
+                        : {}),
+                    expiryDate: rawC.expiryDate,
+                    ...(rawC.sourcePage ? { sourcePage: rawC.sourcePage } : {}),
+                });
             }
         }
-        merged.concessionsCovered = mergedConcessions;
+
+        merged.concessionsCovered = canonicalConcessions;
 
         // Propagar expiryByConcession[] desde todas las concesiones cubiertas con vencimiento
-        const derivedEntries = mergedConcessions
+        const derivedEntries = canonicalConcessions
             .filter((c) => Boolean(c.concessionName) && Boolean(c.expiryDate))
             .map((c) => ({
                 concessionName: c.concessionName,
@@ -1395,10 +1408,62 @@ export function mergeRawObjectsConservatively(
         }
     }
     if (Array.isArray(merged.expiryByConcession)) {
-        merged.expiryByConcession = deduplicateObjectsBySignature(
-            merged.expiryByConcession,
-            (c) => `${normSig(c?.concessionName)}|${normSig(c?.rolNacionalMinero)}|${normSig(c?.expiryDate)}`
-        );
+        const validEntries = merged.expiryByConcession
+            .filter(
+                (e: any) =>
+                    isPlainObjectRecord(e) &&
+                    typeof e.concessionName === 'string' &&
+                    e.concessionName.trim().length > 0
+            )
+            .map((e: any) => ({ ...e, concessionName: String(e.concessionName).trim() }));
+
+        const groupedByExpiry = new Map<string, Array<Record<string, any>>>();
+        for (const entry of validEntries) {
+            const expKey = normalizeIsoDateOrNull(entry.expiryDate) || '';
+            const bucket = groupedByExpiry.get(expKey) ?? [];
+            bucket.push(entry);
+            groupedByExpiry.set(expKey, bucket);
+        }
+
+        const coalescedExpiry: Array<Record<string, any>> = [];
+        for (const [expKey, bucket] of groupedByExpiry.entries()) {
+            if (!expKey) continue;
+            coalescedExpiry.push(...canonicalizeConcessionsCovered(bucket as any));
+        }
+
+        const undatedBucket = groupedByExpiry.get('') ?? [];
+        if (undatedBucket.length > 0) {
+            const canonicalUndated = canonicalizeConcessionsCovered(undatedBucket as any);
+            for (const u of canonicalUndated) {
+                const uRol = normalizeCompactRolNacional(u.rolNacionalMinero);
+                const uName = normalizeConcessionNameCanonical(u.concessionName);
+                const existingDated = coalescedExpiry.filter((d) => {
+                    const dRol = normalizeCompactRolNacional(d.rolNacionalMinero);
+                    const dName = normalizeConcessionNameCanonical(d.concessionName);
+                    if (uRol && dRol) return uRol === dRol;
+                    if (uRol && !dRol) return Boolean(uName && dName && uName === dName);
+                    return Boolean(uName && dName && uName === dName);
+                });
+                if (existingDated.length === 1) {
+                    const target = existingDated[0];
+                    if (!target.rolNacionalMinero && u.rolNacionalMinero) {
+                        target.rolNacionalMinero = u.rolNacionalMinero;
+                    }
+                    if (
+                        (target.surfaceHa === undefined || target.surfaceHa === null) &&
+                        typeof u.surfaceHa === 'number'
+                    ) {
+                        target.surfaceHa = u.surfaceHa;
+                    }
+                    if (!target.sourcePage && u.sourcePage) {
+                        target.sourcePage = u.sourcePage;
+                    }
+                } else if (existingDated.length === 0) {
+                    coalescedExpiry.push(u);
+                }
+            }
+        }
+        merged.expiryByConcession = coalescedExpiry;
     }
     if (Array.isArray(merged.concessionVerticesUtm)) {
         merged.concessionVerticesUtm = deduplicateObjectsBySignature(
@@ -1527,7 +1592,7 @@ export async function runSegmentedOrSingleStructuredExtraction<T>(params: {
         });
 
         const { data } = await ResilientAIClient.generateStructured(
-            {
+            ResilientAIClient.markRequestPreSanitized({
                 module: 'core',
                 tenantId: params.tenantId,
                 dataClassification: 'TENANT_PRIVATE',
@@ -1543,7 +1608,7 @@ export async function runSegmentedOrSingleStructuredExtraction<T>(params: {
                         ? params.singlePassMedia
                         : undefined,
                 prompt,
-            },
+            }),
             params.zodSchema
         );
         return { data, usedSegmentedWindows: false };
@@ -1604,7 +1669,7 @@ export async function runSegmentedOrSingleStructuredExtraction<T>(params: {
 
                 try {
                     const { data } = await ResilientAIClient.generateStructured(
-                        {
+                        ResilientAIClient.markRequestPreSanitized({
                             module: 'core',
                             tenantId: params.tenantId,
                             dataClassification: 'TENANT_PRIVATE',
@@ -1617,7 +1682,7 @@ export async function runSegmentedOrSingleStructuredExtraction<T>(params: {
                             fileParts: filePartsPayload,
                             media: mediaPayload,
                             prompt,
-                        },
+                        }),
                         params.zodSchema
                     );
 
