@@ -137,24 +137,62 @@ async function testVerbatimFieldVerifierGatingAndDiscrepancies(): Promise<void> 
     assert.equal(expiryReq.bypassCache, true);
     assert.equal(expiryReq.tenantId, 'tenant-faena-a');
 
-    // 7. Campo crítico RUT (ownerTaxId) con confianza null -> tokenizado antes de enviar y confirmado
+    // 7. Campo crítico RUT (ownerTaxId) con confianza null y MATCH determinista -> cortocircuito 0-tokens
     const rutCheck = await verifier.verifyField({
         fieldPath: 'tenure.ownerTaxId',
         value: '76.000.000-0',
         verbatimExcerpt: 'Propiedad inscrita a nombre de titular RUT 76.000.000-0.',
         confidence: null,
     });
-    assert.equal(rutCheck.modelCalled, true);
+    assert.equal(rutCheck.triggered, true);
+    assert.equal(rutCheck.modelCalled, false, 'MATCH determinista debe cortocircuitar con 0 tokens');
     assert.equal(rutCheck.verdict, 'CONFIRMED');
     assert.equal(rutCheck.requiresManualReview, false);
     assert.equal(rutCheck.deterministicCheck?.status, 'MATCH');
+
+    // 7b. Campo crítico RUT con MISMATCH determinista -> invoca modelo con RUT tokenizado (Ley N° 21.719)
+    const rutMismatchCallsBefore = capturedCalls.length;
+    const rutMismatchCheck = await verifier.verifyField({
+        fieldPath: 'tenure.ownerTaxId',
+        value: '76.000.000-0',
+        verbatimExcerpt: 'Propiedad inscrita a nombre de titular RUT 12.345.678-5.',
+        confidence: null,
+    });
+    assert.equal(rutMismatchCheck.modelCalled, true);
+    assert.equal(rutMismatchCheck.deterministicCheck?.status, 'MISMATCH');
+    assert.equal(rutMismatchCheck.verdict, 'DISCREPANCY');
+    assert.equal(rutMismatchCheck.requiresManualReview, true);
     assert.equal(
-        capturedCalls[1].request.prompt.includes('76.000.000-0'),
+        capturedCalls[rutMismatchCallsBefore].request.prompt.includes('76.000.000-0'),
         false,
-        'El RUT real debe tokenizarse antes de salir en el prompt (Ley N° 21.719)'
+        'El RUT propuesto debe tokenizarse antes de salir en el prompt (Ley N° 21.719)'
+    );
+    assert.equal(
+        capturedCalls[rutMismatchCallsBefore].request.prompt.includes('12.345.678-5'),
+        false,
+        'El RUT de la cita debe tokenizarse antes de salir en el prompt (Ley N° 21.719)'
     );
 
-    // 8. Campo crítico CLP con confianza null -> confirmado
+    // 7c. Campo crítico RUT con INVALID_FORMAT determinista -> cortocircuito 0-tokens fail-closed
+    const rutInvalidCallsBefore = capturedCalls.length;
+    const rutInvalidCheck = await verifier.verifyField({
+        fieldPath: 'tenure.ownerTaxId',
+        value: '76.000.000-9',
+        verbatimExcerpt: 'Propiedad inscrita a nombre de titular RUT 76.000.000-0.',
+        confidence: null,
+    });
+    assert.equal(rutInvalidCheck.triggered, true);
+    assert.equal(
+        rutInvalidCheck.modelCalled,
+        false,
+        'INVALID_FORMAT determinista debe cortocircuitar con 0 tokens'
+    );
+    assert.equal(rutInvalidCheck.deterministicCheck?.status, 'INVALID_FORMAT');
+    assert.equal(rutInvalidCheck.verdict, 'DISCREPANCY');
+    assert.equal(rutInvalidCheck.requiresManualReview, true);
+    assert.equal(capturedCalls.length, rutInvalidCallsBefore);
+
+    // 8. Campo crítico CLP con confianza null y MATCH determinista -> cortocircuito 0-tokens
     const clpCheck = await verifier.verifyField({
         fieldPath: 'tgrPatent.totalPagadoClp',
         value: '1250000',
@@ -162,8 +200,10 @@ async function testVerbatimFieldVerifierGatingAndDiscrepancies(): Promise<void> 
         verbatimExcerpt: 'Total pagado en tesorería: $ 1.250.000 CLP.',
         confidence: null,
     });
-    assert.equal(clpCheck.modelCalled, true);
+    assert.equal(clpCheck.triggered, true);
+    assert.equal(clpCheck.modelCalled, false, 'MATCH determinista CLP debe cortocircuitar con 0 tokens');
     assert.equal(clpCheck.verdict, 'CONFIRMED');
+    assert.equal(clpCheck.requiresManualReview, false);
     assert.equal(clpCheck.deterministicCheck?.status, 'MATCH');
 
     // 9. Fail-closed determinista: aunque el modelo dijera CONFIRMED, mismatch numérico (TPM) prevalece
