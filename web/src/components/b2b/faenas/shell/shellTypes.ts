@@ -4,7 +4,19 @@ import type {
     PillarFinding,
     PillarFindingsBucketKey,
 } from '../../../../contracts/mining-projects.contracts';
-import { isConflictFindingKind, resolveAlertTargetTab, type FaenaTab } from '../faenasFormTypes';
+import {
+    isConflictFindingKind,
+    isIssueStatusResolved,
+    resolveAlertTargetTab,
+    type FaenaTab,
+    type PendingStepUpAction,
+} from '../faenasFormTypes';
+
+export type PendingStepUpActionWithKeyword = PendingStepUpAction & {
+    confirmationKeyword?: 'ACTUALIZAR' | 'RENOVAR';
+    restoreOnFinish?: PendingStepUpActionWithKeyword | null;
+    onCancelAction?: () => void;
+};
 
 export type ShellTab =
     | 'OVERVIEW'
@@ -35,6 +47,7 @@ export type UploadingDocBucket =
     | 'INSTRUMENTO'
     | 'ENAMI'
     | 'PODERES_COMPRA'
+    | 'ACLARACION_DOCUMENTAL'
     | null;
 
 export type StructuredPatchScope =
@@ -107,13 +120,10 @@ export function computeTabIndicatorStatus(params: {
     const bucketKey = TAB_TO_BUCKET[tabId];
     const bucket = bucketKey ? project?.findingsSummary?.byPillar?.[bucketKey] : undefined;
     const tabFindings = projectFindings.filter(
-        (f) =>
-            f.remediationTab === tabId &&
-            f.status !== 'RESOLVED_BY_DOC' &&
-            f.status !== 'RESOLVED_AUTO'
+        (f) => f.remediationTab === tabId && !isIssueStatusResolved(f.status)
     );
     const tabAlerts = projectAlerts.filter(
-        (a) => a.status !== 'RESOLVED' && resolveAlertTargetTab(a) === tabId
+        (a) => !isIssueStatusResolved(a.status) && resolveAlertTargetTab(a) === tabId
     );
     const hasException =
         Boolean(

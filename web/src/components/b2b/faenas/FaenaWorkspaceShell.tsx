@@ -18,6 +18,7 @@ import FaenaPoderesCompraTab from './FaenaPoderesCompraTab';
 import {
     extractCoordsFromProject,
     extractUtmFromProject,
+    isIssueStatusResolved,
     resolveAlertTargetTab,
     type FaenaTab,
 } from './faenasFormTypes';
@@ -243,9 +244,11 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
 
                 {!readOnly && (
                     <AdminStepUpOtpModal
+                        key={ws.stepUpModalKey}
                         open={Boolean(ws.pendingStepUp)}
                         accountId={accountId}
                         actionType={ws.pendingStepUp?.actionType || 'OTHER'}
+                        confirmationKeyword={ws.pendingStepUp?.confirmationKeyword}
                         title={ws.pendingStepUp?.title}
                         description={ws.pendingStepUp?.description}
                         payloadForHash={ws.pendingStepUp?.payloadForHash}
@@ -256,9 +259,7 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                         extraContent={ws.pendingStepUp?.extraContent}
                         loading={ws.executingStepUp}
                         onConfirmed={ws.handleStepUpConfirmed}
-                        onCancel={() => {
-                            if (!ws.executingStepUp) ws.setPendingStepUp(null);
-                        }}
+                        onCancel={ws.handleCancelStepUp}
                     />
                 )}
             </div>
@@ -269,11 +270,11 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
     const { project, projectAlerts, projectFindings, detail, activeTab, focusedFindingId } = ws;
     const isDraft = project?.lifecycleState === 'DRAFT';
     const eligibility = project
-        ? resolveProjectRealEligibility(project, projectAlerts)
+        ? resolveProjectRealEligibility(project, projectAlerts, projectFindings)
         : 'DESIGN_ONLY';
     const isBlockedLegal = !isDraft && eligibility === 'BLOCKED_LEGAL';
     const openCriticalCount = projectAlerts.filter(
-        (a) => a.status !== 'RESOLVED' && a.severity === 'CRITICAL'
+        (a) => !isIssueStatusResolved(a.status) && a.severity === 'CRITICAL'
     ).length;
 
     const primaryRol =
@@ -303,11 +304,13 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
     ];
 
     const getFindingsForTab = (tabId: ShellTab): PillarFinding[] =>
-        projectFindings.filter((f) => f.remediationTab === tabId);
+        projectFindings.filter(
+            (f) => f.remediationTab === tabId && !isIssueStatusResolved(f.status)
+        );
 
     const getAlertsForTab = (tabId: ShellTab): ComplianceAlert[] =>
         projectAlerts.filter(
-            (a) => a.status !== 'RESOLVED' && resolveAlertTargetTab(a) === tabId
+            (a) => !isIssueStatusResolved(a.status) && resolveAlertTargetTab(a) === tabId
         );
 
     const getTabIndicatorStatus = (tabId: ShellTab) =>
@@ -338,6 +341,7 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
 
     const isAnyBusy =
         ws.loadingDetail ||
+        ws.refreshingDetail ||
         docs.reprocessingCas ||
         docs.savingThirdPartyManual ||
         docs.uploadingDocKind !== null;
@@ -452,7 +456,7 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                 </div>
             )}
 
-            {project && !ws.loadingDetail && (
+            {project && (!ws.loadingDetail || Boolean(detail)) && (
                 <>
                     <nav
                         aria-label={project.projectName}
@@ -512,6 +516,9 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                                 }
                                 onNavigateTab={handleNavigateTab}
                                 onJumpToTab={handleJumpToTab}
+                                onResolveTemporalConflict={
+                                    readOnly ? undefined : ws.handleResolveTemporalConflict
+                                }
                                 form={readOnly ? undefined : ws.generalForm}
                                 setForm={readOnly ? undefined : ws.setGeneralForm}
                                 onSubmit={readOnly ? undefined : ws.handleSubmitGeneralUpdate}
@@ -527,7 +534,7 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                                 findings={getFindingsForTab('DOMINIO')}
                                 alerts={getAlertsForTab('DOMINIO')}
                                 focusedFindingId={focusedFindingId}
-                                pdfJobProgress={docs.pdfJobsByTab.DOMINIO ?? null}
+                                pdfJobProgress={null}
                                 onRetryPdfJob={
                                     readOnly
                                         ? undefined
@@ -557,7 +564,7 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                                 findings={getFindingsForTab('PATENTE')}
                                 alerts={getAlertsForTab('PATENTE')}
                                 focusedFindingId={focusedFindingId}
-                                pdfJobProgress={docs.pdfJobsByTab.PATENTE ?? null}
+                                pdfJobProgress={null}
                                 onRetryPdfJob={
                                     readOnly
                                         ? undefined
@@ -595,7 +602,7 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                                 findings={getFindingsForTab('TIPO_USO')}
                                 alerts={getAlertsForTab('TIPO_USO')}
                                 focusedFindingId={focusedFindingId}
-                                pdfJobProgress={docs.pdfJobsByTab.TIPO_USO ?? null}
+                                pdfJobProgress={null}
                                 onRetryPdfJob={
                                     readOnly
                                         ? undefined
@@ -621,6 +628,9 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                                 onSaveThirdPartyManual={
                                     readOnly ? undefined : docs.handleSaveThirdPartyManual
                                 }
+                                onConfirmThirdPartyRenewal={
+                                    readOnly ? undefined : ws.handleConfirmThirdPartyRenewal
+                                }
                                 onReprocess={readOnly ? undefined : docs.handleReprocessCas}
                             />
                         )}
@@ -633,7 +643,7 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                                 findings={getFindingsForTab('INSTRUMENTO')}
                                 alerts={getAlertsForTab('INSTRUMENTO')}
                                 focusedFindingId={focusedFindingId}
-                                pdfJobProgress={docs.pdfJobsByTab.INSTRUMENTO ?? null}
+                                pdfJobProgress={null}
                                 onRetryPdfJob={
                                     readOnly
                                         ? undefined
@@ -646,12 +656,14 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                                 onJumpToTab={handleJumpToTab}
                                 readOnly={readOnly}
                                 uploading={docs.uploadingDocKind === 'INSTRUMENTO'}
+                                reprocessing={docs.reprocessingCas}
                                 onUploadInstrumentPdf={
                                     readOnly
                                         ? undefined
                                         : (file) =>
                                               docs.handleContextualPdfUpload('INSTRUMENTO', file)
                                 }
+                                onReprocess={readOnly ? undefined : docs.handleReprocessCas}
                             />
                         )}
 
@@ -665,7 +677,7 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                                 findings={getFindingsForTab('ENAMI')}
                                 alerts={getAlertsForTab('ENAMI')}
                                 focusedFindingId={focusedFindingId}
-                                pdfJobProgress={docs.pdfJobsByTab.ENAMI ?? null}
+                                pdfJobProgress={null}
                                 onRetryPdfJob={
                                     readOnly
                                         ? undefined
@@ -676,12 +688,14 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                                 readOnly={readOnly}
                                 hidePrivateEconomicTerms={readOnly}
                                 uploading={docs.uploadingDocKind === 'ENAMI'}
+                                reprocessing={docs.reprocessingCas}
                                 onUploadEnamiPdf={
                                     readOnly
                                         ? undefined
                                         : (file, category) =>
                                               docs.handleContextualPdfUpload(category, file)
                                 }
+                                onReprocess={readOnly ? undefined : docs.handleReprocessCas}
                                 onNavigateTab={handleNavigateTab}
                             />
                         )}
@@ -698,7 +712,7 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                                 findings={getFindingsForTab('PODERES_COMPRA')}
                                 alerts={getAlertsForTab('PODERES_COMPRA')}
                                 focusedFindingId={focusedFindingId}
-                                pdfJobProgress={docs.pdfJobsByTab.PODERES_COMPRA ?? null}
+                                pdfJobProgress={null}
                                 onRetryPdfJob={
                                     readOnly
                                         ? undefined
@@ -712,12 +726,14 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                                 readOnly={readOnly}
                                 hidePrivateEconomicTerms={readOnly}
                                 uploading={docs.uploadingDocKind === 'PODERES_COMPRA'}
+                                reprocessing={docs.reprocessingCas}
                                 onUploadOfftakePdf={
                                     readOnly
                                         ? undefined
                                         : (file, category) =>
                                               docs.handleContextualPdfUpload(category, file)
                                 }
+                                onReprocess={readOnly ? undefined : docs.handleReprocessCas}
                             />
                         )}
 
@@ -759,9 +775,11 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
 
             {!readOnly && (
                 <AdminStepUpOtpModal
+                    key={ws.stepUpModalKey}
                     open={Boolean(ws.pendingStepUp)}
                     accountId={accountId}
                     actionType={ws.pendingStepUp?.actionType || 'OTHER'}
+                    confirmationKeyword={ws.pendingStepUp?.confirmationKeyword}
                     title={ws.pendingStepUp?.title}
                     description={ws.pendingStepUp?.description}
                     payloadForHash={ws.pendingStepUp?.payloadForHash}
@@ -772,9 +790,7 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                     extraContent={ws.pendingStepUp?.extraContent}
                     loading={ws.executingStepUp}
                     onConfirmed={ws.handleStepUpConfirmed}
-                    onCancel={() => {
-                        if (!ws.executingStepUp) ws.setPendingStepUp(null);
-                    }}
+                    onCancel={ws.handleCancelStepUp}
                 />
             )}
         </div>

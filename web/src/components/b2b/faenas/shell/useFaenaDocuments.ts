@@ -5,6 +5,7 @@ import {
     type CommitHitlDocumentExtendedPayload,
     type MiningProjectDetailResponse,
     type PdfIngestionJobResponse,
+    type ReprocessProjectCasResult,
 } from '../../../../services/b2bProjectsService';
 import type {
     MiningTenure,
@@ -14,7 +15,6 @@ import type { ThirdPartyManualDraft } from '../FaenaTipoUsoTab';
 import {
     formatCasTelemetry,
     type PdfJobProgressView,
-    type PendingStepUpAction,
 } from '../faenasFormTypes';
 import {
     buildThirdPartyManualDiff,
@@ -24,6 +24,7 @@ import {
 import { buildContextualDocumentReview } from './faenaCommitPayloadBuilder';
 import type {
     ContextualUploadKind,
+    PendingStepUpActionWithKeyword,
     ShellTab,
     UploadingDocBucket,
 } from './shellTypes';
@@ -35,8 +36,10 @@ export interface UseFaenaDocumentsParams {
     detail: MiningProjectDetailResponse | null;
     readOnly: boolean;
     refreshAfterMutation: (pid: string) => Promise<void>;
-    reprocessProjectCasFn: (pid: string, accId: string) => Promise<unknown>;
-    setPendingStepUp: React.Dispatch<React.SetStateAction<PendingStepUpAction | null>>;
+    reprocessProjectCasFn: (pid: string, accId: string) => Promise<ReprocessProjectCasResult>;
+    setPendingStepUp: React.Dispatch<
+        React.SetStateAction<PendingStepUpActionWithKeyword | null>
+    >;
     setErrorMsg: React.Dispatch<React.SetStateAction<string | null>>;
     setNoticeMsg: React.Dispatch<React.SetStateAction<string | null>>;
 }
@@ -77,6 +80,15 @@ export function useFaenaDocuments(params: UseFaenaDocumentsParams) {
         setLastTelemetryByTab({});
     }, []);
 
+    const clearPdfJobForTab = useCallback((tab: ShellTab) => {
+        setPdfJobsByTab((prev) => {
+            if (!prev[tab]) return prev;
+            const next = { ...prev };
+            delete next[tab];
+            return next;
+        });
+    }, []);
+
     const updatePdfJobProgress = useCallback((tab: ShellTab, job: PdfIngestionJobResponse) => {
         setPdfJobsByTab((prev) => ({
             ...prev,
@@ -101,7 +113,7 @@ export function useFaenaDocuments(params: UseFaenaDocumentsParams) {
                     { accountId }
                 );
                 updatePdfJobProgress(tab, initial);
-                await b2bProjectsService.pollPdfIngestionJobUntilSettled(
+                const settled = await b2bProjectsService.pollPdfIngestionJobUntilSettled(
                     selectedProjectId,
                     initial,
                     {
@@ -109,6 +121,12 @@ export function useFaenaDocuments(params: UseFaenaDocumentsParams) {
                         onJobProgress: (prog) => updatePdfJobProgress(tab, prog),
                     }
                 );
+                if (
+                    String(settled.status || '').toUpperCase() === 'COMPLETED' &&
+                    settled.pagesFailed === 0
+                ) {
+                    clearPdfJobForTab(tab);
+                }
                 await refreshAfterMutation(selectedProjectId);
             } catch (err: any) {
                 setErrorMsg(err?.message || t('b2b_digest.err_extract'));
@@ -116,6 +134,7 @@ export function useFaenaDocuments(params: UseFaenaDocumentsParams) {
         },
         [
             accountId,
+            clearPdfJobForTab,
             readOnly,
             refreshAfterMutation,
             selectedProjectId,
@@ -142,7 +161,7 @@ export function useFaenaDocuments(params: UseFaenaDocumentsParams) {
             pendingClarificationTargetRef.current = null;
             if (!file || !target || !selectedProjectId || !detail?.project || readOnly) return;
 
-            setUploadingDocKind('CONTRATO_TERCERO');
+            setUploadingDocKind('ACLARACION_DOCUMENTAL');
             setErrorMsg(null);
             try {
                 const uploaded = await b2bProjectsService.digestAndUploadLegalPdf(file, {
@@ -154,14 +173,16 @@ export function useFaenaDocuments(params: UseFaenaDocumentsParams) {
                     CommitHitlDocumentExtendedPayload,
                     'confirmationKeyword' | 'stepUpProof'
                 > = {
-                    documentCategory: 'OTRO',
-                    slotHint: 'P5_CLARIFICATION',
+                    documentCategory: 'ACLARACION_DOCUMENTAL',
+                    slotHint: 'ACLARACION_DOCUMENTAL',
                     accessTier: 'CONTRACTUAL_PRIVATE',
                     casSha256: uploaded.sha256,
                     originalFilename: uploaded.filename,
                     originalBytes: uploaded.originalBytes,
                     optimizedBytes: uploaded.optimizedBytes,
                     savingsPct: uploaded.savingsPct,
+                    linkedFindingId: target.findingId,
+                    linkedAlertCode: target.ruleCode,
                     approvedFacts: [],
                     approvedDeadlines: [],
                     approvedStructuredPatch: {
@@ -171,11 +192,13 @@ export function useFaenaDocuments(params: UseFaenaDocumentsParams) {
                         documentTitle: file.name,
                     },
                 };
-                setPendingStepUp({
+                setPendingStepUp((prevPending) => ({
                     actionType: 'DOCUMENT_COMMIT_HITL',
+                    confirmationKeyword: 'ACTUALIZAR',
                     title: t('b2b_faenas.attach_clarification_aria'),
                     description: `${target.title} · ${uploaded.filename}`,
                     payloadForHash: commitPayload,
+                    restoreOnFinish: prevPending?.restoreOnFinish ?? prevPending ?? null,
                     execute: async (res) => {
                         await b2bProjectsService.commitHitlDocument(
                             selectedProjectId,
@@ -189,7 +212,7 @@ export function useFaenaDocuments(params: UseFaenaDocumentsParams) {
                         setNoticeMsg(t('b2b_faenas.clarification_attached_ok'));
                         await refreshAfterMutation(selectedProjectId);
                     },
-                });
+                }));
             } catch (err: any) {
                 setErrorMsg(err?.message || t('b2b_digest.err_extract'));
             } finally {
@@ -215,9 +238,27 @@ export function useFaenaDocuments(params: UseFaenaDocumentsParams) {
         setErrorMsg(null);
         setNoticeMsg(null);
         try {
-            await reprocessProjectCasFn(selectedProjectId, accountId);
+            const res = await reprocessProjectCasFn(selectedProjectId, accountId);
             await refreshAfterMutation(selectedProjectId);
-            setNoticeMsg(t('b2b_faenas.reprocess_cas_done'));
+            const errorCount = typeof res?.errorCount === 'number' ? res.errorCount : 0;
+            const skippedCount = typeof res?.skippedCount === 'number' ? res.skippedCount : 0;
+            const processedCount =
+                typeof res?.processedCount === 'number' ? res.processedCount : 0;
+            if (errorCount > 0 || skippedCount > 0) {
+                setErrorMsg(
+                    t('b2b_faenas.reprocess_partial_warn', {
+                        processed: processedCount,
+                        skipped: skippedCount,
+                        errors: errorCount,
+                        defaultValue:
+                            errorCount > 0
+                                ? `Reproceso parcial: ${processedCount} procesados, ${skippedCount} omitidos, ${errorCount} con error.`
+                                : `Reproceso parcial: ${processedCount} procesados y ${skippedCount} omitidos.`,
+                    })
+                );
+            } else {
+                setNoticeMsg(t('b2b_faenas.reprocess_cas_done'));
+            }
         } catch (err: any) {
             setErrorMsg(err?.message || t('b2b_faenas.reprocess_cas_err'));
         } finally {
@@ -395,6 +436,13 @@ export function useFaenaDocuments(params: UseFaenaDocumentsParams) {
                 };
                 let ext: Awaited<ReturnType<typeof b2bProjectsService.extractProjectDocument>>;
                 let extractedMediaList: NonNullable<typeof ext.extractedMedia> = [];
+                const settledJobBox: { current: PdfIngestionJobResponse | null } = {
+                    current: null,
+                };
+                const handleTabJobProgress = (job: PdfIngestionJobResponse) => {
+                    settledJobBox.current = job;
+                    updatePdfJobProgress(uploadTab, job);
+                };
 
                 if (isEnamiUploadKind(kind)) {
                     const res = await b2bProjectsService.uploadEnamiPdf(
@@ -402,7 +450,7 @@ export function useFaenaDocuments(params: UseFaenaDocumentsParams) {
                         file,
                         kind,
                         accountId,
-                        (job) => updatePdfJobProgress(uploadTab, job)
+                        handleTabJobProgress
                     );
                     uploaded = res.uploaded;
                     ext = res.extraction;
@@ -413,7 +461,7 @@ export function useFaenaDocuments(params: UseFaenaDocumentsParams) {
                         file,
                         kind,
                         accountId,
-                        (job) => updatePdfJobProgress(uploadTab, job)
+                        handleTabJobProgress
                     );
                     uploaded = res.uploaded;
                     ext = res.extraction;
@@ -462,13 +510,26 @@ export function useFaenaDocuments(params: UseFaenaDocumentsParams) {
                             projectNameDraft: detail.project.projectName,
                             harvestVisuals: kind === 'INSTRUMENTO',
                         },
-                        accountId
+                        {
+                            accountId,
+                            projectId: selectedProjectId,
+                            onJobProgress: handleTabJobProgress,
+                        }
                     );
                     ext = preview.extraction;
                     extractedMediaList =
                         preview.extractedMedia?.length > 0
                             ? preview.extractedMedia
                             : ext.extractedMedia || ext.instrumentDigest?.extractedMedia || [];
+                }
+
+                const lastSettledJob = settledJobBox.current;
+                if (
+                    lastSettledJob &&
+                    String(lastSettledJob.status || '').toUpperCase() === 'COMPLETED' &&
+                    lastSettledJob.pagesFailed === 0
+                ) {
+                    clearPdfJobForTab(uploadTab);
                 }
 
                 const effectiveTenure = targetTenure || detail.tenures[0] || null;
@@ -526,6 +587,7 @@ export function useFaenaDocuments(params: UseFaenaDocumentsParams) {
                             },
                             accountId
                         );
+                        clearPdfJobForTab(uploadTab);
                         setNoticeMsg(
                             telemetryLine
                                 ? `${t('b2b_faenas.saved_ok')} · ${telemetryLine}`
@@ -542,6 +604,7 @@ export function useFaenaDocuments(params: UseFaenaDocumentsParams) {
         },
         [
             accountId,
+            clearPdfJobForTab,
             detail?.project,
             detail?.tenures,
             readOnly,

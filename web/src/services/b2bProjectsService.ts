@@ -1,4 +1,4 @@
-import { ZodError } from 'zod';
+import { z, ZodError } from 'zod';
 import i18n from '../i18n';
 import { auth } from '../config/firebase';
 import { getApiUrl } from '../utils/network';
@@ -9,6 +9,7 @@ import {
     type ClarificationResolutionStatus,
     CommitHitlDocumentPayloadSchema,
     ComplianceAlertSchema,
+    ConfirmThirdPartyRenewalPayloadSchema,
     CorporateKycLevel1Schema,
     CreateDraftProjectPayloadSchema,
     CreateSiteGisFeaturePayloadSchema,
@@ -24,6 +25,7 @@ import {
     GeoRouteResponseSchema,
     InstrumentDigestSchema,
     KmzGeometrySummarySchema,
+    MiningDocumentCategorySchema,
     MiningProjectProfileSchema,
     MiningTenureSchema,
     OperationalTopologySchema,
@@ -31,6 +33,7 @@ import {
     PillarExtractionRecordSchema,
     PillarFindingSchema,
     ReprocessCasResponseSchema,
+    ResolveTemporalConflictPayloadSchema,
     SiteDailyAuditRecordSchema,
     SiteEnvironmentalOperationsSnapshotSchema,
     SiteFuelPriceHistoryRecordSchema,
@@ -48,6 +51,7 @@ import {
     type CdvFreshnessStatus,
     type CommitHitlDocumentPayload,
     type ComplianceAlert,
+    type ConfirmThirdPartyRenewalPayload,
     type CorporateKycLevel1,
     type CreateDraftProjectPayload,
     type CreateSiteGisFeaturePayload,
@@ -81,6 +85,7 @@ import {
     type ProjectAlertsSummary,
     type ReprocessCasDocumentOutcome,
     type ReprocessCasResponse,
+    type ResolveTemporalConflictPayload,
     type SiteDailyAuditRecord,
     type SiteEnvironmentalOperationsSnapshot,
     type SiteFuelPriceHistoryRecord,
@@ -98,6 +103,13 @@ import {
     type UpgradeTopologyPayload,
     type UpsertMiningTenurePayload,
 } from '../contracts/mining-projects.contracts';
+
+const CommitHitlExtendedValidationSchema = CommitHitlDocumentPayloadSchema.extend({
+    documentCategory: z.union([
+        MiningDocumentCategorySchema,
+        z.literal('ACLARACION_DOCUMENTAL'),
+    ]),
+});
 
 export type {
     ClarificationDocument,
@@ -376,8 +388,15 @@ export interface MiningProjectDetailResponse {
     }>;
 }
 
-export type CommitHitlDocumentExtendedPayload = CommitHitlDocumentPayload & {
+export type CommitHitlDocumentExtendedPayload = Omit<
+    CommitHitlDocumentPayload,
+    'documentCategory'
+> & {
+    documentCategory: MiningDocumentCategory | 'ACLARACION_DOCUMENTAL';
     slotHint?: DocumentSlotHint | null;
+    linkedFindingId?: string;
+    linkedAlertCode?: string;
+    linkedAlertId?: string;
     locationHints?: DocumentExtractionResponse['locationHints'] | Record<string, unknown> | null;
     extractedMedia?: ExtractedProjectMedia[];
     activateDraft?: boolean;
@@ -591,6 +610,12 @@ export interface PdfIngestionJobResponse {
     truncatedCollections?: string[];
     result?: DocumentExtractionResponse | null;
     extraction?: DocumentExtractionResponse | null;
+    ownershipMatch?: OwnershipMatchResult | null;
+    extractedMedia?: ExtractedProjectMedia[];
+    preliminaryAlerts?: PreliminaryComplianceAlert[];
+    preliminaryAlertsSummary?: ProjectAlertsSummary | null;
+    tgrPatent?: TgrPatentStructuredProposal | null;
+    clarificationProposal?: ClarificationExtractionProposal | null;
     retriedWindowsCount?: number;
     createdAt?: string | number;
     updatedAt?: string | number;
@@ -612,6 +637,7 @@ export interface DocumentExtractionPreviewResponse {
     extractedMedia: ExtractedProjectMedia[];
     preliminaryAlerts: PreliminaryComplianceAlert[];
     preliminaryAlertsSummary?: ProjectAlertsSummary | null;
+    tgrPatent?: TgrPatentStructuredProposal | null;
     clarificationProposal?: ClarificationExtractionProposal | null;
 }
 
@@ -679,6 +705,77 @@ async function buildStepUpPayloadHashHeader(body: unknown): Promise<string | und
     return computeCanonicalPayloadHash(stripStepUpEnvelopeFields(rec));
 }
 
+function sanitizeBackendErrorMessage(rawMessage: unknown, status: number, code?: string): string {
+    const raw = String(rawMessage ?? '').trim();
+    const fallbackInvalid = i18n.isInitialized
+        ? String(
+              i18n.t('b2b_errors.invalid_payload', {
+                  defaultValue: 'Datos de entrada inválidos para la operación.',
+              })
+          )
+        : 'Datos de entrada inválidos para la operación.';
+    const fallbackGeneric = i18n.isInitialized
+        ? String(
+              i18n.t('b2b_faenas.err_authorized_op', {
+                  defaultValue: 'No se pudo completar la operación solicitada.',
+              })
+          )
+        : 'No se pudo completar la operación solicitada.';
+
+    if (!raw) return status >= 400 && status < 500 ? fallbackInvalid : fallbackGeneric;
+
+    const codeUpper = String(code || '').trim().toUpperCase();
+    if (codeUpper === 'STEPUP_INVALID_OTP' || /\bSTEPUP_INVALID_OTP\b/i.test(raw)) {
+        return i18n.isInitialized
+            ? String(
+                  i18n.t('b2b_faenas.otp_invalid_error', {
+                      defaultValue:
+                          'El código de 6 dígitos no es válido o venció. Revise su correo e intente nuevamente.',
+                  })
+              )
+            : 'El código de 6 dígitos no es válido o venció. Revise su correo e intente nuevamente.';
+    }
+
+    if (/\bSINGLE_SITE_INTEGRATED\b|\bMULTI_SITE_SEGREGATED\b/.test(raw)) {
+        return i18n.isInitialized
+            ? String(
+                  i18n.t('b2b_topology.single_site_limit_msg', {
+                      defaultValue:
+                          'La cuenta admite una sola faena. Habilite múltiples faenas antes de registrar una segunda faena.',
+                  })
+              )
+            : 'La cuenta admite una sola faena. Habilite múltiples faenas antes de registrar una segunda faena.';
+    }
+
+    const hasRawTechnicalLeak =
+        /approvedStructuredPatch\b/i.test(raw) ||
+        /\bZodError\b/i.test(raw) ||
+        /\binvalid_(?:type|enum_value|union|literal|string)\b/i.test(raw) ||
+        /\bunrecognized_keys\b/i.test(raw) ||
+        /\n\s+at\s+\S+/.test(raw) ||
+        /^\s*[\[{][\s\S]*"(?:code|issues|path|expected|received)"[\s\S]*[\]}]\s*$/.test(raw) ||
+        /\b(?:project_profiles|mining_tenures|pillar_extractions|Firestore|ECONNREFUSED)\b/.test(
+            raw
+        );
+
+    if (hasRawTechnicalLeak) {
+        return status >= 400 && status < 500 ? fallbackInvalid : fallbackGeneric;
+    }
+
+    const cleaned = raw
+        .replace(/\bStep-?Up\s*OTP(?:\s*6D)?\b/gi, 'código de verificación')
+        .replace(/\bOTP\s*6D\b/gi, 'código de 6 dígitos')
+        .replace(/\b(?:HITL|CAS)\b/g, '')
+        .replace(/\s{2,}/g, ' ')
+        .replace(/\s+([.,;:])/g, '$1')
+        .trim();
+
+    if (!cleaned || cleaned.length > 320) {
+        return status >= 400 && status < 500 ? fallbackInvalid : fallbackGeneric;
+    }
+    return cleaned;
+}
+
 async function requestJson<T>(
     path: string,
     options: {
@@ -702,8 +799,14 @@ async function requestJson<T>(
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
         if (data?.error || data?.message) {
-            const err = new Error(String(data.error || data.message)) as B2BServiceCodedError;
-            err.code = data?.code || `HTTP_${res.status}`;
+            const rawCode = data?.code || `HTTP_${res.status}`;
+            const safeMessage = sanitizeBackendErrorMessage(
+                data.error || data.message,
+                res.status,
+                rawCode
+            );
+            const err = new Error(safeMessage) as B2BServiceCodedError;
+            err.code = rawCode;
             err.status = res.status;
             err.details = data?.details;
             throw err;
@@ -1254,6 +1357,102 @@ export const b2bProjectsService = {
         };
     },
 
+    async confirmThirdPartyRenewal(
+        projectId: string,
+        tenureId: string,
+        payload: ConfirmThirdPartyRenewalPayload,
+        accountId?: string
+    ): Promise<{
+        success: boolean;
+        tenure: MiningTenure;
+        project: MiningProjectProfile;
+        complianceAlerts: ComplianceAlert[];
+        findings: PillarFinding[];
+        stepUpChallengeId?: string;
+    }> {
+        const validated = validateStepUpOutboundPayload(
+            ConfirmThirdPartyRenewalPayloadSchema,
+            payload
+        );
+        const res = await requestJson<{
+            success?: boolean;
+            tenure?: MiningTenure;
+            project?: MiningProjectProfile;
+            complianceAlerts?: ComplianceAlert[];
+            findings?: PillarFinding[];
+            stepUpChallengeId?: string;
+        }>(
+            `/api/b2b/projects/${encodeURIComponent(projectId)}/tenures/${encodeURIComponent(tenureId)}/confirm-renewal`,
+            {
+                method: 'POST',
+                accountId,
+                body: validated,
+            }
+        );
+        if (!res?.tenure || !res?.project) {
+            throw createCodedError('b2b_errors.invalid_response', 'INVALID_RESPONSE');
+        }
+        const parsedTenure = MiningTenureSchema.safeParse(res.tenure);
+        const parsedProject = MiningProjectProfileSchema.safeParse(res.project);
+        return {
+            success: Boolean(res.success ?? true),
+            tenure: parsedTenure.success ? parsedTenure.data : res.tenure,
+            project: parsedProject.success ? parsedProject.data : res.project,
+            complianceAlerts: parseArrayItemsWithSchema(
+                res.complianceAlerts ?? [],
+                ComplianceAlertSchema
+            ),
+            findings: parseArrayItemsWithSchema(res.findings ?? [], PillarFindingSchema),
+            stepUpChallengeId: res.stepUpChallengeId,
+        };
+    },
+
+    async resolveTemporalConflict(
+        projectId: string,
+        findingId: string,
+        payload: ResolveTemporalConflictPayload,
+        accountId?: string
+    ): Promise<{
+        success: boolean;
+        project: MiningProjectProfile;
+        findings: PillarFinding[];
+        complianceAlerts: ComplianceAlert[];
+        stepUpChallengeId?: string;
+    }> {
+        const validated = validateStepUpOutboundPayload(
+            ResolveTemporalConflictPayloadSchema,
+            payload
+        );
+        const res = await requestJson<{
+            success?: boolean;
+            project?: MiningProjectProfile;
+            findings?: PillarFinding[];
+            complianceAlerts?: ComplianceAlert[];
+            stepUpChallengeId?: string;
+        }>(
+            `/api/b2b/projects/${encodeURIComponent(projectId)}/findings/${encodeURIComponent(findingId)}/resolve-temporal-conflict`,
+            {
+                method: 'POST',
+                accountId,
+                body: validated,
+            }
+        );
+        if (!res?.project) {
+            throw createCodedError('b2b_errors.invalid_response', 'INVALID_RESPONSE');
+        }
+        const parsedProject = MiningProjectProfileSchema.safeParse(res.project);
+        return {
+            success: Boolean(res.success ?? true),
+            project: parsedProject.success ? parsedProject.data : res.project,
+            findings: parseArrayItemsWithSchema(res.findings ?? [], PillarFindingSchema),
+            complianceAlerts: parseArrayItemsWithSchema(
+                res.complianceAlerts ?? [],
+                ComplianceAlertSchema
+            ),
+            stepUpChallengeId: res.stepUpChallengeId,
+        };
+    },
+
     async getPdfIngestionJob(
         projectId: string,
         jobId: string,
@@ -1460,6 +1659,7 @@ export const b2bProjectsService = {
         });
 
         let resolvedExtraction = res?.extraction || res?.result;
+        let settledPreviewJob: PdfIngestionJobResponse | null = null;
 
         if (!resolvedExtraction && typeof res?.jobId === 'string' && res.jobId.trim()) {
             const resolvedProjectId =
@@ -1481,20 +1681,18 @@ export const b2bProjectsService = {
                     : [],
                 result: null,
             };
-            const settledJob = await this.pollPdfIngestionJobUntilSettled(
+            settledPreviewJob = await this.pollPdfIngestionJobUntilSettled(
                 resolvedProjectId || '',
                 initialJob,
                 {
                     ...opts,
                     fetchJob:
                         opts.fetchJob ||
-                        (resolvedProjectId
-                            ? (jobId) =>
-                                  this.getPdfIngestionJob(resolvedProjectId, jobId, opts.accountId)
-                            : (jobId) => this.getPreviewPdfIngestionJob(jobId, opts.accountId)),
+                        ((jobId) => this.getPreviewPdfIngestionJob(jobId, opts.accountId)),
                 }
             );
-            resolvedExtraction = settledJob.result || settledJob.extraction || undefined;
+            resolvedExtraction =
+                settledPreviewJob.result || settledPreviewJob.extraction || undefined;
             if (!resolvedExtraction) {
                 const err = new Error(
                     String(
@@ -1504,7 +1702,7 @@ export const b2bProjectsService = {
                         )
                     )
                 ) as B2BServiceCodedError;
-                err.code = settledJob.status || 'PDF_JOB_INCOMPLETE';
+                err.code = settledPreviewJob.status || 'PDF_JOB_INCOMPLETE';
                 throw err;
             }
         }
@@ -1512,18 +1710,45 @@ export const b2bProjectsService = {
         if (!resolvedExtraction || typeof resolvedExtraction !== 'object') {
             throw createCodedError('b2b_errors.invalid_response', 'INVALID_RESPONSE');
         }
-        const parsedOwnership = res.ownershipMatch
-            ? OwnershipMatchResultSchema.safeParse(res.ownershipMatch)
+        const rawOwnershipMatch =
+            settledPreviewJob?.ownershipMatch !== undefined
+                ? settledPreviewJob.ownershipMatch
+                : res.ownershipMatch;
+        const parsedOwnership = rawOwnershipMatch
+            ? OwnershipMatchResultSchema.safeParse(rawOwnershipMatch)
             : null;
+        const rawExtractedMedia =
+            Array.isArray(settledPreviewJob?.extractedMedia) &&
+            settledPreviewJob.extractedMedia.length > 0
+                ? settledPreviewJob.extractedMedia
+                : (res.extractedMedia ?? resolvedExtraction.extractedMedia ?? []);
         const parsedMedia = parseArrayItemsWithSchema(
-            res.extractedMedia ?? resolvedExtraction.extractedMedia ?? [],
+            rawExtractedMedia,
             ExtractedProjectMediaSchema
         );
         const parsedDigest = resolvedExtraction.instrumentDigest
             ? InstrumentDigestSchema.safeParse(resolvedExtraction.instrumentDigest)
             : null;
+        const resolvedPreliminaryAlerts = Array.isArray(settledPreviewJob?.preliminaryAlerts)
+            ? settledPreviewJob.preliminaryAlerts
+            : Array.isArray(res.preliminaryAlerts)
+              ? res.preliminaryAlerts
+              : [];
+        const resolvedPreliminaryAlertsSummary =
+            settledPreviewJob?.preliminaryAlertsSummary !== undefined
+                ? settledPreviewJob.preliminaryAlertsSummary
+                : (res.preliminaryAlertsSummary ?? null);
+        const resolvedTgrPatent =
+            settledPreviewJob?.tgrPatent !== undefined
+                ? settledPreviewJob.tgrPatent
+                : (res.tgrPatent ?? resolvedExtraction.structuredProposal?.tgrPatent ?? null);
+        const resolvedClarificationProposal =
+            settledPreviewJob?.clarificationProposal !== undefined
+                ? settledPreviewJob.clarificationProposal
+                : (res.clarificationProposal ?? null);
+
         return {
-            success: res.success,
+            success: settledPreviewJob?.success ?? res.success,
             extraction: {
                 ...resolvedExtraction,
                 extractedMedia: parsedMedia,
@@ -1531,11 +1756,12 @@ export const b2bProjectsService = {
             },
             ownershipMatch: parsedOwnership?.success
                 ? parsedOwnership.data
-                : (res.ownershipMatch ?? null),
+                : (rawOwnershipMatch ?? null),
             extractedMedia: parsedMedia,
-            preliminaryAlerts: Array.isArray(res.preliminaryAlerts) ? res.preliminaryAlerts : [],
-            preliminaryAlertsSummary: res.preliminaryAlertsSummary ?? null,
-            clarificationProposal: res.clarificationProposal ?? null,
+            preliminaryAlerts: resolvedPreliminaryAlerts,
+            preliminaryAlertsSummary: resolvedPreliminaryAlertsSummary,
+            ...(resolvedTgrPatent ? { tgrPatent: resolvedTgrPatent } : {}),
+            clarificationProposal: resolvedClarificationProposal,
         };
     },
 
@@ -1606,10 +1832,20 @@ export const b2bProjectsService = {
         payload: CommitHitlDocumentExtendedPayload,
         accountId?: string
     ): Promise<CommitHitlDocumentResponse> {
-        const validated = validateStepUpOutboundPayload(CommitHitlDocumentPayloadSchema, payload);
+        const validated = validateStepUpOutboundPayload(
+            CommitHitlExtendedValidationSchema,
+            payload
+        );
         const outboundBody: CommitHitlDocumentExtendedPayload = {
             ...validated,
             ...(payload.slotHint !== undefined ? { slotHint: payload.slotHint } : {}),
+            ...(payload.linkedFindingId !== undefined
+                ? { linkedFindingId: payload.linkedFindingId }
+                : {}),
+            ...(payload.linkedAlertCode !== undefined
+                ? { linkedAlertCode: payload.linkedAlertCode }
+                : {}),
+            ...(payload.linkedAlertId !== undefined ? { linkedAlertId: payload.linkedAlertId } : {}),
             ...(payload.locationHints !== undefined ? { locationHints: payload.locationHints } : {}),
             ...(payload.extractedMedia !== undefined
                 ? { extractedMedia: payload.extractedMedia }

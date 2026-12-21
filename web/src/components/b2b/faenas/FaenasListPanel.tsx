@@ -11,6 +11,7 @@ import type {
 } from '../../../contracts/mining-projects.contracts';
 import {
     formatIsoToChileanDate,
+    isIssueStatusResolved,
     resolveInstrumentCategory,
     resolveProjectRealEligibility,
     type FaenaListFilter,
@@ -45,12 +46,17 @@ function resolveProjectAlerts(
     const isDraft = proj.lifecycleState === 'DRAFT';
 
     const projAlerts = allAlerts.filter(
-        (a) => a.projectId === proj.projectId && a.status !== 'RESOLVED'
+        (a) => a.projectId === proj.projectId && !isIssueStatusResolved(a.status)
     );
+    const projFindings = Array.isArray(proj.findings) ? proj.findings : [];
     const criticalFromList = projAlerts.filter((a) => a.severity === 'CRITICAL').length;
     const attentionFromList = projAlerts.filter((a) => a.severity === 'ATTENTION').length;
 
-    const eligibility: OperationalEligibility = resolveProjectRealEligibility(proj, projAlerts);
+    const eligibility: OperationalEligibility = resolveProjectRealEligibility(
+        proj,
+        projAlerts,
+        projFindings
+    );
     const isBlockedLegal = eligibility === 'BLOCKED_LEGAL';
 
     const criticalCount = Math.max(

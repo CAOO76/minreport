@@ -1,9 +1,85 @@
 import type { TFunction } from 'i18next';
+import i18n from '../../../../i18n';
 import type { HitlComparisonDiffItem } from '../../../common/HitlDiffList';
 import type {
+    InstrumentAmendment,
+    InstrumentConcessionCovered,
+    InstrumentExtension,
     MiningProjectProfile,
     MiningTenure,
 } from '../../../../contracts/mining-projects.contracts';
+
+function formatLocalizedNumber(value: number): string {
+    const lang = i18n.language || 'es';
+    const locale = lang.startsWith('en') ? 'en-US' : lang.startsWith('pt') ? 'pt-BR' : 'es-CL';
+    return value.toLocaleString(locale);
+}
+
+function formatConcessionsCoveredSummary(
+    items: unknown,
+    unitHa: string
+): string | null {
+    if (!Array.isArray(items) || items.length === 0) return null;
+    const parts = (items as InstrumentConcessionCovered[])
+        .map((c) => {
+            if (!c || typeof c !== 'object') return null;
+            const name = String(c.concessionName || '').trim();
+            if (!name) return null;
+            const rol = String(c.rolNacionalMinero || '').trim();
+            const surf =
+                typeof c.surfaceHa === 'number' && Number.isFinite(c.surfaceHa)
+                    ? `${formatLocalizedNumber(c.surfaceHa)} ${unitHa}`
+                    : null;
+            return [name, rol || null, surf].filter(Boolean).join(' · ');
+        })
+        .filter((s): s is string => Boolean(s));
+    return parts.length > 0 ? parts.join(' | ') : null;
+}
+
+function formatAmendmentsSummary(
+    items: unknown,
+    t: TFunction,
+    unitTMonth: string
+): string | null {
+    if (!Array.isArray(items) || items.length === 0) return null;
+    const resPrefix = t('b2b_faenas.field_resolution_prefix', 'Res.');
+    const parts = (items as InstrumentAmendment[])
+        .map((a) => {
+            if (!a || typeof a !== 'object') return null;
+            const resNum = a.resolutionNumber ? `${resPrefix} ${a.resolutionNumber}` : null;
+            const resDate = a.resolutionDate
+                ? formatIsoToChileanDate(a.resolutionDate) || a.resolutionDate
+                : null;
+            const summary = String(a.summary || '').trim() || null;
+            const newExp = a.newExpiryDate
+                ? formatIsoToChileanDate(a.newExpiryDate) || a.newExpiryDate
+                : null;
+            const newTpm =
+                typeof a.newMonthlyTpm === 'number' && Number.isFinite(a.newMonthlyTpm)
+                    ? `${formatLocalizedNumber(a.newMonthlyTpm)} ${unitTMonth}`
+                    : null;
+            return [resNum, resDate, summary, newExp, newTpm].filter(Boolean).join(' · ');
+        })
+        .filter((s): s is string => Boolean(s));
+    return parts.length > 0 ? parts.join(' | ') : null;
+}
+
+function formatExtensionsSummary(items: unknown, t: TFunction): string | null {
+    if (!Array.isArray(items) || items.length === 0) return null;
+    const resPrefix = t('b2b_faenas.field_resolution_prefix', 'Res.');
+    const parts = (items as InstrumentExtension[])
+        .map((ex) => {
+            if (!ex || typeof ex !== 'object') return null;
+            const label = String(ex.label || '').trim() || null;
+            const resNum = ex.resolutionNumber ? `${resPrefix} ${ex.resolutionNumber}` : null;
+            const until = ex.extendedUntilDate
+                ? formatIsoToChileanDate(ex.extendedUntilDate) || ex.extendedUntilDate
+                : null;
+            return [label, resNum, until].filter(Boolean).join(' · ');
+        })
+        .filter((s): s is string => Boolean(s));
+    return parts.length > 0 ? parts.join(' | ') : null;
+}
 import type { TgrUploadSlotHint } from '../FaenaPatenteTab';
 import type { ThirdPartyManualDraft } from '../FaenaTipoUsoTab';
 import {
@@ -254,10 +330,12 @@ export function appendCdvDiffPairs(params: {
             label: t('b2b_faenas.tenure_surface'),
             current:
                 typeof effectiveTenure?.surfaceHa === 'number'
-                    ? `${effectiveTenure.surfaceHa} ha`
+                    ? `${formatLocalizedNumber(effectiveTenure.surfaceHa)} ${t('b2b_faenas.unit_ha', 'ha')}`
                     : '',
             suggested:
-                typeof rawT.surfaceHa === 'number' ? `${rawT.surfaceHa} ha` : rawT.surfaceHa,
+                typeof rawT.surfaceHa === 'number'
+                    ? `${formatLocalizedNumber(rawT.surfaceHa)} ${t('b2b_faenas.unit_ha', 'ha')}`
+                    : rawT.surfaceHa,
             keys: ['surfaceHa'],
         },
         {
@@ -393,10 +471,12 @@ export function appendTgrDiffPairs(params: {
             label: t('b2b_faenas.tenure_surface'),
             current:
                 typeof effectiveTenure?.surfaceHa === 'number'
-                    ? `${effectiveTenure.surfaceHa} ha`
+                    ? `${formatLocalizedNumber(effectiveTenure.surfaceHa)} ${t('b2b_faenas.unit_ha', 'ha')}`
                     : '',
             suggested:
-                typeof rawP.surfaceHa === 'number' ? `${rawP.surfaceHa} ha` : rawP.surfaceHa,
+                typeof rawP.surfaceHa === 'number'
+                    ? `${formatLocalizedNumber(rawP.surfaceHa)} ${t('b2b_faenas.unit_ha', 'ha')}`
+                    : rawP.surfaceHa,
             keys: ['surfaceHa'],
         },
         {
@@ -579,6 +659,41 @@ export function appendInstrumentDiffPairs(params: {
     const { t, rawSern, rawDigest, project, effectiveTenure, pushStructuredPairs } = params;
     const prevSern = project.sernageomin;
     const prevDig = project.instrumentDigest;
+    const unitHa = t('b2b_faenas.unit_ha', 'ha');
+    const unitTMonth = t('b2b_faenas.unit_t_month', 't/mes');
+
+    const prevMinerals =
+        Array.isArray(prevDig?.mineralTargets) && prevDig.mineralTargets.length > 0
+            ? prevDig.mineralTargets.join(', ')
+            : (project.mineralTargets || []).join(', ');
+    const nextMineralsArr = Array.isArray(rawDigest.mineralTargets)
+        ? rawDigest.mineralTargets
+        : Array.isArray(rawSern.mineralTargets)
+          ? rawSern.mineralTargets
+          : null;
+    const nextMinerals =
+        nextMineralsArr && nextMineralsArr.length > 0 ? nextMineralsArr.join(', ') : null;
+
+    const prevClosureType =
+        prevSern?.closurePlanType && prevSern.closurePlanType !== 'PENDING'
+            ? t(`b2b_faenas.closure_${prevSern.closurePlanType}`, prevSern.closurePlanType)
+            : prevDig?.closurePlanType && prevDig.closurePlanType !== 'PENDING'
+              ? t(`b2b_faenas.closure_${prevDig.closurePlanType}`, prevDig.closurePlanType)
+              : '';
+    const nextClosureTypeRaw = rawSern.closurePlanType || rawDigest.closurePlanType;
+    const nextClosureType =
+        nextClosureTypeRaw && nextClosureTypeRaw !== 'PENDING'
+            ? t(`b2b_faenas.closure_${nextClosureTypeRaw}`, String(nextClosureTypeRaw))
+            : null;
+
+    const prevSurfaceVal =
+        typeof prevDig?.surfaceHa === 'number'
+            ? prevDig.surfaceHa
+            : typeof effectiveTenure?.surfaceHa === 'number'
+              ? effectiveTenure.surfaceHa
+              : null;
+    const nextSurfaceVal = rawDigest.surfaceHa ?? rawSern.surfaceHa;
+
     pushStructuredPairs('sernageomin', [
         {
             id: 'inst_res_num',
@@ -615,11 +730,11 @@ export function appendInstrumentDiffPairs(params: {
             label: t('b2b_faenas.field_tpm'),
             current:
                 typeof prevSern?.authorizedMonthlyTpm === 'number'
-                    ? `${prevSern.authorizedMonthlyTpm.toLocaleString('es-CL')} t/mes`
+                    ? `${formatLocalizedNumber(prevSern.authorizedMonthlyTpm)} ${unitTMonth}`
                     : '',
             suggested:
                 typeof (rawSern.authorizedMonthlyTpm ?? rawDigest.authorizedMonthlyTpm) === 'number'
-                    ? `${Number(rawSern.authorizedMonthlyTpm ?? rawDigest.authorizedMonthlyTpm).toLocaleString('es-CL')} t/mes`
+                    ? `${formatLocalizedNumber(Number(rawSern.authorizedMonthlyTpm ?? rawDigest.authorizedMonthlyTpm))} ${unitTMonth}`
                     : null,
             keys: ['authorizedMonthlyTpm'],
         },
@@ -627,10 +742,12 @@ export function appendInstrumentDiffPairs(params: {
             id: 'inst_useful_life',
             label: t('b2b_faenas.field_useful_life'),
             current:
-                typeof prevDig?.usefulLifeYears === 'number' ? String(prevDig.usefulLifeYears) : '',
+                typeof prevDig?.usefulLifeYears === 'number'
+                    ? formatLocalizedNumber(prevDig.usefulLifeYears)
+                    : '',
             suggested:
                 typeof rawDigest.usefulLifeYears === 'number'
-                    ? String(rawDigest.usefulLifeYears)
+                    ? formatLocalizedNumber(rawDigest.usefulLifeYears)
                     : null,
             keys: ['usefulLifeYears'],
         },
@@ -640,6 +757,61 @@ export function appendInstrumentDiffPairs(params: {
             current: prevDig?.rolNacionalMinero || effectiveTenure?.rolNacionalMinero || '',
             suggested: rawDigest.rolNacionalMinero || rawSern.rolNacionalMinero,
             keys: ['rolNacionalMinero'],
+        },
+        {
+            id: 'inst_concessions_covered',
+            label: t('b2b_faenas.field_concessions_covered', 'Concesiones Cubiertas'),
+            current: formatConcessionsCoveredSummary(prevDig?.concessionsCovered, unitHa) || '',
+            suggested: formatConcessionsCoveredSummary(
+                rawDigest.concessionsCovered ?? rawSern.concessionsCovered,
+                unitHa
+            ),
+            keys: ['concessionsCovered'],
+        },
+        {
+            id: 'inst_surface_ha',
+            label: t('b2b_faenas.tenure_surface'),
+            current:
+                prevSurfaceVal !== null ? `${formatLocalizedNumber(prevSurfaceVal)} ${unitHa}` : '',
+            suggested:
+                typeof nextSurfaceVal === 'number' && Number.isFinite(nextSurfaceVal)
+                    ? `${formatLocalizedNumber(nextSurfaceVal)} ${unitHa}`
+                    : null,
+            keys: ['surfaceHa'],
+        },
+        {
+            id: 'inst_mineral_targets',
+            label: t('b2b_faenas.field_mineral'),
+            current: prevMinerals,
+            suggested: nextMinerals,
+            keys: ['mineralTargets'],
+        },
+        {
+            id: 'inst_extraction_method',
+            label: t('b2b_faenas.field_extraction_method'),
+            current: prevDig?.extractionMethod || '',
+            suggested: rawDigest.extractionMethod || rawSern.extractionMethod || null,
+            keys: ['extractionMethod'],
+        },
+        {
+            id: 'inst_art21_notice',
+            label: t('b2b_faenas.field_art21_notice', 'Aviso Art. 21'),
+            current:
+                formatIsoToChileanDate(prevSern?.art21NoticeDate || prevDig?.art21NoticeDate) || '',
+            suggested:
+                rawSern.art21NoticeDate || rawDigest.art21NoticeDate
+                    ? formatIsoToChileanDate(
+                          String(rawSern.art21NoticeDate || rawDigest.art21NoticeDate)
+                      ) || String(rawSern.art21NoticeDate || rawDigest.art21NoticeDate)
+                    : null,
+            keys: ['art21NoticeDate'],
+        },
+        {
+            id: 'inst_closure_type',
+            label: t('b2b_faenas.field_closure_plan'),
+            current: prevClosureType,
+            suggested: nextClosureType,
+            keys: ['closurePlanType'],
         },
         {
             id: 'inst_closure_res',
@@ -694,6 +866,29 @@ export function appendInstrumentDiffPairs(params: {
             suggested: rawSern.rcaNumber || rawDigest.rcaNumber,
             keys: ['rcaNumber'],
         },
+        {
+            id: 'inst_amendments',
+            label: t('b2b_faenas.field_amendment', 'Modificación'),
+            current:
+                formatAmendmentsSummary(
+                    prevSern?.amendments || prevDig?.amendments,
+                    t,
+                    unitTMonth
+                ) || '',
+            suggested: formatAmendmentsSummary(
+                rawSern.amendments || rawDigest.amendments,
+                t,
+                unitTMonth
+            ),
+            keys: ['amendments'],
+        },
+        {
+            id: 'inst_extensions',
+            label: t('b2b_faenas.field_extension', 'Prórroga'),
+            current: formatExtensionsSummary(prevSern?.extensions || prevDig?.extensions, t) || '',
+            suggested: formatExtensionsSummary(rawSern.extensions || rawDigest.extensions, t),
+            keys: ['extensions'],
+        },
     ]);
 }
 
@@ -705,6 +900,7 @@ export function appendEnamiDiffPairs(params: {
 }): void {
     const { t, rawE, project, pushStructuredPairs } = params;
     const prevE = project.enamiPadron;
+    const unitTmsMonth = t('b2b_faenas.unit_tms_month', 'TMS/mes');
     pushStructuredPairs('enamiPadron', [
         {
             id: 'enami_field_0',
@@ -727,11 +923,11 @@ export function appendEnamiDiffPairs(params: {
             label: t('b2b_faenas.enami_monthly_quota'),
             current:
                 typeof prevE?.authorizedMonthlyTms === 'number'
-                    ? `${prevE.authorizedMonthlyTms.toLocaleString('es-CL')} TMS/mes`
+                    ? `${formatLocalizedNumber(prevE.authorizedMonthlyTms)} ${unitTmsMonth}`
                     : '',
             suggested:
                 typeof rawE.authorizedMonthlyTms === 'number'
-                    ? `${rawE.authorizedMonthlyTms.toLocaleString('es-CL')} TMS/mes`
+                    ? `${formatLocalizedNumber(rawE.authorizedMonthlyTms)} ${unitTmsMonth}`
                     : null,
             keys: ['authorizedMonthlyTms'],
         },

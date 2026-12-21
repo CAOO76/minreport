@@ -1,6 +1,6 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { FLAT_COPPER_ICON_BTN, FLAT_ICON_BTN, type ShellTab } from './shellTypes';
+import { FLAT_ICON_BTN, type ShellTab } from './shellTypes';
 
 export interface FaenaShellHeaderProps {
     projectName: string;
@@ -142,10 +142,16 @@ export const FaenaShellHeader: React.FC<FaenaShellHeaderProps> = ({
                                 disabled={isAnyBusy}
                                 title={t('b2b_faenas.draft_consolidate_btn')}
                                 aria-label={t('b2b_faenas.draft_consolidate_btn')}
-                                className={FLAT_COPPER_ICON_BTN}
+                                className="min-w-[48px] min-h-[48px] px-fib-13 bg-[#C68346] hover:opacity-90 text-[#000000] border-0 outline-none font-mono text-data-dense font-bold uppercase tracking-wider disabled:opacity-40 disabled:cursor-not-allowed transition-opacity cursor-pointer rounded-none shadow-none inline-flex items-center justify-center gap-fib-8 shrink-0"
                             >
-                                <span className="material-symbols-outlined text-[24px]">
+                                <span
+                                    aria-hidden="true"
+                                    className="material-symbols-outlined text-[22px]"
+                                >
                                     done_all
+                                </span>
+                                <span className="hidden sm:inline whitespace-nowrap">
+                                    {t('b2b_faenas.draft_consolidate_btn')}
                                 </span>
                             </button>
                         )}

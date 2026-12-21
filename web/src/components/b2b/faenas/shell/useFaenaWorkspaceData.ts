@@ -7,20 +7,26 @@ import {
     type MiningProjectDetailResponse,
 } from '../../../../services/b2bProjectsService';
 import type { AdminStepUpOtpConfirmResult } from '../../AdminStepUpOtpModal';
+import type { HitlComparisonDiffItem } from '../../../common/HitlDiffList';
 import type {
     ComplianceAlert,
     MiningProjectProfile,
+    MiningTenure,
     OperationalTopology,
     PillarFinding,
+    PillarFindingSource,
+    ResolveTemporalConflictPayload,
     UpdateMiningProjectPayload,
 } from '../../../../contracts/mining-projects.contracts';
 import {
+    formatIsoDatesInTextToChilean,
+    formatIsoToChileanDate,
     isConflictFindingKind,
+    isIssueStatusResolved,
     type GeneralFormState,
-    type PendingStepUpAction,
 } from '../faenasFormTypes';
 import { FaenaConsolidationSummary } from './FaenaConsolidationSummary';
-import type { ShellTab } from './shellTypes';
+import type { PendingStepUpActionWithKeyword, ShellTab } from './shellTypes';
 
 export interface UseFaenaWorkspaceDataParams {
     t: TFunction;
@@ -47,6 +53,10 @@ export function useFaenaWorkspaceData(params: UseFaenaWorkspaceDataParams) {
 
     const [loadingList, setLoadingList] = useState(true);
     const [loadingDetail, setLoadingDetail] = useState(false);
+    const [refreshingDetail, setRefreshingDetail] = useState(false);
+
+    const detailRef = useRef<MiningProjectDetailResponse | null>(null);
+    detailRef.current = detail;
 
     const [activeTab, setActiveTab] = useState<ShellTab>('OVERVIEW');
     const [focusedFindingId, setFocusedFindingId] = useState<string | null>(null);
@@ -70,8 +80,19 @@ export function useFaenaWorkspaceData(params: UseFaenaWorkspaceDataParams) {
         geoFix: null,
     });
 
-    const [pendingStepUp, setPendingStepUp] = useState<PendingStepUpAction | null>(null);
+    const [pendingStepUp, setPendingStepUp] = useState<PendingStepUpActionWithKeyword | null>(null);
     const [executingStepUp, setExecutingStepUp] = useState(false);
+    const stepUpKeyRef = useRef<{
+        obj: PendingStepUpActionWithKeyword | null;
+        seq: number;
+    }>({ obj: null, seq: 0 });
+    if (stepUpKeyRef.current.obj !== pendingStepUp) {
+        stepUpKeyRef.current = {
+            obj: pendingStepUp,
+            seq: stepUpKeyRef.current.seq + 1,
+        };
+    }
+    const stepUpModalKey = stepUpKeyRef.current.seq;
 
     const loadProjectsAndAlerts = useCallback(async () => {
         if (!accountId) return;
@@ -121,12 +142,20 @@ export function useFaenaWorkspaceData(params: UseFaenaWorkspaceDataParams) {
     }, [accountId, readOnly, t]);
 
     const loadProjectDetail = useCallback(
-        async (pid: string) => {
+        async (pid: string, options?: { silent?: boolean }) => {
             if (!accountId || !pid) {
                 setDetail(null);
                 return;
             }
-            setLoadingDetail(true);
+            const isInPlaceRefresh = Boolean(
+                options?.silent ||
+                    (detailRef.current && detailRef.current.project?.projectId === pid)
+            );
+            if (isInPlaceRefresh) {
+                setRefreshingDetail(true);
+            } else {
+                setLoadingDetail(true);
+            }
             setErrorMsg(null);
             try {
                 const det = await b2bProjectsService.getProjectDetail(pid, accountId);
@@ -155,7 +184,11 @@ export function useFaenaWorkspaceData(params: UseFaenaWorkspaceDataParams) {
             } catch (err: any) {
                 setErrorMsg(err?.message || t('b2b_faenas.err_load_detail'));
             } finally {
-                setLoadingDetail(false);
+                if (isInPlaceRefresh) {
+                    setRefreshingDetail(false);
+                } else {
+                    setLoadingDetail(false);
+                }
             }
         },
         [accountId, t]
@@ -163,7 +196,10 @@ export function useFaenaWorkspaceData(params: UseFaenaWorkspaceDataParams) {
 
     const refreshAfterMutation = useCallback(
         async (pid: string) => {
-            await Promise.all([loadProjectsAndAlerts(), loadProjectDetail(pid)]);
+            await Promise.all([
+                loadProjectsAndAlerts(),
+                loadProjectDetail(pid, { silent: true }),
+            ]);
         },
         [loadProjectsAndAlerts, loadProjectDetail]
     );
@@ -281,7 +317,7 @@ export function useFaenaWorkspaceData(params: UseFaenaWorkspaceDataParams) {
             setNoticeMsg(null);
 
             const openFindings = projectFindings.filter(
-                (f) => f.status !== 'RESOLVED_BY_DOC' && f.status !== 'RESOLVED_AUTO'
+                (f) => !isIssueStatusResolved(f.status)
             );
             const blockingReasons = openFindings.filter((f) => f.blockingOperation === true);
             const openGaps = openFindings.filter(
@@ -380,14 +416,175 @@ export function useFaenaWorkspaceData(params: UseFaenaWorkspaceDataParams) {
         [accountId, generalForm, readOnly, refreshAfterMutation, selectedProjectId, t]
     );
 
+    const handleConfirmThirdPartyRenewal = useCallback(
+        (params: { tenure: MiningTenure; newEndDate: string; renewalNote?: string }) => {
+            if (readOnly || !selectedProjectId) return;
+            const targetTenureId =
+                params.tenure.tenureId || detailRef.current?.tenures?.[0]?.tenureId || '';
+            if (!targetTenureId) {
+                setErrorMsg(t('b2b_faenas.err_authorized_op'));
+                return;
+            }
+            setErrorMsg(null);
+            setNoticeMsg(null);
+
+            const normalizedEndDate = params.newEndDate.trim().slice(0, 10);
+            const cleanNote = params.renewalNote?.trim();
+            const payloadBase: { newEndDate: string; renewalNote?: string } = {
+                newEndDate: normalizedEndDate,
+                ...(cleanNote ? { renewalNote: cleanNote } : {}),
+            };
+
+            const prevEndRaw = params.tenure.thirdPartyContract?.endDate || '';
+            const prevEndFormatted = prevEndRaw
+                ? formatIsoToChileanDate(prevEndRaw) || prevEndRaw
+                : '';
+            const nextEndFormatted =
+                formatIsoToChileanDate(normalizedEndDate) || normalizedEndDate;
+
+            const diffItems: HitlComparisonDiffItem[] = [
+                {
+                    id: 'tp_renewal_end_date',
+                    field: t('b2b_faenas.confirm_renewal_new_end_date', 'Nueva fecha de vigencia'),
+                    current: prevEndFormatted,
+                    suggested: nextEndFormatted,
+                },
+                ...(cleanNote
+                    ? [
+                          {
+                              id: 'tp_renewal_note',
+                              field: t('b2b_faenas.confirm_renewal_note', 'Nota / respaldo'),
+                              current: '',
+                              suggested: cleanNote,
+                          },
+                      ]
+                    : []),
+            ];
+
+            setPendingStepUp({
+                actionType: 'THIRD_PARTY_RENEWAL_CONFIRM',
+                confirmationKeyword: 'RENOVAR',
+                title: t('b2b_faenas.confirm_renewal_title', 'Confirmar renovación de vigencia'),
+                description: [
+                    params.tenure.concessionName?.trim() || null,
+                    params.tenure.thirdPartyContract?.grantorName?.trim() || null,
+                ]
+                    .filter(Boolean)
+                    .join(' · '),
+                payloadForHash: payloadBase,
+                comparisonDiff: diffItems,
+                granularSelection: false,
+                execute: async (res) => {
+                    await b2bProjectsService.confirmThirdPartyRenewal(
+                        selectedProjectId,
+                        targetTenureId,
+                        {
+                            ...payloadBase,
+                            confirmationKeyword: 'RENOVAR',
+                            stepUpProof: res.stepUpProof,
+                        },
+                        accountId
+                    );
+                    setNoticeMsg(
+                        t('b2b_faenas.confirm_renewal_ok', 'Renovación de vigencia confirmada.')
+                    );
+                    await refreshAfterMutation(selectedProjectId);
+                },
+            });
+        },
+        [accountId, readOnly, refreshAfterMutation, selectedProjectId, t]
+    );
+
+    const handleResolveTemporalConflict = useCallback(
+        (
+            finding: PillarFinding,
+            candidate: PillarFindingSource,
+            _confirmationKeyword: 'ACTUALIZAR'
+        ): Promise<void> => {
+            if (readOnly || !selectedProjectId) return Promise.resolve();
+            const chosenValue = String(candidate.value || '').trim();
+            if (!chosenValue) return Promise.resolve();
+
+            setErrorMsg(null);
+            setNoticeMsg(null);
+
+            const payloadBase: Omit<
+                ResolveTemporalConflictPayload,
+                'confirmationKeyword' | 'stepUpProof'
+            > = {
+                findingId: finding.findingId,
+                field: finding.field,
+                chosenValue,
+                ...(typeof candidate.sourcePage === 'number' && candidate.sourcePage >= 1
+                    ? { sourcePage: Math.floor(candidate.sourcePage) }
+                    : {}),
+                ...(candidate.casSha256 ? { casSha256: candidate.casSha256 } : {}),
+            };
+
+            const otherValues = (finding.sources || [])
+                .map((s) => String(s.value || '').trim())
+                .filter((v) => v && v !== chosenValue)
+                .map((v) => formatIsoToChileanDate(v) || formatIsoDatesInTextToChilean(v));
+            const formattedChosen =
+                formatIsoToChileanDate(chosenValue) || formatIsoDatesInTextToChilean(chosenValue);
+
+            const diffItems: HitlComparisonDiffItem[] = [
+                {
+                    id: `temporal_conflict_${finding.findingId}`,
+                    field: formatIsoDatesInTextToChilean(finding.title || finding.field),
+                    current: otherValues.join(' / '),
+                    suggested: formattedChosen,
+                    sourcePage: candidate.sourcePage ?? undefined,
+                },
+            ];
+
+            return new Promise<void>((resolve, reject) => {
+                setPendingStepUp({
+                    actionType: 'TEMPORAL_CONFLICT_RESOLVE',
+                    confirmationKeyword: 'ACTUALIZAR',
+                    title: t('b2b_faenas.temporal_conflict_confirm_title', 'CONFIRMAR RESOLUCIÓN'),
+                    description: formatIsoDatesInTextToChilean(finding.title || ''),
+                    payloadForHash: payloadBase,
+                    comparisonDiff: diffItems,
+                    granularSelection: false,
+                    onCancelAction: () => {
+                        reject(new Error('CANCELLED'));
+                    },
+                    execute: async (res) => {
+                        await b2bProjectsService.resolveTemporalConflict(
+                            selectedProjectId,
+                            finding.findingId,
+                            {
+                                ...payloadBase,
+                                confirmationKeyword: 'ACTUALIZAR',
+                                stepUpProof: res.stepUpProof,
+                            },
+                            accountId
+                        );
+                        setNoticeMsg(
+                            t(
+                                'b2b_faenas.resolve_conflict_ok',
+                                'Resolución de conflicto temporal registrada.'
+                            )
+                        );
+                        await refreshAfterMutation(selectedProjectId);
+                        resolve();
+                    },
+                });
+            });
+        },
+        [accountId, readOnly, refreshAfterMutation, selectedProjectId, t]
+    );
+
     const handleStepUpConfirmed = useCallback(
         async (res: AdminStepUpOtpConfirmResult) => {
-            if (!pendingStepUp) return;
+            const currentAction = pendingStepUp;
+            if (!currentAction) return;
             setExecutingStepUp(true);
             setErrorMsg(null);
             try {
-                await pendingStepUp.execute(res);
-                setPendingStepUp(null);
+                await currentAction.execute(res);
+                setPendingStepUp(currentAction.restoreOnFinish ?? null);
             } catch (err: any) {
                 setErrorMsg(err?.message || t('b2b_faenas.err_authorized_op'));
                 throw err;
@@ -397,6 +594,13 @@ export function useFaenaWorkspaceData(params: UseFaenaWorkspaceDataParams) {
         },
         [pendingStepUp, t]
     );
+
+    const handleCancelStepUp = useCallback(() => {
+        if (executingStepUp) return;
+        const currentAction = pendingStepUp;
+        currentAction?.onCancelAction?.();
+        setPendingStepUp(currentAction?.restoreOnFinish ?? null);
+    }, [executingStepUp, pendingStepUp]);
 
     const effectiveManagerName = useMemo(() => {
         const uid = project?.effectiveManagerUid || project?.primaryManagerUid || null;
@@ -468,6 +672,7 @@ export function useFaenaWorkspaceData(params: UseFaenaWorkspaceDataParams) {
         members,
         loadingList,
         loadingDetail,
+        refreshingDetail,
         activeTab,
         setActiveTab,
         focusedFindingId,
@@ -489,6 +694,7 @@ export function useFaenaWorkspaceData(params: UseFaenaWorkspaceDataParams) {
         setGeneralForm,
         pendingStepUp,
         setPendingStepUp,
+        stepUpModalKey,
         executingStepUp,
         loadProjectsAndAlerts,
         loadProjectDetail,
@@ -501,7 +707,10 @@ export function useFaenaWorkspaceData(params: UseFaenaWorkspaceDataParams) {
         projectFindings,
         handleConsolidateDraft,
         handleSubmitGeneralUpdate,
+        handleConfirmThirdPartyRenewal,
+        handleResolveTemporalConflict,
         handleStepUpConfirmed,
+        handleCancelStepUp,
         effectiveManagerName,
         canEditOperationalGis,
         hasDocuments,

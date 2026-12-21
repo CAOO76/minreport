@@ -478,11 +478,15 @@ export function useFaenaLocationIntelligence(params: UseFaenaLocationIntelligenc
             setSavingLocation(true);
             setErrorMessage(null);
             try {
-                const result = await b2bProjectsService.updateProjectLocation(projectId, {
-                    ...pendingLocationPayload,
-                    confirmationKeyword: 'ACTUALIZAR',
-                    stepUpProof: res.stepUpProof,
-                });
+                const result = await b2bProjectsService.updateProjectLocation(
+                    projectId,
+                    {
+                        ...pendingLocationPayload,
+                        confirmationKeyword: 'ACTUALIZAR',
+                        stepUpProof: res.stepUpProof,
+                    },
+                    accountId
+                );
                 if (result?.intelligence) {
                     setIntelligence(result.intelligence);
                     setIsFromOfflineCache(false);

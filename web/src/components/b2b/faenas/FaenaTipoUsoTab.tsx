@@ -19,13 +19,17 @@ import type {
 } from '../../../contracts/mining-projects.contracts';
 import type { MiningProjectDetailResponse } from '../../../services/b2bProjectsService';
 import {
+    addYearsPreservingLeap,
     collectClarificationDocsForTab,
     computeDaysUntilIso,
     FAENAS_PRIMARY_BTN,
     formatCasTelemetry,
+    formatIsoDatesInTextToChilean,
     formatIsoToChileanDate,
     isIsoDateExpired,
+    isIssueStatusResolved,
     isPrivateEconomicFact,
+    mergeAndFormatPillarIssues,
     type FaenaTab,
     type PdfJobProgressView,
 } from './faenasFormTypes';
@@ -62,6 +66,11 @@ export interface FaenaTipoUsoTabProps {
         draft: ThirdPartyManualDraft,
         targetTenure?: MiningTenure | null
     ) => Promise<void> | void;
+    onConfirmThirdPartyRenewal?: (params: {
+        tenure: MiningTenure;
+        newEndDate: string;
+        renewalNote?: string;
+    }) => Promise<void> | void;
     onReprocess?: () => Promise<void> | void;
     findings?: PillarFinding[];
     alerts?: ComplianceAlert[];
@@ -96,8 +105,72 @@ const THIRD_PARTY_CONTRACT_TYPES: ThirdPartyContractType[] = [
     'OTHER_NOTARIZED_TITLE',
 ];
 
-function isFindingActive(status?: string | null): boolean {
-    return status !== 'RESOLVED_BY_DOC' && status !== 'RESOLVED_AUTO' && status !== 'RESOLVED';
+function addMonthsToIso(isoDate: string, monthsToAdd: number): string | null {
+    const m = isoDate.slice(0, 10).match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!m || !Number.isFinite(monthsToAdd) || monthsToAdd <= 0) return null;
+    const baseYear = Number(m[1]);
+    const baseMonth = Number(m[2]);
+    const baseDay = Number(m[3]);
+    const totalMonths = baseYear * 12 + (baseMonth - 1) + Math.round(monthsToAdd);
+    const targetYear = Math.floor(totalMonths / 12);
+    const targetMonthIdx = ((totalMonths % 12) + 12) % 12;
+    const maxDay = new Date(Date.UTC(targetYear, targetMonthIdx + 1, 0)).getUTCDate();
+    const clampedDay = Math.min(baseDay, maxDay);
+    return new Date(Date.UTC(targetYear, targetMonthIdx, clampedDay))
+        .toISOString()
+        .slice(0, 10);
+}
+
+function nextIsoDay(isoDate: string): string {
+    const ms = Date.parse(`${isoDate.slice(0, 10)}T00:00:00.000Z`);
+    if (!Number.isFinite(ms)) return new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+    return new Date(ms + 86_400_000).toISOString().slice(0, 10);
+}
+
+function computeDefaultRenewalEndDate(
+    startDate?: string | null,
+    endDate?: string | null
+): string {
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const cleanStart = String(startDate || '').trim().slice(0, 10);
+    const cleanEnd = String(endDate || '').trim().slice(0, 10);
+    const hasStart = /^\d{4}-\d{2}-\d{2}$/.test(cleanStart);
+    const hasEnd = /^\d{4}-\d{2}-\d{2}$/.test(cleanEnd);
+
+    let durationMonths = 12;
+    if (hasStart && hasEnd && cleanEnd > cleanStart) {
+        const sy = Number(cleanStart.slice(0, 4));
+        const sm = Number(cleanStart.slice(5, 7));
+        const ey = Number(cleanEnd.slice(0, 4));
+        const em = Number(cleanEnd.slice(5, 7));
+        const diff = (ey - sy) * 12 + (em - sm);
+        if (diff >= 1 && diff <= 120) {
+            durationMonths = diff;
+        }
+    }
+
+    const advance = (base: string): string => {
+        if (durationMonths % 12 === 0) {
+            return (
+                addYearsPreservingLeap(base, durationMonths / 12) ||
+                addYearsPreservingLeap(todayIso, 1) ||
+                todayIso
+            );
+        }
+        return (
+            addMonthsToIso(base, durationMonths) ||
+            addYearsPreservingLeap(todayIso, 1) ||
+            todayIso
+        );
+    };
+
+    let candidate = advance(hasEnd ? cleanEnd : todayIso);
+    let guard = 0;
+    while (candidate <= todayIso && guard < 20) {
+        candidate = advance(candidate);
+        guard += 1;
+    }
+    return candidate;
 }
 
 function buildInitialDraft(tenure: MiningTenure | null): ThirdPartyManualDraft {
@@ -136,6 +209,7 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
     savingManual = false,
     onUploadThirdPartyPdf,
     onSaveThirdPartyManual,
+    onConfirmThirdPartyRenewal,
     onReprocess,
     findings = [],
     alerts = [],
@@ -152,6 +226,14 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
     const [manualDraft, setManualDraft] = useState<ThirdPartyManualDraft>(() =>
         buildInitialDraft(tenures[0] || null)
     );
+    const [renewalEndDate, setRenewalEndDate] = useState<string>(() =>
+        computeDefaultRenewalEndDate(
+            tenures[0]?.thirdPartyContract?.startDate,
+            tenures[0]?.thirdPartyContract?.endDate
+        )
+    );
+    const [renewalNote, setRenewalNote] = useState<string>('');
+    const [renewalError, setRenewalError] = useState<string | null>(null);
 
     useEffect(() => {
         if (focusedFindingId && focusedRef.current) {
@@ -161,15 +243,30 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
 
     const primaryTenure = tenures[0] || null;
     const thirdParty = primaryTenure?.thirdPartyContract || null;
+
+    useEffect(() => {
+        setRenewalEndDate(
+            computeDefaultRenewalEndDate(thirdParty?.startDate, thirdParty?.endDate)
+        );
+        setRenewalNote('');
+        setRenewalError(null);
+    }, [
+        primaryTenure?.tenureId,
+        thirdParty?.startDate,
+        thirdParty?.endDate,
+        thirdParty?.lastRenewalConfirmedAt,
+    ]);
+
     const thirdPartyDigest =
         digests.find((d) => d.documentCategory === 'CONTRATO_TERCERO') || null;
     const thirdPartyLegalDoc =
         legalDocuments.find((d) => d.documentCategory === 'CONTRATO_TERCERO') || null;
 
     const isOwn =
-        Boolean(project.ownershipSummary?.isOwn) &&
         !thirdParty &&
-        (!primaryTenure || primaryTenure.exploitationTitleType === 'OWNED');
+        Boolean(
+            project.ownershipSummary?.isOwn || primaryTenure?.exploitationTitleType === 'OWNED'
+        );
 
     const contractSha =
         thirdParty?.contractCasSha256 ||
@@ -232,28 +329,76 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
     );
 
     const mergedIssues = useMemo(
-        () => [
-            ...findings.map((f) => ({
-                id: f.findingId,
-                title: f.title,
-                severity: f.severity,
-                status: f.status,
-                blocking: f.blockingOperation,
-                sourcePage: f.sourcePage ?? null,
-            })),
-            ...alerts
-                .filter((al) => !findings.some((f) => f.findingId === (al.findingId || al.alertId)))
-                .map((al) => ({
-                    id: al.findingId || al.alertId,
-                    title: al.title,
-                    severity: al.severity,
-                    status: al.status,
-                    blocking: Boolean(al.blockingOperation ?? al.blocking),
-                    sourcePage: al.sourcePage ?? null,
-                })),
-        ],
+        () => mergeAndFormatPillarIssues(findings, alerts),
         [findings, alerts]
     );
+
+    const hasRenewalVerificationAlert = useMemo(
+        () =>
+            mergedIssues.some(
+                (issue) =>
+                    !isIssueStatusResolved(issue.status) &&
+                    issue.ruleCode === 'RENEWAL_VERIFICATION_REQUIRED'
+            ),
+        [mergedIssues]
+    );
+
+    const showRenewalPanel = Boolean(
+        !readOnly &&
+            onConfirmThirdPartyRenewal &&
+            primaryTenure &&
+            thirdParty &&
+            (!thirdParty.isIndefinite || hasRenewalVerificationAlert) &&
+            (thirdParty.renewable === true || hasRenewalVerificationAlert)
+    );
+
+    const minRenewalDateIso = useMemo(() => {
+        const todayIso = new Date().toISOString().slice(0, 10);
+        const prevEnd = String(thirdParty?.endDate || '').trim().slice(0, 10);
+        const anchor =
+            /^\d{4}-\d{2}-\d{2}$/.test(prevEnd) && prevEnd > todayIso ? prevEnd : todayIso;
+        return nextIsoDay(anchor);
+    }, [thirdParty?.endDate]);
+
+    const handleSubmitRenewal = (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!primaryTenure || !onConfirmThirdPartyRenewal) return;
+        const cleanDate = renewalEndDate.trim().slice(0, 10);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
+            setRenewalError(
+                t('b2b_errors.invalid_payload', {
+                    defaultValue: 'Ingrese una fecha calendario válida.',
+                })
+            );
+            return;
+        }
+        const todayIso = new Date().toISOString().slice(0, 10);
+        const prevEnd = String(thirdParty?.endDate || '').trim().slice(0, 10);
+        if (cleanDate <= todayIso) {
+            setRenewalError(
+                t('b2b_faenas.confirm_renewal_date_future_err', {
+                    defaultValue: 'La nueva fecha de vigencia debe ser posterior a hoy.',
+                })
+            );
+            return;
+        }
+        if (/^\d{4}-\d{2}-\d{2}$/.test(prevEnd) && cleanDate <= prevEnd) {
+            const prevCl = formatIsoToChileanDate(prevEnd) || prevEnd;
+            setRenewalError(
+                t('b2b_faenas.confirm_renewal_date_after_err', {
+                    date: prevCl,
+                    defaultValue: `La nueva fecha debe ser posterior al término actual (${prevCl}).`,
+                })
+            );
+            return;
+        }
+        setRenewalError(null);
+        void onConfirmThirdPartyRenewal({
+            tenure: primaryTenure,
+            newEndDate: cleanDate,
+            renewalNote: renewalNote.trim() || undefined,
+        });
+    };
 
     const jobPct =
         pdfJobProgress && pdfJobProgress.pagesTotal > 0
@@ -356,6 +501,35 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
         );
     };
 
+    const renderPageRefButton = (page?: number | null) => {
+        if (typeof page !== 'number' || !Number.isFinite(page) || page < 1) return null;
+        const cleanPage = Math.floor(page);
+        if (!contractUrl) {
+            return (
+                <span className="font-mono text-data-dense tabular-nums text-[#475569] dark:text-[#94A3B8]">
+                    {t('b2b_faenas.page_ref_short', { page: cleanPage })}
+                </span>
+            );
+        }
+        return (
+            <button
+                type="button"
+                onClick={() => void handleOpenPdf(cleanPage)}
+                title={t('b2b_faenas.open_pdf_page_aria', { page: cleanPage })}
+                aria-label={t('b2b_faenas.open_pdf_page_aria', { page: cleanPage })}
+                className="min-h-[48px] px-fib-8 bg-transparent border-0 outline-none font-mono text-data-dense tabular-nums text-[#0F172A] dark:text-[#F3F4F6] hover:text-[#C68346] dark:hover:text-[#00AEEF] inline-flex items-center gap-fib-8 cursor-pointer rounded-none shadow-none transition-colors shrink-0"
+            >
+                <span
+                    aria-hidden="true"
+                    className="material-symbols-outlined text-[18px] text-[#00AEEF]"
+                >
+                    open_in_new
+                </span>
+                <span>{t('b2b_faenas.page_ref_short', { page: cleanPage })}</span>
+            </button>
+        );
+    };
+
     const renderFindingsAside = () => {
         if (mergedIssues.length === 0) return null;
         return (
@@ -372,7 +546,7 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
                 </header>
                 <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
                     {mergedIssues.map((issue) => {
-                        const active = isFindingActive(issue.status);
+                        const active = !isIssueStatusResolved(issue.status);
                         const isFocused = Boolean(
                             focusedFindingId && focusedFindingId === issue.id
                         );
@@ -411,28 +585,7 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
                                         {issue.title}
                                     </span>
                                 </div>
-                                {issue.sourcePage !== null && contractUrl && (
-                                    <button
-                                        type="button"
-                                        onClick={() =>
-                                            void handleOpenPdf(issue.sourcePage || undefined)
-                                        }
-                                        title={t('b2b_faenas.open_pdf_page_aria', {
-                                            page: issue.sourcePage,
-                                        })}
-                                        aria-label={t('b2b_faenas.open_pdf_page_aria', {
-                                            page: issue.sourcePage,
-                                        })}
-                                        className={cn(
-                                            FLAT_ICON_BTN,
-                                            'px-fib-8 font-mono text-data-dense tabular-nums'
-                                        )}
-                                    >
-                                        {t('b2b_faenas.page_ref_short', {
-                                            page: issue.sourcePage,
-                                        })}
-                                    </button>
-                                )}
+                                {renderPageRefButton(issue.sourcePage)}
                             </div>
                         );
                     })}
@@ -599,9 +752,11 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
         t(`b2b_faenas.title_${titleTypeKey}`, titleTypeKey);
 
     const startCl =
-        formatIsoToChileanDate(thirdParty?.startDate) || thirdParty?.startDate?.slice(0, 10) || null;
+        formatIsoToChileanDate(thirdParty?.startDate) ||
+        (thirdParty?.startDate ? formatIsoDatesInTextToChilean(thirdParty.startDate) : null);
     const endCl =
-        formatIsoToChileanDate(thirdParty?.endDate) || thirdParty?.endDate?.slice(0, 10) || null;
+        formatIsoToChileanDate(thirdParty?.endDate) ||
+        (thirdParty?.endDate ? formatIsoDatesInTextToChilean(thirdParty.endDate) : null);
 
     const validityDisplay = thirdParty?.isIndefinite
         ? `${startCl ? `${startCl} ➔ ` : ''}${t('b2b_faenas.field_indefinite')}`
@@ -609,8 +764,10 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
 
     const notaryDateCl =
         formatIsoToChileanDate(thirdParty?.notarizationDate) ||
-        thirdParty?.notarizationDate?.slice(0, 10) ||
-        null;
+        (thirdParty?.notarizationDate
+            ? formatIsoDatesInTextToChilean(thirdParty.notarizationDate)
+            : null);
+    const lastRenewalConfirmedCl = formatIsoToChileanDate(thirdParty?.lastRenewalConfirmedAt);
     const notaryDisplay = [
         thirdParty?.notaryOrRegistryRef || null,
         thirdParty?.repertorioNumber ? `Rep. ${thirdParty.repertorioNumber}` : null,
@@ -1053,6 +1210,143 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
                             )}
                         </section>
 
+                        {showRenewalPanel && !editingManual && (
+                            <section
+                                data-testid="third-party-renewal-panel"
+                                className={cn(
+                                    'pl-fib-13 py-fib-13 border-l-[3px] border-b border-[#E2E8F0] dark:border-[#12151C] space-y-fib-13 rounded-none shadow-none',
+                                    hasRenewalVerificationAlert || contractExpired
+                                        ? 'border-l-[#C68346]'
+                                        : 'border-l-[#00AEEF]'
+                                )}
+                            >
+                                <header className="flex flex-wrap items-center justify-between gap-fib-8">
+                                    <div className="flex items-center gap-fib-8 min-w-0">
+                                        <span
+                                            aria-hidden="true"
+                                            className={cn(
+                                                'material-symbols-outlined text-[20px] shrink-0',
+                                                hasRenewalVerificationAlert || contractExpired
+                                                    ? 'text-[#C68346]'
+                                                    : 'text-[#00AEEF]'
+                                            )}
+                                        >
+                                            autorenew
+                                        </span>
+                                        <h3 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                                            {t(
+                                                'b2b_faenas.confirm_renewal_title',
+                                                'CONFIRMAR RENOVACIÓN DE VIGENCIA'
+                                            )}
+                                        </h3>
+                                    </div>
+                                    {lastRenewalConfirmedCl && (
+                                        <span className="font-mono text-data-dense tabular-nums text-[#475569] dark:text-[#94A3B8]">
+                                            {lastRenewalConfirmedCl}
+                                        </span>
+                                    )}
+                                </header>
+
+                                {hasRenewalVerificationAlert && (
+                                    <div className="font-sans text-data-dense text-[#0F172A] dark:text-[#F3F4F6]">
+                                        {t('b2b_faenas.renewal_verification_required_banner', {
+                                            defaultValue:
+                                                'Cláusula renovable vencida: confirme manualmente la nueva fecha de vigencia.',
+                                        })}
+                                    </div>
+                                )}
+
+                                <form
+                                    onSubmit={handleSubmitRenewal}
+                                    autoComplete="off"
+                                    spellCheck={false}
+                                    className="space-y-fib-13"
+                                >
+                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-fib-13">
+                                        <div>
+                                            <label
+                                                htmlFor="tp_renewal_new_end_date"
+                                                className={EDIT_LABEL_CLS}
+                                            >
+                                                {t(
+                                                    'b2b_faenas.confirm_renewal_new_end_date',
+                                                    'Nueva fecha de vigencia'
+                                                )}
+                                            </label>
+                                            <input
+                                                id="tp_renewal_new_end_date"
+                                                type="date"
+                                                required
+                                                min={minRenewalDateIso}
+                                                value={renewalEndDate}
+                                                disabled={isBusy}
+                                                onChange={(e) => {
+                                                    setRenewalEndDate(e.target.value);
+                                                    if (renewalError) setRenewalError(null);
+                                                }}
+                                                autoComplete="off"
+                                                spellCheck={false}
+                                                className={EDIT_INPUT_CLS}
+                                            />
+                                        </div>
+
+                                        <div>
+                                            <label
+                                                htmlFor="tp_renewal_note"
+                                                className={EDIT_LABEL_CLS}
+                                            >
+                                                {t(
+                                                    'b2b_faenas.confirm_renewal_note',
+                                                    'Nota / respaldo (opcional)'
+                                                )}
+                                            </label>
+                                            <input
+                                                id="tp_renewal_note"
+                                                type="text"
+                                                maxLength={300}
+                                                value={renewalNote}
+                                                disabled={isBusy}
+                                                onChange={(e) => setRenewalNote(e.target.value)}
+                                                autoComplete="off"
+                                                spellCheck={false}
+                                                className={EDIT_INPUT_CLS}
+                                            />
+                                        </div>
+                                    </div>
+
+                                    {renewalError && (
+                                        <div
+                                            role="alert"
+                                            className="pl-fib-13 py-fib-8 border-l-[3px] border-l-[#C68346] font-sans text-data-dense text-[#0F172A] dark:text-[#F3F4F6]"
+                                        >
+                                            {renewalError}
+                                        </div>
+                                    )}
+
+                                    <div className="flex justify-end">
+                                        <button
+                                            type="submit"
+                                            disabled={isBusy || !renewalEndDate}
+                                            className={FAENAS_PRIMARY_BTN}
+                                        >
+                                            <span
+                                                aria-hidden="true"
+                                                className="material-symbols-outlined text-[20px]"
+                                            >
+                                                autorenew
+                                            </span>
+                                            <span>
+                                                {t(
+                                                    'b2b_faenas.confirm_renewal_btn',
+                                                    'CONFIRMAR RENOVACIÓN'
+                                                )}
+                                            </span>
+                                        </button>
+                                    </div>
+                                </form>
+                            </section>
+                        )}
+
                         {/* Síntesis Operativa colapsada bajo toggle */}
                         {executiveSummaryText && !editingManual && (
                             <section className="border-b border-[#E2E8F0] dark:border-[#12151C]">
@@ -1105,7 +1399,7 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
                                         <FaenaSpecRow
                                             key={fact.factId || `${fact.section}_${fact.label}_${idx}`}
                                             label={`${fact.section} · ${fact.label}`}
-                                            value={`${fact.editedValue || fact.value}${fact.unit ? ` ${fact.unit}` : ''}`}
+                                            value={`${formatIsoDatesInTextToChilean(fact.editedValue || fact.value)}${fact.unit ? ` ${fact.unit}` : ''}`}
                                             exception={
                                                 fact.severity === 'CRITICAL'
                                                     ? 'critical'
@@ -1113,11 +1407,7 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
                                                       ? 'attention'
                                                       : null
                                             }
-                                            action={
-                                                <span className="font-mono text-data-dense tabular-nums text-[#475569] dark:text-[#94A3B8]">
-                                                    P.{fact.sourcePage}
-                                                </span>
-                                            }
+                                            action={renderPageRefButton(fact.sourcePage)}
                                         />
                                     ))}
                                 </div>
@@ -1221,7 +1511,8 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
                                 const days = computeDaysUntilIso(dl.dueDate);
                                 const expired = days !== null && days < 0;
                                 const dlDateCl =
-                                    formatIsoToChileanDate(dl.dueDate) || dl.dueDate.slice(0, 10);
+                                    formatIsoToChileanDate(dl.dueDate) ||
+                                    formatIsoDatesInTextToChilean(dl.dueDate);
                                 return (
                                     <div
                                         key={dl.deadlineId || `${dl.label}_${idx}`}
@@ -1241,21 +1532,24 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
                                                     </span>
                                                 )}
                                                 <span className="text-body-main font-sans text-[#0F172A] dark:text-[#F3F4F6] break-words">
-                                                    {dl.label}
+                                                    {formatIsoDatesInTextToChilean(dl.label)}
                                                 </span>
                                             </div>
                                             <div className="font-mono text-data-dense text-[#475569] dark:text-[#94A3B8]">
-                                                {dl.consequence} · P.{dl.sourcePage}
+                                                {formatIsoDatesInTextToChilean(dl.consequence)}
                                             </div>
                                         </div>
-                                        <span
-                                            className={cn(
-                                                'font-mono text-body-main tabular-nums shrink-0 text-[#0F172A] dark:text-[#F3F4F6]',
-                                                expired && 'font-bold'
-                                            )}
-                                        >
-                                            {dlDateCl}
-                                        </span>
+                                        <div className="flex items-center gap-fib-8 shrink-0">
+                                            {renderPageRefButton(dl.sourcePage)}
+                                            <span
+                                                className={cn(
+                                                    'font-mono text-body-main tabular-nums text-[#0F172A] dark:text-[#F3F4F6]',
+                                                    expired && 'font-bold'
+                                                )}
+                                            >
+                                                {dlDateCl}
+                                            </span>
+                                        </div>
                                     </div>
                                 );
                             })}

@@ -12,10 +12,12 @@ import {
     computeCanonicalPayloadHash,
 } from '../../services/b2bProjectsService';
 
+export type AdminConfirmationKeyword = 'ACTUALIZAR' | 'RENOVAR';
+
 export interface AdminStepUpOtpConfirmResult {
     stepUpProof: string;
     challengeId: string;
-    confirmationKeyword: 'ACTUALIZAR';
+    confirmationKeyword: AdminConfirmationKeyword;
     approvedMap?: Record<string, boolean>;
     payloadHash?: string;
 }
@@ -24,16 +26,18 @@ export interface AdminStepUpOtpModalProps {
     open: boolean;
     accountId?: string;
     actionType: StepUpActionType;
-    /** Objeto de mutación que se vincula criptográficamente (SHA-256) al OTP de 6 dígitos */
+    /** Palabra clave requerida para autorizar la mutación (por defecto 'ACTUALIZAR'). */
+    confirmationKeyword?: AdminConfirmationKeyword;
+    /** Objeto de mutación que se vincula criptográficamente (SHA-256) al código de 6 dígitos */
     payloadForHash: unknown;
     title?: string;
     description?: string;
     comparisonDiff?: HitlComparisonDiffItem[];
     granularSelection?: boolean;
     loading?: boolean;
-    /** Validación cliente previa a consumir el OTP; si devuelve un mensaje de error, detiene el envío sin quemar el código. */
+    /** Validación cliente previa a consumir el código; si devuelve un mensaje de error, detiene el envío sin quemar el código. */
     beforeVerify?: () => string | null;
-    /** Permite reconstruir dinámicamente el payload que se firma con OTP cuando la selección granular 1-a-1 cambia. */
+    /** Permite reconstruir dinámicamente el payload que se firma con el código cuando la selección granular 1-a-1 cambia. */
     resolvePayloadForHash?: (approvedMap: Record<string, boolean>) => unknown;
     /** Contenido contextual opcional dentro del flujo de confirmación. */
     extraContent?: React.ReactNode;
@@ -52,6 +56,7 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
     open,
     accountId,
     actionType,
+    confirmationKeyword = 'ACTUALIZAR',
     payloadForHash,
     title,
     description,
@@ -66,6 +71,8 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
 }) => {
     const { t } = useTranslation();
     const baseId = useId();
+    const expectedKeyword: AdminConfirmationKeyword =
+        confirmationKeyword === 'RENOVAR' ? 'RENOVAR' : 'ACTUALIZAR';
 
     const [challengeId, setChallengeId] = useState<string>('');
     const [maskedEmail, setMaskedEmail] = useState<string>('');
@@ -159,7 +166,12 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
         } catch (err: any) {
             if (!isOpenRef.current) return;
             setSendFailed(true);
-            setErrorMsg(err?.message || t('b2b_stepup.err_send'));
+            setErrorMsg(
+                err?.message ||
+                    t('b2b_stepup.err_send', {
+                        defaultValue: 'No se pudo emitir el código de verificación por correo.',
+                    })
+            );
         } finally {
             sendingInFlightRef.current = false;
             setSendingOtp(false);
@@ -238,7 +250,7 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
     const isGranularValid = !isGranular || approvedCount > 0;
     const cleanOtp = otpCode.replace(/\D/g, '').slice(0, 6);
     const isOtpReady = Boolean(challengeId) && cleanOtp.length === 6 && remainingSec > 0;
-    const isKeywordReady = typedKeyword.trim().toUpperCase() === 'ACTUALIZAR';
+    const isKeywordReady = typedKeyword.trim().toUpperCase() === expectedKeyword;
     const isBusy = sendingOtp || verifyingOtp || loading;
     const canConfirm = isOtpReady && isKeywordReady && isGranularValid && !isBusy;
 
@@ -312,7 +324,7 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
             await onConfirmed({
                 stepUpProof: verifyRes.stepUpProof,
                 challengeId: verifyRes.challengeId || challengeId,
-                confirmationKeyword: 'ACTUALIZAR',
+                confirmationKeyword: expectedKeyword,
                 approvedMap: outApprovedMap,
                 payloadHash: effectivePayloadHash,
             });
@@ -329,14 +341,24 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
                 (!verifyCompleted && errStatus === 401 && !isSessionExpiredMsg);
 
             if (isInvalidOtp) {
-                setErrorMsg(null);
+                setErrorMsg(
+                    t('b2b_faenas.otp_invalid_error', {
+                        defaultValue:
+                            'El código de 6 dígitos no es válido o venció. Revise su correo e intente nuevamente.',
+                    })
+                );
                 setOtpCode('');
                 triggerOtpDenyShake();
                 window.requestAnimationFrame(() => {
                     otpInputRef.current?.focus();
                 });
             } else {
-                setErrorMsg(err?.message || t('b2b_stepup.err_verify'));
+                setErrorMsg(
+                    err?.message ||
+                        t('b2b_stepup.err_verify', {
+                            defaultValue: 'Código de verificación inválido o expirado.',
+                        })
+                );
             }
         } finally {
             setVerifyingOtp(false);
@@ -352,6 +374,18 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
         description && description.trim() && description.trim() !== primaryTitle
             ? description.trim()
             : null;
+
+    const otpFieldLabel = t('b2b_stepup.otp_label', {
+        defaultValue: 'CÓDIGO DE VERIFICACIÓN (6 DÍGITOS)',
+    });
+    const keywordFieldLabel =
+        expectedKeyword === 'RENOVAR'
+            ? t('b2b_faenas.confirm_renewal_keyword_hint', {
+                  defaultValue: 'ESCRIBA LA PALABRA RENOVAR PARA CONFIRMAR',
+              })
+            : `${t('b2b_stepup.keyword_label', {
+                  defaultValue: 'PALABRA CLAVE DE AUTORIZACIÓN',
+              })} (${expectedKeyword})`;
 
     return (
         <div
@@ -384,8 +418,12 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
                         type="button"
                         onClick={onCancel}
                         disabled={isBusy}
-                        aria-label={t('b2b_stepup.close_aria')}
-                        title={t('b2b_stepup.close_aria')}
+                        aria-label={t('b2b_stepup.close_aria', {
+                            defaultValue: 'Cerrar ventana de verificación',
+                        })}
+                        title={t('b2b_stepup.close_aria', {
+                            defaultValue: 'Cerrar ventana de verificación',
+                        })}
                         className="min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] cursor-pointer rounded-none shadow-none disabled:opacity-40 flex items-center justify-center shrink-0 transition-colors"
                     >
                         <span className="material-symbols-outlined text-[20px]">close</span>
@@ -412,7 +450,9 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
                             approvedMap={approvedMap}
                             onToggleKey={toggleItem}
                             onSetAll={setAllItems}
-                            headerLabel={t('b2b_stepup.diff_header')}
+                            headerLabel={t('b2b_stepup.diff_header', {
+                                defaultValue: 'REVISIÓN DE CAMPOS',
+                            })}
                             countLabel={t('b2b_stepup.selected_count', {
                                 selected: approvedCount,
                                 total: comparisonDiff.length,
@@ -461,88 +501,111 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
                     )}
 
                     {/* Fila 1: Código dinámico de 6 dígitos + MM:SS / reenvío */}
-                    <div
-                        onAnimationEnd={() => setIsShakingOtp(false)}
-                        className={cn(
-                            'flex items-center gap-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] focus-within:border-[#00AEEF]',
-                            isShakingOtp && 'animate-mr-shake-deny'
-                        )}
-                    >
-                        <label htmlFor={`${baseId}-otp`} className="sr-only">
-                            {t('b2b_stepup.otp_label')}
+                    <div className="space-y-fib-8">
+                        <label
+                            htmlFor={`${baseId}-otp`}
+                            className="block font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]"
+                        >
+                            {otpFieldLabel}
                         </label>
-                        <input
-                            ref={otpInputRef}
-                            id={`${baseId}-otp`}
-                            type="text"
-                            inputMode="numeric"
-                            maxLength={6}
-                            value={otpCode}
-                            disabled={!challengeId || isBusy || remainingSec <= 0}
-                            onChange={(e) =>
-                                setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))
-                            }
-                            onPaste={(e) => {
-                                const pasted = e.clipboardData
-                                    .getData('text')
-                                    .replace(/\D/g, '')
-                                    .slice(0, 6);
-                                if (pasted) {
-                                    e.preventDefault();
-                                    setOtpCode(pasted);
-                                }
-                            }}
-                            placeholder="000000"
-                            aria-label={t('b2b_stepup.otp_label')}
-                            autoComplete="off"
-                            spellCheck={false}
-                            className="text-center font-mono text-h2-section tabular-nums tracking-[0.35em] bg-transparent border-0 outline-none flex-1 min-h-[48px] text-[#0F172A] dark:text-[#F3F4F6] select-text placeholder:text-[#94A3B8] dark:placeholder:text-[#5A6072] disabled:opacity-40 rounded-none shadow-none"
-                        />
-                        {challengeId && remainingSec > 0 ? (
-                            <span className="shrink-0 font-mono text-data-dense tabular-nums text-[#475569] dark:text-[#8A93A6] pr-fib-8">
-                                {formatSecondsCountdown(remainingSec)}
-                            </span>
-                        ) : showRefreshButton ? (
-                            <button
-                                type="button"
-                                onClick={() => void handleSendOtp()}
-                                disabled={isBusy}
-                                aria-label={t('b2b_stepup.resend_aria')}
-                                title={t('b2b_stepup.resend_aria')}
-                                className="min-w-[48px] min-h-[48px] flex items-center justify-center shrink-0 bg-transparent border-0 outline-none p-fib-8 text-[#0F172A] dark:text-[#F3F4F6] hover:text-[#475569] dark:hover:text-[#8A93A6] cursor-pointer disabled:opacity-40 rounded-none shadow-none transition-colors"
-                            >
-                                <span className="material-symbols-outlined text-[20px]">
-                                    refresh
+                        <div
+                            onAnimationEnd={() => setIsShakingOtp(false)}
+                            className={cn(
+                                'flex items-center gap-fib-8 border border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000] px-fib-13 focus-within:border-[#00AEEF] rounded-none shadow-none',
+                                isShakingOtp && 'animate-mr-shake-deny border-[#C68346]'
+                            )}
+                        >
+                            <input
+                                ref={otpInputRef}
+                                id={`${baseId}-otp`}
+                                type="text"
+                                inputMode="numeric"
+                                maxLength={6}
+                                value={otpCode}
+                                disabled={!challengeId || isBusy || remainingSec <= 0}
+                                onChange={(e) => {
+                                    if (errorMsg) setErrorMsg(null);
+                                    setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6));
+                                }}
+                                onPaste={(e) => {
+                                    const pasted = e.clipboardData
+                                        .getData('text')
+                                        .replace(/\D/g, '')
+                                        .slice(0, 6);
+                                    if (pasted) {
+                                        e.preventDefault();
+                                        if (errorMsg) setErrorMsg(null);
+                                        setOtpCode(pasted);
+                                    }
+                                }}
+                                placeholder="000000"
+                                aria-label={otpFieldLabel}
+                                autoComplete="off"
+                                spellCheck={false}
+                                className="text-center font-mono text-h2-section tabular-nums tracking-[0.35em] bg-transparent border-0 outline-none flex-1 min-h-[48px] text-[#0F172A] dark:text-[#F3F4F6] select-text placeholder:text-[#94A3B8] dark:placeholder:text-[#5A6072] disabled:opacity-40 rounded-none shadow-none"
+                            />
+                            {challengeId && remainingSec > 0 ? (
+                                <span className="shrink-0 font-mono text-data-dense tabular-nums text-[#475569] dark:text-[#8A93A6] pr-fib-8">
+                                    {formatSecondsCountdown(remainingSec)}
                                 </span>
-                            </button>
-                        ) : null}
+                            ) : showRefreshButton ? (
+                                <button
+                                    type="button"
+                                    onClick={() => void handleSendOtp()}
+                                    disabled={isBusy}
+                                    aria-label={t('b2b_stepup.resend_aria', {
+                                        defaultValue: 'Reenviar código por correo',
+                                    })}
+                                    title={t('b2b_stepup.resend_aria', {
+                                        defaultValue: 'Reenviar código por correo',
+                                    })}
+                                    className="min-w-[48px] min-h-[48px] flex items-center justify-center shrink-0 bg-transparent border-0 outline-none p-fib-8 text-[#0F172A] dark:text-[#F3F4F6] hover:text-[#475569] dark:hover:text-[#8A93A6] cursor-pointer disabled:opacity-40 rounded-none shadow-none transition-colors"
+                                >
+                                    <span className="material-symbols-outlined text-[20px]">
+                                        refresh
+                                    </span>
+                                </button>
+                            ) : null}
+                        </div>
                     </div>
 
-                    {/* Fila 2: Palabra clave de autorización ACTUALIZAR */}
-                    <div className="border-b border-[#E2E8F0] dark:border-[#12151C] focus-within:border-[#C68346]">
-                        <label htmlFor={`${baseId}-kw`} className="sr-only">
-                            {t('b2b_stepup.keyword_label')}
+                    {/* Fila 2: Palabra clave de autorización (ACTUALIZAR o RENOVAR) */}
+                    <div className="space-y-fib-8">
+                        <label
+                            htmlFor={`${baseId}-kw`}
+                            className="block font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]"
+                        >
+                            {keywordFieldLabel}
                         </label>
-                        <input
-                            id={`${baseId}-kw`}
-                            type="text"
-                            value={typedKeyword}
-                            disabled={isBusy}
-                            onChange={(e) => setTypedKeyword(e.target.value)}
-                            placeholder="ACTUALIZAR"
-                            aria-label={t('b2b_stepup.keyword_label')}
-                            autoComplete="off"
-                            spellCheck={false}
-                            className="w-full min-h-[48px] bg-transparent border-0 outline-none font-mono text-body-main uppercase tracking-widest text-center text-[#0F172A] dark:text-[#F3F4F6] select-text placeholder:text-[#94A3B8] dark:placeholder:text-[#5A6072] disabled:opacity-40 rounded-none shadow-none"
-                        />
+                        <div className="border border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000] px-fib-13 focus-within:border-[#C68346] rounded-none shadow-none">
+                            <input
+                                id={`${baseId}-kw`}
+                                type="text"
+                                value={typedKeyword}
+                                disabled={isBusy}
+                                onChange={(e) => setTypedKeyword(e.target.value)}
+                                placeholder={expectedKeyword}
+                                aria-label={keywordFieldLabel}
+                                autoComplete="off"
+                                spellCheck={false}
+                                className="w-full min-h-[48px] bg-transparent border-0 outline-none font-mono text-body-main uppercase tracking-widest text-center text-[#0F172A] dark:text-[#F3F4F6] select-text placeholder:text-[#94A3B8] dark:placeholder:text-[#5A6072] disabled:opacity-40 rounded-none shadow-none"
+                            />
+                        </div>
                     </div>
 
                     {errorMsg && (
                         <div
                             role="alert"
-                            className="pl-fib-13 py-fib-8 border-l-[3px] border-l-[#C68346] font-sans text-data-dense text-[#0F172A] dark:text-[#F3F4F6]"
+                            aria-live="assertive"
+                            className="pl-fib-13 py-fib-8 border-l-[3px] border-l-[#C68346] flex items-start gap-fib-8 font-sans text-body-main text-[#0F172A] dark:text-[#F3F4F6]"
                         >
-                            {errorMsg}
+                            <span
+                                aria-hidden="true"
+                                className="material-symbols-outlined text-[20px] text-[#C68346] shrink-0 mt-[2px]"
+                            >
+                                warning
+                            </span>
+                            <span className="min-w-0 break-words">{errorMsg}</span>
                         </div>
                     )}
 
@@ -565,7 +628,9 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
                         <button
                             type="submit"
                             disabled={!canConfirm}
-                            aria-label={t('b2b_stepup.confirm_btn_aria')}
+                            aria-label={t('b2b_stepup.confirm_btn_aria', {
+                                defaultValue: 'Verificar código de 6 dígitos y confirmar cambios',
+                            })}
                             className={cn(
                                 'min-h-[48px] px-fib-21 font-mono text-data-dense font-bold uppercase tracking-wider rounded-none shadow-none transition-colors',
                                 canConfirm
