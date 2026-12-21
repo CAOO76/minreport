@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '../../../utils/cn';
 import CopyButton from '../../common/CopyButton';
@@ -21,8 +21,11 @@ import {
     evaluateTgrPatentClientStatus,
     formatCasTelemetry,
     formatClpAmount,
+    formatIsoDatesInTextToChilean,
     formatIsoToChileanDate,
     formatTgrInscriptionRef,
+    isIssueStatusResolved,
+    mergeAndFormatPillarIssues,
     type FaenaTab,
     type PdfJobProgressView,
 } from './faenasFormTypes';
@@ -67,10 +70,6 @@ interface UnifiedTgrRow {
     isCriticalException?: boolean;
 }
 
-function isFindingActive(status?: string | null): boolean {
-    return status !== 'RESOLVED_BY_DOC' && status !== 'RESOLVED_AUTO' && status !== 'RESOLVED';
-}
-
 export const FaenaPatenteTab: React.FC<FaenaPatenteTabProps> = ({
     project,
     accountId,
@@ -88,7 +87,13 @@ export const FaenaPatenteTab: React.FC<FaenaPatenteTabProps> = ({
     pdfJobProgress = null,
     onRetryPdfJob,
 }) => {
-    const { t } = useTranslation();
+    const { t, i18n } = useTranslation();
+    const numberLocale = i18n.language?.startsWith('en')
+        ? 'en-US'
+        : i18n.language?.startsWith('pt')
+          ? 'pt-BR'
+          : 'es-CL';
+    const formatNum = (n: number) => n.toLocaleString(numberLocale);
     const certInputRef = useRef<HTMLInputElement>(null);
     const receiptInputRef = useRef<HTMLInputElement>(null);
     const focusedRef = useRef<HTMLDivElement>(null);
@@ -281,14 +286,14 @@ export const FaenaPatenteTab: React.FC<FaenaPatenteTabProps> = ({
     const concessionValue = tenure?.tgrPatentConcessionName?.trim() || null;
     const surfaceValue =
         typeof tenure?.surfaceHa === 'number' && tenure.surfaceHa > 0
-            ? `${tenure.surfaceHa.toLocaleString('es-CL')} ha`
+            ? `${formatNum(tenure.surfaceHa)} ${t('b2b_faenas.unit_ha')}`
             : null;
     const certSurfaceClaimsVal =
         [
             surfaceValue,
             typeof tenure?.tgrCantidadPertenencias === 'number' &&
             tenure.tgrCantidadPertenencias > 0
-                ? `${tenure.tgrCantidadPertenencias} pert.`
+                ? `${formatNum(tenure.tgrCantidadPertenencias)} ${t('b2b_faenas.unit_pert', 'pert.')}`
                 : null,
         ]
             .filter(Boolean)
@@ -355,7 +360,7 @@ export const FaenaPatenteTab: React.FC<FaenaPatenteTabProps> = ({
 
     const payDateIso = tenure?.tgrReceiptPaymentDate || tenure?.tgrPatentPaymentDate || null;
     const payDateCl = payDateIso
-        ? formatIsoToChileanDate(payDateIso) || payDateIso.slice(0, 10)
+        ? formatIsoToChileanDate(payDateIso) || formatIsoDatesInTextToChilean(payDateIso)
         : null;
     const paymentDetailVal =
         [
@@ -482,26 +487,10 @@ export const FaenaPatenteTab: React.FC<FaenaPatenteTabProps> = ({
     const criticalExceptionLine =
         exceptionLineParts.length > 0 ? exceptionLineParts.join(' · ') : null;
 
-    const mergedIssues = [
-        ...findings.map((f) => ({
-            id: f.findingId,
-            title: f.title,
-            severity: f.severity,
-            status: f.status,
-            blocking: f.blockingOperation,
-            sourcePage: f.sourcePage ?? null,
-        })),
-        ...alerts
-            .filter((al) => !findings.some((f) => f.findingId === (al.findingId || al.alertId)))
-            .map((al) => ({
-                id: al.findingId || al.alertId,
-                title: al.title,
-                severity: al.severity,
-                status: al.status,
-                blocking: Boolean(al.blockingOperation ?? al.blocking),
-                sourcePage: al.sourcePage ?? null,
-            })),
-    ];
+    const mergedIssues = useMemo(
+        () => mergeAndFormatPillarIssues(findings, alerts),
+        [findings, alerts]
+    );
 
     const jobPct =
         pdfJobProgress && pdfJobProgress.pagesTotal > 0
@@ -923,7 +912,7 @@ export const FaenaPatenteTab: React.FC<FaenaPatenteTabProps> = ({
                         </header>
                         <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
                             {mergedIssues.map((issue) => {
-                                const active = isFindingActive(issue.status);
+                                const active = !isIssueStatusResolved(issue.status);
                                 const isFocused = Boolean(
                                     focusedFindingId && focusedFindingId === issue.id
                                 );

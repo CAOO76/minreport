@@ -19,10 +19,13 @@ import type {
 import {
     computeDaysUntilIso,
     formatCasTelemetry,
+    formatIsoDatesInTextToChilean,
     formatIsoToChileanDate,
+    isIssueStatusResolved,
     isPrivateCommercialFact,
     isPrivateEconomicSection,
     isPrivateEconomicText,
+    mergeAndFormatPillarIssues,
     type FaenaTab,
     type PdfJobProgressView,
 } from './faenasFormTypes';
@@ -60,10 +63,6 @@ const OFFTAKE_CATEGORIES: ReadonlySet<string> = new Set([
 
 const FLAT_ICON_BTN =
     'min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors cursor-pointer rounded-none shadow-none inline-flex items-center justify-center shrink-0 disabled:opacity-40 disabled:cursor-not-allowed';
-
-function isFindingActive(status?: string | null): boolean {
-    return status !== 'RESOLVED_BY_DOC' && status !== 'RESOLVED_AUTO' && status !== 'RESOLVED';
-}
 
 async function openOfftakePdfAtPage(
     tenantId: string,
@@ -328,7 +327,7 @@ export const FaenaPoderesCompraTab: React.FC<FaenaPoderesCompraTabProps> = ({
     const earliestHasException = earliestIsExpired || earliestIsSoon;
     const earliestFormatted = summaryStats.earliestExp
         ? formatIsoToChileanDate(summaryStats.earliestExp) ||
-          summaryStats.earliestExp.slice(0, 10)
+          formatIsoDatesInTextToChilean(summaryStats.earliestExp)
         : null;
 
     const optimizationLine = useMemo(() => {
@@ -386,28 +385,12 @@ export const FaenaPoderesCompraTab: React.FC<FaenaPoderesCompraTabProps> = ({
     const singleExceptionLine = exceptionParts.length > 0 ? exceptionParts.join(' · ') : null;
 
     const mergedIssues = useMemo(
-        () => [
-            ...findings.map((f) => ({
-                id: f.findingId,
-                title: f.title,
-                severity: f.severity,
-                status: f.status,
-                blocking: f.blockingOperation,
-                sourcePage: f.sourcePage ?? null,
-            })),
-            ...alerts
-                .filter((al) => !findings.some((f) => f.findingId === (al.findingId || al.alertId)))
-                .map((al) => ({
-                    id: al.findingId || al.alertId,
-                    title: al.title,
-                    severity: al.severity,
-                    status: al.status,
-                    blocking: Boolean(al.blockingOperation ?? al.blocking),
-                    sourcePage: al.sourcePage ?? null,
-                })),
-        ],
+        () => mergeAndFormatPillarIssues(findings, alerts),
         [findings, alerts]
     );
+    const issuePdfSha =
+        selectedContract?.casSha256 ||
+        (offtakeContracts.length === 1 ? offtakeContracts[0].casSha256 : null);
 
     const jobPct =
         pdfJobProgress && pdfJobProgress.pagesTotal > 0
@@ -646,7 +629,7 @@ export const FaenaPoderesCompraTab: React.FC<FaenaPoderesCompraTabProps> = ({
                                     label={t('b2b_faenas.offtake_signed_at')}
                                     value={
                                         formatIsoToChileanDate(eff.signedAt) ||
-                                        eff.signedAt.slice(0, 10)
+                                        formatIsoDatesInTextToChilean(eff.signedAt)
                                     }
                                 />
                             )}
@@ -657,11 +640,11 @@ export const FaenaPoderesCompraTab: React.FC<FaenaPoderesCompraTabProps> = ({
                                         [
                                             eff.startsAt
                                                 ? formatIsoToChileanDate(eff.startsAt) ||
-                                                  eff.startsAt.slice(0, 10)
+                                                  formatIsoDatesInTextToChilean(eff.startsAt)
                                                 : null,
                                             eff.endsAt
                                                 ? formatIsoToChileanDate(eff.endsAt) ||
-                                                  eff.endsAt.slice(0, 10)
+                                                  formatIsoDatesInTextToChilean(eff.endsAt)
                                                 : null,
                                         ]
                                             .filter(Boolean)
@@ -709,7 +692,9 @@ export const FaenaPoderesCompraTab: React.FC<FaenaPoderesCompraTabProps> = ({
                                             <FaenaSpecRow
                                                 key={fact.factId || `${sec.sectionId}_${fIdx}`}
                                                 label={fact.label}
-                                                value={`${fact.editedValue || fact.value}${fact.unit ? ` ${fact.unit}` : ''}`}
+                                                value={formatIsoDatesInTextToChilean(
+                                                    `${fact.editedValue || fact.value}${fact.unit ? ` ${fact.unit}` : ''}`
+                                                )}
                                                 mono={false}
                                                 fallback={undeclaredFallback}
                                                 exception={
@@ -1011,7 +996,9 @@ export const FaenaPoderesCompraTab: React.FC<FaenaPoderesCompraTabProps> = ({
                                             <FaenaSpecRow
                                                 key={fact.factId || `${group.section}_${fIdx}`}
                                                 label={fact.label}
-                                                value={`${fact.editedValue || fact.value}${fact.unit ? ` ${fact.unit}` : ''}`}
+                                                value={formatIsoDatesInTextToChilean(
+                                                    `${fact.editedValue || fact.value}${fact.unit ? ` ${fact.unit}` : ''}`
+                                                )}
                                                 mono={false}
                                                 fallback={undeclaredFallback}
                                                 exception={
@@ -1086,7 +1073,7 @@ export const FaenaPoderesCompraTab: React.FC<FaenaPoderesCompraTabProps> = ({
                                                     )}
                                                 >
                                                     {formatIsoToChileanDate(dl.dueDate) ||
-                                                        dl.dueDate.slice(0, 10)}
+                                                        formatIsoDatesInTextToChilean(dl.dueDate)}
                                                 </td>
                                             </tr>
                                         );
@@ -1339,7 +1326,7 @@ export const FaenaPoderesCompraTab: React.FC<FaenaPoderesCompraTabProps> = ({
                                                     )}
                                                 >
                                                     {formatIsoToChileanDate(endIso) ||
-                                                        endIso.slice(0, 10)}
+                                                        formatIsoDatesInTextToChilean(endIso)}
                                                 </span>
                                             )}
                                         </div>
@@ -1566,7 +1553,7 @@ export const FaenaPoderesCompraTab: React.FC<FaenaPoderesCompraTabProps> = ({
                         </header>
                         <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
                             {mergedIssues.map((issue) => {
-                                const active = isFindingActive(issue.status);
+                                const active = !isIssueStatusResolved(issue.status);
                                 const isFocused = Boolean(
                                     focusedFindingId && focusedFindingId === issue.id
                                 );
@@ -1606,11 +1593,8 @@ export const FaenaPoderesCompraTab: React.FC<FaenaPoderesCompraTabProps> = ({
                                             </span>
                                         </div>
                                         {issue.sourcePage !== null &&
-                                            selectedContract &&
-                                            renderPageRefButton(
-                                                selectedContract.casSha256,
-                                                issue.sourcePage
-                                            )}
+                                            issuePdfSha &&
+                                            renderPageRefButton(issuePdfSha, issue.sourcePage)}
                                     </div>
                                 );
                             })}

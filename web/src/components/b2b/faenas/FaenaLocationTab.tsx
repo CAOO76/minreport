@@ -15,7 +15,7 @@ import {
     type LocationPanelSubView,
 } from './FaenaEnvironmentalPanel';
 import { FaenaFuelPricesPanel } from './FaenaFuelPricesPanel';
-import { formatCasTelemetry } from './faenasFormTypes';
+import { formatCasTelemetry, mergeAndFormatPillarIssues } from './faenasFormTypes';
 import {
     EMERGENCY_CATEGORIES,
     EMERGENCY_ORDER,
@@ -285,27 +285,13 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
     }, [activeKmzAsset]);
 
     const locationExceptions = useMemo<LocationExceptionItem[]>(() => {
-        const openFindings = (findings || []).filter(
-            (f) => f.status !== 'RESOLVED_BY_DOC' && f.status !== 'RESOLVED_AUTO'
-        );
-        if (openFindings.length > 0) {
-            return openFindings.map((f) => ({
-                id: f.findingId,
-                title: f.title,
-                isCritical: f.severity === 'CRITICAL' || f.blockingOperation,
-                isNominal: f.severity === 'NOMINAL',
-                sourcePage: f.sourcePage ?? null,
-            }));
-        }
-        return (alerts || [])
-            .filter((a) => a.status === 'OPEN' || a.status === 'CLARIFIED_PENDING_REVIEW')
-            .map((a) => ({
-                id: a.alertId,
-                title: a.title,
-                isCritical: a.severity === 'CRITICAL' || Boolean(a.blockingOperation),
-                isNominal: false,
-                sourcePage: null as number | null,
-            }));
+        return mergeAndFormatPillarIssues(findings, alerts).map((issue) => ({
+            id: issue.id,
+            title: issue.title,
+            isCritical: issue.severity === 'CRITICAL' || issue.blocking,
+            isNominal: issue.severity === 'NOMINAL',
+            sourcePage: issue.sourcePage,
+        }));
     }, [alerts, findings]);
 
     const isBusy =

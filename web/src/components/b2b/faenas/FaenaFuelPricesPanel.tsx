@@ -21,9 +21,9 @@ export interface FaenaFuelPricesPanelProps {
 const FLAT_ICON_BTN_CLASS =
     'min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer rounded-none shadow-none inline-flex items-center justify-center';
 
-function formatClp(val: number | null | undefined): string {
+function formatClp(val: number | null | undefined, locale: string = 'es-CL'): string {
     if (typeof val !== 'number' || !Number.isFinite(val)) return '--';
-    return `$${Math.round(val).toLocaleString('es-CL')}`;
+    return `$${Math.round(val).toLocaleString(locale)}`;
 }
 
 function formatIsoDateChile(dateIso: string): string {
@@ -41,7 +41,13 @@ export const FaenaFuelPricesPanel: React.FC<FaenaFuelPricesPanelProps> = ({
     isApproxLocation = false,
     refreshSignal = 0,
 }) => {
-    const { t } = useTranslation();
+    const { t, i18n } = useTranslation();
+    const numberLocale = i18n.language?.startsWith('en')
+        ? 'en-US'
+        : i18n.language?.startsWith('pt')
+          ? 'pt-BR'
+          : 'es-CL';
+    const fmtClp = (val: number | null | undefined) => formatClp(val, numberLocale);
     const effectiveHasExactLocation =
         typeof hasExactLocation === 'boolean' ? hasExactLocation : !isApproxLocation;
 
@@ -166,11 +172,11 @@ export const FaenaFuelPricesPanel: React.FC<FaenaFuelPricesPanelProps> = ({
         return (
             <div className="flex flex-col divide-y divide-[#E2E8F0] dark:divide-[#12151C] rounded-none shadow-none">
                 <div className="px-fib-13 h-12 bg-[#F8FAFC] dark:bg-[#07090D] flex items-center justify-between gap-fib-8">
-                    <span className="text-[13px] font-mono font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
+                    <span className="text-data-dense font-mono font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
                         {t('b2b_location.fuel_header_short', 'DIÉSEL CERCANO')}
                     </span>
                 </div>
-                <div className="px-fib-13 py-fib-21 border-l-[3px] border-l-[#C68346] bg-[#F8FAFC] dark:bg-[#07090D] text-[15px] font-mono text-[#475569] dark:text-[#8A93A6]">
+                <div className="px-fib-13 py-fib-21 border-l-[3px] border-l-[#C68346] bg-[#F8FAFC] dark:bg-[#07090D] text-body-main font-mono text-[#475569] dark:text-[#8A93A6]">
                     {t('b2b_location.pending_registration', '[Pendiente de registro]')}
                 </div>
             </div>
@@ -198,7 +204,7 @@ export const FaenaFuelPricesPanel: React.FC<FaenaFuelPricesPanelProps> = ({
         <div className="flex flex-col divide-y divide-[#E2E8F0] dark:divide-[#12151C] rounded-none shadow-none">
             {/* Cabecera del reporte (sin botón refresh duplicado) */}
             <div className="px-fib-13 h-12 bg-[#F8FAFC] dark:bg-[#07090D] flex items-center justify-between gap-fib-8">
-                <span className="text-[13px] font-mono font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
+                <span className="text-data-dense font-mono font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
                     {t('b2b_location.fuel_header_short', 'DIÉSEL CERCANO')}
                 </span>
                 <div className="flex items-center shrink-0">
@@ -240,14 +246,14 @@ export const FaenaFuelPricesPanel: React.FC<FaenaFuelPricesPanelProps> = ({
             </div>
 
             {errorMsg && (
-                <div className="px-fib-13 py-fib-13 border-l-[3px] border-l-[#C68346] bg-[#FFFFFF] dark:bg-[#000000] text-[14px] font-mono font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
+                <div className="px-fib-13 py-fib-13 border-l-[3px] border-l-[#C68346] bg-[#FFFFFF] dark:bg-[#000000] text-body-main font-mono font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
                     {errorMsg}
                 </div>
             )}
 
             {/* Aviso cuando el servicio oficial de precios no está disponible */}
             {report && !report.cneConfigured && (
-                <div className="px-fib-13 py-fib-13 border-l-[3px] border-l-[#C68346] bg-[#FFFFFF] dark:bg-[#000000] flex items-center gap-fib-8 text-[14px] font-mono font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
+                <div className="px-fib-13 py-fib-13 border-l-[3px] border-l-[#C68346] bg-[#FFFFFF] dark:bg-[#000000] flex items-center gap-fib-8 text-body-main font-mono font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
                     <span className="material-symbols-outlined text-[18px] text-[#C68346] shrink-0">
                         warning
                     </span>
@@ -265,47 +271,47 @@ export const FaenaFuelPricesPanel: React.FC<FaenaFuelPricesPanelProps> = ({
                 <div className="bg-[#F8FAFC] dark:bg-[#07090D] font-mono tabular-nums">
                     <div className="grid grid-cols-3 divide-x divide-[#E2E8F0] dark:divide-[#12151C]">
                         <div className="px-fib-13 py-fib-13">
-                            <div className="text-[13px] font-bold uppercase text-[#475569] dark:text-[#8A93A6]">
+                            <div className="text-data-dense font-bold uppercase text-[#475569] dark:text-[#8A93A6]">
                                 {t('b2b_location.fuel_diesel_min', 'DIÉSEL MÍN')}
                             </div>
-                            <div className="text-[16px] font-bold text-[#0F172A] dark:text-[#F3F4F6]">
-                                {formatClp(sum.dieselMinClp)}/L
+                            <div className="text-h2-section font-bold text-[#0F172A] dark:text-[#F3F4F6]">
+                                {fmtClp(sum.dieselMinClp)}/L
                             </div>
                         </div>
                         <div className="px-fib-13 py-fib-13">
-                            <div className="text-[13px] font-bold uppercase text-[#475569] dark:text-[#8A93A6]">
+                            <div className="text-data-dense font-bold uppercase text-[#475569] dark:text-[#8A93A6]">
                                 {t('b2b_location.fuel_diesel_avg', 'PROMEDIO')}
                             </div>
-                            <div className="text-[16px] font-bold text-[#0F172A] dark:text-[#F3F4F6]">
-                                {formatClp(sum.dieselAvgClp)}/L
+                            <div className="text-h2-section font-bold text-[#0F172A] dark:text-[#F3F4F6]">
+                                {fmtClp(sum.dieselAvgClp)}/L
                             </div>
                         </div>
                         <div className="px-fib-13 py-fib-13">
-                            <div className="text-[13px] font-bold uppercase text-[#475569] dark:text-[#8A93A6]">
+                            <div className="text-data-dense font-bold uppercase text-[#475569] dark:text-[#8A93A6]">
                                 {t('b2b_location.fuel_savings_1000l', 'AHORRO 1.000L')}
                             </div>
-                            <div className="text-[16px] font-bold text-[#0F172A] dark:text-[#F3F4F6]">
-                                {formatClp(sum.estimatedSavings1000LClp)}
+                            <div className="text-h2-section font-bold text-[#0F172A] dark:text-[#F3F4F6]">
+                                {fmtClp(sum.estimatedSavings1000LClp)}
                             </div>
                         </div>
                     </div>
 
-                    <div className="px-fib-13 py-fib-8 text-[13px] text-[#475569] dark:text-[#8A93A6] flex items-center gap-fib-13 flex-wrap border-t border-[#E2E8F0] dark:border-[#12151C]">
+                    <div className="px-fib-13 py-fib-8 text-data-dense text-[#475569] dark:text-[#8A93A6] flex items-center gap-fib-13 flex-wrap border-t border-[#E2E8F0] dark:border-[#12151C]">
                         <span>
                             {t('b2b_location.gas_93', 'Bencina 93')}:{' '}
-                            {formatClp(sum.gasoline93AvgClp)}
+                            {fmtClp(sum.gasoline93AvgClp)}
                         </span>
                         <span>
                             {t('b2b_location.gas_95', 'Bencina 95')}:{' '}
-                            {formatClp(sum.gasoline95AvgClp)}
+                            {fmtClp(sum.gasoline95AvgClp)}
                         </span>
                         <span>
                             {t('b2b_location.gas_97', 'Bencina 97')}:{' '}
-                            {formatClp(sum.gasoline97AvgClp)}
+                            {fmtClp(sum.gasoline97AvgClp)}
                         </span>
                         <span>
                             {t('b2b_location.kerosene', 'Parafina')}:{' '}
-                            {formatClp(sum.keroseneAvgClp)}
+                            {fmtClp(sum.keroseneAvgClp)}
                         </span>
                     </div>
                 </div>
@@ -313,7 +319,7 @@ export const FaenaFuelPricesPanel: React.FC<FaenaFuelPricesPanelProps> = ({
 
             {/* Listado plano hairline de estaciones */}
             {stations.length === 0 ? (
-                <div className="px-fib-13 py-fib-21 text-[15px] font-mono text-[#475569] dark:text-[#8A93A6]">
+                <div className="px-fib-13 py-fib-21 text-body-main font-mono text-[#475569] dark:text-[#8A93A6]">
                     {t('b2b_location.no_pois', '[Información técnica no declarada en ficha]')}
                 </div>
             ) : (
@@ -336,14 +342,15 @@ export const FaenaFuelPricesPanel: React.FC<FaenaFuelPricesPanelProps> = ({
                         >
                             <div className="flex items-start justify-between gap-fib-8">
                                 <div className="min-w-0 flex-1 space-y-1">
-                                    <div className="text-[15px] font-semibold text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                                    <div className="text-body-main font-semibold text-[#0F172A] dark:text-[#F3F4F6] truncate">
                                         {st.name}
                                     </div>
-                                    <div className="text-[14px] font-mono tabular-nums text-[#475569] dark:text-[#8A93A6] flex items-center gap-fib-13 flex-wrap">
+                                    <div className="text-data-dense font-mono tabular-nums text-[#475569] dark:text-[#8A93A6] flex items-center gap-fib-13 flex-wrap">
                                         <span>{st.distanceKm.toFixed(1)} km</span>
                                         {st.dieselClp !== null && (
-                                            <span className="text-[15px] font-bold text-[#0F172A] dark:text-[#F3F4F6]">
-                                                DIÉSEL {formatClp(st.dieselClp)}/L
+                                            <span className="text-body-main font-bold text-[#0F172A] dark:text-[#F3F4F6]">
+                                                {t('b2b_location.fuel_diesel_label', 'DIÉSEL')}{' '}
+                                                {fmtClp(st.dieselClp)}/L
                                             </span>
                                         )}
                                         {st.effectiveDieselClpPer1000L !== null && (
@@ -352,24 +359,24 @@ export const FaenaFuelPricesPanel: React.FC<FaenaFuelPricesPanelProps> = ({
                                                     'b2b_location.fuel_effective_clear',
                                                     'COSTO REAL CON TRASLADO'
                                                 )}
-                                                : {formatClp(st.effectiveDieselClpPer1000L)}/L
+                                                : {fmtClp(st.effectiveDieselClpPer1000L)}/L
                                             </span>
                                         )}
                                     </div>
                                     {(st.gasoline93Clp !== null ||
                                         st.gasoline95Clp !== null ||
                                         st.gasoline97Clp !== null) && (
-                                        <div className="text-[13px] font-mono tabular-nums text-[#475569] dark:text-[#8A93A6]">
+                                        <div className="text-data-dense font-mono tabular-nums text-[#475569] dark:text-[#8A93A6]">
                                             {t('b2b_location.gas_93', 'Bencina 93')}:{' '}
-                                            {formatClp(st.gasoline93Clp)} ·{' '}
+                                            {fmtClp(st.gasoline93Clp)} ·{' '}
                                             {t('b2b_location.gas_95', 'Bencina 95')}:{' '}
-                                            {formatClp(st.gasoline95Clp)} ·{' '}
+                                            {fmtClp(st.gasoline95Clp)} ·{' '}
                                             {t('b2b_location.gas_97', 'Bencina 97')}:{' '}
-                                            {formatClp(st.gasoline97Clp)}
+                                            {fmtClp(st.gasoline97Clp)}
                                         </div>
                                     )}
                                     {st.address && (
-                                        <div className="text-[13px] text-[#475569] dark:text-[#8A93A6] truncate">
+                                        <div className="text-data-dense text-[#475569] dark:text-[#8A93A6] truncate">
                                             {st.address}
                                         </div>
                                     )}
@@ -401,10 +408,10 @@ export const FaenaFuelPricesPanel: React.FC<FaenaFuelPricesPanelProps> = ({
             {/* Historial reciente de precios de combustibles */}
             {history.length > 0 && (
                 <div className="px-fib-13 py-fib-13 bg-[#F8FAFC] dark:bg-[#07090D]">
-                    <div className="text-[13px] font-mono font-bold uppercase tracking-wider text-[#475569] dark:text-[#8A93A6] mb-fib-8">
+                    <div className="text-data-dense font-mono font-bold uppercase tracking-wider text-[#475569] dark:text-[#8A93A6] mb-fib-8">
                         {t('b2b_location.fuel_history_title', 'HISTORIAL DIÉSEL REGISTRADO')}
                     </div>
-                    <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] font-mono tabular-nums text-[14px]">
+                    <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] font-mono tabular-nums text-data-dense">
                         {history.slice(0, 5).map((rec) => (
                             <div
                                 key={rec.dateIso}
@@ -412,8 +419,8 @@ export const FaenaFuelPricesPanel: React.FC<FaenaFuelPricesPanelProps> = ({
                             >
                                 <span>{formatIsoDateChile(rec.dateIso)}</span>
                                 <span className="font-bold">
-                                    {formatClp(rec.summary.dieselMinClp)}–
-                                    {formatClp(rec.summary.dieselMaxClp)}/L
+                                    {fmtClp(rec.summary.dieselMinClp)}–
+                                    {fmtClp(rec.summary.dieselMaxClp)}/L
                                 </span>
                             </div>
                         ))}

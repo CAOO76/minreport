@@ -309,17 +309,17 @@ export const FaenaEnvironmentalPanel: React.FC<FaenaEnvironmentalPanelProps> = (
         return (
             <div className="flex flex-col divide-y divide-[#E2E8F0] dark:divide-[#12151C] rounded-none shadow-none">
                 <div className="px-fib-13 h-12 bg-[#F8FAFC] dark:bg-[#07090D] flex items-center justify-between gap-fib-8">
-                    <span className="text-[13px] font-mono font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
+                    <span className="text-data-dense font-mono font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
                         {t('b2b_location.seismic_header_short', 'SISMOS · 250 KM')}
                     </span>
-                    <span className="text-[13px] font-mono font-bold tabular-nums text-[#475569] dark:text-[#8A93A6]">
+                    <span className="text-data-dense font-mono font-bold tabular-nums text-[#475569] dark:text-[#8A93A6]">
                         {events.length}
                     </span>
                 </div>
 
                 {postSeismicActive && (
                     <div className="px-fib-13 py-fib-13 border-l-[3px] border-l-[#C68346] bg-[#FFFFFF] dark:bg-[#000000]">
-                        <div className="flex items-center gap-fib-8 text-[14px] font-mono font-bold uppercase text-[#0F172A] dark:text-[#F3F4F6]">
+                        <div className="flex items-center gap-fib-8 text-body-main font-mono font-bold uppercase text-[#0F172A] dark:text-[#F3F4F6]">
                             <span className="material-symbols-outlined text-[20px] text-[#C68346]">
                                 warning
                             </span>
@@ -328,7 +328,7 @@ export const FaenaEnvironmentalPanel: React.FC<FaenaEnvironmentalPanelProps> = (
                                 'DS 132 · REVISIÓN POST-SISMO REQUERIDA'
                             )}
                         </div>
-                        <div className="mt-1 text-[14px] font-mono text-[#475569] dark:text-[#8A93A6]">
+                        <div className="mt-1 text-data-dense font-mono text-[#475569] dark:text-[#8A93A6]">
                             {t(
                                 'b2b_location.post_seismic_checklist',
                                 '1. Taludes y planchones · 2. Fortificación · 3. Acopios · 4. Accesos'
@@ -338,7 +338,7 @@ export const FaenaEnvironmentalPanel: React.FC<FaenaEnvironmentalPanelProps> = (
                 )}
 
                 {events.length === 0 ? (
-                    <div className="px-fib-13 py-fib-21 text-[15px] font-mono text-[#475569] dark:text-[#8A93A6]">
+                    <div className="px-fib-13 py-fib-21 text-body-main font-mono text-[#475569] dark:text-[#8A93A6]">
                         {t(
                             'b2b_location.no_seismic_events_clear',
                             'Sin sismos de magnitud 2.5 o superior en los últimos 7 días.'
@@ -359,7 +359,7 @@ export const FaenaEnvironmentalPanel: React.FC<FaenaEnvironmentalPanelProps> = (
                                 } px-fib-13 py-fib-13 bg-[#F8FAFC] dark:bg-[#07090D] space-y-1`}
                             >
                                 <div className="flex items-center justify-between gap-fib-8 font-mono tabular-nums">
-                                    <span className="inline-flex items-center gap-1.5 text-[15px] font-bold text-[#0F172A] dark:text-[#F3F4F6]">
+                                    <span className="inline-flex items-center gap-1.5 text-body-main font-bold text-[#0F172A] dark:text-[#F3F4F6]">
                                         {isPost && (
                                             <span className="material-symbols-outlined text-[18px] text-[#C68346]">
                                                 warning
@@ -368,14 +368,14 @@ export const FaenaEnvironmentalPanel: React.FC<FaenaEnvironmentalPanelProps> = (
                                         {t('b2b_location.magnitude_label', 'Magnitud')}{' '}
                                         {ev.magnitude.toFixed(1)}
                                     </span>
-                                    <span className="text-[13px] text-[#475569] dark:text-[#8A93A6]">
+                                    <span className="text-data-dense text-[#475569] dark:text-[#8A93A6]">
                                         {formatChileDateTime(ev.occurredAtIso)}
                                     </span>
                                 </div>
-                                <div className="text-[15px] font-semibold text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                                <div className="text-body-main font-semibold text-[#0F172A] dark:text-[#F3F4F6] truncate">
                                     {ev.place}
                                 </div>
-                                <div className="flex items-center gap-fib-13 flex-wrap text-[13px] font-mono tabular-nums text-[#475569] dark:text-[#8A93A6]">
+                                <div className="flex items-center gap-fib-13 flex-wrap text-data-dense font-mono tabular-nums text-[#475569] dark:text-[#8A93A6]">
                                     <span>
                                         {t('b2b_location.epicenter_clear', 'Distancia')}:{' '}
                                         {ev.epicentralDistanceKm.toFixed(1)} km
@@ -410,7 +410,7 @@ export const FaenaEnvironmentalPanel: React.FC<FaenaEnvironmentalPanelProps> = (
         <div className="flex flex-col divide-y divide-[#E2E8F0] dark:divide-[#12151C] rounded-none shadow-none">
             {/* Cabecera acciones rápidas (sin botón refresh duplicado) */}
             <div className="px-fib-13 h-12 bg-[#F8FAFC] dark:bg-[#07090D] flex items-center justify-between gap-fib-8">
-                <span className="text-[13px] font-mono font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
+                <span className="text-data-dense font-mono font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
                     {t('b2b_location.ops_climate_header_short', 'CLIMA Y OPERACIÓN')}
                 </span>
                 <div className="flex items-center shrink-0">
@@ -454,7 +454,7 @@ export const FaenaEnvironmentalPanel: React.FC<FaenaEnvironmentalPanelProps> = (
                     {snapshot.publicAlerts.slice(0, 2).map((al) => (
                         <div
                             key={al.id}
-                            className="flex items-center gap-fib-8 text-[15px] font-mono font-bold text-[#0F172A] dark:text-[#F3F4F6]"
+                            className="flex items-center gap-fib-8 text-body-main font-mono font-bold text-[#0F172A] dark:text-[#F3F4F6]"
                         >
                             <span className="material-symbols-outlined text-[20px] text-[#C68346] shrink-0">
                                 warning
@@ -489,7 +489,7 @@ export const FaenaEnvironmentalPanel: React.FC<FaenaEnvironmentalPanelProps> = (
                             } px-fib-13 py-fib-13 bg-[#F8FAFC] dark:bg-[#07090D]`}
                         >
                             <div className="flex items-center justify-between gap-fib-8">
-                                <span className="inline-flex items-center gap-fib-8 text-[13px] font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6]">
+                                <span className="inline-flex items-center gap-fib-8 text-data-dense font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6]">
                                     <span
                                         className={`material-symbols-outlined text-[18px] ${
                                             isAlert
@@ -501,13 +501,13 @@ export const FaenaEnvironmentalPanel: React.FC<FaenaEnvironmentalPanelProps> = (
                                     </span>
                                     {t(titleKey, fallbackTitle)}
                                 </span>
-                                <span className="inline-flex items-center gap-1 text-[13px] font-mono font-bold uppercase text-[#0F172A] dark:text-[#F3F4F6]">
+                                <span className="inline-flex items-center gap-1 text-data-dense font-mono font-bold uppercase text-[#0F172A] dark:text-[#F3F4F6]">
                                     {isAlert ? (
-                                        <span className="material-symbols-outlined text-[16px] text-[#C68346]">
+                                        <span className="material-symbols-outlined text-[18px] text-[#C68346]">
                                             warning
                                         </span>
                                     ) : (
-                                        <span className="material-symbols-outlined text-[16px] text-[#00AEEF]">
+                                        <span className="material-symbols-outlined text-[18px] text-[#00AEEF]">
                                             check
                                         </span>
                                     )}
@@ -515,24 +515,24 @@ export const FaenaEnvironmentalPanel: React.FC<FaenaEnvironmentalPanelProps> = (
                                 </span>
                             </div>
 
-                            <div className="text-[15px] font-semibold text-[#0F172A] dark:text-[#F3F4F6] mt-1 leading-snug">
+                            <div className="text-body-main font-semibold text-[#0F172A] dark:text-[#F3F4F6] mt-1 leading-snug">
                                 {primaryReason}
                             </div>
 
                             {showMetric && (
-                                <div className="text-[13px] font-mono tabular-nums text-[#475569] dark:text-[#8A93A6] mt-1">
+                                <div className="text-data-dense font-mono tabular-nums text-[#475569] dark:text-[#8A93A6] mt-1">
                                     {g.triggerMetric}
                                 </div>
                             )}
 
                             {showExtraDetail && (
-                                <div className="text-[13px] text-[#475569] dark:text-[#8A93A6] mt-1 leading-snug">
+                                <div className="text-data-dense text-[#475569] dark:text-[#8A93A6] mt-1 leading-snug">
                                     {g.detail}
                                 </div>
                             )}
 
                             {g.nextGoWindowLocal && (
-                                <div className="text-[13px] font-mono font-semibold text-[#0F172A] dark:text-[#F3F4F6] mt-1 tabular-nums">
+                                <div className="text-data-dense font-mono font-semibold text-[#0F172A] dark:text-[#F3F4F6] mt-1 tabular-nums">
                                     {t('b2b_location.next_go_window_clear', 'PRÓXIMA HORA APTA')}:{' '}
                                     {g.nextGoWindowLocal}
                                 </div>
@@ -544,10 +544,10 @@ export const FaenaEnvironmentalPanel: React.FC<FaenaEnvironmentalPanelProps> = (
 
             {/* Luz solar + Calidad del aire + Contexto territorial */}
             {(solar || aq || geo) && (
-                <div className="px-fib-13 py-fib-13 bg-[#F8FAFC] dark:bg-[#07090D] space-y-fib-8 text-[13px] font-mono tabular-nums">
+                <div className="px-fib-13 py-fib-13 bg-[#F8FAFC] dark:bg-[#07090D] space-y-fib-8 text-data-dense font-mono tabular-nums">
                     {solar && (
                         <div className="flex items-center justify-between gap-fib-8 flex-wrap text-[#475569] dark:text-[#8A93A6]">
-                            <span className="inline-flex items-center gap-1.5 text-[15px] font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
+                            <span className="inline-flex items-center gap-1.5 text-body-main font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
                                 <span className="material-symbols-outlined text-[18px] text-[#475569] dark:text-[#8A93A6]">
                                     wb_sunny
                                 </span>
@@ -600,7 +600,7 @@ export const FaenaEnvironmentalPanel: React.FC<FaenaEnvironmentalPanelProps> = (
             {/* Pronóstico horario próximo (24h) — tira hairline plana sin cajas bordeadas */}
             {hourly.length > 0 && (
                 <div className="bg-[#F8FAFC] dark:bg-[#07090D]">
-                    <div className="px-fib-13 pt-fib-13 pb-fib-8 text-[13px] font-mono font-bold uppercase tracking-wider text-[#475569] dark:text-[#8A93A6]">
+                    <div className="px-fib-13 pt-fib-13 pb-fib-8 text-data-dense font-mono font-bold uppercase tracking-wider text-[#475569] dark:text-[#8A93A6]">
                         {t('b2b_location.hourly_24h_clear', 'PRÓXIMAS 24 HORAS (VIENTO · UV · IZAJE)')}
                     </div>
                     <div className="flex overflow-x-auto divide-x divide-[#E2E8F0] dark:divide-[#12151C] border-t border-[#E2E8F0] dark:border-[#12151C] font-mono tabular-nums">
@@ -615,13 +615,13 @@ export const FaenaEnvironmentalPanel: React.FC<FaenaEnvironmentalPanelProps> = (
                                             : 'border-t-transparent bg-[#F8FAFC] dark:bg-[#07090D]'
                                     }`}
                                 >
-                                    <div className="font-bold text-[15px] text-[#0F172A] dark:text-[#F3F4F6]">
+                                    <div className="font-bold text-body-main text-[#0F172A] dark:text-[#F3F4F6]">
                                         {h.localHourLabel}
                                     </div>
-                                    <div className="text-[14px] text-[#0F172A] dark:text-[#F3F4F6]">
+                                    <div className="text-body-main text-[#0F172A] dark:text-[#F3F4F6]">
                                         {h.windGustKph ?? h.windKph ?? '--'} km/h
                                     </div>
-                                    <div className="text-[13px] text-[#475569] dark:text-[#8A93A6]">
+                                    <div className="text-data-dense text-[#475569] dark:text-[#8A93A6]">
                                         UV {h.uvIndex ?? '--'} ·{' '}
                                         {formatGateStatusLabel(h.craneLiftGate, t)}
                                     </div>
@@ -635,10 +635,10 @@ export const FaenaEnvironmentalPanel: React.FC<FaenaEnvironmentalPanelProps> = (
             {/* Pronóstico por día (hasta 7 días) */}
             {daily.length > 0 && (
                 <div className="px-fib-13 py-fib-13 bg-[#F8FAFC] dark:bg-[#07090D]">
-                    <div className="text-[13px] font-mono font-bold uppercase tracking-wider text-[#475569] dark:text-[#8A93A6] mb-fib-8">
+                    <div className="text-data-dense font-mono font-bold uppercase tracking-wider text-[#475569] dark:text-[#8A93A6] mb-fib-8">
                         {t('b2b_location.daily_forecast_title', 'PRONÓSTICO DIARIO (VIENTO · LLUVIA · UV)')}
                     </div>
-                    <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] font-mono tabular-nums text-[14px]">
+                    <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] font-mono tabular-nums text-data-dense">
                         {daily.map((d) => {
                             const hasLock =
                                 d.craneLiftGate === 'NO_GO' ||
@@ -673,7 +673,7 @@ export const FaenaEnvironmentalPanel: React.FC<FaenaEnvironmentalPanelProps> = (
 
             {/* Consulta de Registro Histórico por Fecha */}
             <div className="px-fib-13 py-fib-13 bg-[#F8FAFC] dark:bg-[#07090D]">
-                <div className="text-[13px] font-mono font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6] mb-fib-8">
+                <div className="text-data-dense font-mono font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6] mb-fib-8">
                     {t('b2b_location.audit_date_clear', 'CONSULTA HISTÓRICA POR FECHA')}
                 </div>
                 <form
@@ -691,7 +691,7 @@ export const FaenaEnvironmentalPanel: React.FC<FaenaEnvironmentalPanelProps> = (
                         spellCheck={false}
                         onChange={(e) => setAuditDate(e.target.value)}
                         aria-label={t('b2b_location.audit_date_aria', 'Seleccionar fecha a consultar')}
-                        className="flex-1 min-w-0 min-h-[48px] px-fib-13 py-fib-8 text-[15px] font-mono tabular-nums bg-[#FFFFFF] dark:bg-[#000000] text-[#0F172A] dark:text-[#F3F4F6] border border-[#E2E8F0] dark:border-[#12151C] rounded-none shadow-none outline-none focus:border-[#00AEEF]"
+                        className="flex-1 min-w-0 min-h-[48px] px-fib-13 py-fib-8 text-body-main font-mono tabular-nums bg-[#FFFFFF] dark:bg-[#000000] text-[#0F172A] dark:text-[#F3F4F6] border border-[#E2E8F0] dark:border-[#12151C] rounded-none shadow-none outline-none focus:border-[#00AEEF]"
                     />
                     <button
                         type="submit"
@@ -739,22 +739,22 @@ export const FaenaEnvironmentalPanel: React.FC<FaenaEnvironmentalPanelProps> = (
                 )}
 
                 {auditError && (
-                    <div className="mt-fib-8 border-l-[3px] border-l-[#C68346] pl-fib-8 text-[14px] font-mono font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
+                    <div className="mt-fib-8 border-l-[3px] border-l-[#C68346] pl-fib-8 text-body-main font-mono font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
                         {auditError}
                     </div>
                 )}
 
                 {auditResult?.record && (
-                    <div className="mt-fib-13 pt-fib-8 border-t border-[#E2E8F0] dark:border-[#12151C] text-[14px] font-mono tabular-nums space-y-1">
+                    <div className="mt-fib-13 pt-fib-8 border-t border-[#E2E8F0] dark:border-[#12151C] text-data-dense font-mono tabular-nums space-y-1">
                         <div className="flex items-center justify-between text-[#0F172A] dark:text-[#F3F4F6]">
-                            <span className="font-bold text-[15px]">
+                            <span className="font-bold text-body-main">
                                 {formatIsoDateChile(auditResult.record.dateIso)}
                             </span>
-                            <span className="text-[13px] font-semibold text-[#475569] dark:text-[#8A93A6]">
+                            <span className="text-data-dense font-semibold text-[#475569] dark:text-[#8A93A6]">
                                 {formatAuditOriginLabel(auditResult.record.dataOrigin, t)}
                             </span>
                         </div>
-                        <div className="text-[15px] text-[#475569] dark:text-[#8A93A6]">
+                        <div className="text-body-main text-[#475569] dark:text-[#8A93A6]">
                             {auditResult.record.weatherSummary.tempMinC ?? '--'}/
                             {auditResult.record.weatherSummary.tempMaxC ?? '--'}°C ·{' '}
                             {auditResult.record.weatherSummary.gustMaxKph ??

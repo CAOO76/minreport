@@ -316,11 +316,11 @@ describe('FaenaOverviewTab — Matriz de Completitud y Conflictos + Helpers alin
         );
         expect(p4Spans).toContain('1');
 
-        // Muestra ambos candidatos con P.4 y P.11 + extracto truncado limpio
+        // Muestra ambos candidatos en formato chileno DD-MM-YYYY con P.4 y P.11 + extracto truncado limpio
         const conflictBlock = screen.getByTestId('temporal-conflict-pf_temporal_ambiguous_001');
-        expect(conflictBlock.textContent).toContain('2029-12-31');
+        expect(conflictBlock.textContent).toContain('31-12-2029');
         expect(conflictBlock.textContent).toContain('P.4');
-        expect(conflictBlock.textContent).toContain('2031-06-30');
+        expect(conflictBlock.textContent).toContain('30-06-2031');
         expect(conflictBlock.textContent).toContain('P.11');
         expect(conflictBlock.textContent).toContain('…');
 

@@ -25,10 +25,14 @@ import type {
 import {
     computeDaysUntilIso,
     evaluateCdvFreshness,
+    evaluateTgrPatentClientStatus,
     formatCasTelemetry,
+    formatIsoDatesInTextToChilean,
     formatIsoToChileanDate,
     isIsoDateExpired,
+    isIssueStatusResolved,
     isPrivateCommercialFact,
+    mergeAndFormatPillarIssues,
     type FaenaTab,
     type PdfJobProgressView,
 } from './faenasFormTypes';
@@ -84,10 +88,6 @@ function computeAgeDays(isoDate?: string | null): number | null {
     const ms = Date.parse(`${clean}T00:00:00.000Z`);
     if (!Number.isFinite(ms)) return null;
     return Math.max(0, Math.floor((Date.now() - ms) / (24 * 60 * 60 * 1000)));
-}
-
-function isFindingActive(status?: string | null): boolean {
-    return status !== 'RESOLVED_BY_DOC' && status !== 'RESOLVED_AUTO' && status !== 'RESOLVED';
 }
 
 async function openPdfAtPage(
@@ -398,7 +398,7 @@ export const FaenaEnamiTab: React.FC<FaenaEnamiTabProps> = ({
         );
         const cdvOk = cdvReadiness ? cdvReadiness.ready : allCdvValid;
         const cdvDetail = cdvReadiness?.detail
-            ? cdvReadiness.detail
+            ? formatIsoDatesInTextToChilean(cdvReadiness.detail)
             : !hasTenure
               ? t('b2b_faenas.enami_chk_cdv_missing')
               : maxAge === null
@@ -408,21 +408,26 @@ export const FaenaEnamiTab: React.FC<FaenaEnamiTabProps> = ({
                   : t('b2b_faenas.enami_chk_cdv_ok', { days: maxAge });
 
         const tgrReadiness = readinessMap.get('TGR_PATENT_2Y');
-        const nowYear = new Date().getUTCFullYear();
-        const requiredYears = [nowYear - 1, nowYear];
         const paidYearSet = new Set<number>();
         for (const ten of tenures) {
             for (const y of ten.tgrPatentPaidYears || []) {
-                paidYearSet.add(Number(y));
+                const n = Math.floor(Number(y));
+                if (Number.isInteger(n) && n >= 2000 && n <= 2100) paidYearSet.add(n);
             }
             if (typeof ten.tgrReceiptPaidYear === 'number') {
-                paidYearSet.add(ten.tgrReceiptPaidYear);
+                const n = Math.floor(Number(ten.tgrReceiptPaidYear));
+                if (Number.isInteger(n) && n >= 2000 && n <= 2100) paidYearSet.add(n);
             }
         }
-        const localTgr2yOk = requiredYears.every((y) => paidYearSet.has(y));
+        // Alineado con calendario tributario Art. 142-149 Código de Minería (ventana ene-feb: requiredYear = Y - 1)
+        const tgrEval = evaluateTgrPatentClientStatus(Array.from(paidYearSet));
+        const requiredYears = [tgrEval.requiredYear - 1, tgrEval.requiredYear];
+        const localTgr2yOk =
+            tgrEval.status === 'VALID' &&
+            requiredYears.every((y) => paidYearSet.has(y));
         const tgrOk = tgrReadiness ? tgrReadiness.ready : localTgr2yOk;
         const tgrDetail = tgrReadiness?.detail
-            ? tgrReadiness.detail
+            ? formatIsoDatesInTextToChilean(tgrReadiness.detail)
             : localTgr2yOk
               ? t('b2b_faenas.enami_chk_tgr_ok', { years: requiredYears.join(', ') })
               : t('b2b_faenas.enami_chk_tgr_missing', { years: requiredYears.join(', ') });
@@ -473,7 +478,7 @@ export const FaenaEnamiTab: React.FC<FaenaEnamiTabProps> = ({
                     thirdDetail = issues[0];
                 } else if (thirdReadiness && !thirdReadiness.ready) {
                     thirdOk = false;
-                    thirdDetail = thirdReadiness.detail;
+                    thirdDetail = formatIsoDatesInTextToChilean(thirdReadiness.detail);
                 } else {
                     thirdOk = true;
                     thirdDetail = t('b2b_faenas.enami_chk_third_ok');
@@ -530,7 +535,7 @@ export const FaenaEnamiTab: React.FC<FaenaEnamiTabProps> = ({
         } else if (corpAge !== null) {
             powersDetail = t('b2b_faenas.enami_chk_corp_ok', { days: corpAge });
         } else if (kycReadiness) {
-            powersDetail = kycReadiness.detail;
+            powersDetail = formatIsoDatesInTextToChilean(kycReadiness.detail);
         } else {
             powersDetail = t('b2b_faenas.enami_chk_corp_missing');
         }
@@ -639,26 +644,7 @@ export const FaenaEnamiTab: React.FC<FaenaEnamiTabProps> = ({
         exceptionLineParts.length > 0 ? exceptionLineParts.join(' · ') : null;
 
     const mergedIssues = useMemo(
-        () => [
-            ...findings.map((f) => ({
-                id: f.findingId,
-                title: f.title,
-                severity: f.severity,
-                status: f.status,
-                blocking: f.blockingOperation,
-                sourcePage: f.sourcePage ?? null,
-            })),
-            ...alerts
-                .filter((al) => !findings.some((f) => f.findingId === (al.findingId || al.alertId)))
-                .map((al) => ({
-                    id: al.findingId || al.alertId,
-                    title: al.title,
-                    severity: al.severity,
-                    status: al.status,
-                    blocking: Boolean(al.blockingOperation ?? al.blocking),
-                    sourcePage: al.sourcePage ?? null,
-                })),
-        ],
+        () => mergeAndFormatPillarIssues(findings, alerts),
         [findings, alerts]
     );
 
@@ -812,11 +798,11 @@ export const FaenaEnamiTab: React.FC<FaenaEnamiTabProps> = ({
                                         value={[
                                             padron.effectiveFrom
                                                 ? formatIsoToChileanDate(padron.effectiveFrom) ||
-                                                  padron.effectiveFrom
+                                                  formatIsoDatesInTextToChilean(padron.effectiveFrom)
                                                 : null,
                                             padron.effectiveTo
                                                 ? formatIsoToChileanDate(padron.effectiveTo) ||
-                                                  padron.effectiveTo
+                                                  formatIsoDatesInTextToChilean(padron.effectiveTo)
                                                 : null,
                                         ]
                                             .filter(Boolean)
@@ -943,7 +929,7 @@ export const FaenaEnamiTab: React.FC<FaenaEnamiTabProps> = ({
                                                                 {doc.uploadedIso && (
                                                                     <div className="font-mono text-data-dense tabular-nums text-[#64748B] dark:text-[#5A6072]">
                                                                         {formatIsoToChileanDate(doc.uploadedIso) ||
-                                                                            doc.uploadedIso}
+                                                                            formatIsoDatesInTextToChilean(doc.uploadedIso)}
                                                                     </div>
                                                                 )}
                                                             </div>
@@ -1040,7 +1026,9 @@ export const FaenaEnamiTab: React.FC<FaenaEnamiTabProps> = ({
                                         <FaenaSpecRow
                                             key={fact.factId || `${fact.docSha}_${idx}`}
                                             label={`${fact.section} · ${fact.label}`}
-                                            value={`${fact.editedValue || fact.value}${fact.unit ? ` ${fact.unit}` : ''}`}
+                                            value={formatIsoDatesInTextToChilean(
+                                                `${fact.editedValue || fact.value}${fact.unit ? ` ${fact.unit}` : ''}`
+                                            )}
                                             fallback={undeclaredFallback}
                                             exception={
                                                 fact.severity === 'CRITICAL'
@@ -1094,7 +1082,7 @@ export const FaenaEnamiTab: React.FC<FaenaEnamiTabProps> = ({
                                                         )}
                                                     >
                                                         {formatIsoToChileanDate(dl.dueDate) ||
-                                                            dl.dueDate.slice(0, 10)}
+                                                            formatIsoDatesInTextToChilean(dl.dueDate)}
                                                     </span>
                                                     {renderPageRefButton(dl.docSha, dl.sourcePage)}
                                                 </div>
@@ -1251,7 +1239,7 @@ export const FaenaEnamiTab: React.FC<FaenaEnamiTabProps> = ({
                         </header>
                         <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
                             {mergedIssues.map((issue) => {
-                                const active = isFindingActive(issue.status);
+                                const active = !isIssueStatusResolved(issue.status);
                                 const isFocused = Boolean(
                                     focusedFindingId && focusedFindingId === issue.id
                                 );

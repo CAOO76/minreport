@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '../../../utils/cn';
 import M3LinearProgress from '../../common/M3LinearProgress';
@@ -17,7 +17,10 @@ import {
     collectClarificationDocsForTab,
     evaluateCdvFreshness,
     formatCasTelemetry,
+    formatIsoDatesInTextToChilean,
     formatIsoToChileanDate,
+    isIssueStatusResolved,
+    mergeAndFormatPillarIssues,
     type FaenaTab,
     type PdfJobProgressView,
 } from './faenasFormTypes';
@@ -60,10 +63,6 @@ export interface FaenaDominioTabProps {
 const FLAT_ICON_BTN =
     'min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors cursor-pointer rounded-none shadow-none inline-flex items-center justify-center disabled:opacity-40 disabled:cursor-not-allowed shrink-0';
 
-function isFindingActive(status?: string | null): boolean {
-    return status !== 'RESOLVED_BY_DOC' && status !== 'RESOLVED_AUTO' && status !== 'RESOLVED';
-}
-
 export const FaenaDominioTab: React.FC<FaenaDominioTabProps> = ({
     project,
     accountId,
@@ -80,7 +79,13 @@ export const FaenaDominioTab: React.FC<FaenaDominioTabProps> = ({
     pdfJobProgress = null,
     onRetryPdfJob,
 }) => {
-    const { t } = useTranslation();
+    const { t, i18n } = useTranslation();
+    const numberLocale = i18n.language?.startsWith('en')
+        ? 'en-US'
+        : i18n.language?.startsWith('pt')
+          ? 'pt-BR'
+          : 'es-CL';
+    const formatNum = (n: number) => n.toLocaleString(numberLocale);
     const fileInputRef = useRef<HTMLInputElement>(null);
     const focusedRef = useRef<HTMLDivElement>(null);
     const [selectedIdx, setSelectedIdx] = useState(0);
@@ -139,15 +144,11 @@ export const FaenaDominioTab: React.FC<FaenaDominioTabProps> = ({
     const isAgingAttention =
         freshness.level === 'AGING_61_75' || tenure?.cdvFreshnessStatus === 'AGING_60D';
 
-    // Porcentaje de frescura vigente 0..90d: 100% si <= 60d (verificado), decae 61..90d, 0% si >90d
+    // Escala progresiva realista de vigencia restante 0..90d sin saltos bruscos (100% en día 0 -> 0% en día >= 90)
     const freshnessProgressPct =
-        freshness.ageDays === null
+        freshness.ageDays === null || isObsolete
             ? 0
-            : isObsolete
-              ? 0
-              : freshness.ageDays <= 60
-                ? 100
-                : Math.max(5, Math.round(((90 - freshness.ageDays) / 90) * 100));
+            : Math.max(0, Math.min(100, Math.round(((90 - freshness.ageDays) / 90) * 100)));
 
     const cdvFreshnessText =
         freshness.ageDays === null
@@ -235,26 +236,10 @@ export const FaenaDominioTab: React.FC<FaenaDominioTabProps> = ({
     }
     const singleExceptionLine = exceptionLineParts.length > 0 ? exceptionLineParts.join(' · ') : null;
 
-    const mergedIssues = [
-        ...findings.map((f) => ({
-            id: f.findingId,
-            title: f.title,
-            severity: f.severity,
-            status: f.status,
-            blocking: f.blockingOperation,
-            sourcePage: f.sourcePage ?? null,
-        })),
-        ...alerts
-            .filter((al) => !findings.some((f) => f.findingId === (al.findingId || al.alertId)))
-            .map((al) => ({
-                id: al.findingId || al.alertId,
-                title: al.title,
-                severity: al.severity,
-                status: al.status,
-                blocking: Boolean(al.blockingOperation ?? al.blocking),
-                sourcePage: al.sourcePage ?? null,
-            })),
-    ];
+    const mergedIssues = useMemo(
+        () => mergeAndFormatPillarIssues(findings, alerts),
+        [findings, alerts]
+    );
 
     const jobPct =
         pdfJobProgress && pdfJobProgress.pagesTotal > 0
@@ -383,7 +368,7 @@ export const FaenaDominioTab: React.FC<FaenaDominioTabProps> = ({
                                 tenure.surfaceHa > 0 && (
                                     <FaenaSpecRow
                                         label={t('b2b_faenas.tenure_surface')}
-                                        value={`${tenure.surfaceHa.toLocaleString('es-CL')} ha`}
+                                        value={`${formatNum(tenure.surfaceHa)} ${t('b2b_faenas.unit_ha')}`}
                                     />
                                 )}
                             {locationDatumValue && (
@@ -411,7 +396,7 @@ export const FaenaDominioTab: React.FC<FaenaDominioTabProps> = ({
                                     label={t('b2b_faenas.tenure_cdv_date')}
                                     value={
                                         formatIsoToChileanDate(tenure.cdvIssueDate) ||
-                                        tenure.cdvIssueDate.slice(0, 10)
+                                        formatIsoDatesInTextToChilean(tenure.cdvIssueDate)
                                     }
                                 />
                             )}
@@ -467,7 +452,7 @@ export const FaenaDominioTab: React.FC<FaenaDominioTabProps> = ({
                                                     </div>
                                                     {descText && (
                                                         <div className="text-body-main font-sans text-[#0F172A] dark:text-[#F3F4F6] break-words">
-                                                            {descText}
+                                                            {formatIsoDatesInTextToChilean(descText)}
                                                         </div>
                                                     )}
                                                 </div>
@@ -510,25 +495,70 @@ export const FaenaDominioTab: React.FC<FaenaDominioTabProps> = ({
                                     {t('b2b_faenas.tenure_additional_facts')}
                                 </h3>
                                 <div>
-                                    {tenure.cdvAdditionalFacts.map((fact, idx) => (
-                                        <FaenaSpecRow
-                                            key={fact.factId || `${fact.label}_${idx}`}
-                                            label={fact.label}
-                                            value={`${fact.editedValue || fact.value}${fact.unit ? ` ${fact.unit}` : ''}`}
-                                            exception={
-                                                fact.severity === 'CRITICAL'
-                                                    ? 'critical'
-                                                    : fact.severity === 'ATTENTION'
-                                                      ? 'attention'
-                                                      : null
-                                            }
-                                            action={
-                                                <span className="font-mono text-data-dense tabular-nums text-[#475569] dark:text-[#94A3B8]">
-                                                    P.{fact.sourcePage}
-                                                </span>
-                                            }
-                                        />
-                                    ))}
+                                    {tenure.cdvAdditionalFacts.map((fact, idx) => {
+                                        const factPage =
+                                            typeof fact.sourcePage === 'number' &&
+                                            Number.isFinite(fact.sourcePage) &&
+                                            fact.sourcePage >= 1
+                                                ? Math.floor(fact.sourcePage)
+                                                : null;
+                                        return (
+                                            <FaenaSpecRow
+                                                key={fact.factId || `${fact.label}_${idx}`}
+                                                label={fact.label}
+                                                value={formatIsoDatesInTextToChilean(
+                                                    `${fact.editedValue || fact.value}${fact.unit ? ` ${fact.unit}` : ''}`
+                                                )}
+                                                exception={
+                                                    fact.severity === 'CRITICAL'
+                                                        ? 'critical'
+                                                        : fact.severity === 'ATTENTION'
+                                                          ? 'attention'
+                                                          : null
+                                                }
+                                                action={
+                                                    factPage !== null ? (
+                                                        cdvUrl ? (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() =>
+                                                                    void handleOpenPdf(factPage)
+                                                                }
+                                                                title={t(
+                                                                    'b2b_faenas.open_pdf_page_aria',
+                                                                    { page: factPage }
+                                                                )}
+                                                                aria-label={t(
+                                                                    'b2b_faenas.open_pdf_page_aria',
+                                                                    { page: factPage }
+                                                                )}
+                                                                className={cn(
+                                                                    FLAT_ICON_BTN,
+                                                                    'px-fib-8 font-mono text-data-dense tabular-nums gap-[4px]'
+                                                                )}
+                                                            >
+                                                                <span className="material-symbols-outlined text-[18px] text-[#00AEEF]">
+                                                                    open_in_new
+                                                                </span>
+                                                                <span>
+                                                                    {t(
+                                                                        'b2b_faenas.page_ref_short',
+                                                                        { page: factPage }
+                                                                    )}
+                                                                </span>
+                                                            </button>
+                                                        ) : (
+                                                            <span className="font-mono text-data-dense tabular-nums text-[#475569] dark:text-[#94A3B8]">
+                                                                {t('b2b_faenas.page_ref_short', {
+                                                                    page: factPage,
+                                                                })}
+                                                            </span>
+                                                        )
+                                                    ) : undefined
+                                                }
+                                            />
+                                        );
+                                    })}
                                 </div>
                             </section>
                         )}
@@ -695,7 +725,7 @@ export const FaenaDominioTab: React.FC<FaenaDominioTabProps> = ({
                         </header>
                         <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
                             {mergedIssues.map((issue) => {
-                                const active = isFindingActive(issue.status);
+                                const active = !isIssueStatusResolved(issue.status);
                                 const isFocused = Boolean(
                                     focusedFindingId && focusedFindingId === issue.id
                                 );

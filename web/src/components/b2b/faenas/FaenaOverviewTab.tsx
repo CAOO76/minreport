@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { cn } from '../../../utils/cn';
 import type {
@@ -20,10 +21,13 @@ import {
     evaluateTgrPatentClientStatus,
     extractUtmFromProject,
     FAENAS_PRIMARY_BTN,
+    formatIsoDatesInTextToChilean,
     formatIsoToChileanDate,
     isConflictFindingKind,
     isIsoDateExpired,
+    isIssueStatusResolved,
     isPrivateCommercialFact,
+    mergeAndFormatPillarIssues,
     resolveAlertTargetTab,
     resolveInstrumentCategory,
     resolveProjectRealEligibility,
@@ -73,6 +77,80 @@ function truncateExcerpt(raw?: string | null, maxLen = 140): string | null {
     if (!clean) return null;
     if (clean.length <= maxLen) return clean;
     return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+type ExtendedInstrumentDigest = NonNullable<MiningProjectProfile['instrumentDigest']> & {
+    notificationDate?: string | null;
+};
+
+type ExtendedSernageominMetadata = NonNullable<MiningProjectProfile['sernageomin']> & {
+    notificationDate?: string | null;
+};
+
+const TEMPORAL_CONFLICT_FIELD_KEYS: Record<string, string> = {
+    expirydate: 'b2b_faenas.field_permit_expiry',
+    'sernageomin.expirydate': 'b2b_faenas.field_permit_expiry',
+    'instrumentdigest.expirydate': 'b2b_faenas.field_permit_expiry',
+    'instrumentsummary.expirydate': 'b2b_faenas.field_permit_expiry',
+    resolutiondate: 'b2b_faenas.field_res_date',
+    'sernageomin.resolutiondate': 'b2b_faenas.field_res_date',
+    'instrumentdigest.resolutiondate': 'b2b_faenas.field_res_date',
+    notificationdate: 'b2b_faenas.field_notification_date',
+    'sernageomin.notificationdate': 'b2b_faenas.field_notification_date',
+    'instrumentdigest.notificationdate': 'b2b_faenas.field_notification_date',
+    art21noticedate: 'b2b_faenas.field_art21_notice',
+    'sernageomin.art21noticedate': 'b2b_faenas.field_art21_notice',
+    'instrumentdigest.art21noticedate': 'b2b_faenas.field_art21_notice',
+    closureplanexpirydate: 'b2b_faenas.field_closure_plan_expiry',
+    'sernageomin.closureplanexpirydate': 'b2b_faenas.field_closure_plan_expiry',
+    'instrumentdigest.closureplanexpirydate': 'b2b_faenas.field_closure_plan_expiry',
+    closureplanresolutiondate: 'b2b_faenas.field_closure_plan_date',
+    'sernageomin.closureplanresolutiondate': 'b2b_faenas.field_closure_plan_date',
+    'instrumentdigest.closureplanresolutiondate': 'b2b_faenas.field_closure_plan_date',
+    closureplanauditduedate: 'b2b_faenas.field_closure_audit_due',
+    'sernageomin.closureplanauditduedate': 'b2b_faenas.field_closure_audit_due',
+    'instrumentdigest.closureplanauditduedate': 'b2b_faenas.field_closure_audit_due',
+    authorizedmonthlytpm: 'b2b_faenas.field_tpm',
+    'sernageomin.authorizedmonthlytpm': 'b2b_faenas.field_tpm',
+    'instrumentdigest.authorizedmonthlytpm': 'b2b_faenas.field_tpm',
+    resolutionnumber: 'b2b_faenas.field_res_number',
+    'sernageomin.resolutionnumber': 'b2b_faenas.field_res_number',
+    'instrumentdigest.resolutionnumber': 'b2b_faenas.field_res_number',
+    enddate: 'b2b_faenas.field_contract_end',
+    'thirdpartycontract.enddate': 'b2b_faenas.field_contract_end',
+    startdate: 'b2b_faenas.field_contract_start',
+    'thirdpartycontract.startdate': 'b2b_faenas.field_contract_start',
+    notarizationdate: 'b2b_faenas.field_notary_ref',
+    'thirdpartycontract.notarizationdate': 'b2b_faenas.field_notary_ref',
+    cdvissuedate: 'b2b_faenas.tenure_cdv_date',
+    'tenure.cdvissuedate': 'b2b_faenas.tenure_cdv_date',
+    rolnacionalminero: 'b2b_faenas.tenure_rol',
+    'tenure.rolnacionalminero': 'b2b_faenas.tenure_rol',
+    'enamipadron.expirydate': 'b2b_faenas.enami_validity',
+    'enamipadron.issuedate': 'b2b_faenas.enami_validity',
+    'enamipadron.effectiveto': 'b2b_faenas.enami_effective_range',
+    'enamipadron.effectivefrom': 'b2b_faenas.enami_effective_range',
+    'enamipadron.corporategoodstandingdate': 'b2b_faenas.enami_corp_certs',
+    'enamipadron.legalreppowersexpirydate': 'b2b_faenas.enami_corp_certs',
+    powerissuedate: 'b2b_kyc.power_date',
+    'kyc.powerissuedate': 'b2b_kyc.power_date',
+    contractenddate: 'b2b_faenas.offtake_next_expiry',
+    'effectivedates.endsat': 'b2b_faenas.offtake_next_expiry',
+};
+
+function resolveTemporalConflictFieldLabel(
+    rawField: string | null | undefined,
+    t: TFunction
+): string {
+    const clean = String(rawField || '').trim();
+    if (!clean) return t('b2b_faenas.field_contract_validity');
+    const lower = clean.toLowerCase();
+    const directKey = TEMPORAL_CONFLICT_FIELD_KEYS[lower];
+    if (directKey) return t(directKey);
+    const leaf = lower.includes('.') ? lower.slice(lower.lastIndexOf('.') + 1) : lower;
+    const leafKey = TEMPORAL_CONFLICT_FIELD_KEYS[leaf];
+    if (leafKey) return t(leafKey);
+    return t('b2b_faenas.field_contract_validity');
 }
 
 const MATRIX_ROWS_CONFIG: Array<{
@@ -212,7 +290,13 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
     setForm,
     onSubmit,
 }) => {
-    const { t } = useTranslation();
+    const { t, i18n } = useTranslation();
+    const numberLocale = i18n.language?.startsWith('en')
+        ? 'en-US'
+        : i18n.language?.startsWith('pt')
+          ? 'pt-BR'
+          : 'es-CL';
+    const formatNum = (n: number) => n.toLocaleString(numberLocale);
     const [selectedConflict, setSelectedConflict] = useState<{
         findingId: string;
         candidateIndex: number;
@@ -232,7 +316,10 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
     const instrumentCat = resolveInstrumentCategory(project);
     const utmFormatted = extractUtmFromProject(project);
     const elevationM = project.elevationM;
-    const instrumentDigest = project.instrumentDigest;
+    const instrumentDigest =
+        (project.instrumentDigest as ExtendedInstrumentDigest | null | undefined) || null;
+    const sernaMeta =
+        (project.sernageomin as ExtendedSernageominMetadata | null | undefined) || null;
     const ownershipSummary = project.ownershipSummary;
 
     const hasExactSiteCoords = Boolean(
@@ -263,32 +350,30 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
         project.instrumentSummary?.resolutionNumber ||
         project.sernageomin?.resolutionNumber ||
         null;
-    const derivedInstrumentExpiry = deriveInstrumentExpiryLocal({
-        explicitExpiryDate:
-            instrumentDigest?.expiryDate ||
-            project.instrumentSummary?.expiryDate ||
-            project.sernageomin?.expiryDate ||
-            null,
-        resolutionDate:
-            instrumentDigest?.resolutionDate ||
-            project.sernageomin?.resolutionDate ||
-            null,
-        notificationDate:
-            instrumentDigest?.art21NoticeDate ||
-            project.sernageomin?.art21NoticeDate ||
-            null,
-        usefulLifeYears: instrumentDigest?.usefulLifeYears ?? null,
-    }).expiryDate;
-    const effectiveInstrumentExpiry =
-        instrumentDigest?.expiryDate ||
+    const explicitInstrumentExpiry =
         project.instrumentSummary?.expiryDate ||
-        project.sernageomin?.expiryDate ||
-        derivedInstrumentExpiry ||
+        instrumentDigest?.expiryDate ||
+        sernaMeta?.expiryDate ||
         null;
+    const derivedInstrumentExpiry = explicitInstrumentExpiry
+        ? explicitInstrumentExpiry
+        : deriveInstrumentExpiryLocal({
+              explicitExpiryDate: null,
+              resolutionDate:
+                  instrumentDigest?.resolutionDate ||
+                  sernaMeta?.resolutionDate ||
+                  null,
+              notificationDate:
+                  instrumentDigest?.notificationDate ||
+                  sernaMeta?.notificationDate ||
+                  null,
+              usefulLifeYears: instrumentDigest?.usefulLifeYears ?? null,
+          }).expiryDate;
+    const effectiveInstrumentExpiry = explicitInstrumentExpiry || derivedInstrumentExpiry || null;
 
     const closurePlanExpiry =
         instrumentDigest?.closurePlanExpiryDate ||
-        project.sernageomin?.closurePlanExpiryDate ||
+        sernaMeta?.closurePlanExpiryDate ||
         null;
     const isClosurePlanExpired = isIsoDateExpired(closurePlanExpiry);
 
@@ -297,15 +382,25 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
         isIsoDateExpired(effectiveInstrumentExpiry);
 
     const activeAlerts = useMemo(() => {
-        const list = alerts.filter((a) => a.status !== 'RESOLVED');
-        const merged = [...list];
-
-        const hasInstrumentExpiryAlert = merged.some(
-            (a) =>
-                a.ruleCode === 'INSTRUMENT_EXPIRED' ||
-                a.ruleCode === 'INSTRUMENT_EXPIRY_UNVERIFIED'
+        const list = alerts.filter((a) => !isIssueStatusResolved(a.status));
+        const merged = list.map((a) => ({
+            ...a,
+            title: formatIsoDatesInTextToChilean(a.title),
+        }));
+        const openFindingRuleCodes = new Set(
+            findings
+                .filter((f) => !isIssueStatusResolved(f.status))
+                .map((f) => String(f.ruleCode || '').trim().toUpperCase())
         );
-        if (isInstrumentExpired && !hasInstrumentExpiryAlert) {
+
+        const hasInstrumentExpiredAlert =
+            merged.some((a) => String(a.ruleCode || '').trim().toUpperCase() === 'INSTRUMENT_EXPIRED') ||
+            openFindingRuleCodes.has('INSTRUMENT_EXPIRED');
+        if (isInstrumentExpired && !hasInstrumentExpiredAlert) {
+            const expiryCl = effectiveInstrumentExpiry
+                ? formatIsoToChileanDate(effectiveInstrumentExpiry) ||
+                  formatIsoDatesInTextToChilean(effectiveInstrumentExpiry)
+                : '';
             merged.push({
                 alertId: 'synthetic-instrument-expired',
                 tenantId: project.tenantId,
@@ -315,17 +410,21 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
                 severity: 'CRITICAL',
                 blocking: true,
                 remediationTab: 'INSTRUMENTO',
-                title: `${t('b2b_faenas.instrument_expired_alert', 'INSTRUMENTO VENCIDO')}${effectiveInstrumentExpiry ? ` (${formatIsoToChileanDate(effectiveInstrumentExpiry) || effectiveInstrumentExpiry.slice(0, 10)})` : ''}`,
+                title: `${t('b2b_faenas.instrument_expired_alert', 'INSTRUMENTO VENCIDO')}${expiryCl ? ` (${expiryCl})` : ''}`,
                 dueDate: effectiveInstrumentExpiry,
                 daysRemaining: computeDaysUntilIso(effectiveInstrumentExpiry),
                 status: 'OPEN',
             });
         }
 
-        const hasClosureExpiryAlert = merged.some(
-            (a) => a.ruleCode === 'CLOSURE_PLAN_EXPIRED'
-        );
+        const hasClosureExpiryAlert =
+            merged.some((a) => String(a.ruleCode || '').trim().toUpperCase() === 'CLOSURE_PLAN_EXPIRED') ||
+            openFindingRuleCodes.has('CLOSURE_PLAN_EXPIRED');
         if (isClosurePlanExpired && !hasClosureExpiryAlert) {
+            const closureCl = closurePlanExpiry
+                ? formatIsoToChileanDate(closurePlanExpiry) ||
+                  formatIsoDatesInTextToChilean(closurePlanExpiry)
+                : '';
             merged.push({
                 alertId: 'synthetic-closure-plan-expired',
                 tenantId: project.tenantId,
@@ -335,27 +434,31 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
                 severity: 'CRITICAL',
                 blocking: true,
                 remediationTab: 'INSTRUMENTO',
-                title: `${t('b2b_faenas.closure_plan_expired', 'Plan de Cierre Ley 20.551 vencido')}${closurePlanExpiry ? ` (${formatIsoToChileanDate(closurePlanExpiry) || closurePlanExpiry.slice(0, 10)})` : ''}`,
+                title: `${t('b2b_faenas.closure_plan_expired', { date: closureCl || '—' })}`,
                 dueDate: closurePlanExpiry,
                 daysRemaining: computeDaysUntilIso(closurePlanExpiry),
                 status: 'OPEN',
             });
         }
 
-        const hasHipobariaAlert = merged.some(
-            (a) =>
-                a.category === 'DS594_HYPOBARIA' ||
-                a.ruleCode === 'HIPOBARIA_DS594' ||
-                a.title.toUpperCase().includes('HIPOBARIA') ||
-                a.title.includes('594')
-        );
+        const hasHipobariaAlert =
+            merged.some((a) => {
+                const code = String(a.ruleCode || '').trim().toUpperCase();
+                return (
+                    a.category === 'DS594_HYPOBARIA' ||
+                    code === 'DS594_HYPOBARIA_3000M' ||
+                    code === 'DS594_HYPOBARIA'
+                );
+            }) ||
+            openFindingRuleCodes.has('DS594_HYPOBARIA_3000M') ||
+            openFindingRuleCodes.has('DS594_HYPOBARIA');
         if (hipobariaActive && !hasHipobariaAlert) {
             merged.push({
                 alertId: 'synthetic-hipobaria-ds594',
                 tenantId: project.tenantId,
                 projectId: project.projectId,
                 category: 'DS594_HYPOBARIA',
-                ruleCode: 'HIPOBARIA_DS594',
+                ruleCode: 'DS594_HYPOBARIA_3000M',
                 severity: 'ATTENTION',
                 remediationTab: 'UBICACION',
                 title: t('b2b_faenas.hipobaria_badge'),
@@ -365,8 +468,16 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
             });
         }
 
+        const cleaned = effectiveInstrumentExpiry
+            ? merged.filter(
+                  (a) =>
+                      String(a.ruleCode || '').trim().toUpperCase() !==
+                      'INSTRUMENT_EXPIRY_UNVERIFIED'
+              )
+            : merged;
+
         const rank = { CRITICAL: 0, ATTENTION: 1, NOMINAL: 2 } as const;
-        return merged.sort((a, b) => {
+        return cleaned.sort((a, b) => {
             const ra = rank[a.severity] ?? 2;
             const rb = rank[b.severity] ?? 2;
             if (ra !== rb) return ra - rb;
@@ -378,6 +489,7 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
         alerts,
         closurePlanExpiry,
         effectiveInstrumentExpiry,
+        findings,
         hipobariaActive,
         isClosurePlanExpired,
         isInstrumentExpired,
@@ -386,16 +498,74 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
         t,
     ]);
 
+    const overviewIssues = useMemo(() => {
+        const merged = mergeAndFormatPillarIssues(findings, activeAlerts, {
+            suppressInstrumentExpiryUnverified: Boolean(effectiveInstrumentExpiry),
+        });
+        const alertById = new Map<string, ComplianceAlert>();
+        const alertByRule = new Map<string, ComplianceAlert>();
+        for (const al of activeAlerts) {
+            if (al.findingId) alertById.set(al.findingId, al);
+            alertById.set(al.alertId, al);
+            const code = String(al.ruleCode || '').trim().toUpperCase();
+            if (code && !alertByRule.has(code)) alertByRule.set(code, al);
+        }
+        const findingById = new Map<string, PillarFinding>();
+        const findingByRule = new Map<string, PillarFinding>();
+        for (const f of findings) {
+            if (isIssueStatusResolved(f.status)) continue;
+            findingById.set(f.findingId, f);
+            const code = String(f.ruleCode || '').trim().toUpperCase();
+            if (code && !findingByRule.has(code)) findingByRule.set(code, f);
+        }
+
+        const rank = { CRITICAL: 0, ATTENTION: 1, NOMINAL: 2 } as const;
+        return merged
+            .map((issue) => {
+                const matchedFinding =
+                    findingById.get(issue.id) ||
+                    (issue.ruleCode ? findingByRule.get(issue.ruleCode) : undefined) ||
+                    null;
+                const matchedAlert =
+                    alertById.get(issue.id) ||
+                    (issue.ruleCode ? alertByRule.get(issue.ruleCode) : undefined) ||
+                    null;
+                const daysRemaining =
+                    typeof matchedAlert?.daysRemaining === 'number'
+                        ? matchedAlert.daysRemaining
+                        : computeDaysUntilIso(issue.dueDate);
+                const targetTab =
+                    (matchedFinding?.remediationTab as FaenaTab | undefined) ||
+                    (matchedAlert ? resolveAlertTargetTab(matchedAlert) : null) ||
+                    resolveAlertTargetTab({ ruleCode: issue.ruleCode });
+                return {
+                    ...issue,
+                    daysRemaining,
+                    targetTab,
+                    focusFindingId: matchedFinding?.findingId ?? null,
+                };
+            })
+            .sort((a, b) => {
+                const ra = rank[a.severity] ?? 2;
+                const rb = rank[b.severity] ?? 2;
+                if (ra !== rb) return ra - rb;
+                const da = typeof a.daysRemaining === 'number' ? a.daysRemaining : 99999;
+                const db = typeof b.daysRemaining === 'number' ? b.daysRemaining : 99999;
+                return da - db;
+            });
+    }, [activeAlerts, effectiveInstrumentExpiry, findings]);
+
     const canEditBlock = !readOnly && Boolean(onToggleEdit) && Boolean(form) && Boolean(setForm);
 
     // ── Bloque 01: Dominio Vigente (CDV) ─────────────────────────────────────────
     const concessionAndInscription = useMemo(() => {
+        const pertUnit = t('b2b_faenas.unit_pert', 'pert.');
         const concessions = tenures
             .map((tn) => {
                 const name = tn.concessionName?.trim();
                 if (!name) return null;
                 return tn.cantidadPertenencias
-                    ? `${name} (${tn.cantidadPertenencias} pert.)`
+                    ? `${name} (${tn.cantidadPertenencias.toLocaleString(numberLocale)} ${pertUnit})`
                     : name;
             })
             .filter(Boolean)
@@ -413,7 +583,7 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
                   .join(' · ')
             : '';
         return [concessions || null, insc || null].filter(Boolean).join(' · ') || null;
-    }, [primaryTenure, tenures]);
+    }, [numberLocale, primaryTenure, t, tenures]);
 
     const cdvOwnerDisplay = useMemo(() => {
         const name =
@@ -486,11 +656,13 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
             }
         }
         const parts = [
-            hasHa ? `${totalHa.toLocaleString('es-CL')} ha` : null,
-            hasPert ? `${totalPert.toLocaleString('es-CL')} pert.` : null,
+            hasHa ? `${totalHa.toLocaleString(numberLocale)} ${t('b2b_faenas.unit_ha')}` : null,
+            hasPert
+                ? `${totalPert.toLocaleString(numberLocale)} ${t('b2b_faenas.unit_pert', 'pert.')}`
+                : null,
         ].filter(Boolean);
         return parts.length > 0 ? parts.join(' · ') : null;
-    }, [tenures]);
+    }, [numberLocale, t, tenures]);
 
     const tgrPaidYears = useMemo(() => {
         const set = new Set<number>();
@@ -581,6 +753,31 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
                 .filter(Boolean)
                 .join(' ➔ ') || null;
 
+    const activeRenewalIssue = useMemo(() => {
+        const fromFinding = findings.find(
+            (f) =>
+                !isIssueStatusResolved(f.status) &&
+                String(f.ruleCode || '').trim().toUpperCase() === 'RENEWAL_VERIFICATION_REQUIRED'
+        );
+        if (fromFinding) {
+            return {
+                id: fromFinding.findingId,
+                title: formatIsoDatesInTextToChilean(fromFinding.title),
+            };
+        }
+        const fromAlert = activeAlerts.find(
+            (a) =>
+                String(a.ruleCode || '').trim().toUpperCase() === 'RENEWAL_VERIFICATION_REQUIRED'
+        );
+        if (fromAlert) {
+            return {
+                id: fromAlert.findingId || fromAlert.alertId,
+                title: formatIsoDatesInTextToChilean(fromAlert.title),
+            };
+        }
+        return null;
+    }, [activeAlerts, findings]);
+
     const contractExpired = !isOwnUse && isIsoDateExpired(thirdPartyContract?.endDate);
     const art169Blocked =
         !isOwnUse &&
@@ -590,15 +787,16 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
         !hasAnyTenureRecord ||
         contractExpired ||
         art169Blocked ||
+        Boolean(activeRenewalIssue) ||
         activeAlerts.some((a) => resolveAlertTargetTab(a) === 'TIPO_USO' && a.severity === 'CRITICAL');
 
     // ── Bloque 04: Permiso SERNAGEOMIN (PEC / DM + Plan de Cierre Ley 20.551) ────
     const instrumentSummaryDisplay = useMemo(() => {
         const catLabel = t(`b2b_faenas.instrument_subtype_${instrumentCat}`);
         const res = effectiveResolution ? `${t('b2b_faenas.field_resolution_prefix')} ${effectiveResolution}` : null;
-        const tpm = effectiveTpm !== null ? `${effectiveTpm.toLocaleString('es-CL')} ${t('b2b_faenas.unit_t_month')}` : null;
+        const tpm = effectiveTpm !== null ? `${effectiveTpm.toLocaleString(numberLocale)} ${t('b2b_faenas.unit_t_month')}` : null;
         return [catLabel, res, tpm].filter(Boolean).join(' · ') || null;
-    }, [effectiveResolution, effectiveTpm, instrumentCat, t]);
+    }, [effectiveResolution, effectiveTpm, instrumentCat, numberLocale, t]);
 
     const closurePlanDisplay = useMemo(() => {
         const closureType =
@@ -613,7 +811,7 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
                 ? t(`b2b_faenas.closure_${closureType}`)
                 : null;
         const parts = [
-            closureRes ? `Res. ${closureRes}` : null,
+            closureRes ? `${t('b2b_faenas.field_resolution_prefix')} ${closureRes}` : null,
             typeLabel,
             closureExpCl
                 ? `${t('b2b_faenas.field_permit_expiry', 'Vencimiento')} ${closureExpCl}`
@@ -647,7 +845,7 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
 
     const elevationDisplay =
         hasExactSiteCoords && typeof elevationM === 'number' && Number.isFinite(elevationM)
-            ? `${Math.round(elevationM).toLocaleString('es-CL')} m s.n.m.${hipobariaActive ? ` · ${t('b2b_faenas.hipobaria_badge')}` : ''}`
+            ? `${formatNum(Math.round(elevationM))} ${t('b2b_location.elevation_unit', 'm.s.n.m.')}${hipobariaActive ? ` · ${t('b2b_faenas.hipobaria_badge')}` : ''}`
             : null;
 
     const block05HasException =
@@ -794,7 +992,7 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
               defaultValue: 'Editar datos generales',
           });
 
-    const criticalAlertsCount = activeAlerts.filter((a) => a.severity === 'CRITICAL').length;
+    const criticalAlertsCount = overviewIssues.filter((a) => a.severity === 'CRITICAL').length;
 
     const realEligibility: OperationalEligibility = useMemo(
         () => resolveProjectRealEligibility(project, activeAlerts, findings),
@@ -811,10 +1009,225 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
                 : t('b2b_faenas.eligibility_eligible_short');
 
     const matrixRows: MatrixRowView[] = useMemo(() => {
-        const openFindings = findings.filter(
-            (f) => f.status !== 'RESOLVED_BY_DOC' && f.status !== 'RESOLVED_AUTO'
-        );
+        const openFindings = findings.filter((f) => !isIssueStatusResolved(f.status));
         const byPillarSummary = project.findingsSummary?.byPillar ?? null;
+        const activeRuleCodes = new Set<string>([
+            ...activeAlerts.map((a) => String(a.ruleCode || '').trim().toUpperCase()),
+            ...openFindings.map((f) => String(f.ruleCode || '').trim().toUpperCase()),
+        ]);
+        const hasRule = (codes: string[]) => codes.some((c) => activeRuleCodes.has(c));
+
+        const computeFallbackCompleteness = (
+            bucketKey: PillarFindingsBucketKey,
+            bucketFindingsCount: number
+        ): {
+            applicable: boolean;
+            criticalPresent: number;
+            criticalTotal: number;
+            criticalMissing: number;
+        } => {
+            const checks: boolean[] = [];
+            const push = (ok: boolean) => checks.push(Boolean(ok));
+
+            if (bucketKey === 'P1_CDV') {
+                const hasGlobalCdv = (legalDocuments || []).some(
+                    (d) => d.documentCategory === 'CDV'
+                );
+                const hasCdvDoc = Boolean(
+                    primaryTenure?.cdvIssueDate ||
+                        primaryTenure?.cdvCasSha256 ||
+                        primaryTenure?.cdvDownloadUrl ||
+                        hasGlobalCdv
+                );
+                push(hasCdvDoc);
+                push(
+                    Boolean(primaryTenure?.cdvIssueDate) &&
+                        cdvFreshness.level !== 'OBSOLETE_90D' &&
+                        cdvFreshness.level !== 'MISSING'
+                );
+                push(Boolean(String(primaryTenure?.concessionName || '').trim()));
+                push(
+                    String(primaryTenure?.concessionType || 'EXPLOITATION').toUpperCase() ===
+                        'EXPLOITATION'
+                );
+                push(Boolean(String(primaryTenure?.registeredOwnerName || '').trim()));
+                push(
+                    Boolean(
+                        String(primaryTenure?.conservadorMinas || '').trim() &&
+                            String(primaryTenure?.fojas || '').trim() &&
+                            String(primaryTenure?.numero || '').trim() &&
+                            primaryTenure?.anio
+                    )
+                );
+                push(Boolean(String(primaryTenure?.commune || project.commune || '').trim()));
+            } else if (bucketKey === 'P2_TGR') {
+                const hasGlobalTgr = (legalDocuments || []).some(
+                    (d) => d.documentCategory === 'PATENTE_TGR'
+                );
+                const hasCert = Boolean(primaryTenure?.tgrPatentCasSha256 || hasGlobalTgr);
+                const hasRol = Boolean(
+                    String(
+                        primaryTenure?.rolNacionalMinero ||
+                            instrumentDigest?.rolNacionalMinero ||
+                            rolVal ||
+                            ''
+                    ).trim()
+                );
+                const hasSurfOrPert = Boolean(
+                    (typeof primaryTenure?.surfaceHa === 'number' && primaryTenure.surfaceHa > 0) ||
+                        (typeof primaryTenure?.cantidadPertenencias === 'number' &&
+                            primaryTenure.cantidadPertenencias > 0) ||
+                        totalSurfaceAndClaims
+                );
+                push(hasCert && !hasRule(['TGR_CERTIFICADO_MISSING']));
+                push(hasRol && !hasRule(['ROL_NACIONAL_MINERO_MISSING']));
+                push(!hasRule(['TGR_PATENT_OVERDUE', 'TGR_PATENT_MISSING']));
+                push(hasSurfOrPert);
+            } else if (bucketKey === 'P3_THIRD_PARTY') {
+                const titleUpper = String(
+                    primaryTenure?.exploitationTitleType || 'OWNED'
+                ).toUpperCase();
+                const needsThirdParty =
+                    primaryTenure?.ownershipMatchStatus === 'THIRD_PARTY_REQUIRED' ||
+                    titleUpper !== 'OWNED' ||
+                    Boolean(thirdPartyContract);
+                if (!needsThirdParty) {
+                    return {
+                        applicable: false,
+                        criticalPresent: 0,
+                        criticalTotal: 0,
+                        criticalMissing: 0,
+                    };
+                }
+                push(Boolean(thirdPartyContract));
+                push(Boolean(String(thirdPartyContract?.grantorName || '').trim()));
+                push(
+                    Boolean(thirdPartyContract?.isIndefinite === true || thirdPartyContract?.endDate)
+                );
+                push(
+                    Boolean(
+                        thirdPartyContract?.patentPayerParty &&
+                            String(thirdPartyContract.patentPayerParty).toUpperCase() !==
+                                'UNSPECIFIED'
+                    )
+                );
+                if (
+                    titleUpper === 'PURCHASE_OPTION_ART169' ||
+                    thirdPartyContract?.contractType === 'PURCHASE_OPTION_ART169'
+                ) {
+                    push(thirdPartyContract?.hipotecasInscribed === true);
+                }
+            } else if (bucketKey === 'P4_SERNAGEOMIN') {
+                if (project.regulatoryStage === 'DESIGN_NO_EXPLOITATION') {
+                    return {
+                        applicable: false,
+                        criticalPresent: 0,
+                        criticalTotal: 0,
+                        criticalMissing: 0,
+                    };
+                }
+                const hasInst = Boolean(
+                    sernaMeta?.resolutionCasSha256 ||
+                        instrumentDigest?.casSha256 ||
+                        effectiveResolution ||
+                        effectiveInstrumentExpiry
+                );
+                const tpmNum = Number(effectiveTpm ?? 0);
+                const closureTypeUpper = String(
+                    sernaMeta?.closurePlanType || instrumentDigest?.closurePlanType || ''
+                ).toUpperCase();
+                const closureExempt = closureTypeUpper === 'EXEMPT_DM';
+                const hasClosure =
+                    closureExempt ||
+                    Boolean(
+                        sernaMeta?.closurePlanResolution ||
+                            instrumentDigest?.closurePlanResolution ||
+                            closurePlanExpiry
+                    );
+                push(hasInst && !hasRule(['INSTRUMENT_MISSING']));
+                push(Boolean(String(effectiveResolution || '').trim()));
+                push(Boolean(sernaMeta?.resolutionDate || instrumentDigest?.resolutionDate));
+                push(
+                    !hasRule([
+                        'INSTRUMENT_EXPIRY_UNVERIFIED',
+                        'INSTRUMENT_EXPIRED',
+                        'INSTRUMENT_MISSING',
+                    ]) && !isInstrumentExpired
+                );
+                push(tpmNum > 0 && !hasRule(['DM_EXCEEDS_1000_TPM_DS1_2024']));
+                push(hasClosure && !hasRule(['CLOSURE_PLAN_MISSING']));
+                if (!closureExempt && hasClosure) {
+                    push(
+                        !hasRule(['CLOSURE_PLAN_EXPIRY_UNVERIFIED', 'CLOSURE_PLAN_EXPIRED']) &&
+                            !isClosurePlanExpired
+                    );
+                }
+            } else if (bucketKey === 'P5_KYC') {
+                const hasKycContext = Boolean(
+                    enamiPadron?.corporateGoodStandingDate ||
+                        enamiPadron?.legalRepPowersExpiryDate ||
+                        hasRule(['INVALID_CHILEAN_RUT_MOD11', 'POWER_EXPIRED_90D']) ||
+                        bucketFindingsCount > 0
+                );
+                if (!hasKycContext) {
+                    return {
+                        applicable: false,
+                        criticalPresent: 0,
+                        criticalTotal: 0,
+                        criticalMissing: 0,
+                    };
+                }
+                if (enamiPadron?.corporateGoodStandingDate || enamiPadron?.legalRepPowersExpiryDate) {
+                    push(!hasRule(['ENAMI_CORP_CERT_EXPIRED_90D']));
+                }
+                if (hasRule(['INVALID_CHILEAN_RUT_MOD11', 'POWER_EXPIRED_90D'])) {
+                    push(false);
+                }
+                if (checks.length === 0) {
+                    push(bucketFindingsCount === 0);
+                }
+            } else if (bucketKey === 'P6_ENAMI') {
+                if (!showEnamiBlock) {
+                    return {
+                        applicable: false,
+                        criticalPresent: 0,
+                        criticalTotal: 0,
+                        criticalMissing: 0,
+                    };
+                }
+                push(Boolean(String(enamiPadron?.padronNumber || '').trim()));
+                push(Boolean(enamiEffectiveExpiry) && !hasRule(['ENAMI_PADRON_EXPIRED']) && !enamiExpired);
+                push(Number(enamiEffectiveTms ?? 0) > 0);
+                push(
+                    Boolean(enamiPadron?.corporateGoodStandingDate) &&
+                        !hasRule(['ENAMI_CORP_CERT_EXPIRED_90D'])
+                );
+            } else if (bucketKey === 'P7_COMPRADORES') {
+                if (!showOfftakeBlock) {
+                    return {
+                        applicable: false,
+                        criticalPresent: 0,
+                        criticalTotal: 0,
+                        criticalMissing: 0,
+                    };
+                }
+                push(Boolean(offtakeBuyersDisplay));
+                push(Boolean(earliestOfftakeExpiry));
+                push(Number(buyersEffectiveTms ?? 0) > 0);
+            } else if (bucketKey === 'UBICACION') {
+                push(hasExactSiteCoords && !hasRule(['SITE_EXACT_COORDS_MISSING']));
+                push(Boolean(String(project.commune || primaryTenure?.commune || '').trim()));
+            }
+
+            const criticalPresent = checks.filter(Boolean).length;
+            const criticalTotal = checks.length;
+            return {
+                applicable: true,
+                criticalPresent,
+                criticalTotal,
+                criticalMissing: Math.max(0, criticalTotal - criticalPresent),
+            };
+        };
 
         return MATRIX_ROWS_CONFIG.map((cfg) => {
             const bucket = byPillarSummary?.[cfg.bucket] ?? null;
@@ -830,9 +1243,12 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
                 isConflictFindingKind(f.kind)
             ).length;
             const conflicts = Math.max(bucket?.conflicts ?? 0, findingConflictsCount);
-            const criticalMissing =
-                bucket?.criticalMissing ??
-                bucketFindings.filter((f) => f.kind === 'MISSING_CRITICAL').length;
+            const fallbackStats = bucket
+                ? null
+                : computeFallbackCompleteness(cfg.bucket, bucketFindings.length);
+            const criticalTotal = bucket?.criticalTotal ?? fallbackStats!.criticalTotal;
+            const criticalPresent = bucket?.criticalPresent ?? fallbackStats!.criticalPresent;
+            const criticalMissing = bucket?.criticalMissing ?? fallbackStats!.criticalMissing;
             const blockingCount =
                 bucket?.blockingCount ??
                 Math.max(
@@ -842,23 +1258,12 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
             const clarificationsPending =
                 bucket?.clarificationsPending ??
                 bucketFindings.filter((f) => f.status === 'CLARIFIED_PENDING_REVIEW').length;
-            const fallbackTotal = Math.max(
-                1,
-                bucketFindings.filter(
-                    (f) => f.kind === 'MISSING_CRITICAL' || f.severity === 'CRITICAL'
-                ).length
-            );
-            const criticalTotal = bucket?.criticalTotal ?? fallbackTotal;
-            const criticalPresent =
-                bucket?.criticalPresent ?? Math.max(0, criticalTotal - criticalMissing);
             const applicable =
                 bucket?.applicable !== undefined
                     ? bucket.applicable
-                    : cfg.bucket === 'P6_ENAMI'
-                      ? showEnamiBlock || bucketFindings.length > 0 || bucketAlerts.length > 0
-                      : cfg.bucket === 'P7_COMPRADORES'
-                        ? showOfftakeBlock || bucketFindings.length > 0 || bucketAlerts.length > 0
-                        : true;
+                    : fallbackStats!.applicable ||
+                      bucketFindings.length > 0 ||
+                      bucketAlerts.length > 0;
             const priorityFinding =
                 bucketFindings.find((f) => f.blockingOperation) ||
                 bucketFindings.find((f) => f.severity === 'CRITICAL') ||
@@ -878,15 +1283,47 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
                 focusFindingId: priorityFinding?.findingId ?? null,
             };
         });
-    }, [activeAlerts, findings, project.findingsSummary, showEnamiBlock, showOfftakeBlock, t]);
+    }, [
+        activeAlerts,
+        buyersEffectiveTms,
+        cdvFreshness.level,
+        closurePlanExpiry,
+        earliestOfftakeExpiry,
+        effectiveInstrumentExpiry,
+        effectiveResolution,
+        effectiveTpm,
+        enamiEffectiveExpiry,
+        enamiEffectiveTms,
+        enamiExpired,
+        enamiPadron?.corporateGoodStandingDate,
+        enamiPadron?.legalRepPowersExpiryDate,
+        enamiPadron?.padronNumber,
+        findings,
+        hasExactSiteCoords,
+        instrumentDigest,
+        isClosurePlanExpired,
+        isInstrumentExpired,
+        legalDocuments,
+        offtakeBuyersDisplay,
+        primaryTenure,
+        project.commune,
+        project.findingsSummary,
+        project.regulatoryStage,
+        rolVal,
+        sernaMeta,
+        showEnamiBlock,
+        showOfftakeBlock,
+        t,
+        thirdPartyContract,
+        totalSurfaceAndClaims,
+    ]);
 
     const openTemporalConflicts = useMemo(
         () =>
             findings.filter(
                 (f) =>
                     f.kind === 'CONFLICT_TEMPORAL_AMBIGUOUS' &&
-                    f.status !== 'RESOLVED_BY_DOC' &&
-                    f.status !== 'RESOLVED_AUTO' &&
+                    !isIssueStatusResolved(f.status) &&
                     !resolvedConflictIds.includes(f.findingId)
             ),
         [findings, resolvedConflictIds]
@@ -1146,18 +1583,24 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
                                         >
                                             <div className="flex items-baseline justify-between gap-fib-13">
                                                 <span className="text-body-main font-sans font-semibold text-[#0F172A] dark:text-[#F3F4F6] break-words">
-                                                    {finding.title}
+                                                    {formatIsoDatesInTextToChilean(finding.title)}
                                                 </span>
-                                                <span className="font-mono text-data-dense text-[#475569] dark:text-[#8A93A6] shrink-0 select-text">
-                                                    {finding.field}
+                                                <span className="font-mono text-data-dense text-[#475569] dark:text-[#8A93A6] shrink-0">
+                                                    {resolveTemporalConflictFieldLabel(
+                                                        finding.field,
+                                                        t
+                                                    )}
                                                 </span>
                                             </div>
 
                                             <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C]">
                                                 {sources.map((src, idx) => {
-                                                    const valueText =
-                                                        src.value?.trim() ||
-                                                        t('b2b_faenas.temporal_conflict_empty_value');
+                                                    const rawValue = src.value?.trim() || '';
+                                                    const valueText = rawValue
+                                                        ? formatIsoDatesInTextToChilean(rawValue)
+                                                        : t(
+                                                              'b2b_faenas.temporal_conflict_empty_value'
+                                                          );
                                                     const pageLabel =
                                                         typeof src.sourcePage === 'number' &&
                                                         src.sourcePage > 0
@@ -1165,7 +1608,13 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
                                                                   page: src.sourcePage,
                                                               })
                                                             : null;
-                                                    const excerpt = truncateExcerpt(src.verbatimExcerpt);
+                                                    const excerpt = truncateExcerpt(
+                                                        src.verbatimExcerpt
+                                                            ? formatIsoDatesInTextToChilean(
+                                                                  src.verbatimExcerpt
+                                                              )
+                                                            : null
+                                                    );
                                                     const isSelected =
                                                         isGateOpen &&
                                                         selectedConflict?.candidateIndex === idx;
@@ -1587,11 +2036,66 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
                             label={t('b2b_faenas.field_contract_validity')}
                             value={contractValidityDisplay}
                             exception={
-                                !hasAnyTenureRecord || contractExpired || art169Blocked
+                                !hasAnyTenureRecord ||
+                                contractExpired ||
+                                art169Blocked ||
+                                Boolean(activeRenewalIssue)
                                     ? 'critical'
                                     : null
                             }
+                            action={
+                                activeRenewalIssue && (onJumpToTab || onNavigateTab) ? (
+                                    <button
+                                        type="button"
+                                        data-testid="overview-renewal-jump-btn"
+                                        onClick={() =>
+                                            jumpTo('TIPO_USO', activeRenewalIssue.id)
+                                        }
+                                        title={t('b2b_faenas.confirm_renewal_btn')}
+                                        aria-label={t('b2b_faenas.confirm_renewal_btn')}
+                                        className={cn(FLAT_ICON_BTN, 'text-[#C68346]')}
+                                    >
+                                        <span className="material-symbols-outlined text-[20px]">
+                                            autorenew
+                                        </span>
+                                    </button>
+                                ) : undefined
+                            }
                         />
+                        {activeRenewalIssue && (
+                            <div
+                                data-testid="overview-renewal-verification-row"
+                                className="min-h-[48px] pl-fib-13 py-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] border-l-[3px] border-l-[#C68346] flex items-center justify-between gap-fib-13"
+                            >
+                                <div className="flex items-center gap-fib-8 min-w-0">
+                                    <span
+                                        aria-hidden="true"
+                                        className="material-symbols-outlined text-[20px] text-[#C68346] shrink-0"
+                                    >
+                                        autorenew
+                                    </span>
+                                    <span className="font-mono text-data-dense font-semibold text-[#0F172A] dark:text-[#F3F4F6] break-words">
+                                        {activeRenewalIssue.title ||
+                                            t('b2b_faenas.renewal_verification_required_banner')}
+                                    </span>
+                                </div>
+                                {(onJumpToTab || onNavigateTab) && (
+                                    <button
+                                        type="button"
+                                        onClick={() =>
+                                            jumpTo('TIPO_USO', activeRenewalIssue.id)
+                                        }
+                                        title={t('b2b_faenas.confirm_renewal_btn')}
+                                        aria-label={t('b2b_faenas.confirm_renewal_btn')}
+                                        className={cn(FLAT_ICON_BTN, 'text-[#C68346]')}
+                                    >
+                                        <span className="material-symbols-outlined text-[20px]">
+                                            arrow_forward
+                                        </span>
+                                    </button>
+                                )}
+                            </div>
+                        )}
                     </div>
                 </section>
 
@@ -1697,7 +2201,7 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
                             {enamiEffectiveTms !== null && (
                                 <FaenaSpecRow
                                     label={t('b2b_faenas.enami_quota_tms', 'Cuota Autorizada')}
-                                    value={`${enamiEffectiveTms.toLocaleString('es-CL')} ${t('b2b_faenas.unit_tms_month')}`}
+                                    value={`${formatNum(enamiEffectiveTms)} ${t('b2b_faenas.unit_tms_month')}`}
                                 />
                             )}
                         </div>
@@ -1724,7 +2228,7 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
                             {buyersEffectiveTms !== null && (
                                 <FaenaSpecRow
                                     label={t('b2b_faenas.offtake_quota_tms', 'Cuota Comprometida')}
-                                    value={`${buyersEffectiveTms.toLocaleString('es-CL')} ${t('b2b_faenas.unit_tms_month')}`}
+                                    value={`${formatNum(buyersEffectiveTms)} ${t('b2b_faenas.unit_tms_month')}`}
                                 />
                             )}
                             {earliestOfftakeExpiry && (
@@ -1752,7 +2256,7 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
                     <h2 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
                         {t('b2b_faenas.sec_alerts')}
                     </h2>
-                    {activeAlerts.length > 0 && (
+                    {overviewIssues.length > 0 && (
                         <span className="inline-flex items-center gap-[6px] font-mono text-data-dense font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
                             {criticalAlertsCount > 0 && (
                                 <span
@@ -1762,18 +2266,18 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
                                     warning
                                 </span>
                             )}
-                            <span>{activeAlerts.length}</span>
+                            <span>{overviewIssues.length}</span>
                         </span>
                     )}
                 </header>
 
-                {activeAlerts.length === 0 ? (
+                {overviewIssues.length === 0 ? (
                     <p className="py-fib-13 font-mono text-body-main text-[#475569] dark:text-[#94A3B8]">
                         {t('b2b_faenas.no_alerts')}
                     </p>
                 ) : (
                     <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
-                        {activeAlerts.map((al) => {
+                        {overviewIssues.map((al) => {
                             const isCrit = al.severity === 'CRITICAL';
                             const isAtt = al.severity === 'ATTENTION';
                             const days =
@@ -1792,10 +2296,9 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
                             }
                             const timingLabel = timingParts.join(' · ');
 
-                            const targetTab = resolveAlertTargetTab(al);
                             return (
                                 <div
-                                    key={al.alertId}
+                                    key={al.id}
                                     className={cn(
                                         'pl-fib-13 py-fib-13 border-l-[3px] flex items-center justify-between gap-fib-8',
                                         isCrit || isAtt
@@ -1824,10 +2327,12 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
                                         )}
                                     </div>
 
-                                    {(onJumpToTab || onNavigateTab) && targetTab && (
+                                    {(onJumpToTab || onNavigateTab) && al.targetTab && (
                                         <button
                                             type="button"
-                                            onClick={() => jumpTo(targetTab, null)}
+                                            onClick={() =>
+                                                jumpTo(al.targetTab!, al.focusFindingId)
+                                            }
                                             title={t('b2b_faenas.btn_go_remediate')}
                                             aria-label={t('b2b_faenas.btn_go_remediate')}
                                             className={FLAT_ICON_BTN}
