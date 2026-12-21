@@ -1,4 +1,3 @@
-import { createHash } from 'crypto';
 import {
     computeEffectiveLegalExpiryDate,
     type DynamicCrossCheckFlag,
@@ -11,26 +10,28 @@ import {
     type PillarFindingSource,
     type RemediationTab,
 } from '../../../contracts/mining-projects.contracts';
+import { formatChileanDateDdMmYyyy } from '../alerts/alert-helpers';
+import { buildCanonicalFindingId, RULE_CATALOG } from './registry';
 import { normalizeIsoDateOrNull, parseDateMs } from './shared';
 
 /**
- * Construye un `findingId` determinista SHA-256 (truncado a 40 hex con prefijo `f_`).
+ * Construye un `findingId` determinista retrocompatible delegando al formato canónico `cf_<24hex>`.
  */
 export function buildDeterministicFindingId(
     pillarId: PillarFindingPillarId | string,
     ruleCode: string,
     field: string,
-    sources: PillarFindingSource[] = []
+    sources: PillarFindingSource[] = [],
+    dueDate?: string | null
 ): string {
-    const sourceKey = sources
-        .map((s) => `${s.pillarId}:${s.documentId || ''}:${s.casSha256 || ''}:${s.value ?? ''}`)
-        .sort()
-        .join(',');
-    const digest = createHash('sha256')
-        .update(`${pillarId}|${ruleCode}|${field}|${sourceKey}`)
-        .digest('hex')
-        .slice(0, 32);
-    return `f_${digest}`;
+    const scopeEntityId = sources.find((s) => Boolean(s?.documentId))?.documentId ?? null;
+    return buildCanonicalFindingId({
+        ruleCode,
+        pillarId: String(pillarId || ''),
+        field,
+        scopeEntityId,
+        dueDate: dueDate ?? null,
+    });
 }
 
 function resolveOfftakeRuleMeta(
@@ -43,48 +44,49 @@ function resolveOfftakeRuleMeta(
     blockingOperation: boolean;
 } {
     const code = String(flagCode || '').trim().toUpperCase();
+    const catalog = RULE_CATALOG[code];
     switch (code) {
         case 'PROJECT_IN_DESIGN_NO_EXPLOITATION':
             return {
-                kind: 'REGULATORY_LIMIT',
-                field: 'regulatoryStage',
-                remediationTab: 'INSTRUMENTO',
+                kind: catalog?.kind || 'REGULATORY_LIMIT',
+                field: catalog?.field || 'project.regulatoryStage',
+                remediationTab: catalog?.remediationTab || 'INSTRUMENTO',
                 blockingOperation: true,
             };
         case 'PROJECT_TITLE_EXPIRED':
             return {
-                kind: 'EXPIRY',
-                field: 'operationalStatus',
+                kind: catalog?.kind || 'EXPIRY',
+                field: catalog?.field || 'project.effectiveLegalExpiryDate',
                 remediationTab: 'DOMINIO',
                 blockingOperation: true,
             };
         case 'EXPLORATION_CONCESSION_NO_EXPLOITATION':
             return {
-                kind: 'REGULATORY_LIMIT',
-                field: 'concessionType',
+                kind: catalog?.kind || 'REGULATORY_LIMIT',
+                field: catalog?.field || 'tenure.concessionType',
                 remediationTab: 'DOMINIO',
                 blockingOperation: true,
             };
         case 'OFFTAKE_EXCEEDS_LEASE_OR_PERMIT_EXPIRY':
             return {
-                kind: 'CONFLICT_CROSS_PILLAR',
-                field: 'contractEndDate',
+                kind: catalog?.kind || 'CONFLICT_CROSS_PILLAR',
+                field: catalog?.field || 'contractEndDate',
                 remediationTab: defaultPillarId === 'P6_ENAMI' ? 'ENAMI' : 'PODERES_COMPRA',
-                blockingOperation: false,
+                blockingOperation: true,
             };
         case 'OFFTAKE_QUOTA_EXCEEDS_SERNAGEOMIN_TPM':
             return {
-                kind: 'REGULATORY_LIMIT',
-                field: 'monthlyVolumeLimitTms',
+                kind: catalog?.kind || 'REGULATORY_LIMIT',
+                field: catalog?.field || 'monthlyVolumeLimitTms',
                 remediationTab: defaultPillarId === 'P6_ENAMI' ? 'ENAMI' : 'PODERES_COMPRA',
-                blockingOperation: false,
+                blockingOperation: true,
             };
         default:
             return {
-                kind: 'WARNING',
-                field: 'offtake',
+                kind: catalog?.kind || 'WARNING',
+                field: catalog?.field || 'offtake',
                 remediationTab: defaultPillarId === 'P6_ENAMI' ? 'ENAMI' : 'PODERES_COMPRA',
-                blockingOperation: false,
+                blockingOperation: catalog?.blockingOperation ?? false,
             };
     }
 }
@@ -117,7 +119,12 @@ export function offtakeFlagsToPillarFindings(
                 ...(typeof flag.sourcePage === 'number' ? { sourcePage: flag.sourcePage } : {}),
             },
         ];
-        const findingId = buildDeterministicFindingId(pillarId, flag.flagCode, meta.field, sources);
+        const findingId = buildCanonicalFindingId({
+            ruleCode: flag.flagCode,
+            pillarId,
+            field: meta.field,
+            scopeEntityId: opts.documentId || null,
+        });
         if (seen.has(findingId)) continue;
         seen.add(findingId);
 
@@ -242,7 +249,7 @@ export function evaluateOfftakeCrossCheckFlags(params: {
                 pushUnique({
                     flagCode: 'OFFTAKE_EXCEEDS_LEASE_OR_PERMIT_EXPIRY',
                     severity: 'CRITICAL',
-                    message: `La vigencia del contrato de compra/padrón (${cand.iso}) excede la expiración legal habilitante de la faena (${earliestLegalExpiryIso}).`,
+                    message: `La vigencia del contrato de compra/padrón (${formatChileanDateDdMmYyyy(cand.iso)}) excede la expiración legal habilitante de la faena (${formatChileanDateDdMmYyyy(earliestLegalExpiryIso)}).`,
                     relatedEntity: project?.projectId,
                     ...(cand.sourcePage ? { sourcePage: cand.sourcePage } : {}),
                 });

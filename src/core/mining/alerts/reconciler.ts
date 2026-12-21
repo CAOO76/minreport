@@ -12,24 +12,27 @@ import type {
     ReconcileProjectAlertsResult,
 } from './types';
 
+export type EvaluatedComplianceResult = {
+    alerts: EvaluatedComplianceAlert[];
+    resolvedAlertIds: string[];
+    resolvedByDocAlertIds: string[];
+    resolvedByDocMap: Record<string, string>;
+    alertsSummary: ReconcileProjectAlertsResult['alertsSummary'];
+    findingsSummary: ReconcileProjectAlertsResult['findingsSummary'];
+    realEligibility: ReconcileProjectAlertsResult['realEligibility'];
+    effectiveLegalExpiryDate: string | null;
+    offtakeSummary: ReconcileProjectAlertsResult['offtakeSummary'];
+    enamiSummary: ReconcileProjectAlertsResult['enamiSummary'];
+    buyersSummary: ReconcileProjectAlertsResult['buyersSummary'];
+};
+
 export async function reconcileProjectAlertsImpl(
-    evaluateProjectComplianceAlertsFn: (input: EvaluateProjectAlertsPureInput) => {
-        alerts: EvaluatedComplianceAlert[];
-        resolvedAlertIds: string[];
-        resolvedByDocAlertIds: string[];
-        resolvedByDocMap: Record<string, string>;
-        alertsSummary: ReconcileProjectAlertsResult['alertsSummary'];
-        findingsSummary: ReconcileProjectAlertsResult['findingsSummary'];
-        realEligibility: ReconcileProjectAlertsResult['realEligibility'];
-        effectiveLegalExpiryDate: string | null;
-        offtakeSummary: ReconcileProjectAlertsResult['offtakeSummary'];
-        enamiSummary: ReconcileProjectAlertsResult['enamiSummary'];
-        buyersSummary: ReconcileProjectAlertsResult['buyersSummary'];
-    },
+    evaluateProjectComplianceAlertsFn: (input: EvaluateProjectAlertsPureInput) => EvaluatedComplianceResult,
     firestoreDb: FirebaseFirestore.Firestore | any,
     tenantId: string,
     projectId: string,
-    nowMs: number = Date.now()
+    nowMs: number = Date.now(),
+    precomputedEvaluation?: EvaluatedComplianceResult | null
 ): Promise<ReconcileProjectAlertsResult> {
     const cleanTenantId = String(tenantId || '').trim();
     const cleanProjectId = String(projectId || '').trim();
@@ -73,8 +76,24 @@ export async function reconcileProjectAlertsImpl(
         throw new Error('TENANT_MISMATCH: El proyecto no pertenece al tenant especificado.');
     }
 
-    const [tenuresSnap, legalDocsSnap, pillarExtractionsSnap, offtakeSnap, existingAlertsSnap, accountSnap] =
-        await Promise.all([
+    let existingAlertsSnap: { docs: any[] };
+    let evaluated: EvaluatedComplianceResult;
+
+    if (precomputedEvaluation) {
+        existingAlertsSnap = await projectRef
+            .collection('compliance_alerts')
+            .get()
+            .catch(() => ({ docs: [] }));
+        evaluated = precomputedEvaluation;
+    } else {
+        const [
+            tenuresSnap,
+            legalDocsSnap,
+            pillarExtractionsSnap,
+            offtakeSnap,
+            alertsSnap,
+            accountSnap,
+        ] = await Promise.all([
             projectRef
                 .collection('mining_tenures')
                 .get()
@@ -102,25 +121,42 @@ export async function reconcileProjectAlertsImpl(
                 .catch(() => null),
         ]);
 
-    const tenures = (tenuresSnap.docs || []).map((d: any) => ({
-        id: d.id,
-        data: d.data() || {},
-    }));
-    const legalDocuments = (legalDocsSnap.docs || []).map((d: any) => ({
-        id: d.id,
-        data: d.data() || {},
-    }));
-    const pillarExtractions = (pillarExtractionsSnap.docs || []).map((d: any) => ({
-        id: d.id,
-        data: d.data() || {},
-    }));
-    const offtakeDigests = (offtakeSnap.docs || []).map((d: any) => ({
-        id: d.id,
-        data: d.data() || {},
-    }));
-    const accountTaxId = accountSnap?.exists
-        ? String(accountSnap.data()?.taxId || accountSnap.data()?.rut || '').trim() || null
-        : null;
+        existingAlertsSnap = alertsSnap;
+        const tenures = (tenuresSnap.docs || []).map((d: any) => ({
+            id: d.id,
+            data: d.data() || {},
+        }));
+        const legalDocuments = (legalDocsSnap.docs || []).map((d: any) => ({
+            id: d.id,
+            data: d.data() || {},
+        }));
+        const pillarExtractions = (pillarExtractionsSnap.docs || []).map((d: any) => ({
+            id: d.id,
+            data: d.data() || {},
+        }));
+        const offtakeDigests = (offtakeSnap.docs || []).map((d: any) => ({
+            id: d.id,
+            data: d.data() || {},
+        }));
+        const accountTaxId = accountSnap?.exists
+            ? String(accountSnap.data()?.taxId || accountSnap.data()?.rut || '').trim() || null
+            : null;
+
+        evaluated = evaluateProjectComplianceAlertsFn({
+            projectId: cleanProjectId,
+            tenantId: cleanTenantId,
+            projectData,
+            tenures,
+            legalDocuments,
+            pillarExtractions,
+            offtakeDigests,
+            offtakeCrossCheckFlags: Array.isArray(projectData.offtakeCrossCheckFlags)
+                ? projectData.offtakeCrossCheckFlags
+                : undefined,
+            accountTaxId,
+            nowMs,
+        });
+    }
 
     const {
         alerts,
@@ -134,51 +170,50 @@ export async function reconcileProjectAlertsImpl(
         offtakeSummary,
         enamiSummary,
         buyersSummary,
-    } = evaluateProjectComplianceAlertsFn({
-        projectId: cleanProjectId,
-        tenantId: cleanTenantId,
-        projectData,
-        tenures,
-        legalDocuments,
-        pillarExtractions,
-        offtakeDigests,
-        offtakeCrossCheckFlags: Array.isArray(projectData.offtakeCrossCheckFlags)
-            ? projectData.offtakeCrossCheckFlags
-            : undefined,
-        accountTaxId,
-        nowMs,
-    });
+    } = evaluated;
+
+    const existingById = new Map<string, Record<string, any>>();
+    for (const existingDoc of existingAlertsSnap.docs || []) {
+        existingById.set(existingDoc.id, existingDoc.data() || {});
+    }
 
     const activeIdSet = new Set(alerts.map((a) => a.alertId));
     const alertsCol = projectRef.collection('compliance_alerts');
 
-    // Persistir alertas activas (incl. `CLARIFIED_PENDING_REVIEW` con `clarificationDocId`)
+    const pendingWrites: Array<{ ref: any; payload: Record<string, any> }> = [];
+
+    // Persistir alertas activas (incl. `CLARIFIED_PENDING_REVIEW`), preservando `createdAt` existente
     for (const alert of alerts) {
         const persistedStatus: ComplianceAlertStatus =
             alert.status === 'CLARIFIED_PENDING_REVIEW' ? 'CLARIFIED_PENDING_REVIEW' : 'OPEN';
-        await alertsCol.doc(alert.alertId).set(
-            {
+        const existingData = existingById.get(alert.alertId);
+        const preservedCreatedAt =
+            existingData && existingData.createdAt !== undefined && existingData.createdAt !== null
+                ? existingData.createdAt
+                : nowIso;
+        pendingWrites.push({
+            ref: alertsCol.doc(alert.alertId),
+            payload: {
                 ...alert,
                 status: persistedStatus,
                 evaluatedAt: nowIso,
                 updatedAt: nowIso,
-                createdAt: nowIso,
+                createdAt: preservedCreatedAt,
             },
-            { merge: true }
-        );
+        });
     }
 
     // Marcar explícitamente alertas resueltas por `ACLARACION_DOCUMENTAL` (`RESOLVED_BY_DOC`)
     for (const docResolvedId of resolvedByDocAlertIds) {
-        await alertsCol.doc(docResolvedId).set(
-            {
+        pendingWrites.push({
+            ref: alertsCol.doc(docResolvedId),
+            payload: {
                 status: 'RESOLVED_BY_DOC',
                 clarificationDocId: resolvedByDocMap[docResolvedId] || null,
                 resolvedAt: nowIso,
                 updatedAt: nowIso,
             },
-            { merge: true }
-        );
+        });
     }
 
     // Auto-resolver alertas previas cuya condición fue subsanada
@@ -194,14 +229,14 @@ export async function reconcileProjectAlertsImpl(
             !activeIdSet.has(existingDoc.id) &&
             !seenResolved.has(existingDoc.id)
         ) {
-            await alertsCol.doc(existingDoc.id).set(
-                {
+            pendingWrites.push({
+                ref: alertsCol.doc(existingDoc.id),
+                payload: {
                     status: 'RESOLVED',
                     resolvedAt: nowIso,
                     updatedAt: nowIso,
                 },
-                { merge: true }
-            );
+            });
             seenResolved.add(existingDoc.id);
             resolvedAlertIds.push(existingDoc.id);
         }
@@ -259,7 +294,27 @@ export async function reconcileProjectAlertsImpl(
         projectPatch.effectiveLegalExpiryDate = effectiveLegalExpiryDate;
     }
 
-    await projectRef.set(projectPatch, { merge: true });
+    pendingWrites.push({
+        ref: projectRef,
+        payload: projectPatch,
+    });
+
+    // Persistencia atómica por `WriteBatch` (en bloques de hasta 450 ops) con fallback para mocks sin `.batch()`
+    if (typeof firestoreDb.batch === 'function') {
+        const BATCH_LIMIT = 450;
+        for (let i = 0; i < pendingWrites.length; i += BATCH_LIMIT) {
+            const slice = pendingWrites.slice(i, i + BATCH_LIMIT);
+            const batch = firestoreDb.batch();
+            for (const w of slice) {
+                batch.set(w.ref, w.payload, { merge: true });
+            }
+            await batch.commit();
+        }
+    } else {
+        for (const w of pendingWrites) {
+            await w.ref.set(w.payload, { merge: true });
+        }
+    }
 
     return {
         projectId: cleanProjectId,

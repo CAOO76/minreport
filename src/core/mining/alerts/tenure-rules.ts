@@ -14,6 +14,7 @@ import {
     concessionNamesShareRoot,
     entityNamesMatchSignificantTokens,
     extractGrantorCandidates,
+    formatChileanDateDdMmYyyy,
     formatDateIso,
     isLegalEntityMiningName,
     normalizeCommuneName,
@@ -678,7 +679,7 @@ export function evaluateTenureComplianceAlerts(input: TenureComplianceRulesInput
                         const endMs = parseDateUtcMs(endIso);
                         const daysRem =
                             endMs !== null ? Math.floor((endMs - todayUtcMs) / DAY_MS) : null;
-                        const msg = `Contrato de tercero con duración menor a 1 año (vence ${endIso}): insuficiente para Padrón ENAMI.`;
+                        const msg = `Contrato de tercero con duración menor a 1 año (vence ${formatChileanDateDdMmYyyy(endIso)}): insuficiente para Padrón ENAMI.`;
                         pushAlert({
                             alertId: `${pidKey}_${tidKey}_enami_third_party_duration_under_1y`,
                             tenantId,
@@ -704,13 +705,14 @@ export function evaluateTenureComplianceAlerts(input: TenureComplianceRulesInput
 
         if (titleType !== 'OWNED' && contractEndMs !== null) {
             const contractEndIso = formatDateIso(contractEndMs);
+            const contractEndCl = formatChileanDateDdMmYyyy(contractEndIso);
             if (!earliestContractEndIso || contractEndIso < earliestContractEndIso) {
                 earliestContractEndIso = contractEndIso;
             }
             const daysRemaining = Math.floor((contractEndMs - todayUtcMs) / DAY_MS);
 
             if (daysRemaining <= 0) {
-                const msg = `Título habilitante de tercero vencido (${contractEndIso}) — operación bloqueada.`;
+                const msg = `Título habilitante de tercero vencido (${contractEndCl}) — operación bloqueada.`;
                 pushAlert({
                     alertId: `${pidKey}_${tidKey}_third_party_title_expired`,
                     tenantId,
@@ -729,7 +731,7 @@ export function evaluateTenureComplianceAlerts(input: TenureComplianceRulesInput
                     sourceEntityId: tenure.id,
                 });
             } else if (daysRemaining <= 30) {
-                const msg = `Título habilitante de tercero vence en ${daysRemaining} días (${contractEndIso}).`;
+                const msg = `Título habilitante de tercero vence en ${daysRemaining} días (${contractEndCl}).`;
                 pushAlert({
                     alertId: `${pidKey}_${tidKey}_third_party_title_30d`,
                     tenantId,
@@ -748,7 +750,7 @@ export function evaluateTenureComplianceAlerts(input: TenureComplianceRulesInput
                     sourceEntityId: tenure.id,
                 });
             } else if (daysRemaining <= 90) {
-                const msg = `Título habilitante de tercero vence en ${daysRemaining} días (${contractEndIso}).`;
+                const msg = `Título habilitante de tercero vence en ${daysRemaining} días (${contractEndCl}).`;
                 pushAlert({
                     alertId: `${pidKey}_${tidKey}_third_party_title_90d`,
                     tenantId,
@@ -770,7 +772,7 @@ export function evaluateTenureComplianceAlerts(input: TenureComplianceRulesInput
 
             // 6. Vigencia efectiva truncada (título vence antes que vida útil PEC/DM — Art. 596 DS 132)
             if (instrumentExpiryMs !== null && contractEndMs < instrumentExpiryMs) {
-                const msg = `Vigencia efectiva truncada: título tercero (${contractEndIso}) vence antes que ${instrumentLabel} (${formatDateIso(instrumentExpiryMs)}).`;
+                const msg = `Vigencia efectiva truncada: título tercero (${contractEndCl}) vence antes que ${instrumentLabel} (${formatChileanDateDdMmYyyy(formatDateIso(instrumentExpiryMs))}).`;
                 pushAlert({
                     alertId: `${pidKey}_${tidKey}_effective_validity_truncated`,
                     tenantId,

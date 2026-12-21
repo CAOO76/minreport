@@ -403,8 +403,9 @@ export function buildInstrumentSummaryFromProject(
     const derived = deriveInstrumentExpiryDate({
         explicitExpiryDate: digest?.expiryDate || project.sernageomin?.expiryDate || null,
         resolutionDate: digest?.resolutionDate || project.sernageomin?.resolutionDate || null,
-        notificationDate: digest?.art21NoticeDate || project.sernageomin?.art21NoticeDate || null,
-        usefulLifeYears: digest?.usefulLifeYears ?? null,
+        notificationDate:
+            (digest as any)?.notificationDate || project.sernageomin?.notificationDate || null,
+        usefulLifeYears: digest?.usefulLifeYears ?? project.sernageomin?.usefulLifeYears ?? null,
     });
     const expiryDate = derived.expiryDate || null;
     const isExpired = isIsoDateExpiredUtc(expiryDate);
@@ -831,7 +832,6 @@ export function enrichProjectListRecord(raw: Record<string, any>): Record<string
                   resolutionDate:
                       raw.sernageomin?.closurePlanResolutionDate ??
                       raw.instrumentDigest?.closurePlanResolutionDate ??
-                      raw.sernageomin?.resolutionDate ??
                       null,
                   usefulLifeYears:
                       raw.sernageomin?.closurePlanUsefulLifeYears ??

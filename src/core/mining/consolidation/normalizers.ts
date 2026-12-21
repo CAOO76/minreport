@@ -45,6 +45,141 @@ export function normalizeRolValue(raw: unknown): string {
     return s;
 }
 
+const CONCESSION_PREFIX_REGEX =
+    /^(?:(?:LA|EL|LAS|LOS)\s+)?(?:CONCESION(?:ES)?(?:\s+MINERA(?:S)?)?|PERTENENCIA(?:S)?(?:\s+MINERA(?:S)?)?|MINA|YACIMIENTO|FAENA|PROYECTO|PEDIMENTO|MANIFESTACION)\s+/i;
+
+export function normalizeConcessionNameForCoalesce(raw: unknown): string {
+    let norm = stripAccentsUpper(raw)
+        .replace(/[.,;:/\-()[\]"'°º]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    if (!norm) return '';
+    for (let i = 0; i < 3; i++) {
+        const stripped = norm.replace(CONCESSION_PREFIX_REGEX, '').trim();
+        if (stripped === norm) break;
+        norm = stripped;
+    }
+    return norm;
+}
+
+function normalizeRolComparableCompact(raw: unknown): string {
+    return normalizeRolValue(raw).replace(/[^A-Z0-9]/g, '');
+}
+
+/**
+ * Coalesce `concessionsCovered[]` fusionando entradas sin ROL con entradas del mismo nombre
+ * normalizado (sin tildes ni prefijos `MINA`/`PERTENENCIA`/`CONCESION`) que sí tengan ROL/ha,
+ * así como duplicados que compartan el mismo ROL compacto.
+ */
+export function coalesceConcessionsCovered<T extends Record<string, any>>(items: T[]): T[] {
+    if (!Array.isArray(items) || items.length === 0) return [];
+
+    const validItems = items
+        .map((item, idx) => ({ item, idx }))
+        .filter(({ item }) => {
+            if (!item || typeof item !== 'object') return false;
+            return Boolean(cleanString(item.concessionName) || normalizeRolValue(item.rolNacionalMinero));
+        });
+
+    if (validItems.length === 0) return [];
+
+    // Procesar primero entradas con ROL y superficie para que actúen como ancla al fusionar entradas sin ROL
+    const sorted = [...validItems].sort((a, b) => {
+        const aHasRol = normalizeRolComparableCompact(a.item.rolNacionalMinero) ? 2 : 0;
+        const bHasRol = normalizeRolComparableCompact(b.item.rolNacionalMinero) ? 2 : 0;
+        const aHasHa = cleanPositiveNumber(a.item.surfaceHa) !== null ? 1 : 0;
+        const bHasHa = cleanPositiveNumber(b.item.surfaceHa) !== null ? 1 : 0;
+        const scoreDiff = bHasRol + bHasHa - (aHasRol + aHasHa);
+        return scoreDiff !== 0 ? scoreDiff : a.idx - b.idx;
+    });
+
+    const merged: Array<{
+        record: Record<string, any>;
+        normName: string;
+        rolCompact: string;
+        firstIdx: number;
+    }> = [];
+
+    for (const { item, idx } of sorted) {
+        const normName = normalizeConcessionNameForCoalesce(item.concessionName);
+        const rolFormatted = normalizeRolValue(item.rolNacionalMinero);
+        const rolCompact = normalizeRolComparableCompact(rolFormatted);
+
+        const match = merged.find((existing) => {
+            if (rolCompact && existing.rolCompact && existing.rolCompact === rolCompact) {
+                return true;
+            }
+            if (normName && existing.normName && existing.normName === normName) {
+                if (!rolCompact || !existing.rolCompact || rolCompact === existing.rolCompact) {
+                    return true;
+                }
+            }
+            return false;
+        });
+
+        if (!match) {
+            merged.push({
+                record: {
+                    ...item,
+                    ...(cleanString(item.concessionName)
+                        ? { concessionName: cleanString(item.concessionName) }
+                        : {}),
+                    ...(rolFormatted ? { rolNacionalMinero: rolFormatted } : {}),
+                },
+                normName,
+                rolCompact,
+                firstIdx: idx,
+            });
+            continue;
+        }
+
+        const target = match.record;
+        if (idx < match.firstIdx) {
+            match.firstIdx = idx;
+        }
+        if (rolFormatted) {
+            const currentRol = normalizeRolValue(target.rolNacionalMinero);
+            if (!currentRol || (rolFormatted.includes('-') && !currentRol.includes('-'))) {
+                target.rolNacionalMinero = rolFormatted;
+            }
+            if (!match.rolCompact) match.rolCompact = rolCompact;
+        }
+        if (
+            cleanPositiveNumber(target.surfaceHa) === null &&
+            cleanPositiveNumber(item.surfaceHa) !== null
+        ) {
+            target.surfaceHa = cleanPositiveNumber(item.surfaceHa);
+        }
+        if (!cleanString(target.expiryDate) && cleanString(item.expiryDate)) {
+            target.expiryDate = cleanString(item.expiryDate);
+        } else if (
+            cleanString(target.expiryDate) &&
+            cleanString(item.expiryDate) &&
+            cleanString(item.expiryDate) < cleanString(target.expiryDate)
+        ) {
+            target.expiryDate = cleanString(item.expiryDate);
+        }
+        if (
+            (target.sourcePage === undefined || target.sourcePage === null) &&
+            typeof item.sourcePage === 'number' &&
+            item.sourcePage >= 1
+        ) {
+            target.sourcePage = item.sourcePage;
+        }
+        if (!cleanString(target.ownerName) && cleanString(item.ownerName)) {
+            target.ownerName = cleanString(item.ownerName);
+        }
+        if (!cleanString(target.concessionName) && cleanString(item.concessionName)) {
+            target.concessionName = cleanString(item.concessionName);
+            match.normName = normName;
+        }
+    }
+
+    return merged
+        .sort((a, b) => a.firstIdx - b.firstIdx)
+        .map((m) => m.record as T);
+}
+
 export function normalizeChileanDatumForProjection(raw: unknown): ChileanGeodeticDatum {
     const up = stripAccentsUpper(raw).replace(/[\s_-]+/g, '');
     if (up.includes('PSAD56') || up.includes('LACANOA') || up.includes('1956')) return 'PSAD56';

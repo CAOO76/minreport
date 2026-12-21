@@ -1,20 +1,21 @@
 import {
-    type FindingsSummary,
-    type OperationalEligibility,
     type PillarFinding,
     type ProjectInstrumentSummary,
     type ProjectOwnershipSummary,
-    type RegulatoryStage,
 } from '../../contracts/mining-projects.contracts';
 import {
     MiningComplianceAlertsEngine,
     evaluateProjectComplianceAlerts,
     type ReconcileProjectAlertsResult,
 } from './MiningComplianceAlertsEngine';
+import { replaceIsoDatesWithChilean } from './alerts/alert-helpers';
+import { offtakeFlagsToPillarFindings } from './pillars/offtake-crosscheck';
 import {
-    buildDeterministicFindingId,
-    offtakeFlagsToPillarFindings,
-} from './pillars/offtake-crosscheck';
+    buildCanonicalFindingId,
+    isRuleOwnedByComplianceEngine,
+    resolveCanonicalFieldForRule,
+    RULE_CATALOG,
+} from './pillars/registry';
 import { consolidateCommercialAndOfftake } from './consolidation/commercial-consolidation';
 import { consolidateCorePillars } from './consolidation/core-pillars';
 import { buildPassiveSnapshot } from './consolidation/geo-resolver';
@@ -24,25 +25,137 @@ import {
     normalizePillarRecords,
 } from './consolidation/normalizers';
 import type {
-    ConsolidatedPureInput,
-    ConsolidatedPureOutput,
+    ConsolidatedPureInput as BaseConsolidatedPureInput,
+    ConsolidatedPureOutput as BaseConsolidatedPureOutput,
     ConsolidationPillarSource,
     FieldProvenanceEntry,
     FieldProvenanceMap,
     NormalizedPillarRecord,
     ProjectConsolidationOptions,
-    ProjectConsolidationResult,
 } from './consolidation/types';
+
+export type ProjectComplianceAlertsEvaluation = ReturnType<typeof evaluateProjectComplianceAlerts>;
+
+export interface ConsolidatedPureInput extends BaseConsolidatedPureInput {
+    accountTaxId?: string | null;
+}
+
+export interface ConsolidatedPureOutput extends BaseConsolidatedPureOutput {
+    alertEval: ProjectComplianceAlertsEvaluation;
+}
+
+export interface ProjectConsolidationResult extends ConsolidatedPureOutput {
+    projectId: string;
+    tenantId: string;
+    reconciliation?: ReconcileProjectAlertsResult;
+    consolidatedAtIso: string;
+}
 
 export type {
     ConsolidationPillarSource,
     FieldProvenanceEntry,
     FieldProvenanceMap,
     ProjectConsolidationOptions,
-    ConsolidatedPureInput,
-    ConsolidatedPureOutput,
-    ProjectConsolidationResult,
 };
+
+function isExtractedMissingFindingContradictedByP8(
+    ruleCode: string,
+    ctx: {
+        mergedTenure: Record<string, any>;
+        mergedSern: Record<string, any>;
+        mergedDigest: Record<string, any>;
+        thirdPartyContractFinal: Record<string, any> | null;
+        enamiPadron: Record<string, any> | null;
+        projectData: Record<string, any>;
+        projectPatch: Record<string, any>;
+        buyersSummary: { buyers?: string[]; earliestExpiryDate?: string | null; totalMonthlyTms?: number | null };
+    }
+): boolean {
+    const {
+        mergedTenure,
+        mergedSern,
+        mergedDigest,
+        thirdPartyContractFinal,
+        enamiPadron,
+        projectData,
+        projectPatch,
+        buyersSummary,
+    } = ctx;
+
+    switch (ruleCode) {
+        case 'INSTRUMENT_RESOLUTION_MISSING':
+            return Boolean(cleanString(mergedSern.resolutionNumber || mergedDigest.resolutionNumber));
+        case 'INSTRUMENT_RESOLUTION_DATE_MISSING':
+            return Boolean(cleanString(mergedSern.resolutionDate || mergedDigest.resolutionDate));
+        case 'INSTRUMENT_TPM_MISSING':
+            return cleanPositiveNumber(mergedSern.authorizedMonthlyTpm ?? mergedDigest.authorizedMonthlyTpm) !== null;
+        case 'INSTRUMENT_COMMUNE_MISSING':
+            return Boolean(
+                cleanString(
+                    mergedSern.siteCommuneDeclared ||
+                        mergedDigest.siteCommuneDeclared ||
+                        projectPatch.siteCommuneDeclared ||
+                        projectPatch.commune ||
+                        projectData.commune
+                )
+            );
+        case 'CDV_ISSUE_DATE_MISSING':
+            return Boolean(cleanString(mergedTenure.cdvIssueDate));
+        case 'CDV_CONCESSION_NAME_MISSING':
+            return Boolean(cleanString(mergedTenure.concessionName));
+        case 'CDV_OWNER_NAME_MISSING':
+            return Boolean(cleanString(mergedTenure.registeredOwnerName));
+        case 'CDV_INSCRIPTION_KEYS_MISSING':
+            return Boolean(
+                cleanString(mergedTenure.conservadorMinas) &&
+                    cleanString(mergedTenure.fojas) &&
+                    cleanString(mergedTenure.numero) &&
+                    mergedTenure.anio
+            );
+        case 'CDV_LOCATION_MISSING':
+            return Boolean(cleanString(mergedTenure.commune || projectPatch.commune || projectData.commune));
+        case 'TGR_FOLIO_MISSING':
+            return Boolean(cleanString(mergedTenure.tgrPatentFolio));
+        case 'TGR_PAID_YEARS_MISSING':
+            return Array.isArray(mergedTenure.tgrPatentPaidYears) && mergedTenure.tgrPatentPaidYears.length > 0;
+        case 'TGR_RECEIPT_FOLIO_MISSING':
+            return Boolean(cleanString(mergedTenure.tgrReceiptFolio));
+        case 'TGR_RECEIPT_PAYMENT_DATE_MISSING':
+            return Boolean(cleanString(mergedTenure.tgrReceiptPaymentDate));
+        case 'THIRD_PARTY_GRANTOR_MISSING':
+            return Boolean(cleanString(thirdPartyContractFinal?.grantorName));
+        case 'THIRD_PARTY_EXPIRY_MISSING':
+            return Boolean(
+                thirdPartyContractFinal?.isIndefinite === true ||
+                    cleanString(thirdPartyContractFinal?.endDate)
+            );
+        case 'THIRD_PARTY_REGISTRY_REF_MISSING':
+            return Boolean(
+                cleanString(
+                    thirdPartyContractFinal?.notaryOrRegistryRef ||
+                        thirdPartyContractFinal?.repertorioNumber
+                )
+            );
+        case 'ENAMI_PADRON_NUMBER_MISSING':
+            return Boolean(cleanString(enamiPadron?.padronNumber));
+        case 'ENAMI_EXPIRY_DATE_MISSING':
+            return Boolean(cleanString(enamiPadron?.expiryDate));
+        case 'ENAMI_QUOTA_MISSING':
+            return cleanPositiveNumber(enamiPadron?.authorizedMonthlyTms) !== null;
+        case 'ENAMI_CORP_CERT_MISSING':
+            return Boolean(cleanString(enamiPadron?.corporateGoodStandingDate));
+        case 'ENAMI_REP_POWERS_MISSING':
+            return Boolean(cleanString(enamiPadron?.legalRepPowersExpiryDate));
+        case 'BUYER_ENTITY_NAME_MISSING':
+            return Array.isArray(buyersSummary.buyers) && buyersSummary.buyers.length > 0;
+        case 'BUYER_CONTRACT_EXPIRY_MISSING':
+            return Boolean(cleanString(buyersSummary.earliestExpiryDate));
+        case 'BUYER_VOLUME_LIMIT_MISSING':
+            return cleanPositiveNumber(buyersSummary.totalMonthlyTms) !== null;
+        default:
+            return false;
+    }
+}
 
 /**
  * MINREPORT — MOTOR DETERMINISTA ÚNICO DE CONSOLIDACIÓN P8 (`ProjectConsolidationEngine`)
@@ -202,7 +315,24 @@ export function consolidateProjectStatePure(input: ConsolidatedPureInput): Conso
     };
     projectPatch.crossPillarEvidence = crossPillarEvidence;
 
-    // Construir `findings` consolidados (offtake + alertas/conflictos evaluados) + `findingsSummary` + `realEligibility`
+    // Filtrar `pillarExtractions` para considerar SOLO extracciones ganadoras (`latestByPillar`),
+    // nunca extracciones históricas/reemplazadas.
+    const winningRecords = [
+        p1Cdv,
+        p2Cert,
+        p2Receipt,
+        p3ThirdParty,
+        p4Instrument,
+        p5Clarification,
+        p6Enami,
+        p7Compradores,
+    ].filter((r): r is NormalizedPillarRecord => Boolean(r));
+    const winningRecordIds = new Set(winningRecords.map((r) => r.id));
+    const winningPillarExtractions = (input.pillarExtractions || []).filter((pe) =>
+        winningRecordIds.has(pe.id)
+    );
+
+    // Construir `findings` consolidados en una sola pasada SSOT (con `accountTaxId`) y 0 duplicados
     const alertEvalForConsolidation = evaluateProjectComplianceAlerts({
         projectId: input.projectId,
         tenantId: input.tenantId,
@@ -217,53 +347,158 @@ export function consolidateProjectStatePure(input: ConsolidatedPureInput): Conso
             data: td,
         })),
         legalDocuments: input.legalDocuments || [],
-        pillarExtractions: input.pillarExtractions || [],
+        pillarExtractions: winningPillarExtractions,
         offtakeDigests: input.offtakeDigests || [],
         offtakeCrossCheckFlags,
+        accountTaxId: input.accountTaxId ?? null,
         nowMs,
     });
 
     const findingsMap = new Map<string, PillarFinding>();
-    for (const flFinding of offtakeFlagsToPillarFindings(offtakeCrossCheckFlags, {
-        pillarId: 'P8_GLOBAL',
-    })) {
-        findingsMap.set(flFinding.findingId, flFinding);
+    const liveRuleFieldKeys = new Set<string>();
+    const buildSemanticKey = (
+        ruleCode: string,
+        canonicalField: string,
+        dueDate?: string | null,
+        scopeEntityId?: string | null
+    ): string => {
+        const scopePart = String(dueDate || scopeEntityId || '').trim().toLowerCase();
+        return `${ruleCode}|${canonicalField.toLowerCase()}|${scopePart}`;
+    };
+
+    // 1) Alertas vivas de `MiningComplianceAlertsEngine` (SSOT principal)
+    for (const a of alertEvalForConsolidation.alerts) {
+        const ruleCode = String(a.ruleCode || '').trim().toUpperCase();
+        const catalogEntry = RULE_CATALOG[ruleCode];
+        const pillarId = a.pillarId || catalogEntry?.pillarId || 'P8_GLOBAL';
+        const canonicalField = resolveCanonicalFieldForRule(ruleCode, a.field);
+        const dueDate = a.dueDate ?? null;
+        const scopeEntityId = a.sourceEntityId ?? null;
+        const semanticKey = buildSemanticKey(ruleCode, canonicalField, dueDate, scopeEntityId);
+        if (findingsMap.has(semanticKey)) continue;
+
+        const findingId =
+            a.findingId ||
+            buildCanonicalFindingId({
+                ruleCode,
+                pillarId,
+                field: canonicalField,
+                scopeEntityId,
+                dueDate,
+            });
+        liveRuleFieldKeys.add(`${ruleCode}|${canonicalField.toLowerCase()}`);
+        findingsMap.set(semanticKey, {
+            findingId,
+            kind: a.kind || catalogEntry?.kind || 'WARNING',
+            severity: a.severity,
+            ruleCode,
+            pillarId,
+            field: canonicalField,
+            sources: scopeEntityId ? [{ pillarId, documentId: scopeEntityId }] : [],
+            sourcePage: null,
+            remediationTab: a.remediationTab || catalogEntry?.remediationTab || 'OVERVIEW',
+            blockingOperation: Boolean(a.blockingOperation ?? a.blocking),
+            status:
+                a.status === 'CLARIFIED_PENDING_REVIEW'
+                    ? 'CLARIFIED_PENDING_REVIEW'
+                    : a.status === 'RESOLVED_BY_DOC'
+                    ? 'RESOLVED_BY_DOC'
+                    : 'OPEN',
+            clarificationDocId: a.clarificationDocId ?? null,
+            dueDate,
+            daysRemaining: a.daysRemaining ?? null,
+            title: replaceIsoDatesWithChilean(a.title).slice(0, 220),
+        });
     }
-    for (const pe of input.pillarExtractions || []) {
-        if (Array.isArray(pe.data?.findings)) {
-            for (const f of pe.data.findings as PillarFinding[]) {
-                if (f && typeof f === 'object' && f.findingId && !findingsMap.has(f.findingId)) {
-                    findingsMap.set(f.findingId, f);
-                }
+
+    // 2) Fallback deduplicado de `offtakeCrossCheckFlags` si el proyecto no está cerrado ni resuelto
+    if (String(projectData.operationalStatus || 'ACTIVE').trim().toUpperCase() !== 'CLOSED') {
+        const resolvedIdSet = new Set(alertEvalForConsolidation.resolvedAlertIds || []);
+        for (const flFinding of offtakeFlagsToPillarFindings(offtakeCrossCheckFlags, {
+            pillarId: 'P8_GLOBAL',
+        })) {
+            const ruleCode = String(flFinding.ruleCode || '').trim().toUpperCase();
+            const canonicalField = resolveCanonicalFieldForRule(ruleCode, flFinding.field);
+            const semanticKey = buildSemanticKey(
+                ruleCode,
+                canonicalField,
+                flFinding.dueDate ?? null,
+                flFinding.sources?.[0]?.documentId ?? null
+            );
+            if (findingsMap.has(semanticKey) || liveRuleFieldKeys.has(`${ruleCode}|${canonicalField.toLowerCase()}`)) {
+                continue;
             }
+            const matchingResolved = Array.from(resolvedIdSet).some((id) =>
+                id.toLowerCase().includes(ruleCode.toLowerCase())
+            );
+            if (matchingResolved) continue;
+            findingsMap.set(semanticKey, {
+                ...flFinding,
+                field: canonicalField,
+                title: replaceIsoDatesWithChilean(flFinding.title).slice(0, 220),
+            });
         }
     }
-    for (const a of alertEvalForConsolidation.alerts) {
-        const pillarId = a.pillarId || 'P8_GLOBAL';
-        const field = a.field || a.ruleCode.toLowerCase();
-        const findingId = a.findingId || buildDeterministicFindingId(pillarId, a.ruleCode, field, []);
-        if (!findingsMap.has(findingId)) {
-            findingsMap.set(findingId, {
-                findingId,
-                kind: a.kind || 'WARNING',
-                severity: a.severity,
-                ruleCode: a.ruleCode,
+
+    // 3) Heredar EXCLUSIVAMENTE hallazgos propios de extracción de extracciones ganadoras (`latestByPillar`),
+    // sin regla dedicada en `MiningComplianceAlertsEngine` y que no contradigan el estado consolidado P8.
+    const mergedEnamiPadron =
+        (projectPatch.enamiPadron && typeof projectPatch.enamiPadron === 'object'
+            ? projectPatch.enamiPadron
+            : projectData.enamiPadron && typeof projectData.enamiPadron === 'object'
+            ? projectData.enamiPadron
+            : null) as Record<string, any> | null;
+
+    for (const pe of winningPillarExtractions) {
+        if (!Array.isArray(pe.data?.findings)) continue;
+        for (const rawFinding of pe.data.findings as PillarFinding[]) {
+            if (!rawFinding || typeof rawFinding !== 'object' || !rawFinding.ruleCode) continue;
+            const rawStatus = String(rawFinding.status || 'OPEN').trim().toUpperCase();
+            if (rawStatus === 'RESOLVED' || rawStatus === 'RESOLVED_BY_DOC' || rawStatus === 'RESOLVED_AUTO') {
+                continue;
+            }
+            const ruleCode = String(rawFinding.ruleCode).trim().toUpperCase();
+            if (isRuleOwnedByComplianceEngine(ruleCode)) continue;
+            if (
+                isExtractedMissingFindingContradictedByP8(ruleCode, {
+                    mergedTenure,
+                    mergedSern,
+                    mergedDigest,
+                    thirdPartyContractFinal,
+                    enamiPadron: mergedEnamiPadron,
+                    projectData,
+                    projectPatch,
+                    buyersSummary,
+                })
+            ) {
+                continue;
+            }
+
+            const canonicalField = resolveCanonicalFieldForRule(ruleCode, rawFinding.field);
+            const dueDate = rawFinding.dueDate ?? null;
+            const scopeEntityId = rawFinding.sources?.[0]?.documentId ?? null;
+            const semanticKey = buildSemanticKey(ruleCode, canonicalField, dueDate, scopeEntityId);
+            if (findingsMap.has(semanticKey)) continue;
+            if (!dueDate && !scopeEntityId && liveRuleFieldKeys.has(`${ruleCode}|${canonicalField.toLowerCase()}`)) {
+                continue;
+            }
+
+            const catalogEntry = RULE_CATALOG[ruleCode];
+            const pillarId = rawFinding.pillarId || catalogEntry?.pillarId || 'P8_GLOBAL';
+            const findingId = buildCanonicalFindingId({
+                ruleCode,
                 pillarId,
-                field,
-                sources: a.sourceEntityId ? [{ pillarId, documentId: a.sourceEntityId }] : [],
-                sourcePage: null,
-                remediationTab: a.remediationTab || 'OVERVIEW',
-                blockingOperation: Boolean(a.blockingOperation ?? a.blocking),
-                status:
-                    a.status === 'CLARIFIED_PENDING_REVIEW'
-                        ? 'CLARIFIED_PENDING_REVIEW'
-                        : a.status === 'RESOLVED_BY_DOC'
-                        ? 'RESOLVED_BY_DOC'
-                        : 'OPEN',
-                clarificationDocId: a.clarificationDocId ?? null,
-                dueDate: a.dueDate ?? null,
-                daysRemaining: a.daysRemaining ?? null,
-                title: a.title.slice(0, 220),
+                field: canonicalField,
+                scopeEntityId,
+                dueDate,
+            });
+            findingsMap.set(semanticKey, {
+                ...rawFinding,
+                findingId,
+                ruleCode,
+                pillarId,
+                field: canonicalField,
+                title: replaceIsoDatesWithChilean(rawFinding.title).slice(0, 220),
             });
         }
     }
@@ -274,6 +509,11 @@ export function consolidateProjectStatePure(input: ConsolidatedPureInput): Conso
 
     projectPatch.findings = findings;
     projectPatch.findingsSummary = findingsSummary;
+    projectPatch.alertsSummary = alertEvalForConsolidation.alertsSummary;
+    if (alertEvalForConsolidation.alertsSummary.operationalEligibility) {
+        projectPatch.operationalEligibility =
+            alertEvalForConsolidation.alertsSummary.operationalEligibility;
+    }
     projectPatch.realEligibility = realEligibility;
     projectPatch.fieldProvenance = fieldProvenance;
     projectPatch.lastConsolidatedAt = nowIso;
@@ -324,6 +564,7 @@ export function consolidateProjectStatePure(input: ConsolidatedPureInput): Conso
         findingsSummary,
         realEligibility,
         crossPillarEvidence,
+        alertEval: alertEvalForConsolidation,
     };
 }
 
@@ -364,24 +605,30 @@ export class ProjectConsolidationEngine {
             throw new Error('TENANT_MISMATCH: El proyecto no pertenece al tenant especificado.');
         }
 
-        const [tenuresSnap, legalDocsSnap, pillarExtractionsSnap, offtakeSnap] = await Promise.all([
-            projectRef
-                .collection('mining_tenures')
-                .get()
-                .catch(() => ({ docs: [] })),
-            projectRef
-                .collection('legal_documents')
-                .get()
-                .catch(() => ({ docs: [] })),
-            projectRef
-                .collection('pillar_extractions')
-                .get()
-                .catch(() => ({ docs: [] })),
-            projectRef
-                .collection('commercial_offtake_digests')
-                .get()
-                .catch(() => ({ docs: [] })),
-        ]);
+        const [tenuresSnap, legalDocsSnap, pillarExtractionsSnap, offtakeSnap, accountSnap] =
+            await Promise.all([
+                projectRef
+                    .collection('mining_tenures')
+                    .get()
+                    .catch(() => ({ docs: [] })),
+                projectRef
+                    .collection('legal_documents')
+                    .get()
+                    .catch(() => ({ docs: [] })),
+                projectRef
+                    .collection('pillar_extractions')
+                    .get()
+                    .catch(() => ({ docs: [] })),
+                projectRef
+                    .collection('commercial_offtake_digests')
+                    .get()
+                    .catch(() => ({ docs: [] })),
+                db
+                    .collection('accounts')
+                    .doc(cleanTenantId)
+                    .get()
+                    .catch(() => null),
+            ]);
 
         const tenures = (tenuresSnap.docs || []).map((d: any) => ({ id: d.id, data: d.data() || {} }));
         const legalDocuments = (legalDocsSnap.docs || []).map((d: any) => ({
@@ -396,6 +643,9 @@ export class ProjectConsolidationEngine {
             id: d.id,
             data: d.data() || {},
         }));
+        const accountTaxId = accountSnap?.exists
+            ? String(accountSnap.data()?.taxId || accountSnap.data()?.rut || '').trim() || null
+            : null;
 
         const consolidated = consolidateProjectStatePure({
             tenantId: cleanTenantId,
@@ -405,6 +655,7 @@ export class ProjectConsolidationEngine {
             legalDocuments,
             pillarExtractions,
             offtakeDigests,
+            accountTaxId,
             nowMs,
             preserveManualGeoFix: opts.preserveManualGeoFix,
         });
@@ -432,7 +683,8 @@ export class ProjectConsolidationEngine {
                 db,
                 cleanTenantId,
                 cleanProjectId,
-                nowMs
+                nowMs,
+                consolidated.alertEval
             );
         }
 

@@ -11,13 +11,17 @@ import {
 } from '../../contracts/mining-projects.contracts';
 import {
     deriveInstrumentExpiryDate,
-    parseChileanDateToIso,
     parseChileanDecimalNumber,
 } from './ChileanLegalDateParser';
-import { buildDeterministicFindingId } from './pillars/offtake-crosscheck';
+import {
+    buildCanonicalFindingId,
+    resolveCanonicalFieldForRule,
+    RULE_CATALOG,
+} from './pillars/registry';
 import {
     cleanTaxId,
     evaluateCdvFreshnessUnified,
+    formatChileanDateDdMmYyyy,
     formatDateIso,
     parseDateUtcMs,
     sanitizeIdPart,
@@ -36,7 +40,10 @@ import {
     inferAlertKindFromRuleCode,
     inferPillarBucketForAlert,
 } from './alerts/eligibility-summary';
-import { reconcileProjectAlertsImpl } from './alerts/reconciler';
+import {
+    reconcileProjectAlertsImpl,
+    type EvaluatedComplianceResult,
+} from './alerts/reconciler';
 import { evaluateTenureComplianceAlerts } from './alerts/tenure-rules';
 import {
     evaluateTgrPatentTaxPeriod,
@@ -155,16 +162,24 @@ export function evaluateProjectComplianceAlerts(
     const pushAlert = (alert: EvaluatedComplianceAlert) => {
         if (seenIds.has(alert.alertId)) return;
         seenIds.add(alert.alertId);
-        const kind = alert.kind || inferAlertKindFromRuleCode(alert.ruleCode);
+        const codeUpper = String(alert.ruleCode || '').trim().toUpperCase();
+        const catalogEntry = RULE_CATALOG[codeUpper];
+        const kind = alert.kind || catalogEntry?.kind || inferAlertKindFromRuleCode(codeUpper);
         const inferredBucket = inferPillarBucketForAlert(alert);
         const pillarId: PillarFindingPillarId =
-            alert.pillarId || (inferredBucket === 'UBICACION' ? 'P8_GLOBAL' : inferredBucket);
-        const field = alert.field || alert.ruleCode.toLowerCase();
+            alert.pillarId ||
+            catalogEntry?.pillarId ||
+            (inferredBucket === 'UBICACION' ? 'P8_GLOBAL' : inferredBucket);
+        const field = resolveCanonicalFieldForRule(codeUpper, alert.field);
         const findingId =
             alert.findingId ||
-            buildDeterministicFindingId(pillarId, alert.ruleCode, field, [
-                { pillarId, documentId: alert.sourceEntityId || alert.projectId },
-            ]);
+            buildCanonicalFindingId({
+                ruleCode: codeUpper,
+                pillarId,
+                field,
+                scopeEntityId: alert.sourceEntityId || null,
+                dueDate: alert.dueDate || null,
+            });
         alerts.push({
             ...alert,
             findingId,
@@ -299,10 +314,11 @@ export function evaluateProjectComplianceAlerts(
     if (instrumentExpiryMs !== null) {
         const daysRemaining = Math.floor((instrumentExpiryMs - todayUtcMs) / DAY_MS);
         const dueIso = formatDateIso(instrumentExpiryMs);
+        const dueCl = formatChileanDateDdMmYyyy(dueIso);
         const expiryMeta = { expiryBasis: derivedInstrumentExpiry.expiryBasis };
 
         if (daysRemaining <= 0) {
-            const msg = `${instrumentLabel} vencido (${dueIso}).`;
+            const msg = `${instrumentLabel} vencido (${dueCl}).`;
             pushAlert({
                 alertId: `${pidKey}_instrument_expired`,
                 tenantId,
@@ -321,7 +337,7 @@ export function evaluateProjectComplianceAlerts(
                 metadata: expiryMeta,
             });
         } else if (daysRemaining <= 60) {
-            const msg = `${instrumentLabel} vence en ${daysRemaining} días (${dueIso}).`;
+            const msg = `${instrumentLabel} vence en ${daysRemaining} días (${dueCl}).`;
             pushAlert({
                 alertId: `${pidKey}_instrument_expiring_60d`,
                 tenantId,
@@ -340,7 +356,7 @@ export function evaluateProjectComplianceAlerts(
                 metadata: expiryMeta,
             });
         } else if (daysRemaining <= 180) {
-            const msg = `${instrumentLabel} vence en ${daysRemaining} días (${dueIso}).`;
+            const msg = `${instrumentLabel} vence en ${daysRemaining} días (${dueCl}).`;
             pushAlert({
                 alertId: `${pidKey}_instrument_expiring_180d`,
                 tenantId,
@@ -362,6 +378,7 @@ export function evaluateProjectComplianceAlerts(
     }
 
     // 1b. Plan de Cierre Ley 20.551 vencido (`CLOSURE_PLAN_EXPIRED`, CRITICAL + blocking)
+    // Regla P3: NUNCA heredar `resolutionDate` del PEC cuando falte `closurePlanResolutionDate`.
     const explicitClosureExpiryRaw =
         sernageomin.closurePlanExpiryDate ??
         instrumentDigest.closurePlanExpiryDate ??
@@ -369,7 +386,7 @@ export function evaluateProjectComplianceAlerts(
     const closureResDateRaw =
         sernageomin.closurePlanResolutionDate ??
         instrumentDigest.closurePlanResolutionDate ??
-        instrumentResolutionDateRaw;
+        null;
     const closureUsefulLifeRaw =
         sernageomin.closurePlanUsefulLifeYears ??
         instrumentDigest.closurePlanUsefulLifeYears;
@@ -476,6 +493,7 @@ export function evaluateProjectComplianceAlerts(
     if (closurePlanExpiryMs !== null) {
         const closureDaysRemaining = Math.floor((closurePlanExpiryMs - todayUtcMs) / DAY_MS);
         const closureDueIso = formatDateIso(closurePlanExpiryMs);
+        const closureDueCl = formatChileanDateDdMmYyyy(closureDueIso);
         const closureResRef = String(
             sernageomin.closurePlanResolution || instrumentDigest.closurePlanResolution || ''
         ).trim();
@@ -483,7 +501,7 @@ export function evaluateProjectComplianceAlerts(
             ? `Plan de Cierre Ley 20.551 (${closureResRef})`
             : 'Plan de Cierre Ley 20.551';
         if (closureDaysRemaining <= 0) {
-            const msg = `${closureLabel} vencido (${closureDueIso}).`;
+            const msg = `${closureLabel} vencido (${closureDueCl}).`;
             pushAlert({
                 alertId: `${pidKey}_closure_plan_expired`,
                 tenantId,
@@ -502,7 +520,7 @@ export function evaluateProjectComplianceAlerts(
                 metadata: { expiryBasis: derivedClosureExpiry.expiryBasis },
             });
         } else if (closureDaysRemaining <= 60) {
-            const msg = `${closureLabel} vence en ${closureDaysRemaining} días (${closureDueIso}).`;
+            const msg = `${closureLabel} vence en ${closureDaysRemaining} días (${closureDueCl}).`;
             pushAlert({
                 alertId: `${pidKey}_closure_plan_expiring_60d`,
                 tenantId,
@@ -521,7 +539,7 @@ export function evaluateProjectComplianceAlerts(
                 metadata: { expiryBasis: derivedClosureExpiry.expiryBasis },
             });
         } else if (closureDaysRemaining <= 180) {
-            const msg = `${closureLabel} vence en ${closureDaysRemaining} días (${closureDueIso}).`;
+            const msg = `${closureLabel} vence en ${closureDaysRemaining} días (${closureDueCl}).`;
             pushAlert({
                 alertId: `${pidKey}_closure_plan_expiring_180d`,
                 tenantId,
@@ -711,6 +729,7 @@ export function evaluateProjectComplianceAlerts(
             currentYear,
             currentMonth,
             currentDay,
+            existingAlerts: alerts,
             pushAlert,
         });
 
@@ -775,9 +794,17 @@ export async function reconcileProjectAlerts(
     db: FirebaseFirestore.Firestore | any,
     tenantId: string,
     projectId: string,
-    nowMs: number = Date.now()
+    nowMs: number = Date.now(),
+    precomputedEvaluation?: EvaluatedComplianceResult | null
 ): Promise<ReconcileProjectAlertsResult> {
-    return reconcileProjectAlertsImpl(evaluateProjectComplianceAlerts, db, tenantId, projectId, nowMs);
+    return reconcileProjectAlertsImpl(
+        evaluateProjectComplianceAlerts,
+        db,
+        tenantId,
+        projectId,
+        nowMs,
+        precomputedEvaluation
+    );
 }
 
 export class MiningComplianceAlertsEngine {

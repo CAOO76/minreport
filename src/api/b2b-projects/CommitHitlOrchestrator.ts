@@ -3,7 +3,6 @@ import type { Response } from 'express';
 import { db } from '../../config/firebase';
 import {
     CommitHitlDocumentPayloadSchema,
-    ComplianceAlertSchema,
     computeEffectiveLegalExpiryDate,
     DynamicContractDigestSchema,
     EnamiPadronStatusSchema,
@@ -35,6 +34,7 @@ import {
     mergeEnamiPadronStatus,
     OFFTAKE_DOC_CATEGORIES,
     resolveExactGeoFixFromLocationHints,
+    sanitizePayloadForOperations,
     segregateOfftakeFacts,
 } from './offtake-geo-helpers';
 import {
@@ -385,7 +385,37 @@ export async function executeCommitHitl(req: B2BScopedRequest, res: Response): P
                     `dig_${crypto.randomBytes(6).toString('hex')}`
             );
             committedDigestId = nextDigestId;
-            const digestRecord = DynamicContractDigestSchema.parse({
+
+            const digestFinancialTerms = Array.isArray((preValidatedDigestInput as any).financialTerms)
+                ? (preValidatedDigestInput as any).financialTerms
+                : Array.isArray(rawBody.digest?.financialTerms)
+                ? rawBody.digest.financialTerms
+                : [];
+            const privateDynamicSections = Array.isArray(
+                (preValidatedDigestInput as any).dynamicSections
+            )
+                ? (preValidatedDigestInput as any).dynamicSections.filter(
+                      (s: any) => s && typeof s === 'object' && s.isPrivateEconomic === true
+                  )
+                : [];
+            const privateKeyClauses = Array.isArray((preValidatedDigestInput as any).keyClauses)
+                ? (preValidatedDigestInput as any).keyClauses.filter(
+                      (c: any) => c && typeof c === 'object' && c.isPrivateEconomic === true
+                  )
+                : [];
+            const privateTables = Array.isArray((preValidatedDigestInput as any).tables)
+                ? (preValidatedDigestInput as any).tables.filter(
+                      (t: any) => t && typeof t === 'object' && t.isPrivateEconomic === true
+                  )
+                : [];
+            const privatePenalties = Array.isArray((preValidatedDigestInput as any).penalties)
+                ? (preValidatedDigestInput as any).penalties.filter(
+                      (p: any) => p && typeof p === 'object' && p.isPrivateEconomic === true
+                  )
+                : [];
+
+            // Purgar `financialTerms` y filas/hechos `isPrivateEconomic: true` antes de persistir en `commercial_offtake_digests`
+            const sanitizedPublicDigest = sanitizePayloadForOperations({
                 ...preValidatedDigestInput,
                 digestId: nextDigestId,
                 hitlConfirmedAt: nowIso,
@@ -394,13 +424,13 @@ export async function executeCommitHitl(req: B2BScopedRequest, res: Response): P
                 createdAt: payload.digest?.createdAt || nowIso,
                 updatedAt: nowIso,
             });
-            batch.set(projectRef.collection('commercial_offtake_digests').doc(nextDigestId), digestRecord);
+            delete (sanitizedPublicDigest as any).financialTerms;
+            const digestRecord = DynamicContractDigestSchema.parse(sanitizedPublicDigest);
+            batch.set(
+                projectRef.collection('commercial_offtake_digests').doc(nextDigestId),
+                digestRecord
+            );
 
-            const digestFinancialTerms = Array.isArray((preValidatedDigestInput as any).financialTerms)
-                ? (preValidatedDigestInput as any).financialTerms
-                : Array.isArray(rawBody.digest?.financialTerms)
-                ? rawBody.digest.financialTerms
-                : [];
             batch.set(projectRef.collection('legal_private').doc(nextDigestId), {
                 recordId: nextDigestId,
                 documentCategory: payload.documentCategory,
@@ -408,6 +438,12 @@ export async function executeCommitHitl(req: B2BScopedRequest, res: Response): P
                 casSha256: payload.casSha256,
                 privateEconomicFacts,
                 ...(digestFinancialTerms.length > 0 ? { financialTerms: digestFinancialTerms } : {}),
+                ...(privateDynamicSections.length > 0
+                    ? { privateDynamicSections }
+                    : {}),
+                ...(privateKeyClauses.length > 0 ? { privateKeyClauses } : {}),
+                ...(privateTables.length > 0 ? { privateTables } : {}),
+                ...(privatePenalties.length > 0 ? { privatePenalties } : {}),
                 stepUpChallengeId: stepUpRes.stepUpChallengeId,
                 createdAt: nowIso,
                 updatedAt: nowIso,
@@ -687,13 +723,17 @@ export async function executeCommitHitl(req: B2BScopedRequest, res: Response): P
                         : {}),
                 };
 
+                const incomingNotificationDate =
+                    normalizeIsoDateOnly(
+                        (rawBody.approvedStructuredPatch?.sernageomin as any)?.notificationDate ??
+                            (rawBody.approvedStructuredPatch?.instrumentDigest as any)?.notificationDate ??
+                            (validatedInstrumentDigest as any)?.notificationDate
+                    ) ?? null;
+
                 const derivedExpiry = deriveInstrumentExpiryDate({
                     explicitExpiryDate: sernMergedRaw.expiryDate,
                     resolutionDate: sernMergedRaw.resolutionDate,
-                    notificationDate:
-                        (rawBody.approvedStructuredPatch?.sernageomin as any)?.notificationDate ??
-                        (rawBody.approvedStructuredPatch?.instrumentDigest as any)?.notificationDate ??
-                        null,
+                    notificationDate: incomingNotificationDate ?? sernMergedRaw.notificationDate ?? null,
                     usefulLifeYears:
                         validatedInstrumentDigest?.usefulLifeYears ??
                         (rawBody.approvedStructuredPatch?.sernageomin as any)?.usefulLifeYears ??
@@ -704,22 +744,21 @@ export async function executeCommitHitl(req: B2BScopedRequest, res: Response): P
                         null,
                 });
 
+                // Regla P3: NUNCA heredar `sernMergedRaw.resolutionDate` del PEC al Plan de Cierre
                 const derivedClosureExpiry =
                     sernMergedRaw.closurePlanExpiryDate ||
                     sernMergedRaw.closurePlanResolutionDate ||
                     sernMergedRaw.closurePlanUsefulLifeYears
                         ? deriveInstrumentExpiryDate({
                               explicitExpiryDate: sernMergedRaw.closurePlanExpiryDate ?? null,
-                              resolutionDate:
-                                  sernMergedRaw.closurePlanResolutionDate ??
-                                  sernMergedRaw.resolutionDate ??
-                                  null,
+                              resolutionDate: sernMergedRaw.closurePlanResolutionDate ?? null,
                               usefulLifeYears: sernMergedRaw.closurePlanUsefulLifeYears ?? null,
                           }).expiryDate
                         : null;
 
                 nextSernageomin = {
                     ...sernMergedRaw,
+                    ...(incomingNotificationDate ? { notificationDate: incomingNotificationDate } : {}),
                     ...(derivedExpiry.expiryDate ? { expiryDate: derivedExpiry.expiryDate } : {}),
                     ...(derivedClosureExpiry ? { closurePlanExpiryDate: derivedClosureExpiry } : {}),
                 };
@@ -952,41 +991,8 @@ export async function executeCommitHitl(req: B2BScopedRequest, res: Response): P
             { merge: false }
         );
 
-        const createdAlertIds: string[] = [];
-        for (let i = 0; i < approvedDeadlines.length; i++) {
-            const dl = approvedDeadlines[i];
-            const dueMs = Date.parse(`${dl.dueDate.slice(0, 10)}T00:00:00.000Z`);
-            const daysRemaining = Number.isFinite(dueMs)
-                ? Math.floor((dueMs - nowMs) / (24 * 60 * 60 * 1000))
-                : 0;
-            const dlSourceKey = committedDigestId || docId;
-            const dlSuffixHash = crypto
-                .createHash('sha256')
-                .update(`${dlSourceKey}|${dl.deadlineId || ''}|${dl.label}|${dl.dueDate}|${i}`)
-                .digest('hex')
-                .slice(0, 12);
-            const alertId = `dl_${dlSourceKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48)}_${i + 1}_${dlSuffixHash}`;
-            const alertRecord = ComplianceAlertSchema.parse({
-                alertId,
-                tenantId: resourceTenantId,
-                projectId,
-                category: 'BUYER_CONTRACT_DEADLINE',
-                ruleCode: daysRemaining <= 15 ? 'OFFTAKE_DEADLINE_CRITICAL' : 'OFFTAKE_DEADLINE_UPCOMING',
-                severity: daysRemaining <= 15 ? 'CRITICAL' : 'ATTENTION',
-                title: `${dl.label} (${dl.consequence})`,
-                dueDate: dl.dueDate.slice(0, 10),
-                daysRemaining,
-                status: 'OPEN',
-                sourceRef: `${committedDigestId ? `commercial_offtake_digests/${committedDigestId}` : `legal_documents/${docId}`}#p${dl.sourcePage}`,
-                createdAt: nowIso,
-                updatedAt: nowIso,
-            });
-            batch.set(projectRef.collection('compliance_alerts').doc(alertId), alertRecord, {
-                merge: true,
-            });
-            createdAlertIds.push(alertId);
-        }
-
+        // 100% de alertas delegadas al motor SSOT `ProjectConsolidationEngine.consolidateProject`
+        // (sin escritura directa de alertas `dl_*` como `BUYER_CONTRACT_DEADLINE`).
         await batch.commit();
 
         const consolidationResult = await ProjectConsolidationEngine.consolidateProject(
@@ -1001,6 +1007,7 @@ export async function executeCommitHitl(req: B2BScopedRequest, res: Response): P
                 resourceTenantId,
                 projectId
             ).catch(() => null));
+        const registeredAlertIds = (alertsResult?.activeAlerts || []).map((a) => a.alertId);
 
         const freshProjectSnapAfterCommit = await projectRef.get().catch(() => null);
         const freshProjectAfterCommit = freshProjectSnapAfterCommit?.exists
@@ -1030,7 +1037,7 @@ export async function executeCommitHitl(req: B2BScopedRequest, res: Response): P
                 optimizedBytes: payload.optimizedBytes,
                 savingsPct: payload.savingsPct,
                 approvedFactsCount: approvedFacts.length,
-                registeredDeadlinesCount: createdAlertIds.length,
+                registeredDeadlinesCount: approvedDeadlines.length,
                 stepUpChallengeId: stepUpRes.stepUpChallengeId,
                 channel: 'WEB',
             },
@@ -1045,7 +1052,7 @@ export async function executeCommitHitl(req: B2BScopedRequest, res: Response): P
             digestId: committedDigestId,
             ...(freshProjectAfterCommit ? { project: freshProjectAfterCommit } : {}),
             tenure: updatedTenureRecord,
-            registeredAlertIds: createdAlertIds,
+            registeredAlertIds,
             alertsSummary: alertsResult?.alertsSummary ?? null,
             offtakeSummary: alertsResult?.offtakeSummary ?? consolidationResult?.offtakeSummary ?? null,
             enamiSummary: alertsResult?.enamiSummary ?? consolidationResult?.enamiSummary ?? null,

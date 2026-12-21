@@ -64,6 +64,30 @@ export function formatDateIso(ms: number): string {
     return new Date(ms).toISOString().slice(0, 10);
 }
 
+/**
+ * Formatea una fecha ISO (`YYYY-MM-DD` o timestamp ISO) al estándar chileno `DD-MM-YYYY`
+ * para mensajes humanos (`title`, `summary`, `message`, `detail`).
+ * Los campos estructurados `dueDate` / `expiryDate` permanecen en ISO `YYYY-MM-DD`.
+ */
+export function formatChileanDateDdMmYyyy(iso?: string | null): string {
+    const clean = String(iso || '').trim();
+    if (!clean) return '';
+    const m = clean.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (m) return `${m[3]}-${m[2]}-${m[1]}`;
+    const cl = clean.match(/^(\d{2})[/-](\d{2})[/-](\d{4})/);
+    if (cl) return `${cl[1]}-${cl[2]}-${cl[3]}`;
+    return clean;
+}
+
+const ISO_DATE_IN_TEXT_REGEX = /\b((?:19|20)\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b/g;
+
+export function replaceIsoDatesWithChilean(text: string): string {
+    return String(text || '').replace(
+        ISO_DATE_IN_TEXT_REGEX,
+        (_match, yyyy: string, mm: string, dd: string) => `${dd}-${mm}-${yyyy}`
+    );
+}
+
 export function normalizeMiningText(raw?: unknown): string {
     return String(raw || '')
         .normalize('NFD')

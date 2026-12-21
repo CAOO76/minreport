@@ -7,12 +7,15 @@ import type {
     OfftakeSummary,
     RemediationTab,
 } from '../../../contracts/mining-projects.contracts';
-import { parseChileanDateToIso, parseChileanDecimalNumber } from '../ChileanLegalDateParser';
-import { buildDeterministicFindingId } from '../pillars/offtake-crosscheck';
+import { parseChileanDecimalNumber } from '../ChileanLegalDateParser';
+import { RULE_CATALOG } from '../pillars/registry';
 import {
+    formatChileanDateDdMmYyyy,
     formatDateIso,
+    normalizeMiningText,
     parseDateUtcMs,
     parseStrictIsoDateUtcMs,
+    replaceIsoDatesWithChilean,
     sanitizeIdPart,
 } from './alert-helpers';
 import { inferAlertKindFromRuleCode } from './eligibility-summary';
@@ -20,9 +23,53 @@ import { computeOfftakeSummaryAndTms } from './offtake-helpers';
 import { evaluateTgrScopeAlerts } from './tgr-patent-rules';
 import {
     DAY_MS,
+    type EvaluatedComplianceAlert,
     type EvaluateProjectAlertsPureInput,
     type PushAlertFn,
 } from './types';
+
+const DEDICATED_TYPED_EXPIRY_RULES = new Set([
+    'INSTRUMENT_EXPIRED',
+    'INSTRUMENT_EXPIRING_60D',
+    'INSTRUMENT_EXPIRING_180D',
+    'CLOSURE_PLAN_EXPIRED',
+    'CLOSURE_PLAN_EXPIRING_60D',
+    'CLOSURE_PLAN_EXPIRING_180D',
+    'THIRD_PARTY_TITLE_EXPIRED',
+    'THIRD_PARTY_TITLE_30D',
+    'THIRD_PARTY_TITLE_90D',
+    'EFFECTIVE_VALIDITY_TRUNCATED',
+    'ENAMI_PADRON_EXPIRED',
+    'ENAMI_PADRON_EXPIRING_30D',
+]);
+
+function isMainInstrumentOrClosureExpiryDeadline(
+    dl: Record<string, any>,
+    normLabel: string,
+    remediationTab: RemediationTab
+): boolean {
+    const dlId = String(dl.deadlineId || '').trim().toLowerCase();
+    if (dlId === 'p8_dl_instrument_expiry' || dlId === 'p8_dl_closure_plan_expiry') {
+        return true;
+    }
+    if (remediationTab !== 'INSTRUMENTO') return false;
+    if (/\b(?:AUDITORIA|QUINQUENAL|GARANTIA|BOLETA|POLIZA|AVISO\s+ART\s*21)\b/.test(normLabel)) {
+        return false;
+    }
+    const isExpiryWord =
+        /\b(?:VENCIMIENTO|EXPIRACION|TERMINO|VIGENCIA|FIN\s+DE\s+VIDA\s+UTIL|CADUCIDAD|PLAZO\s+MAXIMO)\b/.test(
+            normLabel
+        );
+    const isInstrumentTarget =
+        /\b(?:PEC|DECLARACION\s+MINERA|SERNAGEOMIN|RESOLUCION|PERMISO|INSTRUMENTO|PROYECTO\s+DE\s+EXPLOTACION|PROYECTO\s+MINERO)\b/.test(
+            normLabel
+        );
+    const isClosureTarget = /\b(?:PLAN\s+DE\s+CIERRE|LEY\s*20\s*551)\b/.test(normLabel);
+    return (
+        (isExpiryWord && (isInstrumentTarget || isClosureTarget)) ||
+        (isClosureTarget && /\b(?:VENC|EXPIR|TERMIN|VIGENC|FIN)\b/.test(normLabel))
+    );
+}
 
 export interface CommercialDeadlineRulesInput {
     input: EvaluateProjectAlertsPureInput;
@@ -45,6 +92,7 @@ export interface CommercialDeadlineRulesInput {
     currentYear: number;
     currentMonth: number;
     currentDay: number;
+    existingAlerts?: readonly EvaluatedComplianceAlert[];
     pushAlert: PushAlertFn;
 }
 
@@ -79,6 +127,7 @@ export function evaluateCommercialAndDeadlineAlerts(
         currentYear,
         currentMonth,
         currentDay,
+        existingAlerts,
         pushAlert,
     } = params;
 
@@ -119,8 +168,9 @@ export function evaluateCommercialAndDeadlineAlerts(
         if (padronExpMs !== null) {
             const daysRemaining = Math.floor((padronExpMs - todayUtcMs) / DAY_MS);
             const dueIso = formatDateIso(padronExpMs);
+            const dueCl = formatChileanDateDdMmYyyy(dueIso);
             if (daysRemaining <= 0) {
-                const msg = `Padrón Minero ENAMI vencido (${dueIso}): despacho a plantas ENAMI bloqueado.`;
+                const msg = `Padrón Minero ENAMI vencido (${dueCl}): despacho a plantas ENAMI bloqueado.`;
                 pushAlert({
                     alertId: `${pidKey}_enami_padron_expired`,
                     tenantId,
@@ -139,7 +189,7 @@ export function evaluateCommercialAndDeadlineAlerts(
                     metadata: { blocksEnamiDispatch: true },
                 });
             } else if (daysRemaining <= 30) {
-                const msg = `Padrón Minero ENAMI vence en ${daysRemaining} días (${dueIso}).`;
+                const msg = `Padrón Minero ENAMI vence en ${daysRemaining} días (${dueCl}).`;
                 pushAlert({
                     alertId: `${pidKey}_enami_padron_expiring_30d`,
                     tenantId,
@@ -200,7 +250,9 @@ export function evaluateCommercialAndDeadlineAlerts(
                 reasons.push(`Vigencia sociedad (${corpAgeDays} días > 90 días)`);
             }
             if (powersExpired && powersExpMs !== null) {
-                reasons.push(`Poderes representante vencidos (${formatDateIso(powersExpMs)})`);
+                reasons.push(
+                    `Poderes representante vencidos (${formatChileanDateDdMmYyyy(formatDateIso(powersExpMs))})`
+                );
             }
             const dueIso =
                 powersExpired && powersExpMs !== null
@@ -264,7 +316,29 @@ export function evaluateCommercialAndDeadlineAlerts(
         return 'OVERVIEW';
     };
 
-    const evaluateDeadlineList = (
+    const dedicatedTypedDueKeys = new Set<string>();
+    for (const a of existingAlerts || []) {
+        const code = String(a.ruleCode || '').trim().toUpperCase();
+        if (!DEDICATED_TYPED_EXPIRY_RULES.has(code)) continue;
+        if (a.remediationTab && a.dueDate) {
+            dedicatedTypedDueKeys.add(`${a.remediationTab}|${a.dueDate.slice(0, 10)}`);
+        }
+    }
+
+    const collectedDeadlines: Array<{
+        dl: Record<string, any>;
+        idx: number;
+        sourceKind: 'legal_documents' | 'instrument_digest' | 'commercial_offtake_digests';
+        sourceEntityId: string;
+        remediationTab: RemediationTab;
+        dueMs: number;
+        dueIso: string;
+        label: string;
+        normalizedLabel: string;
+    }> = [];
+    const seenDeadlineSemanticKeys = new Set<string>();
+
+    const collectDeadlineList = (
         deadlines: unknown[],
         sourceKind: 'legal_documents' | 'instrument_digest' | 'commercial_offtake_digests',
         sourceEntityId: string,
@@ -276,63 +350,32 @@ export function evaluateCommercialAndDeadlineAlerts(
             if (!dl || typeof dl !== 'object') continue;
             const dueMs = parseDateUtcMs(dl.dueDate);
             if (dueMs === null) continue;
-            const leadDays =
-                typeof dl.leadAlertDays === 'number' && Number.isFinite(dl.leadAlertDays) && dl.leadAlertDays > 0
-                    ? Math.floor(dl.leadAlertDays)
-                    : 30;
-            const daysRemaining = Math.floor((dueMs - todayUtcMs) / DAY_MS);
-            if (daysRemaining > leadDays) continue;
-
             const dueIso = formatDateIso(dueMs);
             const label = String(dl.label || 'Hito regulatorio / contractual').trim();
-            const isOfftake = sourceKind === 'commercial_offtake_digests';
-            const category: ComplianceAlertCategory = isOfftake
-                ? 'BUYER_CONTRACT_DEADLINE'
-                : 'LEGAL_DOCUMENT_DEADLINE';
-            const ruleCode =
-                daysRemaining <= 0
-                    ? isOfftake
-                        ? 'OFFTAKE_DEADLINE_EXPIRED'
-                        : 'LEGAL_DEADLINE_EXPIRED'
-                    : daysRemaining <= 15
-                    ? isOfftake
-                        ? 'OFFTAKE_DEADLINE_CRITICAL'
-                        : 'LEGAL_DEADLINE_CRITICAL'
-                    : isOfftake
-                    ? 'OFFTAKE_DEADLINE_UPCOMING'
-                    : 'LEGAL_DEADLINE_UPCOMING';
-            const severity: DynamicFactSeverity = daysRemaining <= 15 ? 'CRITICAL' : 'ATTENTION';
-            const msg =
-                daysRemaining <= 0
-                    ? `${label} vencido (${dueIso}).`
-                    : `${label} vence en ${daysRemaining} días (${dueIso}).`;
-
-            pushAlert({
-                alertId: `${pidKey}_${sanitizeIdPart(sourceEntityId)}_dl_${idx}`,
-                tenantId,
-                projectId,
-                category,
-                ruleCode,
-                severity,
-                blocking: daysRemaining <= 0,
-                remediationTab,
-                title: msg,
-                summary: msg,
-                dueDate: dueIso,
-                daysRemaining,
-                status: 'OPEN',
-                sourceRef: `${sourceKind}/${sourceEntityId}`,
+            const normalizedLabel = normalizeMiningText(label) || 'HITO';
+            const dedupKey = `${remediationTab}|${normalizedLabel}|${dueIso}`;
+            if (seenDeadlineSemanticKeys.has(dedupKey)) continue;
+            seenDeadlineSemanticKeys.add(dedupKey);
+            collectedDeadlines.push({
+                dl,
+                idx,
+                sourceKind,
                 sourceEntityId,
+                remediationTab,
+                dueMs,
+                dueIso,
+                label,
+                normalizedLabel,
             });
         }
     };
 
     if (Array.isArray(instrumentDigest.extractedDeadlines)) {
-        evaluateDeadlineList(instrumentDigest.extractedDeadlines, 'instrument_digest', 'instrument');
+        collectDeadlineList(instrumentDigest.extractedDeadlines, 'instrument_digest', 'instrument');
     }
     for (const docItem of legalDocuments) {
         if (Array.isArray(docItem.data?.extractedDeadlines)) {
-            evaluateDeadlineList(
+            collectDeadlineList(
                 docItem.data.extractedDeadlines,
                 'legal_documents',
                 docItem.id,
@@ -343,13 +386,81 @@ export function evaluateCommercialAndDeadlineAlerts(
     const offtakeDigests = Array.isArray(input.offtakeDigests) ? input.offtakeDigests : [];
     for (const digest of offtakeDigests) {
         if (Array.isArray(digest.data?.extractedDeadlines)) {
-            evaluateDeadlineList(
+            collectDeadlineList(
                 digest.data.extractedDeadlines,
                 'commercial_offtake_digests',
                 digest.id,
                 digest.data?.documentCategory
             );
         }
+    }
+
+    for (const item of collectedDeadlines) {
+        const { dl, idx, sourceKind, sourceEntityId, remediationTab, dueMs, dueIso, label, normalizedLabel } = item;
+        const leadDays =
+            typeof dl.leadAlertDays === 'number' && Number.isFinite(dl.leadAlertDays) && dl.leadAlertDays > 0
+                ? Math.floor(dl.leadAlertDays)
+                : 30;
+        const daysRemaining = Math.floor((dueMs - todayUtcMs) / DAY_MS);
+        if (daysRemaining > leadDays) continue;
+
+        const isOfftake = sourceKind === 'commercial_offtake_digests';
+        // Suprimir `LEGAL_DEADLINE_*` cuando ya existe alerta tipada dedicada para `(remediationTab, dueDate)`
+        // o corresponde al vencimiento principal del instrumento SERNAGEOMIN / Plan de Cierre Ley 20.551.
+        if (!isOfftake) {
+            if (dedicatedTypedDueKeys.has(`${remediationTab}|${dueIso}`)) {
+                continue;
+            }
+            if (isMainInstrumentOrClosureExpiryDeadline(dl, normalizedLabel, remediationTab)) {
+                continue;
+            }
+        } else if (
+            remediationTab === 'ENAMI' &&
+            dedicatedTypedDueKeys.has(`${remediationTab}|${dueIso}`)
+        ) {
+            continue;
+        }
+
+        const dueCl = formatChileanDateDdMmYyyy(dueIso);
+        const category: ComplianceAlertCategory = isOfftake
+            ? 'BUYER_CONTRACT_DEADLINE'
+            : 'LEGAL_DOCUMENT_DEADLINE';
+        const ruleCode =
+            daysRemaining <= 0
+                ? isOfftake
+                    ? 'OFFTAKE_DEADLINE_EXPIRED'
+                    : 'LEGAL_DEADLINE_EXPIRED'
+                : daysRemaining <= 15
+                ? isOfftake
+                    ? 'OFFTAKE_DEADLINE_CRITICAL'
+                    : 'LEGAL_DEADLINE_CRITICAL'
+                : isOfftake
+                ? 'OFFTAKE_DEADLINE_UPCOMING'
+                : 'LEGAL_DEADLINE_UPCOMING';
+        const severity: DynamicFactSeverity = daysRemaining <= 15 ? 'CRITICAL' : 'ATTENTION';
+        const msg =
+            daysRemaining <= 0
+                ? `${label} vencido (${dueCl}).`
+                : `${label} vence en ${daysRemaining} días (${dueCl}).`;
+
+        pushAlert({
+            alertId: `${pidKey}_${sanitizeIdPart(sourceEntityId)}_dl_${idx}`,
+            tenantId,
+            projectId,
+            category,
+            ruleCode,
+            field: `${sourceKind}.${sanitizeIdPart(normalizedLabel)}`,
+            severity,
+            blocking: daysRemaining <= 0,
+            remediationTab,
+            title: msg,
+            summary: msg,
+            dueDate: dueIso,
+            daysRemaining,
+            status: 'OPEN',
+            sourceRef: `${sourceKind}/${sourceEntityId}`,
+            sourceEntityId,
+        });
     }
 
     const { offtakeSummary, enamiSummary, buyersSummary, p6DigestTms, p7DigestTms } =
@@ -398,10 +509,14 @@ export function evaluateCommercialAndDeadlineAlerts(
     for (const fl of persistedOfftakeFlags) {
         if (!fl || typeof fl !== 'object' || !fl.flagCode) continue;
         const codeUpper = String(fl.flagCode).trim().toUpperCase();
+        const catalogEntry = RULE_CATALOG[codeUpper];
         const isBlockingFlag =
-            codeUpper === 'PROJECT_IN_DESIGN_NO_EXPLOITATION' ||
-            codeUpper === 'PROJECT_TITLE_EXPIRED' ||
-            codeUpper === 'EXPLORATION_CONCESSION_NO_EXPLOITATION';
+            catalogEntry?.blockingOperation ??
+            (codeUpper === 'PROJECT_IN_DESIGN_NO_EXPLOITATION' ||
+                codeUpper === 'PROJECT_TITLE_EXPIRED' ||
+                codeUpper === 'EXPLORATION_CONCESSION_NO_EXPLOITATION' ||
+                codeUpper === 'OFFTAKE_EXCEEDS_LEASE_OR_PERMIT_EXPIRY' ||
+                codeUpper === 'OFFTAKE_QUOTA_EXCEEDS_SERNAGEOMIN_TPM');
         const targetTab: RemediationTab =
             codeUpper === 'PROJECT_IN_DESIGN_NO_EXPLOITATION'
                 ? 'INSTRUMENTO'
@@ -411,21 +526,32 @@ export function evaluateCommercialAndDeadlineAlerts(
                 : buyersSummary.activeContractCount > 0
                 ? 'PODERES_COMPRA'
                 : 'ENAMI';
+        const formattedMessage = replaceIsoDatesWithChilean(String(fl.message || codeUpper));
         pushAlert({
             alertId: `${pidKey}_offtake_${sanitizeIdPart(codeUpper)}`,
             tenantId,
             projectId,
-            category: isBlockingFlag ? 'CONCESSION_STATUS' : 'BUYER_CONTRACT_DEADLINE',
-            kind: inferAlertKindFromRuleCode(codeUpper),
+            category:
+                codeUpper === 'PROJECT_IN_DESIGN_NO_EXPLOITATION' ||
+                codeUpper === 'PROJECT_TITLE_EXPIRED' ||
+                codeUpper === 'EXPLORATION_CONCESSION_NO_EXPLOITATION'
+                    ? 'CONCESSION_STATUS'
+                    : 'BUYER_CONTRACT_DEADLINE',
+            kind: catalogEntry?.kind || inferAlertKindFromRuleCode(codeUpper),
             ruleCode: codeUpper,
-            pillarId: 'P8_GLOBAL',
-            field: 'offtakeCrossCheckFlags',
+            pillarId:
+                targetTab === 'ENAMI'
+                    ? 'P6_ENAMI'
+                    : targetTab === 'PODERES_COMPRA'
+                    ? 'P7_COMPRADORES'
+                    : catalogEntry?.pillarId || 'P8_GLOBAL',
+            field: catalogEntry?.field || 'offtakeCrossCheckFlags',
             severity: fl.severity || 'CRITICAL',
             blocking: isBlockingFlag,
             blockingOperation: isBlockingFlag,
             remediationTab: targetTab,
-            title: String(fl.message || codeUpper).slice(0, 220),
-            summary: String(fl.message || codeUpper).slice(0, 400),
+            title: formattedMessage.slice(0, 220),
+            summary: formattedMessage.slice(0, 400),
             dueDate: null,
             daysRemaining: null,
             status: 'OPEN',

@@ -10,6 +10,7 @@ import {
     cleanPositiveNumber,
     cleanString,
     cleanTaxIdCompact,
+    coalesceConcessionsCovered,
     isChileanNaturalPersonRut,
     isMiningLegalEntityName,
     normalizeRolValue,
@@ -402,10 +403,15 @@ export function consolidateCorePillars(
             nextDigest.resolutionDate = resDate;
             setProv('sernageomin.resolutionDate', 'P4_INSTRUMENT', p4Instrument.casSha256);
         }
+        if (notifDate) {
+            nextSern.notificationDate = notifDate;
+            nextDigest.notificationDate = notifDate;
+            setProv('sernageomin.notificationDate', 'P4_INSTRUMENT', p4Instrument.casSha256);
+        }
         if (derivedInstExp.expiryDate) {
             nextSern.expiryDate = derivedInstExp.expiryDate;
             nextDigest.expiryDate = derivedInstExp.expiryDate;
-            nextDigest.expiryBasis = p4Digest?.expiryBasis || derivedInstExp.expiryBasis;
+            nextDigest.expiryBasis = derivedInstExp.expiryBasis;
             setProv('sernageomin.expiryDate', 'P4_INSTRUMENT', p4Instrument.casSha256);
         } else if (p4Digest?.expiryBasis) {
             nextDigest.expiryBasis = p4Digest.expiryBasis;
@@ -577,7 +583,7 @@ export function consolidateCorePillars(
             nextDigest.extractedMedia = p4Digest.extractedMedia;
         }
         if (Array.isArray(p4Digest?.concessionsCovered) && p4Digest.concessionsCovered.length > 0) {
-            nextDigest.concessionsCovered = p4Digest.concessionsCovered;
+            nextDigest.concessionsCovered = coalesceConcessionsCovered(p4Digest.concessionsCovered);
         }
 
         const p4ProjectCode = cleanString(p4Digest?.projectCode || p4Instrument.raw?.projectCode);
@@ -648,6 +654,43 @@ export function consolidateCorePillars(
             projectPatch.instrumentDigest = nextDigest;
         }
     } else {
+        const derivedExistingInst = deriveInstrumentExpiryDate({
+            explicitExpiryDate: existingSern.expiryDate ?? existingDigest.expiryDate ?? null,
+            resolutionDate: existingSern.resolutionDate ?? existingDigest.resolutionDate ?? null,
+            notificationDate:
+                existingSern.notificationDate ?? existingDigest.notificationDate ?? null,
+            usefulLifeYears:
+                existingDigest.usefulLifeYears ?? existingSern.usefulLifeYears ?? null,
+            rawText: cleanString(existingDigest.executiveSummary) || null,
+        });
+        if (derivedExistingInst.expiryDate) {
+            let instRepaired = false;
+            if (!cleanString(nextSern.expiryDate)) {
+                nextSern.expiryDate = derivedExistingInst.expiryDate;
+                instRepaired = true;
+            }
+            if (!cleanString(nextDigest.expiryDate)) {
+                nextDigest.expiryDate = derivedExistingInst.expiryDate;
+                instRepaired = true;
+            }
+            const prevBasis = cleanString(nextDigest.expiryBasis);
+            if (
+                nextDigest.instrumentCategory &&
+                (!prevBasis ||
+                    prevBasis === 'UNVERIFIED' ||
+                    prevBasis === 'RELATIVE_FROM_NOTIFICATION')
+            ) {
+                nextDigest.expiryBasis = derivedExistingInst.expiryBasis;
+                instRepaired = true;
+            }
+            if (instRepaired) {
+                projectPatch.sernageomin = nextSern;
+                if (nextDigest.instrumentCategory) {
+                    projectPatch.instrumentDigest = nextDigest;
+                }
+            }
+        }
+
         if (
             existingSern.closurePlanResolutionDate ||
             existingSern.closurePlanUsefulLifeYears ||
@@ -665,6 +708,10 @@ export function consolidateCorePillars(
             if (derivedClosure.expiryDate && !existingSern.closurePlanExpiryDate) {
                 nextSern.closurePlanExpiryDate = derivedClosure.expiryDate;
                 projectPatch.sernageomin = nextSern;
+                if (nextDigest.instrumentCategory && !nextDigest.closurePlanExpiryDate) {
+                    nextDigest.closurePlanExpiryDate = derivedClosure.expiryDate;
+                    projectPatch.instrumentDigest = nextDigest;
+                }
                 setProv('sernageomin.closurePlanExpiryDate', 'SYSTEM_DERIVED');
             }
         }
@@ -714,6 +761,119 @@ export function consolidateCorePillars(
                 projectPatch.sernageomin = nextSern;
                 setProv('instrumentDigest.instrumentCategory', 'SYSTEM_DERIVED');
             }
+        }
+    }
+
+    // Reparación y sincronización determinista sobre `nextDigest` (aplica también a fichas ya almacenadas)
+    if (Array.isArray(nextDigest.concessionsCovered) && nextDigest.concessionsCovered.length > 0) {
+        const coalesced = coalesceConcessionsCovered(nextDigest.concessionsCovered);
+        const changed =
+            coalesced.length !== nextDigest.concessionsCovered.length ||
+            JSON.stringify(coalesced) !== JSON.stringify(nextDigest.concessionsCovered);
+        nextDigest.concessionsCovered = coalesced;
+        if (changed && nextDigest.instrumentCategory) {
+            projectPatch.instrumentDigest = nextDigest;
+        }
+    }
+
+    if (nextDigest.instrumentCategory) {
+        const existingDeadlines: Array<Record<string, any>> = Array.isArray(
+            nextDigest.extractedDeadlines
+        )
+            ? nextDigest.extractedDeadlines.filter((d: unknown) => Boolean(d && typeof d === 'object'))
+            : [];
+        const baseDeadlines = existingDeadlines.filter((d) => {
+            const id = cleanString(d.deadlineId);
+            return (
+                id !== 'p8_dl_instrument_expiry' &&
+                id !== 'p8_dl_closure_plan_expiry' &&
+                id !== 'p8_dl_closure_plan_audit'
+            );
+        });
+        const syncedDeadlines = [...baseDeadlines];
+
+        const resolvedDigestExpiry = cleanString(nextDigest.expiryDate || nextSern.expiryDate);
+        if (resolvedDigestExpiry) {
+            const hasInstDeadline = syncedDeadlines.some((d) => {
+                const due = cleanString(d.dueDate).slice(0, 10);
+                if (due !== resolvedDigestExpiry.slice(0, 10)) return false;
+                const normLbl = stripAccentsUpper(d.label);
+                return (
+                    !normLbl.includes('CIERRE') &&
+                    !normLbl.includes('AUDITORIA') &&
+                    /(VENCIMIENTO|EXPIRACION|TERMINO|VIGENCIA|PEC|DECLARACION\s+MINERA|SERNAGEOMIN|RESOLUCION|PERMISO|INSTRUMENTO)/.test(
+                        normLbl
+                    )
+                );
+            });
+            if (!hasInstDeadline) {
+                syncedDeadlines.push({
+                    deadlineId: 'p8_dl_instrument_expiry',
+                    label:
+                        nextDigest.instrumentCategory === 'DECLARACION_MINERA'
+                            ? 'Vencimiento Declaración Minera SERNAGEOMIN'
+                            : 'Vencimiento PEC SERNAGEOMIN',
+                    dueDate: resolvedDigestExpiry.slice(0, 10),
+                    leadAlertDays: 90,
+                    consequence: 'Expiración de autorización de explotación SERNAGEOMIN.',
+                    sourcePage: 1,
+                });
+            }
+        }
+
+        const resolvedClosureExpiry = cleanString(
+            nextDigest.closurePlanExpiryDate || nextSern.closurePlanExpiryDate
+        );
+        if (resolvedClosureExpiry) {
+            const hasClosureDeadline = syncedDeadlines.some((d) => {
+                const due = cleanString(d.dueDate).slice(0, 10);
+                if (due !== resolvedClosureExpiry.slice(0, 10)) return false;
+                const normLbl = stripAccentsUpper(d.label);
+                return (
+                    !normLbl.includes('AUDITORIA') &&
+                    /(PLAN\s+DE\s+CIERRE|LEY\s*20\.?551|CIERRE)/.test(normLbl)
+                );
+            });
+            if (!hasClosureDeadline) {
+                syncedDeadlines.push({
+                    deadlineId: 'p8_dl_closure_plan_expiry',
+                    label: 'Vencimiento Plan de Cierre Ley 20.551',
+                    dueDate: resolvedClosureExpiry.slice(0, 10),
+                    leadAlertDays: 90,
+                    consequence: 'Expiración de vigencia del Plan de Cierre Ley 20.551 ante SERNAGEOMIN.',
+                    sourcePage: 1,
+                });
+            }
+        }
+
+        const resolvedClosureAudit = cleanString(
+            nextDigest.closurePlanAuditDueDate || nextSern.closurePlanAuditDueDate
+        );
+        if (resolvedClosureAudit) {
+            const hasAuditDeadline = syncedDeadlines.some((d) => {
+                const due = cleanString(d.dueDate).slice(0, 10);
+                if (due !== resolvedClosureAudit.slice(0, 10)) return false;
+                const normLbl = stripAccentsUpper(d.label);
+                return /(AUDITORIA|QUINQUENAL)/.test(normLbl);
+            });
+            if (!hasAuditDeadline) {
+                syncedDeadlines.push({
+                    deadlineId: 'p8_dl_closure_plan_audit',
+                    label: 'Auditoría Plan de Cierre Ley 20.551',
+                    dueDate: resolvedClosureAudit.slice(0, 10),
+                    leadAlertDays: 90,
+                    consequence: 'Vencimiento de auditoría periódica del Plan de Cierre Ley 20.551.',
+                    sourcePage: 1,
+                });
+            }
+        }
+
+        const deadlinesChanged =
+            syncedDeadlines.length !== existingDeadlines.length ||
+            JSON.stringify(syncedDeadlines) !== JSON.stringify(existingDeadlines);
+        if (deadlinesChanged || projectPatch.instrumentDigest) {
+            nextDigest.extractedDeadlines = syncedDeadlines;
+            projectPatch.instrumentDigest = nextDigest;
         }
     }
 

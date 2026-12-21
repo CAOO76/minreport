@@ -18,6 +18,12 @@ import {
 import { extractDigestExpiryIso, extractDigestMonthlyTms } from './offtake-helpers';
 import { DAY_MS, type EvaluatedComplianceAlert } from './types';
 
+const RESOLVED_ALERT_STATUSES = new Set(['RESOLVED', 'RESOLVED_BY_DOC', 'RESOLVED_AUTO']);
+
+export function isAlertStatusResolved(status?: string | null): boolean {
+    return RESOLVED_ALERT_STATUSES.has(String(status || '').trim().toUpperCase());
+}
+
 export function inferAlertKindFromRuleCode(ruleCode: string): PillarFindingKind {
     const code = String(ruleCode || '').trim().toUpperCase();
     if (
@@ -112,7 +118,7 @@ export function buildFindingsSummaryAndRealEligibility(params: {
     const primaryTenure = tenures[0]?.data || {};
     const legalDocuments = params.legalDocuments || [];
     const offtakeDigests = params.offtakeDigests || [];
-    const alerts = params.alerts || [];
+    const alerts = (params.alerts || []).filter((a) => !isAlertStatusResolved(a?.status));
     const normalizedStage = String(
         params.regulatoryStage ?? data.regulatoryStage ?? 'DESIGN_NO_EXPLOITATION'
     )
@@ -393,7 +399,8 @@ export function buildAlertsSummaryFromList(
         realEligibility?: OperationalEligibility;
     }
 ): ProjectAlertsSummary {
-    const sorted = sortAlertsForSummary(alerts);
+    const activeOnly = (alerts || []).filter((a) => !isAlertStatusResolved(a?.status));
+    const sorted = sortAlertsForSummary(activeOnly);
     let criticalCount = 0;
     let attentionCount = 0;
     let blockingCount = 0;
@@ -431,14 +438,50 @@ export function buildAlertsSummaryFromList(
             ? 'ELIGIBLE_WITH_GAPS'
             : 'ELIGIBLE');
 
-    const blockingReasons = sorted
-        .filter((a) => a.blocking)
-        .slice(0, 20)
-        .map((a) => ({
+    const blockingReasons: NonNullable<ProjectAlertsSummary['blockingReasons']> = [];
+    const seenBlockingKeys = new Set<string>();
+    for (const a of sorted) {
+        if (!(a.blocking || a.blockingOperation)) continue;
+        const codeUpper = String(a.ruleCode || '').trim().toUpperCase();
+        const titleTrimmed = a.title.slice(0, 240);
+        const tab = a.remediationTab || '';
+        const dueKey = a.dueDate || '';
+        const semanticKey = dueKey
+            ? `${codeUpper}|${tab}|${dueKey}`
+            : `${codeUpper}|${tab}|${titleTrimmed.trim().toUpperCase()}`;
+        if (seenBlockingKeys.has(semanticKey)) continue;
+        seenBlockingKeys.add(semanticKey);
+        blockingReasons.push({
             ruleCode: a.ruleCode,
-            title: a.title.slice(0, 240),
+            title: titleTrimmed,
             ...(a.remediationTab ? { remediationTab: a.remediationTab } : {}),
-        }));
+        });
+        if (blockingReasons.length >= 20) break;
+    }
+
+    const topAlerts: NonNullable<ProjectAlertsSummary['topAlerts']> = [];
+    const seenTopKeys = new Set<string>();
+    for (const a of sorted) {
+        const codeUpper = String(a.ruleCode || '').trim().toUpperCase();
+        const tab = a.remediationTab || '';
+        const dedupScope = a.dueDate || a.sourceEntityId || a.title.trim().toUpperCase();
+        const semanticKey = `${codeUpper}|${tab}|${dedupScope}`;
+        if (seenTopKeys.has(semanticKey) || seenTopKeys.has(`id:${a.alertId}`)) continue;
+        seenTopKeys.add(semanticKey);
+        seenTopKeys.add(`id:${a.alertId}`);
+        topAlerts.push({
+            alertId: a.alertId,
+            category: a.category,
+            ruleCode: a.ruleCode,
+            severity: a.severity,
+            blocking: Boolean(a.blocking || a.blockingOperation),
+            ...(a.remediationTab ? { remediationTab: a.remediationTab } : {}),
+            title: a.title,
+            dueDate: a.dueDate,
+            daysRemaining: a.daysRemaining,
+        });
+        if (topAlerts.length >= 6) break;
+    }
 
     return {
         openCount: sorted.length,
@@ -450,17 +493,7 @@ export function buildAlertsSummaryFromList(
         realEligibility,
         ...(extra?.findingsSummary ? { findingsSummary: extra.findingsSummary } : {}),
         blockingReasons,
-        topAlerts: sorted.slice(0, 6).map((a) => ({
-            alertId: a.alertId,
-            category: a.category,
-            ruleCode: a.ruleCode,
-            severity: a.severity,
-            blocking: a.blocking,
-            ...(a.remediationTab ? { remediationTab: a.remediationTab } : {}),
-            title: a.title,
-            dueDate: a.dueDate,
-            daysRemaining: a.daysRemaining,
-        })),
+        topAlerts,
         evaluatedAtMs,
     };
 }

@@ -1,6 +1,11 @@
 import type { DynamicFactSeverity } from '../../../contracts/mining-projects.contracts';
 import { parseChileanDateToIso } from '../ChileanLegalDateParser';
-import { formatDateIso, normalizeMiningText, parseDateUtcMs } from './alert-helpers';
+import {
+    formatChileanDateDdMmYyyy,
+    formatDateIso,
+    normalizeMiningText,
+    parseDateUtcMs,
+} from './alert-helpers';
 import { DAY_MS, type EvaluatedComplianceAlert, type TgrPatentTaxPeriodEvaluation } from './types';
 
 export function extractStringFact(facts: unknown, keywords: string[]): string {
@@ -240,7 +245,7 @@ export function evaluateTgrScopeAlerts(params: {
             paidYear > 0
                 ? tgrEval.daysRemaining
                 : Math.floor((Date.UTC(currentYear, 2, 31) - todayUtcMs) / DAY_MS);
-        const msg = `Patente Minera TGR vencida${suffix} (período ${overdueYear}, vencimiento ${dueIso}): recargo 100% Art. 149 y riesgo de remate judicial Art. 146; conserva Dominio Vigente.`;
+        const msg = `Patente Minera TGR vencida${suffix} (período ${overdueYear}, vencimiento ${formatChileanDateDdMmYyyy(dueIso)}): recargo 100% Art. 149 y riesgo de remate judicial Art. 146; conserva Dominio Vigente.`;
         pushAlert({
             alertId: `${prefix}_tgr_${overdueYear}_overdue`,
             tenantId,
@@ -269,7 +274,8 @@ export function evaluateTgrScopeAlerts(params: {
             eligibleSmallMining &&
             rebajadaRequestedYear < currentYear
         ) {
-            const msg = `Postulación Patente Minera Rebajada TGR (0,1 UTM/ha)${suffix} vence el 1 de marzo de ${currentYear}.`;
+            const rebajaDueIso = `${currentYear}-03-01`;
+            const msg = `Postulación Patente Minera Rebajada TGR (0,1 UTM/ha)${suffix} vence el ${formatChileanDateDdMmYyyy(rebajaDueIso)}.`;
             pushAlert({
                 alertId: `${prefix}_tgr_${currentYear}_rebaja_jan15`,
                 tenantId,
@@ -281,7 +287,7 @@ export function evaluateTgrScopeAlerts(params: {
                 remediationTab: 'PATENTE',
                 title: msg,
                 summary: msg,
-                dueDate: `${currentYear}-03-01`,
+                dueDate: rebajaDueIso,
                 daysRemaining: Math.floor((Date.UTC(currentYear, 2, 1) - todayUtcMs) / DAY_MS),
                 status: 'OPEN',
                 sourceRef,
@@ -293,7 +299,8 @@ export function evaluateTgrScopeAlerts(params: {
             eligibleSmallMining &&
             rebajadaRequestedYear < currentYear
         ) {
-            const msg = `Cierre inminente nómina Patente Minera Rebajada TGR${suffix} (1 de marzo de ${currentYear}).`;
+            const rebajaDueIso = `${currentYear}-03-01`;
+            const msg = `Cierre inminente nómina Patente Minera Rebajada TGR${suffix} (${formatChileanDateDdMmYyyy(rebajaDueIso)}).`;
             pushAlert({
                 alertId: `${prefix}_tgr_${currentYear}_rebaja_feb15`,
                 tenantId,
@@ -305,7 +312,7 @@ export function evaluateTgrScopeAlerts(params: {
                 remediationTab: 'PATENTE',
                 title: msg,
                 summary: msg,
-                dueDate: `${currentYear}-03-01`,
+                dueDate: rebajaDueIso,
                 daysRemaining: Math.floor((Date.UTC(currentYear, 2, 1) - todayUtcMs) / DAY_MS),
                 status: 'OPEN',
                 sourceRef,
@@ -316,7 +323,8 @@ export function evaluateTgrScopeAlerts(params: {
         if (tgrDaysRemaining >= 0 && tgrDaysRemaining <= 45) {
             const severity: DynamicFactSeverity = tgrDaysRemaining <= 15 ? 'CRITICAL' : 'ATTENTION';
             const ruleCode = tgrDaysRemaining <= 15 ? 'TGR_PATENT_DUE_15D' : 'TGR_PATENT_DUE_45D';
-            const msg = `Pago Patente Minera TGR${suffix} vence el 31 de marzo de ${currentYear} (restan ${tgrDaysRemaining} días).`;
+            const dueIso = `${currentYear}-03-31`;
+            const msg = `Pago Patente Minera TGR${suffix} vence el ${formatChileanDateDdMmYyyy(dueIso)} (restan ${tgrDaysRemaining} días).`;
             pushAlert({
                 alertId: `${prefix}_tgr_${currentYear}_due`,
                 tenantId,
@@ -328,7 +336,7 @@ export function evaluateTgrScopeAlerts(params: {
                 remediationTab: 'PATENTE',
                 title: msg,
                 summary: msg,
-                dueDate: `${currentYear}-03-31`,
+                dueDate: dueIso,
                 daysRemaining: tgrDaysRemaining,
                 status: 'OPEN',
                 sourceRef,

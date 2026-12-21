@@ -8,6 +8,7 @@ import {
     type EnamiReadinessItem,
 } from '../../contracts/mining-projects.contracts';
 import { AuditLedger } from '../../core/audit-ledger';
+import { formatChileanDateDdMmYyyy } from '../../core/mining/alerts/alert-helpers';
 import { StepUpOtpService } from '../../core/security/StepUpOtpService';
 import { extractClientIp, mutationRateLimiter } from '../../middleware/rateLimiter';
 import {
@@ -495,7 +496,7 @@ export function registerComplianceEnamiRoutes(router: Router): void {
                             : null,
                         expiryDate: earliestEnd,
                         detail: contractsValid
-                            ? `Título de explotación por terceros vigente hasta ${earliestEnd}.`
+                            ? `Título de explotación por terceros vigente hasta ${formatChileanDateDdMmYyyy(earliestEnd)}.`
                             : 'Falta contrato de arrendamiento/explotación vigente para pertenencia de tercero.',
                     });
                 }
@@ -564,7 +565,7 @@ export function registerComplianceEnamiRoutes(router: Router): void {
                 const padronDetailParts: string[] = [];
                 if (padronReady) {
                     padronDetailParts.push(
-                        `Padrón ENAMI activo (${padron.padronNumber || 'EMPADRONADO'}, vence ${padronExp}).`
+                        `Padrón ENAMI activo (${padron.padronNumber || 'EMPADRONADO'}, vence ${formatChileanDateDdMmYyyy(padronExp)}).`
                     );
                 } else {
                     padronDetailParts.push('Padrón Minero ENAMI no registrado o vencido.');
