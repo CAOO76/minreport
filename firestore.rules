@@ -2186,26 +2186,7 @@ service cloud.firestore {
         ('scope' in resource.data && resource.data.scope in ['GLOBAL_OEM', 'SYMBOLOGY_MASTER']) ||
         canReadTenantDoc(resource.data)
       );
-      allow create: if isValidOpermaqPayload(request.resource.data) && (
-        isSystemPrivileged() ||
-        (
-          isAuthenticated() &&
-          docTenantId(request.resource.data) is string &&
-          isAccountMember(docTenantId(request.resource.data)) &&
-          (!('scope' in request.resource.data) || request.resource.data.scope == 'TENANT_PRIVATE')
-        )
-      );
-      allow update: if isValidOpermaqPayload(request.resource.data) && (
-        isSystemPrivileged() ||
-        (
-          isAuthenticated() &&
-          docTenantId(resource.data) is string &&
-          isAccountMember(docTenantId(resource.data)) &&
-          docTenantId(request.resource.data) == docTenantId(resource.data) &&
-          (!('scope' in request.resource.data) || request.resource.data.scope == 'TENANT_PRIVATE')
-        )
-      );
-      allow delete: if isAdmin();
+      allow write: if false;
     }
 
     match /commons_airlock_queue/{queueId} {

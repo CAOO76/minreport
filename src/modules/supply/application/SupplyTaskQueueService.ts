@@ -52,26 +52,32 @@ const pendingLocalPromises = new Set<Promise<void>>();
 function resolveEffectiveRuntimeConfig(): {
     nodeEnv: string;
     gcpProjectId: string;
-    gcpLocation: string;
+    cloudTasksLocation: string;
     queueName: string;
     workerServiceUrl: string;
     workerSaEmail: string;
 } {
     const nodeEnv = (process.env.NODE_ENV || env.NODE_ENV || 'development').trim();
     const gcpProjectId = (process.env.GCP_PROJECT_ID || env.GCP_PROJECT_ID || '').trim();
-    const gcpLocation = (process.env.GCP_LOCATION || env.GCP_LOCATION || 'southamerica-west1').trim();
+    const cloudTasksLocation = (
+        process.env.CLOUD_TASKS_LOCATION ||
+        env.CLOUD_TASKS_LOCATION ||
+        'southamerica-east1'
+    ).trim();
     const queueName = (
         process.env.SUPPLY_CLOUD_TASKS_QUEUE ||
         env.SUPPLY_CLOUD_TASKS_QUEUE ||
         'supply-whatsapp-queue'
     ).trim();
-    const workerServiceUrl = (process.env.WORKER_SERVICE_URL || env.WORKER_SERVICE_URL || '').trim();
+    const workerServiceUrl = (process.env.WORKER_SERVICE_URL || env.WORKER_SERVICE_URL || '')
+        .trim()
+        .replace(/\/+$/, '');
     const workerSaEmail = (process.env.WORKER_SA_EMAIL || env.WORKER_SA_EMAIL || '').trim();
 
     return {
         nodeEnv,
         gcpProjectId,
-        gcpLocation,
+        cloudTasksLocation,
         queueName,
         workerServiceUrl,
         workerSaEmail,
@@ -174,10 +180,10 @@ export class SupplyTaskQueueService {
                 if (!tasksClient) tasksClient = new CloudTasksClient();
                 const queuePath = tasksClient.queuePath(
                     cfg.gcpProjectId,
-                    cfg.gcpLocation,
+                    cfg.cloudTasksLocation,
                     cfg.queueName
                 );
-                const targetUrl = `${cfg.workerServiceUrl.replace(/\/+$/, '')}/api/supply/whatsapp/worker/inbound`;
+                const targetUrl = `${cfg.workerServiceUrl}/api/supply/whatsapp/worker/inbound`;
 
                 const [created] = await tasksClient.createTask({
                     parent: queuePath,
@@ -251,10 +257,10 @@ export class SupplyTaskQueueService {
                 if (!tasksClient) tasksClient = new CloudTasksClient();
                 const queuePath = tasksClient.queuePath(
                     cfg.gcpProjectId,
-                    cfg.gcpLocation,
+                    cfg.cloudTasksLocation,
                     cfg.queueName
                 );
-                const targetUrl = `${cfg.workerServiceUrl.replace(/\/+$/, '')}/api/supply/whatsapp/worker/flush`;
+                const targetUrl = `${cfg.workerServiceUrl}/api/supply/whatsapp/worker/flush`;
                 const scheduleSeconds = Math.max(
                     Math.floor(Date.now() / 1000) + 1,
                     Math.ceil(effectiveScheduleMs / 1000)

@@ -4,6 +4,7 @@ import { User, onAuthStateChanged, signOut as firebaseSignOut } from 'firebase/a
 import { doc, onSnapshot } from 'firebase/firestore';
 import { auth, db } from '../config/firebase';
 import { clearOfflineSessionSnapshot } from '../core/offline/OfflineSessionVault';
+import { purgePrivateTenantCaches } from '../components/common/SecureCasThumbnail';
 import type { UserProfile, Account } from '../../../src/types/auth';
 
 interface AuthContextType {
@@ -106,6 +107,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const [isMfaVerified, setIsMfaVerified] = useState<boolean>(false);
     const [sessionNonce, setSessionNonce] = useState<string>('');
     const activeAccountIdRef = useRef<string | null>(null);
+    const prevActiveAccountIdRef = useRef<string | null>(null);
 
     // 1. Escucha de estado Firebase Auth
     useEffect(() => {
@@ -259,6 +261,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     // 5. Suscripción al documento `/accounts/{activeAccountId}`
     useEffect(() => {
+        const prevTenantId = prevActiveAccountIdRef.current;
+        if (prevTenantId && prevTenantId !== activeAccountId) {
+            void purgePrivateTenantCaches();
+        }
+        prevActiveAccountIdRef.current = activeAccountId;
+
         if (!activeAccountId) {
             setCurrentAccount(null);
             return;
@@ -320,6 +328,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 localStorage.removeItem('minreport_active_account_id');
             }
             await clearOfflineSessionSnapshot();
+            await purgePrivateTenantCaches();
             setIsMfaVerified(false);
             await firebaseSignOut(auth);
         } catch (error) {

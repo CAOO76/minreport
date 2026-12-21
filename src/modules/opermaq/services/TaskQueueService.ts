@@ -33,6 +33,8 @@ const pendingLocalQueue: HuntTaskPayload[] = [];
 const MAX_CONCURRENT_LOCAL_HUNTS = 2;
 let runningLocalWorkersCount = 0;
 let watchdogStarted = false;
+let watchdogInitTimer: NodeJS.Timeout | null = null;
+let watchdogInterval: NodeJS.Timeout | null = null;
 let recoveryInFlight = false;
 
 export function buildHuntTaskId(globalAssetId: string, pillarId: string, itemId: string): string {
@@ -201,12 +203,18 @@ export async function enqueueItemHuntTask(
     if (env.NODE_ENV === 'production' && env.WORKER_SERVICE_URL && env.WORKER_SA_EMAIL) {
         try {
             if (!tasksClient) tasksClient = new CloudTasksClient();
+            const tasksLocation = (
+                process.env.CLOUD_TASKS_LOCATION ||
+                env.CLOUD_TASKS_LOCATION ||
+                'southamerica-east1'
+            ).trim();
+            const normalizedWorkerUrl = env.WORKER_SERVICE_URL.trim().replace(/\/+$/, '');
             const queuePath = tasksClient.queuePath(
                 env.GCP_PROJECT_ID,
-                env.GCP_LOCATION,
+                tasksLocation,
                 env.CLOUD_TASKS_QUEUE
             );
-            const targetUrl = `${env.WORKER_SERVICE_URL.replace(/\/+$/, '')}/api/vault/worker/hunt-task`;
+            const targetUrl = `${normalizedWorkerUrl}/api/vault/worker/hunt-task`;
 
             await tasksClient.createTask({
                 parent: queuePath,
@@ -218,7 +226,7 @@ export async function enqueueItemHuntTask(
                         body: Buffer.from(JSON.stringify(fullPayload)).toString('base64'),
                         oidcToken: {
                             serviceAccountEmail: env.WORKER_SA_EMAIL,
-                            audience: env.WORKER_SERVICE_URL,
+                            audience: normalizedWorkerUrl,
                         },
                     },
                 },
@@ -329,16 +337,36 @@ export async function recoverAndResumeOrphanedHuntTasks(): Promise<number> {
 export function startHuntTaskWatchdog(): void {
     if (watchdogStarted) return;
     watchdogStarted = true;
-    setTimeout(() => {
+    watchdogInitTimer = setTimeout(() => {
+        watchdogInitTimer = null;
         void recoverAndResumeOrphanedHuntTasks();
     }, 1500);
-    setInterval(() => {
+    if (typeof watchdogInitTimer.unref === 'function') {
+        watchdogInitTimer.unref();
+    }
+    watchdogInterval = setInterval(() => {
         void recoverAndResumeOrphanedHuntTasks();
-    }, 30_000).unref();
+    }, 30_000);
+    if (typeof watchdogInterval.unref === 'function') {
+        watchdogInterval.unref();
+    }
+}
+
+export function stopHuntTaskWatchdog(): void {
+    if (watchdogInitTimer) {
+        clearTimeout(watchdogInitTimer);
+        watchdogInitTimer = null;
+    }
+    if (watchdogInterval) {
+        clearInterval(watchdogInterval);
+        watchdogInterval = null;
+    }
+    watchdogStarted = false;
 }
 
 export async function verifyCloudTasksOidc(req: Request, res: Response, next: NextFunction) {
-    if (process.env.TASKS_EMULATOR === 'true' && env.NODE_ENV !== 'production') {
+    const nodeEnv = (process.env.NODE_ENV || env.NODE_ENV || 'development').trim();
+    if (process.env.TASKS_EMULATOR === 'true' && nodeEnv !== 'production') {
         const providedWorkerHeader =
             typeof req.headers['x-minreport-local-worker'] === 'string'
                 ? req.headers['x-minreport-local-worker'].trim()
@@ -360,14 +388,32 @@ export async function verifyCloudTasksOidc(req: Request, res: Response, next: Ne
         return res.status(401).json({ error: 'Token OIDC de Cloud Tasks requerido.' });
     }
 
+    const workerServiceUrl = (process.env.WORKER_SERVICE_URL || env.WORKER_SERVICE_URL || '')
+        .trim()
+        .replace(/\/+$/, '');
+    const workerSaEmail = (process.env.WORKER_SA_EMAIL || env.WORKER_SA_EMAIL || '').trim();
+
+    if (!workerServiceUrl || !workerSaEmail) {
+        return res.status(403).json({
+            error: 'Configuración OIDC de worker (WORKER_SERVICE_URL / WORKER_SA_EMAIL) ausente.',
+            code: 'WORKER_OIDC_MISCONFIGURED',
+        });
+    }
+
     try {
         const idToken = authHeader.slice(7).trim();
+        if (!idToken) {
+            return res.status(401).json({ error: 'Token OIDC vacío.' });
+        }
         const ticket = await oauthClient.verifyIdToken({
             idToken,
-            audience: env.WORKER_SERVICE_URL,
+            audience: workerServiceUrl,
         });
         const payload = ticket.getPayload();
-        if (env.WORKER_SA_EMAIL && payload?.email !== env.WORKER_SA_EMAIL) {
+        if (!payload || payload.email_verified !== true) {
+            return res.status(403).json({ error: 'Service Account OIDC sin correo verificado.' });
+        }
+        if (String(payload.email || '').trim().toLowerCase() !== workerSaEmail.toLowerCase()) {
             return res.status(403).json({ error: 'Service Account OIDC no autorizada.' });
         }
         return next();

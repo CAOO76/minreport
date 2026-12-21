@@ -503,14 +503,33 @@ export class CasStorageService {
         }
 
         try {
-            // En TENANT_PRIVATE consultar por `tenantId` (índice simple sin requerir índice compuesto)
-            // y verificar frontera de scope+tenantId+projectId también en memoria (defensa en profundidad).
-            const query: FirebaseFirestore.Query =
-                scope === 'TENANT_PRIVATE'
-                    ? db.collection(this.REGISTRY_COLLECTION).where('tenantId', '==', cleanTenant)
-                    : db.collection(this.REGISTRY_COLLECTION).where('scope', '==', scope);
+            // Alineado a los índices compuestos `(tenantId, scope, projectId, variant)` y `(scope, ...)`,
+            // con fallback seguro a predicado simple si un mock en tests no soporta encadenar `.where()`
+            // o aún no existe el índice en emulador.
+            let snap: FirebaseFirestore.QuerySnapshot | null = null;
+            try {
+                let compositeQuery: FirebaseFirestore.Query =
+                    scope === 'TENANT_PRIVATE'
+                        ? db
+                              .collection(this.REGISTRY_COLLECTION)
+                              .where('tenantId', '==', cleanTenant)
+                              .where('scope', '==', scope)
+                        : db.collection(this.REGISTRY_COLLECTION).where('scope', '==', scope);
+                if (scope === 'TENANT_PRIVATE' && cleanProjectId) {
+                    compositeQuery = compositeQuery.where('projectId', '==', cleanProjectId);
+                }
+                if (variant) {
+                    compositeQuery = compositeQuery.where('variant', '==', variant);
+                }
+                snap = await compositeQuery.limit(150).get();
+            } catch {
+                const fallbackQuery: FirebaseFirestore.Query =
+                    scope === 'TENANT_PRIVATE'
+                        ? db.collection(this.REGISTRY_COLLECTION).where('tenantId', '==', cleanTenant)
+                        : db.collection(this.REGISTRY_COLLECTION).where('scope', '==', scope);
+                snap = await fallbackQuery.limit(150).get();
+            }
 
-            const snap = await query.limit(150).get();
             for (const docSnap of snap.docs) {
                 const d = docSnap.data() || {};
                 const docScope = String(d.scope || '').trim().toUpperCase();
@@ -575,11 +594,25 @@ export class CasStorageService {
         }
 
         try {
-            const snap = await db
-                .collection(this.REGISTRY_COLLECTION)
-                .where('rawInputSha256', '==', cleanRawHash)
-                .limit(20)
-                .get();
+            // Alineado al índice compuesto `(scope, tenantId, rawInputSha256)`, con fallback seguro
+            // si un mock en tests no soporta encadenar múltiples `.where()` o falta índice en emulador.
+            let snap: FirebaseFirestore.QuerySnapshot | null = null;
+            try {
+                let compositeQuery: FirebaseFirestore.Query = db
+                    .collection(this.REGISTRY_COLLECTION)
+                    .where('scope', '==', scope);
+                if (scope === 'TENANT_PRIVATE') {
+                    compositeQuery = compositeQuery.where('tenantId', '==', cleanTenant);
+                }
+                compositeQuery = compositeQuery.where('rawInputSha256', '==', cleanRawHash);
+                snap = await compositeQuery.limit(20).get();
+            } catch {
+                snap = await db
+                    .collection(this.REGISTRY_COLLECTION)
+                    .where('rawInputSha256', '==', cleanRawHash)
+                    .limit(20)
+                    .get();
+            }
 
             for (const docSnap of snap.docs) {
                 const d = docSnap.data() || {};
@@ -852,7 +885,7 @@ export class CasStorageService {
             ? 'private, max-age=3600'
             : isStrictNoStorePrivate
             ? 'private, no-store'
-            : 'private, max-age=86400, immutable';
+            : 'private, max-age=3600';
 
         const bucket = storage.bucket();
         const file = bucket.file(storagePath);

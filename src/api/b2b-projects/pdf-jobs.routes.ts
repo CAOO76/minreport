@@ -3,6 +3,8 @@ import { db } from '../../config/firebase';
 import {
     executePdfIngestionWorkerTask,
     getPdfIngestionJob,
+    markPdfIngestionTaskDedupCompleted,
+    releasePdfIngestionTaskDedupOnFailure,
     retryFailedWindows,
     verifyPdfIngestionWorkerOidc,
 } from '../../core/mining/pdf-ingestion/PdfIngestionJobService';
@@ -21,34 +23,101 @@ import {
  * - Consulta y reintento selectivo de ventanas fallidas (`GET/POST /projects/:projectId/pdf-jobs/:jobId`).
  */
 
+export async function handlePdfIngestionWorkerRequest(
+    req: Request,
+    res: Response,
+    deps?: {
+        db?: any;
+        executeTask?: typeof executePdfIngestionWorkerTask;
+    }
+): Promise<Response> {
+    const taskNameHeader = req.headers['x-cloudtasks-taskname'];
+    const taskName = typeof taskNameHeader === 'string' ? taskNameHeader.trim() : '';
+    const retryHeader = req.headers['x-cloudtasks-taskretrycount'];
+    const retryCount =
+        typeof retryHeader === 'string' && /^\d+$/.test(retryHeader.trim())
+            ? Number(retryHeader.trim())
+            : 0;
+    const effectiveDb = deps?.db ?? db;
+    const runTask = deps?.executeTask ?? executePdfIngestionWorkerTask;
+
+    try {
+        const parsed = PdfIngestionWorkerTaskPayloadSchema.safeParse(req.body || {});
+        if (!parsed.success) {
+            return res.status(400).json({
+                error: 'Payload de tarea de ingesta PDF inválido.',
+                code: 'INVALID_PDF_WORKER_PAYLOAD',
+            });
+        }
+        const rawWindowIndex = (req.body as any)?.windowIndex;
+        const parsedWindowIndex =
+            typeof rawWindowIndex === 'number' &&
+            Number.isInteger(rawWindowIndex) &&
+            rawWindowIndex >= 0 &&
+            rawWindowIndex <= 10_000
+                ? rawWindowIndex
+                : undefined;
+
+        const job = await runTask(
+            {
+                ...parsed.data,
+                ...(parsedWindowIndex !== undefined ? { windowIndex: parsedWindowIndex } : {}),
+            },
+            {
+                db: effectiveDb,
+                taskName: taskName || undefined,
+                retryCount,
+            }
+        );
+
+        if (job.status === 'FAILED') {
+            await releasePdfIngestionTaskDedupOnFailure(taskName, effectiveDb);
+            return res.status(503).json({
+                success: false,
+                retryable: true,
+                jobId: job.jobId,
+                status: job.status,
+                pagesTotal: job.pagesTotal,
+                pagesDigested: job.pagesDigested,
+                pagesFailed: job.pagesFailed,
+                failedWindowRanges: job.failedWindowRanges,
+                truncatedCollections: job.truncatedCollections,
+                error: job.error || 'PDF_INGESTION_TRANSIENT_FAILURE',
+            });
+        }
+
+        await markPdfIngestionTaskDedupCompleted(taskName, effectiveDb);
+        return res.status(200).json({
+            success: true,
+            jobId: job.jobId,
+            status: job.status,
+            pagesTotal: job.pagesTotal,
+            pagesDigested: job.pagesDigested,
+            pagesFailed: job.pagesFailed,
+            failedWindowRanges: job.failedWindowRanges,
+            truncatedCollections: job.truncatedCollections,
+        });
+    } catch (err: any) {
+        await releasePdfIngestionTaskDedupOnFailure(taskName, effectiveDb);
+        const explicitStatus = typeof err?.statusCode === 'number' ? err.statusCode : undefined;
+        if (explicitStatus && explicitStatus >= 400 && explicitStatus < 500) {
+            return sendSafePdfExtractionError(res, 'internal/pdf-ingestion-worker', err);
+        }
+        console.error('[B2B-PROJECTS] internal/pdf-ingestion-worker retryable error:', err);
+        return res.status(503).json({
+            success: false,
+            retryable: true,
+            error: 'Fallo transitorio procesando documento PDF; se reintentará automáticamente.',
+            code: 'PDF_INGESTION_RETRYABLE_ERROR',
+        });
+    }
+}
+
 export function registerPdfIngestionWorkerRoute(router: Router): void {
     router.post(
         '/internal/pdf-ingestion-worker',
         verifyPdfIngestionWorkerOidc,
-        async (req: Request, res: Response) => {
-            try {
-                const parsed = PdfIngestionWorkerTaskPayloadSchema.safeParse(req.body || {});
-                if (!parsed.success) {
-                    return res.status(400).json({
-                        error: 'Payload de tarea de ingesta PDF inválido.',
-                        code: 'INVALID_PDF_WORKER_PAYLOAD',
-                    });
-                }
-                const job = await executePdfIngestionWorkerTask(parsed.data, { db });
-                return res.status(200).json({
-                    success: true,
-                    jobId: job.jobId,
-                    status: job.status,
-                    pagesTotal: job.pagesTotal,
-                    pagesDigested: job.pagesDigested,
-                    pagesFailed: job.pagesFailed,
-                    failedWindowRanges: job.failedWindowRanges,
-                    truncatedCollections: job.truncatedCollections,
-                });
-            } catch (err: any) {
-                return sendSafePdfExtractionError(res, 'internal/pdf-ingestion-worker', err);
-            }
-        }
+        (req: Request, res: Response) => handlePdfIngestionWorkerRequest(req, res)
     );
 }
 

@@ -149,6 +149,20 @@
       ]
     },
     {
+      "collectionGroup": "audit_ledger",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "shardId",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "timestamp",
+          "order": "DESCENDING"
+        }
+      ]
+    },
+    {
       "collectionGroup": "tenant_assets",
       "queryScope": "COLLECTION",
       "fields": [
@@ -384,6 +398,88 @@
           }
         }
       ]
+    },
+    {
+      "collectionGroup": "pdf_ingestion_jobs",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "status",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "updatedAtMs",
+          "order": "ASCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "media_registry",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "tenantId",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "scope",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "projectId",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "variant",
+          "order": "ASCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "media_registry",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "scope",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "tenantId",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "rawInputSha256",
+          "order": "ASCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "knowledge_contributions",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "global_asset_id",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "file_sha256",
+          "order": "ASCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "benchmark_events",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "target_canonical_id",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "metric_kind",
+          "order": "ASCENDING"
+        }
+      ]
     }
   ],
   "fieldOverrides": [
@@ -494,6 +590,12 @@
     {
       "collectionGroup": "supply_conversation_turns",
       "fieldPath": "ttlExpiresAt",
+      "ttl": true,
+      "indexes": []
+    },
+    {
+      "collectionGroup": "pdf_ingestion_jobs",
+      "fieldPath": "expiresAt",
       "ttl": true,
       "indexes": []
     }

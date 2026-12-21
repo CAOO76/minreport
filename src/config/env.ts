@@ -20,8 +20,24 @@ const envSchema = z.object({
     MINREPORT_RELEASE_STAGE: z.enum(['DEV_PRIVATE', 'FULL']).default('FULL'),
     GCP_PROJECT_ID: z.string().default('minreport-8f2a8'),
     GCP_LOCATION: z.string().default('southamerica-west1'),
+    VERTEX_AI_LOCATION: z
+        .string()
+        .optional()
+        .transform((val) => val?.trim() || 'global'),
+    CLOUD_TASKS_LOCATION: z
+        .string()
+        .optional()
+        .transform((val) => val?.trim() || 'southamerica-east1'),
     STORAGE_BUCKET: z.string().default('minreport-8f2a8.firebasestorage.app'),
     CLOUD_TASKS_QUEUE: z.string().default('opermaq-hunt-queue'),
+    PDF_INGESTION_QUEUE: z
+        .string()
+        .optional()
+        .transform((val) => val?.trim() || 'pdf-ingestion-queue'),
+    TRUST_PROXY_HOPS: z
+        .string()
+        .optional()
+        .transform((val) => val?.trim() || '2'),
     SUPPLY_CLOUD_TASKS_QUEUE: z
         .string()
         .optional()
@@ -62,6 +78,83 @@ if (!parsedEnv.success) {
 }
 
 export const env = parsedEnv.data;
+
+/**
+ * Validación fail-fast de entorno de producción (NUNCA ejecutar `process.exit(1)` al importar `env.ts`,
+ * para no romper tests que mutan `process.env.NODE_ENV = 'production'` dinámicamente).
+ * Invocar únicamente desde el arranque del servidor (`src/index.ts`).
+ */
+export function assertProductionRuntimeEnv(
+    envOverrides?: Partial<Record<string, string | undefined>>
+): void {
+    const readVal = (key: keyof typeof env | string): string => {
+        if (envOverrides && Object.prototype.hasOwnProperty.call(envOverrides, key)) {
+            return String(envOverrides[key] ?? '').trim();
+        }
+        const fromProcess = process.env[key];
+        if (fromProcess !== undefined) return String(fromProcess).trim();
+        return String((env as Record<string, unknown>)[key] ?? '').trim();
+    };
+
+    if (readVal('NODE_ENV') !== 'production') {
+        return;
+    }
+
+    const errors: string[] = [];
+
+    const workerUrl = readVal('WORKER_SERVICE_URL');
+    if (!workerUrl) {
+        errors.push('WORKER_SERVICE_URL es obligatorio en producción.');
+    } else if (!workerUrl.startsWith('https://')) {
+        errors.push(`WORKER_SERVICE_URL debe usar https:// (recibido: ${workerUrl}).`);
+    } else if (/\/+$/.test(workerUrl)) {
+        errors.push(`WORKER_SERVICE_URL no debe terminar con "/" (recibido: ${workerUrl}).`);
+    } else {
+        try {
+            const parsedUrl = new URL(workerUrl);
+            if (parsedUrl.protocol !== 'https:') {
+                errors.push(`WORKER_SERVICE_URL debe tener protocolo https: (recibido: ${workerUrl}).`);
+            }
+        } catch {
+            errors.push(`WORKER_SERVICE_URL no es una URL válida (recibido: ${workerUrl}).`);
+        }
+    }
+
+    const workerSaEmail = readVal('WORKER_SA_EMAIL');
+    if (!workerSaEmail || !workerSaEmail.includes('@')) {
+        errors.push('WORKER_SA_EMAIL es obligatorio y debe ser un correo de Service Account válido.');
+    }
+
+    const useVertexAi = readVal('USE_VERTEX_AI');
+    if (useVertexAi !== 'true') {
+        errors.push(`USE_VERTEX_AI debe ser "true" en producción (recibido: ${useVertexAi || '<vacío>'}).`);
+    }
+
+    const vertexAiLocation = readVal('VERTEX_AI_LOCATION');
+    if (!vertexAiLocation) {
+        errors.push('VERTEX_AI_LOCATION no puede estar vacío en producción.');
+    }
+
+    const cloudTasksLocation = readVal('CLOUD_TASKS_LOCATION');
+    if (!cloudTasksLocation) {
+        errors.push('CLOUD_TASKS_LOCATION no puede estar vacío en producción.');
+    } else if (cloudTasksLocation.toLowerCase() === 'southamerica-west1') {
+        errors.push(
+            'CLOUD_TASKS_LOCATION="southamerica-west1" no está soportado por Google Cloud Tasks; use "southamerica-east1".'
+        );
+    }
+
+    const pdfQueue = readVal('PDF_INGESTION_QUEUE');
+    if (!pdfQueue) {
+        errors.push('PDF_INGESTION_QUEUE no puede estar vacío en producción.');
+    }
+
+    if (errors.length > 0) {
+        throw new Error(
+            `[CONFIG] Configuración de producción inválida:\n- ${errors.join('\n- ')}`
+        );
+    }
+}
 
 export function isDevPrivateReleaseStage(): boolean {
     return (

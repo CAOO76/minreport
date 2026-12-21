@@ -1,6 +1,7 @@
 import { createHash } from 'crypto';
 import { GoogleGenAI, ThinkingLevel as GenAIThinkingLevel, Type } from '@google/genai';
 import { z } from 'zod';
+import { env } from '../config/env';
 import { db } from '../config/firebase';
 import {
     resolveActiveGeminiKeyProfile,
@@ -236,7 +237,7 @@ function normalizeSwarmModelSlug(rawSlug: string | undefined, fallback: string):
     return clean;
 }
 
-export const SWARM_MODELS: Record<SwarmTier, string> = {
+export const SWARM_MODELS: Readonly<Record<SwarmTier, string>> = Object.freeze({
     PRIMARY: normalizeSwarmModelSlug(
         process.env.PREMIUM_GEMINI_MODEL || process.env.GEMINI_PRO_MODEL,
         'gemini-3.1-pro-preview'
@@ -249,7 +250,21 @@ export const SWARM_MODELS: Record<SwarmTier, string> = {
         process.env.LITE_GEMINI_MODEL || process.env.GEMINI_FLASH_LITE_MODEL,
         'gemini-3.5-flash-lite'
     ),
-};
+});
+
+export const ALLOWED_VERTEX_AI_LOCATIONS: ReadonlySet<string> = new Set([
+    'global',
+    'southamerica-west1',
+]);
+
+/**
+ * Resuelve la ubicación efectiva para Vertex AI (Opción 1A: `global` por defecto para Gemini 3.x,
+ * respetando override dinámico de `process.env.VERTEX_AI_LOCATION` en tests o staging).
+ * La residencia de datos/cómputo se mantiene siempre en `GCP_LOCATION=southamerica-west1`.
+ */
+export function resolveEffectiveVertexAiLocation(): string {
+    return (process.env.VERTEX_AI_LOCATION || env.VERTEX_AI_LOCATION || 'global').trim() || 'global';
+}
 
 export const DECISION_MODEL =
     (process.env.GEMINI_DECISION_MODEL || 'gemini-decision-1').trim() || 'gemini-decision-1';
@@ -541,7 +556,7 @@ export class ResilientAIClient {
             totalErrors: Math.max(runtimeTelemetry.totalErrors, persistedErrors),
             gatewayConfigured: Boolean(process.env.AI_GATEWAY_BASE_URL),
             activeKeyProfile,
-            region: process.env.VERTEX_AI_LOCATION || process.env.GCP_LOCATION || 'southamerica-west1',
+            region: resolveEffectiveVertexAiLocation(),
             updatedAt: new Date().toISOString(),
             tiers: {
                 PRIMARY: formatTier('PRIMARY'),
@@ -584,7 +599,7 @@ export class ResilientAIClient {
                     decisionsCalls: runtimeDecisionStats.calls,
                     decisionsCacheHits: runtimeDecisionStats.cacheHits,
                     decisionsFallbackCalls: runtimeDecisionStats.fallbackCalls,
-                    region: process.env.VERTEX_AI_LOCATION || process.env.GCP_LOCATION || 'southamerica-west1',
+                    region: resolveEffectiveVertexAiLocation(),
                     updatedAt: new Date().toISOString(),
                 },
                 { merge: true }
@@ -705,7 +720,7 @@ export class ResilientAIClient {
         }
 
         const useVertexAi = process.env.USE_VERTEX_AI === 'true';
-        const vertexLocation = (process.env.VERTEX_AI_LOCATION || 'southamerica-west1').trim();
+        const vertexLocation = resolveEffectiveVertexAiLocation();
         const isTenantPrivateInference = Boolean(
             req &&
                 (req.dataClassification === 'TENANT_PRIVATE' ||
@@ -718,13 +733,13 @@ export class ResilientAIClient {
         if (isTenantPrivateInference) {
             if (!useVertexAi) {
                 throw new AISwarmUnavailableError(
-                    '[LEY 21.719 / CDPA] Inferencias TENANT_PRIVATE o multimodales con datos de cliente en producción exigen Vertex AI en southamerica-west1 (USE_VERTEX_AI=true).',
+                    '[LEY 21.719 / CDPA] Inferencias TENANT_PRIVATE o multimodales con datos de cliente en producción exigen Vertex AI (USE_VERTEX_AI=true).',
                     'CDPA_REQUIRED_IN_PRODUCTION'
                 );
             }
-            if (vertexLocation !== 'southamerica-west1') {
+            if (!ALLOWED_VERTEX_AI_LOCATIONS.has(vertexLocation)) {
                 throw new AISwarmUnavailableError(
-                    `[LEY 21.719 / CDPA] Región Vertex AI no soberana (${vertexLocation}). En producción se exige southamerica-west1.`,
+                    `[LEY 21.719 / CDPA] Región Vertex AI no autorizada (${vertexLocation}). En producción se exige global o southamerica-west1.`,
                     'CDPA_REQUIRED_IN_PRODUCTION'
                 );
             }
@@ -732,9 +747,9 @@ export class ResilientAIClient {
         }
 
         if (useVertexAi) {
-            if (vertexLocation !== 'southamerica-west1') {
+            if (!ALLOWED_VERTEX_AI_LOCATIONS.has(vertexLocation)) {
                 throw new AISwarmUnavailableError(
-                    `[LEY 21.719 / CDPA] Región Vertex AI no soberana (${vertexLocation}). En producción se exige southamerica-west1.`,
+                    `[LEY 21.719 / CDPA] Región Vertex AI no autorizada (${vertexLocation}). En producción se exige global o southamerica-west1.`,
                     'CDPA_REQUIRED_IN_PRODUCTION'
                 );
             }
@@ -762,8 +777,8 @@ export class ResilientAIClient {
         const httpOptions = gatewayBaseUrl ? { baseUrl: gatewayBaseUrl } : undefined;
 
         if (process.env.USE_VERTEX_AI === 'true') {
-            const project = process.env.GCP_PROJECT_ID || 'minreport-8f2a8';
-            const location = 'southamerica-west1';
+            const project = process.env.GCP_PROJECT_ID || env.GCP_PROJECT_ID || 'minreport-8f2a8';
+            const location = resolveEffectiveVertexAiLocation();
             const vertexKey = `vertex:${project}:${location}:${gatewayBaseUrl}`;
             if (!cachedGenAIClient || cachedGenAIClient.key !== vertexKey) {
                 cachedGenAIClient = {
@@ -1594,7 +1609,7 @@ export class ResilientAIClient {
                         );
                     }
 
-                    // Autocuración Evergreen: si la API de Google indica un slug de reemplazo directo ("use models/<nuevo>"), adoptarlo en caliente
+                    // Resolución local por request (cero mutación global de SWARM_MODELS): si Google indica un slug de reemplazo directo, usarlo solo en esta solicitud
                     const suggestedModelMatch = msg.match(/use models\/([a-zA-Z0-9._-]+)/i);
                     if (
                         (msg.includes('NOT_FOUND') || msg.includes('no longer available')) &&
@@ -1603,12 +1618,14 @@ export class ResilientAIClient {
                         suggestedModelMatch[1] !== modelName
                     ) {
                         const replacementModel = suggestedModelMatch[1].trim();
-                        console.info(
-                            `[SWARM-IA] Autocuración Evergreen en ${tier}: actualizando ${modelName} -> ${replacementModel}`
-                        );
-                        SWARM_MODELS[tier] = replacementModel;
-                        modelName = replacementModel;
-                        continue;
+                        if (!triedModelsInTier.has(replacementModel)) {
+                            console.info(
+                                `[SWARM-IA] Fallback local en ${tier}: ${modelName} -> ${replacementModel}`
+                            );
+                            modelName = replacementModel;
+                            triedModelsInTier.add(replacementModel);
+                            continue;
+                        }
                     }
 
                     // Si el modelo puntual no está habilitado, no existe, agotó cuota puntual (429) o excedió timeout, probar candidato hermano del mismo tier o saltar al siguiente nivel
@@ -1627,9 +1644,6 @@ export class ResilientAIClient {
                             console.info(
                                 `[SWARM-IA] Conmutando dentro de ${tier}: ${modelName} -> ${nextCandidate}`
                             );
-                            if (msg.includes('NOT_FOUND') || msg.includes('is not found')) {
-                                SWARM_MODELS[tier] = nextCandidate;
-                            }
                             modelName = nextCandidate;
                             triedModelsInTier.add(nextCandidate);
                             continue;

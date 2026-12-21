@@ -110,8 +110,14 @@ export default defineConfig({
                 runtimeCaching: [
                     {
                         urlPattern: ({ url }) =>
-                            url.origin.includes('firebasestorage') ||
-                            url.pathname.startsWith('/api/media/blob/'),
+                            url.pathname.startsWith('/api/media/blob/tenant/') ||
+                            url.pathname.startsWith('/api/media/cas/'),
+                        handler: 'NetworkOnly',
+                    },
+                    {
+                        urlPattern: ({ url }) =>
+                            url.pathname.startsWith('/api/media/blob/global_oem/') ||
+                            url.pathname.startsWith('/api/media/blob/symbology/'),
                         handler: 'CacheFirst',
                         options: {
                             cacheName: 'media-cas-immutable-cache',
@@ -125,6 +131,8 @@ export default defineConfig({
                         urlPattern: ({ url }) =>
                             !url.pathname.startsWith('/api/dev/auth/') &&
                             !url.pathname.startsWith('/api/auth/') &&
+                            !url.pathname.startsWith('/api/media/blob/tenant/') &&
+                            !url.pathname.startsWith('/api/media/cas/') &&
                             (url.hostname.includes('firestore') || url.pathname.startsWith('/api/')),
                         handler: 'NetworkFirst',
                         options: {

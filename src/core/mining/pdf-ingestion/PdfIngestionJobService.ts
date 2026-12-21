@@ -48,8 +48,12 @@ import {
  */
 
 export const PDF_INGESTION_JOBS_COLLECTION = 'pdf_ingestion_jobs';
+export const PDF_INGESTION_TASK_DEDUP_COLLECTION = 'pdf_ingestion_task_dedup';
 export const RESULT_DOC_SPILL_THRESHOLD_BYTES = 900_000;
+export const CLOUD_TASKS_DISPATCH_DEADLINE_SECONDS = 900;
 const MAX_CONCURRENT_LOCAL_JOBS = 2;
+const TASK_DEDUP_LEASE_MS = 900_000;
+const RECOVERY_LEASE_MS = 120_000;
 
 export type PdfWindowStatus = 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED' | 'RETRYING';
 export type PdfIngestionJobStatus =
@@ -89,6 +93,7 @@ export interface PdfResultSpillPointer {
 
 export interface PdfIngestionJobRecord {
     jobId: string;
+    idempotencyKey?: string;
     tenantId: string;
     projectId?: string | null;
     actorUid?: string | null;
@@ -129,7 +134,15 @@ export interface PdfIngestionWorkerPayload {
     jobId: string;
     tenantId: string;
     casSha256: string;
+    windowIndex?: number;
     onlyFailedWindows?: boolean;
+}
+
+export interface PdfCloudTasksZeroPiiPayload {
+    jobId: string;
+    tenantId: string;
+    casSha256: string;
+    windowIndex: number;
 }
 
 export interface PdfWindowRunnerInput {
@@ -180,12 +193,21 @@ export interface EnqueuePillarPdfExtractionParams {
     pagesOverride?: ExtractedPdfPageText[];
 }
 
+export type PdfOidcTokenVerifierFn = (
+    idToken: string,
+    audience: string
+) => Promise<{ email?: string; email_verified?: boolean } | null>;
+
 const oauthClient = new OAuth2Client();
 let tasksClient: CloudTasksClient | null = null;
+let customOidcVerifier: PdfOidcTokenVerifierFn | null = null;
+let customDedupDb: any = null;
 const activeLocalJobs = new Set<string>();
 const pendingLocalJobs: Array<{ payload: PdfIngestionWorkerPayload; opts?: WorkerExecutionOptions }> = [];
 let runningLocalJobsCount = 0;
 let watchdogStarted = false;
+let watchdogInitTimer: NodeJS.Timeout | null = null;
+let watchdogInterval: NodeJS.Timeout | null = null;
 let recoveryInFlight = false;
 
 interface WorkerExecutionOptions {
@@ -196,6 +218,54 @@ interface WorkerExecutionOptions {
     maxConcurrentWindows?: number;
     useVertexAi?: boolean;
     maxInlineBytes?: number;
+    taskName?: string;
+    retryCount?: number;
+}
+
+export function setPdfTasksClientForTesting(client: any): void {
+    tasksClient = client;
+}
+
+export function setPdfOidcVerifierForTesting(verifier: PdfOidcTokenVerifierFn | null): void {
+    customOidcVerifier = verifier;
+}
+
+export function setPdfDedupDbForTesting(injectedDb: any): void {
+    customDedupDb = injectedDb;
+}
+
+function resolvePdfCloudTasksConfig(): {
+    nodeEnv: string;
+    gcpProjectId: string;
+    cloudTasksLocation: string;
+    queueName: string;
+    workerServiceUrl: string;
+    workerSaEmail: string;
+} {
+    const nodeEnv = (process.env.NODE_ENV || env.NODE_ENV || 'development').trim();
+    const gcpProjectId = (process.env.GCP_PROJECT_ID || env.GCP_PROJECT_ID || '').trim();
+    const cloudTasksLocation = (
+        process.env.CLOUD_TASKS_LOCATION ||
+        env.CLOUD_TASKS_LOCATION ||
+        'southamerica-east1'
+    ).trim();
+    const queueName = (
+        process.env.PDF_INGESTION_QUEUE ||
+        env.PDF_INGESTION_QUEUE ||
+        'pdf-ingestion-queue'
+    ).trim();
+    const workerServiceUrl = (process.env.WORKER_SERVICE_URL || env.WORKER_SERVICE_URL || '')
+        .trim()
+        .replace(/\/+$/, '');
+    const workerSaEmail = (process.env.WORKER_SA_EMAIL || env.WORKER_SA_EMAIL || '').trim();
+    return {
+        nodeEnv,
+        gcpProjectId,
+        cloudTasksLocation,
+        queueName,
+        workerServiceUrl,
+        workerSaEmail,
+    };
 }
 
 function resolveDb(injected?: any): any {
@@ -215,39 +285,56 @@ function clampOverlap(raw: number | undefined, windowSize: number): number {
     return Math.max(0, Math.min(windowSize - 1, Math.floor(raw)));
 }
 
-function buildDeterministicJobId(params: {
+export function buildPdfIngestionIdempotencyKey(params: {
     tenantId: string;
+    projectId?: string | null;
     casSha256: string;
+    documentCategory?: string | null;
     hintCategory?: string | null;
     slotHint?: string | null;
+    windowingVersion?: string | null;
+}): string {
+    return createHash('sha256')
+        .update(
+            [
+                params.tenantId.trim(),
+                (params.projectId || 'NO_PROJECT').trim(),
+                params.casSha256.trim().toLowerCase(),
+                (params.documentCategory || params.hintCategory || 'AUTO').trim(),
+                (params.slotHint || 'NONE').trim(),
+                (params.windowingVersion || SEGMENTED_WINDOWING_VERSION).trim(),
+            ].join('|')
+        )
+        .digest('hex');
+}
+
+export function buildDeterministicJobId(params: {
+    tenantId: string;
+    projectId?: string | null;
+    casSha256: string;
+    documentCategory?: string | null;
+    hintCategory?: string | null;
+    slotHint?: string | null;
+    windowingVersion?: string | null;
     harvestVisuals?: boolean;
     forceReextract?: boolean;
 }): string {
-    const hash = createHash('sha256')
-        .update(
-            [
-                params.tenantId,
-                params.casSha256.toLowerCase(),
-                params.hintCategory || 'AUTO',
-                params.slotHint || 'NONE',
-                params.harvestVisuals === false ? 'V0' : 'V1',
-                SEGMENTED_WINDOWING_VERSION,
-                params.forceReextract ? randomUUID() : 'STD',
-            ].join('|')
-        )
-        .digest('hex')
-        .slice(0, 16);
-    return `pdfjob_${hash}_${Date.now().toString(36)}`;
+    const idempotencyKey = buildPdfIngestionIdempotencyKey(params);
+    if (params.forceReextract) {
+        return `pdfjob_${idempotencyKey.slice(0, 20)}_r_${randomUUID().slice(0, 8)}`;
+    }
+    return `pdfjob_${idempotencyKey.slice(0, 24)}`;
 }
 
 function isJobActivelyRunning(jobId: string, jobData?: Record<string, any>): boolean {
     if (!jobData) return false;
     if (jobData.status !== 'PENDING' && jobData.status !== 'PROCESSING') return false;
     const ageMs = Date.now() - Number(jobData.updatedAtMs || 0);
+    const cfg = resolvePdfCloudTasksConfig();
     const isCloudTasksProd =
-        env.NODE_ENV === 'production' && Boolean(env.WORKER_SERVICE_URL) && Boolean(env.WORKER_SA_EMAIL);
+        cfg.nodeEnv === 'production' && Boolean(cfg.workerServiceUrl) && Boolean(cfg.workerSaEmail);
     if (!isCloudTasksProd) {
-        return activeLocalJobs.has(jobId) && ageMs < 300_000;
+        return (activeLocalJobs.has(jobId) || jobData.dispatchMode === 'LOCAL_ASYNC_WORKER') && ageMs < 300_000;
     }
     return ageMs < 300_000;
 }
@@ -564,6 +651,9 @@ export async function executePdfIngestionWorkerTask(
         });
 
         const windowsToRun = windowsState.filter((w) => {
+            if (typeof payload.windowIndex === 'number' && payload.windowIndex >= 1) {
+                return w.windowIndex === payload.windowIndex && w.status !== 'COMPLETED';
+            }
             if (payload.onlyFailedWindows) {
                 return w.status === 'FAILED';
             }
@@ -773,43 +863,105 @@ function dispatchLocalAsync(payload: PdfIngestionWorkerPayload, opts?: WorkerExe
     });
 }
 
-async function dispatchCloudTasksOrLocal(
+export function buildZeroPiiCloudTasksPayload(
+    payload: PdfIngestionWorkerPayload
+): PdfCloudTasksZeroPiiPayload {
+    const windowIndex =
+        typeof payload.windowIndex === 'number' &&
+        Number.isInteger(payload.windowIndex) &&
+        payload.windowIndex >= 0
+            ? payload.windowIndex
+            : 0;
+    return {
+        jobId: payload.jobId,
+        tenantId: payload.tenantId,
+        casSha256: payload.casSha256.toLowerCase(),
+        windowIndex,
+    };
+}
+
+function isCloudTasksAlreadyExistsError(err: any): boolean {
+    if (!err) return false;
+    if (err.code === 6 || err.code === 'ALREADY_EXISTS') return true;
+    const msg = String(err.message || '').toUpperCase();
+    return msg.includes('ALREADY_EXISTS') || msg.includes('ALREADY EXISTS');
+}
+
+export async function dispatchCloudTasksOrLocal(
     payload: PdfIngestionWorkerPayload,
-    opts?: WorkerExecutionOptions
+    opts?: WorkerExecutionOptions & { retryAttempt?: number }
 ): Promise<'CLOUD_TASKS_OIDC' | 'LOCAL_ASYNC_WORKER'> {
-    if (
-        !opts?.db &&
-        !opts?.windowRunner &&
-        env.NODE_ENV === 'production' &&
-        env.WORKER_SERVICE_URL &&
-        env.WORKER_SA_EMAIL
-    ) {
-        try {
-            if (!tasksClient) tasksClient = new CloudTasksClient();
-            const queuePath = tasksClient.queuePath(
-                env.GCP_PROJECT_ID,
-                env.GCP_LOCATION,
-                env.CLOUD_TASKS_QUEUE
+    const cfg = resolvePdfCloudTasksConfig();
+
+    if (cfg.nodeEnv === 'production') {
+        if (!cfg.gcpProjectId) {
+            throw new Error('[PdfIngestionJobService] GCP_PROJECT_ID ausente en producción.');
+        }
+        if (!cfg.workerServiceUrl || !cfg.workerServiceUrl.startsWith('https://')) {
+            throw new Error(
+                '[PdfIngestionJobService] WORKER_SERVICE_URL inválido o ausente en producción (sin fallback local).'
             );
-            const targetUrl = `${env.WORKER_SERVICE_URL.replace(/\/+$/, '')}/api/b2b/internal/pdf-ingestion-worker`;
+        }
+        if (!cfg.workerSaEmail) {
+            throw new Error(
+                '[PdfIngestionJobService] WORKER_SA_EMAIL ausente en producción (sin fallback local).'
+            );
+        }
+        if (!cfg.cloudTasksLocation || cfg.cloudTasksLocation.toLowerCase() === 'southamerica-west1') {
+            throw new Error(
+                `[PdfIngestionJobService] CLOUD_TASKS_LOCATION inválido (${cfg.cloudTasksLocation}); southamerica-west1 no soporta Cloud Tasks.`
+            );
+        }
+        if (!cfg.queueName) {
+            throw new Error('[PdfIngestionJobService] PDF_INGESTION_QUEUE ausente en producción.');
+        }
+
+        if (!tasksClient) tasksClient = new CloudTasksClient();
+        const queuePath = tasksClient.queuePath(
+            cfg.gcpProjectId,
+            cfg.cloudTasksLocation,
+            cfg.queueName
+        );
+        const zeroPiiPayload = buildZeroPiiCloudTasksPayload(payload);
+        const targetUrl = `${cfg.workerServiceUrl}/api/b2b/internal/pdf-ingestion-worker`;
+        const safeJobSlug = zeroPiiPayload.jobId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+        const attemptSuffix =
+            typeof opts?.retryAttempt === 'number' && opts.retryAttempt > 0
+                ? `-a${Math.floor(opts.retryAttempt)}`
+                : '';
+        const nameHash = createHash('sha256')
+            .update(`${zeroPiiPayload.jobId}|w${zeroPiiPayload.windowIndex}${attemptSuffix}`)
+            .digest('hex')
+            .slice(0, 16);
+        const taskName = `${queuePath}/tasks/${safeJobSlug}-w${zeroPiiPayload.windowIndex}${attemptSuffix}-${nameHash}`;
+
+        try {
             await tasksClient.createTask({
                 parent: queuePath,
                 task: {
+                    name: taskName,
+                    dispatchDeadline: { seconds: CLOUD_TASKS_DISPATCH_DEADLINE_SECONDS },
                     httpRequest: {
                         httpMethod: 'POST',
                         url: targetUrl,
                         headers: { 'Content-Type': 'application/json' },
-                        body: Buffer.from(JSON.stringify(payload)).toString('base64'),
+                        body: Buffer.from(JSON.stringify(zeroPiiPayload)).toString('base64'),
                         oidcToken: {
-                            serviceAccountEmail: env.WORKER_SA_EMAIL,
-                            audience: env.WORKER_SERVICE_URL,
+                            serviceAccountEmail: cfg.workerSaEmail,
+                            audience: cfg.workerServiceUrl,
                         },
                     },
                 },
             });
             return 'CLOUD_TASKS_OIDC';
-        } catch (err) {
-            console.warn('[PdfIngestionJobService] Fallback a worker asíncrono en proceso:', err);
+        } catch (err: any) {
+            if (isCloudTasksAlreadyExistsError(err)) {
+                return 'CLOUD_TASKS_OIDC';
+            }
+            const errMsg = err instanceof Error ? err.message : String(err);
+            throw new Error(
+                `[PdfIngestionJobService] Error encolando en Cloud Tasks (${cfg.cloudTasksLocation}/${cfg.queueName}); fallback local prohibido en producción: ${errMsg}`
+            );
         }
     }
 
@@ -831,6 +983,7 @@ export async function enqueuePillarPdfExtraction(
     const db = resolveDb(params.db);
     const windowSize = clampWindowSize(params.windowSize);
     const overlap = clampOverlap(params.overlap, windowSize);
+    const idempotencyKey = buildPdfIngestionIdempotencyKey(params);
     const jobId = buildDeterministicJobId(params);
     const jobRef = db.collection(PDF_INGESTION_JOBS_COLLECTION).doc(jobId);
 
@@ -846,10 +999,12 @@ export async function enqueuePillarPdfExtraction(
         };
     }
 
+    const cfg = resolvePdfCloudTasksConfig();
     const nowIso = new Date().toISOString();
     const gcsUri = resolveGcsUri(params.storagePath, params.gcsUri);
     const initialRecord: PdfIngestionJobRecord = {
         jobId,
+        idempotencyKey,
         tenantId: params.tenantId,
         projectId: params.projectId ?? null,
         actorUid: params.actorUid ?? null,
@@ -870,10 +1025,7 @@ export async function enqueuePillarPdfExtraction(
         overlap,
         windowingVersion: SEGMENTED_WINDOWING_VERSION,
         status: 'PENDING',
-        dispatchMode:
-            env.NODE_ENV === 'production' && env.WORKER_SERVICE_URL && env.WORKER_SA_EMAIL
-                ? 'CLOUD_TASKS_OIDC'
-                : 'LOCAL_ASYNC_WORKER',
+        dispatchMode: cfg.nodeEnv === 'production' ? 'CLOUD_TASKS_OIDC' : 'LOCAL_ASYNC_WORKER',
         pagesTotal: 0,
         pagesDigested: 0,
         pagesFailed: 0,
@@ -895,6 +1047,7 @@ export async function enqueuePillarPdfExtraction(
         jobId,
         tenantId: params.tenantId,
         casSha256: params.casSha256.toLowerCase(),
+        windowIndex: 0,
         onlyFailedWindows: false,
     };
 
@@ -1013,8 +1166,9 @@ export async function retryFailedWindows(
         };
     }
 
+    const retryAttempt = Math.max(1, ...failedWindows.map((w) => (w.attempts || 0) + 1));
     await persistJobPatch(jobRef, { status: 'PROCESSING' });
-    await dispatchCloudTasksOrLocal(payload, workerOpts);
+    await dispatchCloudTasksOrLocal(payload, { ...workerOpts, retryAttempt });
 
     return {
         jobId,
@@ -1023,13 +1177,24 @@ export async function retryFailedWindows(
     };
 }
 
-export async function recoverOrphanedPdfIngestionJobs(): Promise<number> {
+export async function recoverOrphanedPdfIngestionJobs(opts?: {
+    db?: any;
+    dispatchFn?: (
+        payload: PdfIngestionWorkerPayload,
+        dispatchOpts?: WorkerExecutionOptions & { retryAttempt?: number }
+    ) => Promise<'CLOUD_TASKS_OIDC' | 'LOCAL_ASYNC_WORKER'>;
+    leaseOwner?: string;
+}): Promise<number> {
     if (recoveryInFlight) return 0;
     recoveryInFlight = true;
     let resumed = 0;
 
     try {
-        const snap = await adminDb
+        const db = resolveDb(opts?.db);
+        const dispatch = opts?.dispatchFn ?? dispatchCloudTasksOrLocal;
+        const leaseOwner = opts?.leaseOwner || `watchdog_${process.pid}_${randomUUID().slice(0, 8)}`;
+
+        const snap = await db
             .collection(PDF_INGESTION_JOBS_COLLECTION)
             .where('status', 'in', ['PENDING', 'PROCESSING'])
             .limit(20)
@@ -1038,15 +1203,55 @@ export async function recoverOrphanedPdfIngestionJobs(): Promise<number> {
         if (!snap || snap.empty) return 0;
 
         for (const docSnap of snap.docs) {
-            const d = docSnap.data() as PdfIngestionJobRecord;
-            if (isJobActivelyRunning(docSnap.id, d)) continue;
+            const jobRef = db.collection(PDF_INGESTION_JOBS_COLLECTION).doc(docSnap.id);
+            const leasedJob = await db
+                .runTransaction(async (tx: any) => {
+                    const freshSnap = await tx.get(jobRef);
+                    if (!freshSnap?.exists) return null;
+                    const data = freshSnap.data() as PdfIngestionJobRecord & {
+                        recoveryLeaseUntilMs?: number;
+                        recoveryLeaseOwner?: string;
+                        recoveryAttempts?: number;
+                    };
+                    if (data.status !== 'PENDING' && data.status !== 'PROCESSING') return null;
+                    if (isJobActivelyRunning(docSnap.id, data)) return null;
+                    const nowMs = Date.now();
+                    if (typeof data.recoveryLeaseUntilMs === 'number' && data.recoveryLeaseUntilMs > nowMs) {
+                        return null;
+                    }
+                    const nextAttempt = (Number(data.recoveryAttempts) || 0) + 1;
+                    tx.set(
+                        jobRef,
+                        {
+                            recoveryLeaseOwner: leaseOwner,
+                            recoveryLeaseUntilMs: nowMs + RECOVERY_LEASE_MS,
+                            recoveryAttempts: nextAttempt,
+                            updatedAt: new Date(nowMs).toISOString(),
+                            updatedAtMs: nowMs,
+                        },
+                        { merge: true }
+                    );
+                    return {
+                        jobId: docSnap.id,
+                        tenantId: data.tenantId,
+                        casSha256: data.casSha256,
+                        recoveryAttempt: nextAttempt,
+                    };
+                })
+                .catch(() => null);
+
+            if (!leasedJob) continue;
             resumed++;
-            dispatchLocalAsync({
-                jobId: docSnap.id,
-                tenantId: d.tenantId,
-                casSha256: d.casSha256,
-                onlyFailedWindows: false,
-            });
+            await dispatch(
+                {
+                    jobId: leasedJob.jobId,
+                    tenantId: leasedJob.tenantId,
+                    casSha256: leasedJob.casSha256,
+                    windowIndex: 0,
+                    onlyFailedWindows: false,
+                },
+                { retryAttempt: leasedJob.recoveryAttempt }
+            );
         }
     } finally {
         recoveryInFlight = false;
@@ -1058,12 +1263,134 @@ export async function recoverOrphanedPdfIngestionJobs(): Promise<number> {
 export function startPdfIngestionWatchdog(): void {
     if (watchdogStarted) return;
     watchdogStarted = true;
-    setTimeout(() => {
+    watchdogInitTimer = setTimeout(() => {
+        watchdogInitTimer = null;
         void recoverOrphanedPdfIngestionJobs();
-    }, 2000).unref?.();
-    setInterval(() => {
+    }, 2000);
+    if (typeof watchdogInitTimer.unref === 'function') {
+        watchdogInitTimer.unref();
+    }
+    watchdogInterval = setInterval(() => {
         void recoverOrphanedPdfIngestionJobs();
-    }, 45_000).unref?.();
+    }, 45_000);
+    if (typeof watchdogInterval.unref === 'function') {
+        watchdogInterval.unref();
+    }
+}
+
+export function stopPdfIngestionWatchdog(): void {
+    if (watchdogInitTimer) {
+        clearTimeout(watchdogInitTimer);
+        watchdogInitTimer = null;
+    }
+    if (watchdogInterval) {
+        clearInterval(watchdogInterval);
+        watchdogInterval = null;
+    }
+    watchdogStarted = false;
+}
+
+export function buildTaskDedupDocId(taskName: string): string {
+    return createHash('sha256').update(taskName.trim()).digest('hex');
+}
+
+export async function claimPdfIngestionTaskDedup(
+    taskName: string | undefined,
+    retryCount: number,
+    jobId?: string,
+    injectedDb?: any
+): Promise<{ claimed: boolean; reason?: 'COMPLETED' | 'IN_FLIGHT' }> {
+    const cleanTaskName = String(taskName || '').trim();
+    if (!cleanTaskName) return { claimed: true };
+
+    const db = resolveDb(injectedDb ?? customDedupDb);
+    const dedupRef = db
+        .collection(PDF_INGESTION_TASK_DEDUP_COLLECTION)
+        .doc(buildTaskDedupDocId(cleanTaskName));
+    const nowMs = Date.now();
+
+    return db.runTransaction(async (tx: any) => {
+        const snap = await tx.get(dedupRef);
+        if (snap?.exists) {
+            const existing = snap.data() || {};
+            if (existing.status === 'COMPLETED') {
+                return { claimed: false, reason: 'COMPLETED' as const };
+            }
+            const existingLease = Number(existing.leaseExpiresAtMs || 0);
+            const existingRetry = Number(existing.retryCount || 0);
+            if (
+                existing.status === 'IN_FLIGHT' &&
+                existingLease > nowMs &&
+                retryCount <= existingRetry
+            ) {
+                return { claimed: false, reason: 'IN_FLIGHT' as const };
+            }
+        }
+
+        tx.set(
+            dedupRef,
+            {
+                taskName: cleanTaskName,
+                jobId: jobId || null,
+                status: 'IN_FLIGHT',
+                retryCount,
+                leaseExpiresAtMs: nowMs + TASK_DEDUP_LEASE_MS,
+                updatedAt: new Date(nowMs).toISOString(),
+                updatedAtMs: nowMs,
+            },
+            { merge: true }
+        );
+        return { claimed: true };
+    });
+}
+
+export async function markPdfIngestionTaskDedupCompleted(
+    taskName: string | undefined,
+    injectedDb?: any
+): Promise<void> {
+    const cleanTaskName = String(taskName || '').trim();
+    if (!cleanTaskName) return;
+    const db = resolveDb(injectedDb ?? customDedupDb);
+    const dedupRef = db
+        .collection(PDF_INGESTION_TASK_DEDUP_COLLECTION)
+        .doc(buildTaskDedupDocId(cleanTaskName));
+    const nowMs = Date.now();
+    await dedupRef
+        .set(
+            {
+                status: 'COMPLETED',
+                leaseExpiresAtMs: 0,
+                completedAt: new Date(nowMs).toISOString(),
+                updatedAt: new Date(nowMs).toISOString(),
+                updatedAtMs: nowMs,
+            },
+            { merge: true }
+        )
+        .catch(() => {});
+}
+
+export async function releasePdfIngestionTaskDedupOnFailure(
+    taskName: string | undefined,
+    injectedDb?: any
+): Promise<void> {
+    const cleanTaskName = String(taskName || '').trim();
+    if (!cleanTaskName) return;
+    const db = resolveDb(injectedDb ?? customDedupDb);
+    const dedupRef = db
+        .collection(PDF_INGESTION_TASK_DEDUP_COLLECTION)
+        .doc(buildTaskDedupDocId(cleanTaskName));
+    const nowMs = Date.now();
+    await dedupRef
+        .set(
+            {
+                status: 'FAILED_RETRYABLE',
+                leaseExpiresAtMs: 0,
+                updatedAt: new Date(nowMs).toISOString(),
+                updatedAtMs: nowMs,
+            },
+            { merge: true }
+        )
+        .catch(() => {});
 }
 
 export async function verifyPdfIngestionWorkerOidc(
@@ -1071,7 +1398,9 @@ export async function verifyPdfIngestionWorkerOidc(
     res: Response,
     next: NextFunction
 ): Promise<Response | void> {
-    if (process.env.TASKS_EMULATOR === 'true' && env.NODE_ENV !== 'production') {
+    const cfg = resolvePdfCloudTasksConfig();
+
+    if (process.env.TASKS_EMULATOR === 'true' && cfg.nodeEnv !== 'production') {
         const providedWorkerHeader =
             typeof req.headers['x-minreport-local-worker'] === 'string'
                 ? req.headers['x-minreport-local-worker'].trim()
@@ -1093,16 +1422,72 @@ export async function verifyPdfIngestionWorkerOidc(
         return res.status(401).json({ error: 'Token OIDC de Cloud Tasks requerido.' });
     }
 
-    try {
-        const idToken = authHeader.slice(7).trim();
-        const ticket = await oauthClient.verifyIdToken({
-            idToken,
-            audience: env.WORKER_SERVICE_URL,
+    if (!cfg.workerServiceUrl || !cfg.workerSaEmail) {
+        return res.status(403).json({
+            error: 'Configuración OIDC de worker (WORKER_SERVICE_URL / WORKER_SA_EMAIL) ausente.',
+            code: 'WORKER_OIDC_MISCONFIGURED',
         });
-        const payload = ticket.getPayload();
-        if (env.WORKER_SA_EMAIL && payload?.email !== env.WORKER_SA_EMAIL) {
-            return res.status(403).json({ error: 'Service Account OIDC no autorizada.' });
+    }
+
+    const idToken = authHeader.slice(7).trim();
+    if (!idToken) {
+        return res.status(401).json({ error: 'Token OIDC vacío.' });
+    }
+
+    try {
+        let payload: { email?: string; email_verified?: boolean } | null = null;
+        if (customOidcVerifier) {
+            payload = await customOidcVerifier(idToken, cfg.workerServiceUrl);
+        } else {
+            const ticket = await oauthClient.verifyIdToken({
+                idToken,
+                audience: cfg.workerServiceUrl,
+            });
+            const ticketPayload = ticket.getPayload();
+            payload = ticketPayload
+                ? {
+                      email: ticketPayload.email,
+                      email_verified: ticketPayload.email_verified,
+                  }
+                : null;
         }
+
+        if (!payload) {
+            return res.status(401).json({ error: 'Token OIDC inválido.' });
+        }
+        if (payload.email_verified !== true) {
+            return res.status(403).json({
+                error: 'Service Account OIDC sin correo verificado.',
+                code: 'WORKER_OIDC_SA_FORBIDDEN',
+            });
+        }
+        if (String(payload.email || '').trim().toLowerCase() !== cfg.workerSaEmail.toLowerCase()) {
+            return res.status(403).json({
+                error: 'Service Account OIDC no autorizada.',
+                code: 'WORKER_OIDC_SA_FORBIDDEN',
+            });
+        }
+
+        const taskNameHeader = req.headers['x-cloudtasks-taskname'];
+        const taskName = typeof taskNameHeader === 'string' ? taskNameHeader.trim() : '';
+        if (taskName) {
+            const retryHeader = req.headers['x-cloudtasks-taskretrycount'];
+            const retryCount =
+                typeof retryHeader === 'string' && /^\d+$/.test(retryHeader.trim())
+                    ? Number(retryHeader.trim())
+                    : 0;
+            const jobId = typeof req.body?.jobId === 'string' ? req.body.jobId.trim() : undefined;
+            const dedup = await claimPdfIngestionTaskDedup(taskName, retryCount, jobId);
+            if (!dedup.claimed) {
+                return res.status(200).json({
+                    success: true,
+                    duplicate: true,
+                    reason: dedup.reason,
+                    taskName,
+                });
+            }
+        }
+
         return next();
     } catch (err) {
         console.error('[PDF-INGESTION-OIDC] Fallo verificación OIDC:', err);

@@ -19,18 +19,168 @@ export interface SecureCasThumbnailProps {
     onResolvedUrl?: (url: string | null) => void;
 }
 
-const privateBlobUrlCache = new Map<string, string>();
+interface PrivateBlobCacheEntry {
+    objectUrl: string;
+    tenantId: string;
+    variant: SecureCasMediaVariant;
+}
+
+const TENANT_CACHE_PREFIX = 'minreport-cas-tenant-';
+const API_CACHE_NAME = 'api-cache';
+
+const privateBlobUrlCache = new Map<string, PrivateBlobCacheEntry>();
 const inFlightPrivateBlobCache = new Map<string, Promise<string>>();
 const MAX_CACHE_ENTRIES = 120;
+let cacheEpoch = 0;
+
+function normalizeTenantId(tenantId?: string | null): string {
+    return String(tenantId || '').trim();
+}
+
+export function getTenantCasCacheName(tenantId: string): string {
+    return `${TENANT_CACHE_PREFIX}${normalizeTenantId(tenantId)}`;
+}
+
+function resolveEffectiveVariant(
+    effectiveSrc: string,
+    explicit?: SecureCasMediaVariant
+): SecureCasMediaVariant {
+    if (explicit) return explicit;
+    if (/[?&]variant=thumb(&|$|#)/.test(effectiveSrc)) return 'thumb';
+    return 'full';
+}
+
+function buildMemoryCacheKey(
+    tenantId: string,
+    variant: SecureCasMediaVariant,
+    effectiveSrc: string
+): string {
+    return `${tenantId}::${variant}::${effectiveSrc}`;
+}
+
+function readMemoryCachedBlobUrl(
+    tenantId: string,
+    variant: SecureCasMediaVariant,
+    effectiveSrc: string
+): string | null {
+    const cacheKey = buildMemoryCacheKey(tenantId, variant, effectiveSrc);
+    const entry = privateBlobUrlCache.get(cacheKey);
+    if (!entry) return null;
+    if (entry.tenantId !== tenantId || entry.variant !== variant) {
+        return null;
+    }
+    return entry.objectUrl;
+}
+
+function storeMemoryCachedBlobUrl(
+    tenantId: string,
+    variant: SecureCasMediaVariant,
+    effectiveSrc: string,
+    objectUrl: string
+): void {
+    const cacheKey = buildMemoryCacheKey(tenantId, variant, effectiveSrc);
+    if (privateBlobUrlCache.size >= MAX_CACHE_ENTRIES) {
+        const oldestKey = privateBlobUrlCache.keys().next().value;
+        if (oldestKey) {
+            const oldEntry = privateBlobUrlCache.get(oldestKey);
+            if (oldEntry && typeof URL.revokeObjectURL === 'function') {
+                URL.revokeObjectURL(oldEntry.objectUrl);
+            }
+            privateBlobUrlCache.delete(oldestKey);
+        }
+    }
+    privateBlobUrlCache.set(cacheKey, { objectUrl, tenantId, variant });
+}
+
+function getBrowserCacheStorage(): CacheStorage | null {
+    if (typeof window === 'undefined' || !window.caches) {
+        return null;
+    }
+    return window.caches;
+}
+
+async function readTenantOfflineCache(
+    tenantId: string,
+    cacheKeyUrl: string
+): Promise<Blob | null> {
+    if (!tenantId) return null;
+    const storage = getBrowserCacheStorage();
+    if (!storage || typeof storage.open !== 'function') return null;
+    try {
+        const cache = await storage.open(getTenantCasCacheName(tenantId));
+        const matched = await cache.match(cacheKeyUrl);
+        if (!matched) return null;
+        const cachedTenantHeader = matched.headers?.get?.('X-Minreport-Tenant-Id');
+        if (cachedTenantHeader && cachedTenantHeader !== tenantId) {
+            return null;
+        }
+        return await matched.blob();
+    } catch {
+        return null;
+    }
+}
+
+async function writeTenantOfflineCache(
+    tenantId: string,
+    cacheKeyUrl: string,
+    blob: Blob,
+    contentType?: string
+): Promise<void> {
+    if (!tenantId || typeof Response === 'undefined') return;
+    const storage = getBrowserCacheStorage();
+    if (!storage || typeof storage.open !== 'function') return;
+    try {
+        const cache = await storage.open(getTenantCasCacheName(tenantId));
+        const headers = new Headers();
+        headers.set('Content-Type', contentType || blob.type || 'application/octet-stream');
+        headers.set('X-Minreport-Tenant-Id', tenantId);
+        const body: BodyInit =
+            typeof blob.arrayBuffer === 'function' ? await blob.arrayBuffer() : blob;
+        const responseToCache = new Response(body, {
+            status: 200,
+            headers,
+        });
+        await cache.put(cacheKeyUrl, responseToCache);
+    } catch {
+        // Degradar silenciosamente si la cuota está llena o Cache API no está disponible
+    }
+}
 
 export function clearPrivateCasBlobCache(): void {
-    for (const objectUrl of privateBlobUrlCache.values()) {
+    cacheEpoch += 1;
+    for (const entry of privateBlobUrlCache.values()) {
         if (typeof URL.revokeObjectURL === 'function') {
-            URL.revokeObjectURL(objectUrl);
+            URL.revokeObjectURL(entry.objectUrl);
         }
     }
     privateBlobUrlCache.clear();
     inFlightPrivateBlobCache.clear();
+}
+
+export async function purgePrivateTenantCaches(tenantId?: string): Promise<void> {
+    clearPrivateCasBlobCache();
+
+    const storage = getBrowserCacheStorage();
+    if (!storage || typeof storage.delete !== 'function') return;
+
+    const normalized = normalizeTenantId(tenantId);
+    try {
+        if (normalized) {
+            await storage.delete(getTenantCasCacheName(normalized));
+            return;
+        }
+        if (typeof storage.keys === 'function') {
+            const keys = await storage.keys();
+            const targets = keys.filter(
+                (key) => key.startsWith(TENANT_CACHE_PREFIX) || key === API_CACHE_NAME
+            );
+            await Promise.all(targets.map((key) => storage.delete(key)));
+        } else {
+            await storage.delete(API_CACHE_NAME);
+        }
+    } catch {
+        // Ignorar errores de Cache API en entornos restringidos
+    }
 }
 
 export function resolveCasHref(rawUrl: string): string {
@@ -121,36 +271,56 @@ export async function fetchPrivateCasBlobUrl(
         thumbUrl?: string | null;
     }
 ): Promise<string> {
+    const normalizedTenantId = normalizeTenantId(tenantId);
     const effectiveSrc = resolveCasVariantUrl(src, options);
-    const cacheKey = `${tenantId || ''}:${effectiveSrc}`;
-    const cached = privateBlobUrlCache.get(cacheKey);
+    const effectiveVariant = resolveEffectiveVariant(effectiveSrc, options?.variant);
+    const cached = readMemoryCachedBlobUrl(normalizedTenantId, effectiveVariant, effectiveSrc);
     if (cached) return cached;
 
+    const cacheKey = buildMemoryCacheKey(normalizedTenantId, effectiveVariant, effectiveSrc);
     const existingPromise = inFlightPrivateBlobCache.get(cacheKey);
     if (existingPromise) return existingPromise;
 
+    const requestEpoch = cacheEpoch;
     const requestPromise = (async () => {
         const fullEndpoint = resolveCasHref(effectiveSrc);
-        const headers = await getCasAuthHeaders(tenantId);
+        const offlineBlob = await readTenantOfflineCache(normalizedTenantId, fullEndpoint);
+        if (offlineBlob) {
+            const offlineObjectUrl = URL.createObjectURL(offlineBlob);
+            if (requestEpoch === cacheEpoch) {
+                storeMemoryCachedBlobUrl(
+                    normalizedTenantId,
+                    effectiveVariant,
+                    effectiveSrc,
+                    offlineObjectUrl
+                );
+            }
+            return offlineObjectUrl;
+        }
+
+        const headers = await getCasAuthHeaders(normalizedTenantId || undefined);
         const res = await fetch(fullEndpoint, { method: 'GET', headers });
         if (!res.ok) {
             throw new Error(`HTTP ${res.status}`);
         }
         const blob = await res.blob();
+        const contentType = res.headers?.get?.('content-type') || blob.type || undefined;
         const objectUrl = URL.createObjectURL(blob);
 
-        if (privateBlobUrlCache.size >= MAX_CACHE_ENTRIES) {
-            const oldestKey = privateBlobUrlCache.keys().next().value;
-            if (oldestKey) {
-                const oldObj = privateBlobUrlCache.get(oldestKey);
-                if (oldObj) URL.revokeObjectURL(oldObj);
-                privateBlobUrlCache.delete(oldestKey);
-            }
+        if (requestEpoch === cacheEpoch) {
+            storeMemoryCachedBlobUrl(
+                normalizedTenantId,
+                effectiveVariant,
+                effectiveSrc,
+                objectUrl
+            );
+            await writeTenantOfflineCache(normalizedTenantId, fullEndpoint, blob, contentType);
         }
-        privateBlobUrlCache.set(cacheKey, objectUrl);
         return objectUrl;
     })().finally(() => {
-        inFlightPrivateBlobCache.delete(cacheKey);
+        if (inFlightPrivateBlobCache.get(cacheKey) === requestPromise) {
+            inFlightPrivateBlobCache.delete(cacheKey);
+        }
     });
 
     inFlightPrivateBlobCache.set(cacheKey, requestPromise);
@@ -243,8 +413,9 @@ export const SecureCasThumbnail: React.FC<SecureCasThumbnailProps> = ({
             return;
         }
 
-        const cacheKey = `${tenantId || ''}:${effectiveSrc}`;
-        const cached = privateBlobUrlCache.get(cacheKey);
+        const normalizedTenantId = normalizeTenantId(tenantId);
+        const effectiveVariant = resolveEffectiveVariant(effectiveSrc, variant);
+        const cached = readMemoryCachedBlobUrl(normalizedTenantId, effectiveVariant, effectiveSrc);
         if (cached) {
             setIsLoading(false);
             setResolvedUrl(cached);
@@ -254,7 +425,7 @@ export const SecureCasThumbnail: React.FC<SecureCasThumbnailProps> = ({
 
         let active = true;
         setIsLoading(true);
-        fetchPrivateCasBlobUrl(src, tenantId, { variant, thumbUrl })
+        fetchPrivateCasBlobUrl(src, normalizedTenantId || undefined, { variant, thumbUrl })
             .then((objectUrl) => {
                 if (active) {
                     setResolvedUrl(objectUrl);

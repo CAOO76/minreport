@@ -2,8 +2,8 @@ import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import { z } from 'zod';
-import { db } from './config/firebase';
-import { env, isDevPrivateReleaseStage } from './config/env';
+import { db, storage } from './config/firebase';
+import { env, isDevPrivateReleaseStage, assertProductionRuntimeEnv } from './config/env';
 import { hydrateCoreSecrets, isSupplyWhatsAppDevEnabled } from './config/secrets';
 import { x402Gatekeeper, X402AuthenticatedRequest } from './middleware/x402Gatekeeper';
 import { authRateLimiter, aiRateLimiter, mutationRateLimiter, m2mRateLimiter, extractClientIp } from './middleware/rateLimiter';
@@ -71,7 +71,14 @@ import { SupplierChannelResolveQuerySchema } from './contracts/manufacturers.con
 import { registerOpermaqModuleRoutes } from './modules/opermaq';
 import { registerSupplyModuleRoutes } from './modules/supply';
 import { SupplierChannelResolverService } from './modules/opermaq/services/SupplierChannelResolverService';
-import { startHuntTaskWatchdog } from './modules/opermaq/services/TaskQueueService';
+import {
+    startHuntTaskWatchdog,
+    stopHuntTaskWatchdog,
+} from './modules/opermaq/services/TaskQueueService';
+import {
+    startPdfIngestionWatchdog,
+    stopPdfIngestionWatchdog,
+} from './core/mining/pdf-ingestion/PdfIngestionJobService';
 import { requireSuperAdmin } from './middleware/admin';
 import { requireAuth } from './middleware/auth';
 import { resolveMinReportSessionScope } from './middleware/sessionScope';
@@ -95,8 +102,8 @@ import { DevEmulatorCheckpointService } from './core/dev-emulator-checkpoint';
 
 const app = express();
 
-// Cloud Run / Cloudflare Proxy IP trust
-app.set('trust proxy', 1);
+// Cloud Run / Cloudflare Proxy IP trust (multi-hop seguro)
+app.set('trust proxy', Number(env.TRUST_PROXY_HOPS || process.env.TRUST_PROXY_HOPS || 2) || 2);
 app.disable('x-powered-by');
 
 const isProd = process.env.NODE_ENV === 'production';
@@ -293,6 +300,72 @@ const handleHealthCheck = (_req: express.Request, res: express.Response) => {
 
 app.get('/health', handleHealthCheck);
 app.get('/api/health', handleHealthCheck);
+
+// Readiness Probe (Firestore probe <= 2s, Storage bucket config, Vertex env)
+const READYZ_TIMEOUT_MS = 2_000;
+
+async function withReadinessTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        return await Promise.race([
+            promise,
+            new Promise<never>((_resolve, reject) => {
+                timer = setTimeout(() => reject(new Error('READYZ_TIMEOUT')), timeoutMs);
+                timer.unref?.();
+            }),
+        ]);
+    } finally {
+        if (timer) clearTimeout(timer);
+    }
+}
+
+const handleReadinessCheck = async (_req: express.Request, res: express.Response) => {
+    let firestoreStatus: 'ok' | 'timeout' | 'error' = 'ok';
+    try {
+        await withReadinessTimeout(
+            db.collection('_readyz_probe').limit(1).get(),
+            READYZ_TIMEOUT_MS
+        );
+    } catch (err) {
+        firestoreStatus =
+            err instanceof Error && err.message === 'READYZ_TIMEOUT' ? 'timeout' : 'error';
+    }
+
+    const bucketName = String(
+        storage.bucket()?.name || env.STORAGE_BUCKET || process.env.STORAGE_BUCKET || ''
+    ).trim();
+    const storageOk = bucketName.length > 0;
+
+    const useVertex =
+        String(process.env.USE_VERTEX_AI || env.USE_VERTEX_AI || '').trim().toLowerCase() === 'true';
+    const vertexLocation = String(
+        env.VERTEX_AI_LOCATION || process.env.VERTEX_AI_LOCATION || ''
+    ).trim();
+    const vertexOk = env.NODE_ENV === 'production' ? useVertex && vertexLocation.length > 0 : true;
+    const vertexStatus = useVertex
+        ? vertexLocation.length > 0
+            ? 'ok'
+            : 'missing_location'
+        : env.NODE_ENV === 'production'
+          ? 'disabled_in_prod'
+          : 'disabled_non_prod';
+
+    const ready = firestoreStatus === 'ok' && storageOk && vertexOk;
+    res.status(ready ? 200 : 503).json({
+        service: 'minreport-core-api',
+        ready,
+        region: env.GCP_LOCATION || 'southamerica-west1',
+        checks: {
+            firestore: firestoreStatus,
+            storage: storageOk ? 'ok' : 'missing_bucket',
+            vertex: vertexStatus,
+        },
+        timestamp: new Date().toISOString(),
+    });
+};
+
+app.get('/readyz', handleReadinessCheck);
+app.get('/api/readyz', handleReadinessCheck);
 
 // Compuerta estricta de etapa privada 1º DEV (bloquea superficie comercial, B2B/EDU/ADMIN/PILOT/M2M)
 const DEV_PRIVATE_BLOCKED_PREFIXES = [
@@ -1019,6 +1092,10 @@ async function startServer(): Promise<void> {
         console.warn('[CORE-API] Advertencia durante hidratación inicial de secretos:', secretErr);
     }
 
+    if (env.NODE_ENV === 'production') {
+        assertProductionRuntimeEnv();
+    }
+
     const bindWithRetry = (attempt: number = 1) => {
         const server = app.listen(port, '0.0.0.0', async () => {
             console.log(
@@ -1029,11 +1106,19 @@ async function startServer(): Promise<void> {
                 await ensureSuperAdminAccount();
                 DevEmulatorCheckpointService.start();
                 DevEmulatorCheckpointService.scheduleCheckpoint('server-boot-sync');
-                startHuntTaskWatchdog();
+                if (process.env.NODE_ENV !== 'test' && env.NODE_ENV !== 'test') {
+                    startHuntTaskWatchdog();
+                    startPdfIngestionWatchdog();
+                }
             } catch (bootstrapErr) {
                 console.error('[CORE-API] Error durante bootstrapping inicial de DEV:', bootstrapErr);
             }
         });
+
+        // HTTP timeouts recomendados para Cloud Run detrás de Google Frontend / Cloudflare LB
+        server.keepAliveTimeout = 65_000;
+        server.headersTimeout = 66_000;
+        server.requestTimeout = 300_000;
 
         server.on('error', (err: NodeJS.ErrnoException) => {
             if (err.code === 'EADDRINUSE' && attempt <= 5) {
@@ -1051,8 +1136,14 @@ async function startServer(): Promise<void> {
         const gracefulShutdown = (signal: string) => {
             if (shuttingDown) return;
             shuttingDown = true;
+            stopHuntTaskWatchdog();
+            stopPdfIngestionWatchdog();
+            server.closeIdleConnections?.();
+            const forceExitTimer = setTimeout(() => process.exit(0), 8_500);
+            forceExitTimer.unref();
             void DevEmulatorCheckpointService.flushOnShutdown(signal).finally(() => {
                 server.close(() => {
+                    clearTimeout(forceExitTimer);
                     if (signal === 'SIGUSR2') {
                         process.kill(process.pid, 'SIGUSR2');
                     } else {
@@ -1060,7 +1151,6 @@ async function startServer(): Promise<void> {
                     }
                 });
             });
-            setTimeout(() => process.exit(0), 2500).unref();
         };
 
         process.once('SIGTERM', () => gracefulShutdown('SIGTERM'));

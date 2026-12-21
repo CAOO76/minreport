@@ -12,6 +12,8 @@ export const systemHealthCheck = onRequest(
         region: "southamerica-west1",
         cors: ["https://minreport.com", "https://www.minreport.com", "https://minreport-access.web.app"],
         maxInstances: 5,
+        memory: "256MiB",
+        timeoutSeconds: 30,
     },
     (request, response) => {
         if (request.method !== "GET" && request.method !== "HEAD") {
@@ -569,6 +571,9 @@ export const supplySiiRcvDeadlineMonitor = onSchedule(
         timeZone: "America/Santiago",
         region: "southamerica-west1",
         maxInstances: 2,
+        memory: "256MiB",
+        timeoutSeconds: 120,
+        retryCount: 3,
     },
     async () => {
         const result = await evaluateSiiRcvDeadlineAlerts(getDefaultFirestore());
@@ -585,6 +590,9 @@ export const supplyMarketDemandSignalsMaintainer = onSchedule(
         timeZone: "America/Santiago",
         region: "southamerica-west1",
         maxInstances: 2,
+        memory: "256MiB",
+        timeoutSeconds: 120,
+        retryCount: 3,
     },
     async () => {
         const result = await maintainMarketDemandSignalsK5(getDefaultFirestore());
@@ -1691,6 +1699,9 @@ export const miningComplianceAlertsMonitor = onSchedule(
         timeZone: "America/Santiago",
         region: "southamerica-west1",
         maxInstances: 2,
+        memory: "512MiB",
+        timeoutSeconds: 300,
+        retryCount: 3,
     },
     async () => {
         const result = await evaluateMiningComplianceAlerts(getDefaultFirestore());
@@ -1977,6 +1988,9 @@ export const siteEnvironmentalHistoryCapture = onSchedule(
         timeZone: "America/Santiago",
         region: "southamerica-west1",
         maxInstances: 2,
+        memory: "256MiB",
+        timeoutSeconds: 180,
+        retryCount: 3,
     },
     async () => {
         const result = await captureDailySiteEnvironmentalHistory(getDefaultFirestore());
