@@ -2,30 +2,43 @@ import sharp from 'sharp';
 import { z } from 'zod';
 import type { MediaAccessTier } from '../../contracts/media.contracts';
 import {
-    ExtractedProjectMediaKindSchema,
     ExtractedProjectMediaSchema,
     type ExtractedProjectMedia,
+    type ExtractedProjectMediaClass,
     type ExtractedProjectMediaKind,
 } from '../../contracts/mining-projects.contracts';
 import { importEsm } from '../esm-loader';
 import { ResilientAIClient, type InlineMediaPart } from '../resilient-ai-client';
-import { CasStorageService } from './CasStorageService';
+import {
+    CasStorageService,
+    UNIFIED_PHASH_HAMMING_THRESHOLD,
+} from './CasStorageService';
 import { MediaDigestorServer, withMupdfSemaphore } from './MediaDigestorServer';
-import { renderPdfPageToPng, type RenderedPdfPagePng } from './PdfPageExtractor';
+import {
+    computeEffectivePageTexts,
+    renderPdfPageToPng,
+    type RenderedPdfPagePng,
+} from './PdfPageExtractor';
 
 /**
- * MINREPORT — PDF VISUAL HARVESTER CORE (Desacoplado de `opermaq`)
+ * MINREPORT — PDF VISUAL HARVESTER CORE (Ola 1 — Cosecha Selectiva Sin Basura + Almacenamiento Dual)
  *
- * Cosecha planos de ubicación, plantas de faena, perfiles de explotación, planos de cierre,
- * diagramas de proceso y fotografías de faena desde PDFs de PEC / Declaración Minera:
- * 1. Inspección determinista de páginas candidatas con `mupdf` WASM (`withMupdfSemaphore` + `destroy()`).
- * 2. Detección óptica `box_2d` `[ymin, xmin, ymax, xmax]` (escala `0..1000`) vía `ResilientAIClient`
- *    bajo cumplimiento estricto Ley N° 21.719 (`dataClassification: 'TENANT_PRIVATE'`,
- *    `bypassCache: true`, `useGoogleSearch: false`, `tenantId`).
- * 3. Recorte quirúrgico `sharp.extract` con margen de seguridad 1.5% + digestión WebP CAS
- *    (`IMAGE_TECHNICAL_HD` para planos/diagramas, `IMAGE_FIELD_EVIDENCE` para fotos de terreno)
- *    en `CasStorageService.digestAndStore` (`TENANT_PRIVATE`, `accessTier: 'PROJECT_SCOPED'`).
- * 4. Trazabilidad auditable obligatoria `originalBytes`, `optimizedBytes` y `savingsPct`.
+ * 1. Etapa 1 heurística determinista (`mupdf` WASM con `withMupdfSemaphore` + `destroy()`):
+ *    - Ignora imágenes con `min(bw, bh) < 48 pt` o `aspectRatio > 6:1` (en `onImageBlock`, `fillImage` y `fillImageMask`).
+ *    - Descarta firmas/logos/timbres repetidos en `>= 2` páginas del mismo PDF.
+ *    - No invalida `isPureLegalText` por logos/timbres repetidos (evalúa solo imágenes significativas únicas).
+ *    - Separa trazos ortogonales H/V de grilla de tabla vs trazos vectoriales CAD/plano.
+ *    - No eleva `score` por keywords de tabla (`cuadro`, `vértice`, `coordenada`, `utm`, `escala`) sin geometría.
+ * 2. Etapa 2 multimodal selectiva (150–180 DPI, default 160 DPI):
+ *    - Enum cerrado incluyendo clases `REJECT` (`FULL_TEXT`, `LOGO`, `STAMP`, `COVER`, `QR`, `BLANK`, `REPEAT`).
+ *    - Fail-closed: descarta todo `REJECT`, `confidence < 0.75` (o ausente) y todo `containsTable === true`
+ *      (tablas van a JSON estructurado en `extractedTables[]`, nunca a screenshot).
+ * 3. Recorte + calidad + `dHash` 64-bit EN MEMORIA ANTES de subir:
+ *    - Área del bbox `0.06 <= area <= 0.88` (rechaza página completa `[0,0,1000,1000]` y micro-recortes).
+ *    - `sharp.rotate()` + `sharp.trim()` + verificación de entropía/contraste (descarta zonas blancas/planas).
+ *    - `dHash` 64-bit en memoria con Hamming `<= 6` unificado (`UNIFIED_PHASH_HAMMING_THRESHOLD`) antes de `digestAndStore`.
+ * 4. Almacenamiento dual WebP (`thumb` 320px q=65 + `full` 1600px q=82) sin tope duro silencioso:
+ *    - Procesa todas las páginas candidatas en lotes acotados (`MAX_BATCH_PAGES = 4`) y registra `visualPagesFailed[]`.
  */
 
 export interface CandidateVisualPage {
@@ -33,12 +46,24 @@ export interface CandidateVisualPage {
     pageNumber: number; // 1-based
     hasEmbeddedImage: boolean;
     imageBlockCount: number;
+    repeatedImageCount?: number;
     vectorDrawOps?: number;
+    orthogonalSegments?: number;
+    nonOrthogonalSegments?: number;
+    isLikelyTableGrid?: boolean;
     textBlockCount?: number;
     isLandscapeSheet?: boolean;
     charCount: number;
+    effectiveBodyChars?: number;
     keywordHits: number;
     score: number;
+}
+
+export interface HarvestedTableJson {
+    sourcePage: number;
+    caption: string;
+    rows: Array<Record<string, unknown>>;
+    bbox?: [number, number, number, number];
 }
 
 export interface HarvestPdfVisualsInput {
@@ -59,25 +84,76 @@ export interface HarvestPdfVisualsResult {
     inspectedPages: number;
     candidatePages: number[];
     renderedPages: number[];
+    visualPagesFailed: number[];
+    extractedTables: HarvestedTableJson[];
 }
 
-const VISUAL_KEYWORDS_REGEX =
-    /(?:\b(?:plano|planos|ubicaci[oó]n|planta|perfil|perfiles|secci[oó]n|secciones|corte|cortes|fotograf[ií]a|fotograf[ií]as|foto|fotos|imagen|im[aá]genes|figura|figuras|gr[aá]fico|gr[aá]ficos|cuadro|cuadros|mapa|mapas|cierre|diagrama|diagramas|l[aá]mina|l[aá]minas|croquis|botadero|botaderos|escoria|escorial|rajo|labor|labores|portal|portales|galer[ií][a-záéíóúñ]*|ventilaci[oó]n[a-z]*|tronadura[a-z]*|rampa|rampas|pique|piques|mensura|mensuras|lindero|linderos|v[eé]rtice|v[eé]rtices|coordenada|coordenadas|escala|utm|pol[ií]gono|pertenencia|pertenencias|acceso|accesos)\b|\bfig\.)/gi;
+// Solo keywords estrictamente espaciales/gráficas; excluye keywords de tabla (`cuadro`, `vértice`, `coordenada`, `utm`, `escala`)
+const VISUAL_SPATIAL_KEYWORDS_REGEX =
+    /(?:\b(?:plano|planos|ubicaci[oó]n|planta|perfil|perfiles|secci[oó]n|secciones|corte|cortes|fotograf[ií]a|fotograf[ií]as|foto|fotos|imagen|im[aá]genes|figura|figuras|gr[aá]fico|gr[aá]ficos|mapa|mapas|cierre|diagrama|diagramas|l[aá]mina|l[aá]minas|croquis|botadero|botaderos|escoria|escorial|rajo|labor|labores|portal|portales|galer[ií][a-záéíóúñ]*|ventilaci[oó]n[a-z]*|tronadura[a-z]*|rampa|rampas|pique|piques|mensura|mensuras|lindero|linderos|pol[ií]gono|acceso|accesos)\b|\bfig\.)/gi;
 
-const DEFAULT_MAX_PAGES_TO_INSPECT = 200;
-const CAP_MAX_PAGES_TO_INSPECT = 300;
-const DEFAULT_MAX_CANDIDATE_PAGES = 40;
-const CAP_MAX_CANDIDATE_PAGES = 80;
-const DEFAULT_MAX_ASSETS = 48;
-const CAP_MAX_ASSETS = 96;
-const DEFAULT_RENDER_DPI = 240;
+export const MIN_SIGNIFICANT_IMAGE_PT = 48;
+export const MAX_IMAGE_ASPECT_RATIO = 6;
+export const REPEATED_IMAGE_PAGE_THRESHOLD = 2;
+export const MIN_VISUAL_RENDER_DPI = 150;
+export const MAX_VISUAL_RENDER_DPI = 180;
+export const DEFAULT_VISUAL_RENDER_DPI = 160;
+export const MIN_VISUAL_CONFIDENCE = 0.75;
+export const MIN_CROP_AREA_RATIO = 0.06;
+export const MAX_CROP_AREA_RATIO = 0.88;
+export const MIN_VISUAL_ENTROPY_BITS = 0.18;
+export const MAX_VISUAL_WHITE_RATIO = 0.985;
+export const MIN_VISUAL_STDDEV = 8;
+export const MIN_VISUAL_DYNAMIC_RANGE = 24;
+export const PHASH_DEDUP_MAX_HAMMING = UNIFIED_PHASH_HAMMING_THRESHOLD;
+
 const VECTOR_DRAW_OPS_CAD_THRESHOLD = 25;
+const CAD_NON_ORTHOGONAL_SEGMENTS_THRESHOLD = 10;
+const TABLE_ORTHOGONAL_SEGMENTS_THRESHOLD = 8;
 const PURE_LEGAL_TEXT_CHAR_THRESHOLD = 1500;
-const PHASH_DEDUP_MAX_HAMMING = 4;
+
+export const REJECT_VISUAL_CLASSES = new Set([
+    'REJECT',
+    'FULL_TEXT',
+    'LOGO',
+    'STAMP',
+    'COVER',
+    'QR',
+    'BLANK',
+    'REPEAT',
+]);
+
+const DetectedVisualClassSchema = z.enum([
+    'SITE_LOCATION_MAP',
+    'MINE_LAYOUT_PLAN',
+    'SITE_PHOTO',
+    'CROSS_SECTION',
+    'PROCESS_DIAGRAM',
+    'CLOSURE_PLAN',
+    // Alias legacy soportados en entrada y normalizados
+    'LOCATION_MAP',
+    'PLAN_LAYOUT',
+    // Clases explícitas de rechazo (fail-closed)
+    'REJECT',
+    'FULL_TEXT',
+    'LOGO',
+    'STAMP',
+    'COVER',
+    'QR',
+    'BLANK',
+    'REPEAT',
+]);
+
+type DetectedVisualClass = z.infer<typeof DetectedVisualClassSchema>;
 
 const DetectedBoxSchema = z.object({
     batch_page_index: z.number().int().min(1).max(20),
-    kind: ExtractedProjectMediaKindSchema,
+    mediaClass: DetectedVisualClassSchema.optional(),
+    kind: DetectedVisualClassSchema.optional(),
+    confidence: z.number().min(0).max(1).optional(),
+    containsTable: z.boolean().default(false),
+    tableData: z.array(z.record(z.string(), z.unknown())).max(200).optional(),
+    factKeywords: z.array(z.string().trim().min(1).max(80)).max(24).default([]),
     caption: z.string().trim().min(2).max(240),
     box_2d: z.tuple([
         z.number().min(0).max(1000),
@@ -88,12 +164,167 @@ const DetectedBoxSchema = z.object({
 });
 
 const VisualDetectionResponseSchema = z.object({
-    visuals: z.array(DetectedBoxSchema).max(48).default([]),
+    visuals: z.array(DetectedBoxSchema).max(64).default([]),
 });
 
+export function isSignificantImageGeometry(bw: number, bh: number): boolean {
+    if (!Number.isFinite(bw) || !Number.isFinite(bh) || bw <= 0 || bh <= 0) return false;
+    if (Math.min(bw, bh) < MIN_SIGNIFICANT_IMAGE_PT) return false;
+    const aspectRatio = Math.max(bw / bh, bh / bw);
+    if (!Number.isFinite(aspectRatio) || aspectRatio > MAX_IMAGE_ASPECT_RATIO) return false;
+    return true;
+}
+
+function normalizeDetectedClass(
+    rawClass?: DetectedVisualClass,
+    rawKind?: DetectedVisualClass
+): { mediaClass: ExtractedProjectMediaClass; kind: ExtractedProjectMediaKind } | null {
+    const candidate = String(rawClass || rawKind || '').trim().toUpperCase();
+    if (!candidate || REJECT_VISUAL_CLASSES.has(candidate) || candidate.startsWith('REJECT')) {
+        return null;
+    }
+    switch (candidate) {
+        case 'SITE_LOCATION_MAP':
+        case 'LOCATION_MAP':
+            return { mediaClass: 'SITE_LOCATION_MAP', kind: 'LOCATION_MAP' };
+        case 'MINE_LAYOUT_PLAN':
+        case 'PLAN_LAYOUT':
+            return { mediaClass: 'MINE_LAYOUT_PLAN', kind: 'PLAN_LAYOUT' };
+        case 'SITE_PHOTO':
+            return { mediaClass: 'SITE_PHOTO', kind: 'SITE_PHOTO' };
+        case 'CROSS_SECTION':
+            return { mediaClass: 'CROSS_SECTION', kind: 'CROSS_SECTION' };
+        case 'PROCESS_DIAGRAM':
+            return { mediaClass: 'PROCESS_DIAGRAM', kind: 'PROCESS_DIAGRAM' };
+        case 'CLOSURE_PLAN':
+            return { mediaClass: 'CLOSURE_PLAN', kind: 'CLOSURE_PLAN' };
+        default:
+            return null;
+    }
+}
+
+function computeImageSignature(
+    bw: number,
+    bh: number,
+    x0: number,
+    y0: number,
+    image: any
+): string {
+    let pixelW = 0;
+    let pixelH = 0;
+    let contentTag = '';
+    try {
+        pixelW = Math.round(Number(image?.getWidth?.() || 0));
+        pixelH = Math.round(Number(image?.getHeight?.() || 0));
+        // Para imágenes tipo logo/timbre (<= 600px), tomar muestra rápida determinista de bytes
+        // para detectar repeticiones incluso si cambia levemente la coordenada Y en cada página.
+        if (
+            pixelW > 0 &&
+            pixelH > 0 &&
+            Math.max(pixelW, pixelH) <= 600 &&
+            typeof image?.toPixmap === 'function'
+        ) {
+            let pix: any = null;
+            try {
+                pix = image.toPixmap();
+                const pixels = pix?.getPixels?.();
+                if (pixels && typeof pixels.length === 'number' && pixels.length > 0) {
+                    const stride = Math.max(1, Math.floor(pixels.length / 64));
+                    let h1 = 2166136261;
+                    for (let idx = 0; idx < pixels.length; idx += stride) {
+                        h1 ^= pixels[idx];
+                        h1 = Math.imul(h1, 16777619);
+                    }
+                    contentTag = `p${(h1 >>> 0).toString(16)}`;
+                }
+            } finally {
+                try {
+                    pix?.destroy?.();
+                } catch {
+                    // noop
+                }
+            }
+        }
+    } catch {
+        // Fallback geométrico
+    }
+
+    const qbW = Math.round(bw / 2) * 2;
+    const qbH = Math.round(bh / 2) * 2;
+    if (contentTag) {
+        return `img_${pixelW}x${pixelH}_${qbW}x${qbH}_${contentTag}`;
+    }
+    const qX = Math.round(x0 / 8) * 8;
+    const qY = Math.round(y0 / 8) * 8;
+    return `geo_${pixelW}x${pixelH}_${qbW}x${qbH}@${qX},${qY}`;
+}
+
+function classifyPathSegments(path: any): { orthogonal: number; nonOrthogonal: number } {
+    let orthogonal = 0;
+    let nonOrthogonal = 0;
+    if (!path || typeof path.walk !== 'function') {
+        return { orthogonal: 0, nonOrthogonal: 0 };
+    }
+    let curX = 0;
+    let curY = 0;
+    let startX = 0;
+    let startY = 0;
+    let hasCur = false;
+
+    const recordLine = (x1: number, y1: number, x2: number, y2: number) => {
+        const dx = Math.abs(x2 - x1);
+        const dy = Math.abs(y2 - y1);
+        if (dx < 2 && dy < 2) return;
+        if (dx <= 1.5 || dy <= 1.5) {
+            orthogonal += 1;
+        } else {
+            nonOrthogonal += 1;
+        }
+    };
+
+    try {
+        path.walk({
+            moveTo(x: number, y: number) {
+                curX = x;
+                curY = y;
+                startX = x;
+                startY = y;
+                hasCur = true;
+            },
+            lineTo(x: number, y: number) {
+                if (hasCur) {
+                    recordLine(curX, curY, x, y);
+                }
+                curX = x;
+                curY = y;
+                hasCur = true;
+            },
+            curveTo(_x1: number, _y1: number, _x2: number, _y2: number, x3: number, y3: number) {
+                nonOrthogonal += 1;
+                curX = x3;
+                curY = y3;
+                hasCur = true;
+            },
+            closePath() {
+                if (hasCur) {
+                    recordLine(curX, curY, startX, startY);
+                }
+                curX = startX;
+                curY = startY;
+            },
+        });
+    } catch {
+        return { orthogonal: 0, nonOrthogonal: 0 };
+    }
+
+    return { orthogonal, nonOrthogonal };
+}
+
 /**
- * Recorta una región normalizada `box_2d` `[ymin, xmin, ymax, xmax]` (`0..1000`) desde una imagen de página
- * con margen óptico de seguridad del 1.5% para no amputar cotas, leyendas ni norte geográfico.
+ * Recorta una región normalizada `box_2d` `[ymin, xmin, ymax, xmax]` (`0..1000`) desde una imagen de página:
+ * - Valida área `0.06 <= area <= 0.88` (rechaza página completa `[0,0,1000,1000]` y micro-recortes).
+ * - Aplica `rotate()` (auto-orientación), `trim()` (recorte de bordes planos), contraste si rango dinámico bajo
+ *   y control de entropía/píxeles blancos para descartar regiones casi vacías o planas.
  */
 export async function cropBox2dFromImage(
     pageImageBuffer: Buffer,
@@ -112,7 +343,11 @@ export async function cropBox2dFromImage(
     const ymax = Math.max(0, Math.min(1000, Number(rawYmax) || 1000));
     const xmax = Math.max(0, Math.min(1000, Number(rawXmax) || 1000));
 
-    if (ymax - ymin < 40 || xmax - xmin < 40) return null;
+    if (ymax <= ymin || xmax <= xmin) return null;
+    const areaRatio = ((ymax - ymin) / 1000) * ((xmax - xmin) / 1000);
+    if (areaRatio < MIN_CROP_AREA_RATIO || areaRatio > MAX_CROP_AREA_RATIO) {
+        return null;
+    }
 
     const padX = Math.round(pageWidth * 0.015);
     const padY = Math.round(pageHeight * 0.015);
@@ -127,57 +362,101 @@ export async function cropBox2dFromImage(
     if (cropW < 96 || cropH < 96) return null;
 
     try {
-        return await sharp(pageImageBuffer)
+        const extracted = await sharp(pageImageBuffer)
+            .rotate()
             .extract({ left, top, width: cropW, height: cropH })
             .png()
             .toBuffer();
+
+        // Trim seguro de márgenes blancos uniformes de página sin recortar bordes de color de fotos/mapas
+        let candidate = extracted;
+        try {
+            const trimmedRes = await sharp(extracted)
+                .trim({ background: { r: 255, g: 255, b: 255 }, threshold: 10 })
+                .png()
+                .toBuffer({ resolveWithObject: true });
+            if (trimmedRes.info.width >= 96 && trimmedRes.info.height >= 96) {
+                candidate = trimmedRes.data;
+            }
+        } catch {
+            candidate = extracted;
+        }
+
+        const metrics = await MediaDigestorServer.computeImageQualityMetrics(candidate);
+        if (
+            metrics.whiteRatio > MAX_VISUAL_WHITE_RATIO ||
+            metrics.entropy < MIN_VISUAL_ENTROPY_BITS ||
+            metrics.stdDev < MIN_VISUAL_STDDEV ||
+            metrics.dynamicRange < MIN_VISUAL_DYNAMIC_RANGE
+        ) {
+            return null;
+        }
+
+        // Mejora leve de contraste solo cuando el escaneo está deslavado
+        if (metrics.dynamicRange < 170) {
+            candidate = await sharp(candidate).normalise({ lower: 1, upper: 99 }).png().toBuffer();
+        }
+
+        return candidate;
     } catch {
         return null;
     }
 }
 
+interface RawPageInspection {
+    pageIndex: number;
+    pageNumber: number;
+    imageSignatures: string[];
+    deviceVectorOps: number;
+    sTextVectorOps: number;
+    orthogonalSegments: number;
+    nonOrthogonalSegments: number;
+    textBlockCount: number;
+    isLandscapeSheet: boolean;
+    text: string;
+    trimmedLen: number;
+}
+
 /**
- * Inspecciona determinísticamente qué páginas del PDF contienen imágenes embebidas,
- * planos vectoriales CAD (`fillPath`/`strokePath`) o láminas técnicas (`mupdf` WASM
- * bajo `withMupdfSemaphore`), liberando toda memoria lineal WASM en bloques `finally`.
+ * Inspecciona determinísticamente qué páginas del PDF contienen planos/mapas/fotos reales,
+ * descartando logos/timbres `< 48pt`, tiras `aspectRatio > 6:1`, imágenes repetidas en `>= 2` páginas,
+ * grillas de tablas ortogonales H/V y keywords de tabla sin geometría.
  */
 export async function inspectPdfCandidateVisualPages(
     pdfBuffer: Buffer,
-    maxPagesToInspect: number = DEFAULT_MAX_PAGES_TO_INSPECT
+    maxPagesToInspect?: number
 ): Promise<{ totalPages: number; candidates: CandidateVisualPage[] }> {
     if (!Buffer.isBuffer(pdfBuffer) || pdfBuffer.length === 0) {
         return { totalPages: 0, candidates: [] };
     }
 
-    const safeMaxPages = Math.max(
-        1,
-        Math.min(
-            CAP_MAX_PAGES_TO_INSPECT,
-            Math.floor(maxPagesToInspect || DEFAULT_MAX_PAGES_TO_INSPECT)
-        )
-    );
+    const explicitMaxPages =
+        typeof maxPagesToInspect === 'number' && Number.isFinite(maxPagesToInspect) && maxPagesToInspect > 0
+            ? Math.floor(maxPagesToInspect)
+            : Number.POSITIVE_INFINITY;
 
     return withMupdfSemaphore(async () => {
         const mupdfMod = await importEsm<any>('mupdf');
         const mupdf = mupdfMod.default || mupdfMod;
         let doc: any = null;
         let totalPages = 0;
-        const candidates: CandidateVisualPage[] = [];
+        const rawPages: RawPageInspection[] = [];
 
         try {
             doc = mupdf.Document.openDocument(pdfBuffer, 'application/pdf');
             totalPages = Number(doc.countPages?.() || 0);
-            const count = Math.min(totalPages, safeMaxPages);
+            const count = Math.min(totalPages, explicitMaxPages);
 
             for (let i = 0; i < count; i++) {
                 let page: any = null;
                 let sText: any = null;
                 try {
                     page = doc.loadPage(i);
-                    let imageBlockCount = 0;
+                    const pageImageSignatures = new Set<string>();
                     let textBlockCount = 0;
                     let sTextVectorOps = 0;
                     let text = '';
+
                     try {
                         sText = page.toStructuredText('preserve-images,preserve-whitespace');
                         text = String(sText.asText?.() || '');
@@ -185,10 +464,18 @@ export async function inspectPdfCandidateVisualPages(
                             sText.walk({
                                 onImageBlock(bbox: number[], _transform: any, image: any) {
                                     try {
-                                        const bw = Array.isArray(bbox) ? Math.abs((bbox[2] || 0) - (bbox[0] || 0)) : 0;
-                                        const bh = Array.isArray(bbox) ? Math.abs((bbox[3] || 0) - (bbox[1] || 0)) : 0;
-                                        if (bw >= 8 && bh >= 8) {
-                                            imageBlockCount += 1;
+                                        const x0 = Array.isArray(bbox) ? Number(bbox[0] || 0) : 0;
+                                        const y0 = Array.isArray(bbox) ? Number(bbox[1] || 0) : 0;
+                                        const bw = Array.isArray(bbox)
+                                            ? Math.abs(Number(bbox[2] || 0) - x0)
+                                            : 0;
+                                        const bh = Array.isArray(bbox)
+                                            ? Math.abs(Number(bbox[3] || 0) - y0)
+                                            : 0;
+                                        if (isSignificantImageGeometry(bw, bh)) {
+                                            pageImageSignatures.add(
+                                                computeImageSignature(bw, bh, x0, y0, image)
+                                            );
                                         }
                                     } finally {
                                         try {
@@ -207,20 +494,44 @@ export async function inspectPdfCandidateVisualPages(
                             });
                         }
                     } catch {
-                        // Fallback sin preserve-images si la build WASM difiere
                         sText = page.toStructuredText?.('preserve-whitespace');
                         text = String(sText?.asText?.() || '');
                     }
 
-                    // Detección real de trazos/rutas vectoriales CAD (AutoCAD/Civil3D) vía mupdf.Device
                     let deviceVectorOps = 0;
-                    let deviceImageOps = 0;
+                    let orthogonalSegments = 0;
+                    let nonOrthogonalSegments = 0;
+
                     if (typeof mupdf.Device === 'function' && typeof page.run === 'function') {
                         let device: any = null;
                         try {
+                            const inspectDeviceImage = (image: any, ctm: any) => {
+                                try {
+                                    if (!Array.isArray(ctm) || ctm.length < 6) return;
+                                    const bw = Math.hypot(Number(ctm[0] || 0), Number(ctm[1] || 0));
+                                    const bh = Math.hypot(Number(ctm[2] || 0), Number(ctm[3] || 0));
+                                    const x0 = Number(ctm[4] || 0);
+                                    const y0 = Number(ctm[5] || 0);
+                                    if (isSignificantImageGeometry(bw, bh)) {
+                                        pageImageSignatures.add(
+                                            computeImageSignature(bw, bh, x0, y0, image)
+                                        );
+                                    }
+                                } finally {
+                                    try {
+                                        image?.destroy?.();
+                                    } catch {
+                                        // noop
+                                    }
+                                }
+                            };
+
                             device = new mupdf.Device({
                                 fillPath(path: any, _evenOdd: boolean, _ctm: any, colorspace: any) {
                                     deviceVectorOps += 1;
+                                    const segs = classifyPathSegments(path);
+                                    orthogonalSegments += segs.orthogonal;
+                                    nonOrthogonalSegments += segs.nonOrthogonal;
                                     try {
                                         path?.destroy?.();
                                     } catch {
@@ -234,6 +545,9 @@ export async function inspectPdfCandidateVisualPages(
                                 },
                                 strokePath(path: any, stroke: any, _ctm: any, colorspace: any) {
                                     deviceVectorOps += 1;
+                                    const segs = classifyPathSegments(path);
+                                    orthogonalSegments += segs.orthogonal;
+                                    nonOrthogonalSegments += segs.nonOrthogonal;
                                     try {
                                         path?.destroy?.();
                                     } catch {
@@ -250,25 +564,18 @@ export async function inspectPdfCandidateVisualPages(
                                         // noop
                                     }
                                 },
-                                fillImage(image: any) {
-                                    deviceImageOps += 1;
-                                    try {
-                                        image?.destroy?.();
-                                    } catch {
-                                        // noop
-                                    }
+                                fillImage(image: any, ctm: any) {
+                                    inspectDeviceImage(image, ctm);
                                 },
-                                fillImageMask(image: any, _ctm: any, colorspace: any) {
-                                    deviceImageOps += 1;
+                                fillImageMask(image: any, ctm: any, colorspace: any) {
                                     try {
-                                        image?.destroy?.();
-                                    } catch {
-                                        // noop
-                                    }
-                                    try {
-                                        colorspace?.destroy?.();
-                                    } catch {
-                                        // noop
+                                        inspectDeviceImage(image, ctm);
+                                    } finally {
+                                        try {
+                                            colorspace?.destroy?.();
+                                        } catch {
+                                            // noop
+                                        }
                                     }
                                 },
                             });
@@ -294,73 +601,21 @@ export async function inspectPdfCandidateVisualPages(
                     const pageH = Array.isArray(bounds) ? Math.abs((bounds[3] || 0) - (bounds[1] || 0)) : 0;
                     const isLandscapeSheet = pageW > pageH * 1.15;
 
-                    const effectiveImageCount = Math.max(imageBlockCount, deviceImageOps);
-                    const vectorDrawOps = Math.max(deviceVectorOps, sTextVectorOps);
-                    const trimmedLen = text.trim().length;
-                    const keywordMatches = text.match(VISUAL_KEYWORDS_REGEX);
-                    const keywordHits = keywordMatches ? keywordMatches.length : 0;
-                    const hasEmbeddedImage = effectiveImageCount > 0;
-                    const hasVectorDrawing = vectorDrawOps >= VECTOR_DRAW_OPS_CAD_THRESHOLD;
-
-                    // Penalización fuerte: texto legal continuo puro no debe consumir slots
-                    const isPureLegalText =
-                        trimmedLen > PURE_LEGAL_TEXT_CHAR_THRESHOLD &&
-                        effectiveImageCount === 0 &&
-                        !isLandscapeSheet &&
-                        vectorDrawOps < VECTOR_DRAW_OPS_CAD_THRESHOLD;
-
-                    if (isPureLegalText) {
-                        continue;
-                    }
-
-                    let score = 0;
-                    if (hasEmbeddedImage) score += 5 + Math.min(4, effectiveImageCount);
-                    if (hasVectorDrawing) {
-                        score += 5 + (vectorDrawOps >= 100 ? 3 : vectorDrawOps >= 50 ? 2 : 0);
-                    }
-                    if (keywordHits > 0) score += Math.min(5, keywordHits * 1.5);
-                    if (isLandscapeSheet) score += 4; // Láminas de planos mineros suelen ser horizontales
-                    if ((hasEmbeddedImage || hasVectorDrawing) && trimmedLen > 0 && keywordHits > 0) {
-                        score += 1.5; // Páginas mixtas (ej. plano/foto con leyenda técnica)
-                    }
-                    if (
-                        textBlockCount >= 8 &&
-                        trimmedLen / textBlockCount < 60 &&
-                        (hasVectorDrawing || isLandscapeSheet || keywordHits > 0)
-                    ) {
-                        score += 1.5; // Etiquetas dispersas típicas de planos CAD (cotas, vértices, cajetín)
-                    }
-                    if (
-                        trimmedLen > 0 &&
-                        trimmedLen < 350 &&
-                        (hasEmbeddedImage || hasVectorDrawing || keywordHits > 0 || isLandscapeSheet)
-                    ) {
-                        score += 2;
-                    }
-                    // Página escaneada gráfica sin capa OCR (evita priorizar timbres sueltos sobre planos CAD)
-                    if (
-                        trimmedLen < 80 &&
-                        (hasVectorDrawing || isLandscapeSheet || keywordHits > 0 || effectiveImageCount >= 2)
-                    ) {
-                        score += 2;
-                    }
-
-                    if (score >= 3) {
-                        candidates.push({
-                            pageIndex: i,
-                            pageNumber: i + 1,
-                            hasEmbeddedImage,
-                            imageBlockCount: effectiveImageCount,
-                            vectorDrawOps,
-                            textBlockCount,
-                            isLandscapeSheet,
-                            charCount: trimmedLen,
-                            keywordHits,
-                            score,
-                        });
-                    }
+                    rawPages.push({
+                        pageIndex: i,
+                        pageNumber: i + 1,
+                        imageSignatures: Array.from(pageImageSignatures),
+                        deviceVectorOps,
+                        sTextVectorOps,
+                        orthogonalSegments,
+                        nonOrthogonalSegments,
+                        textBlockCount,
+                        isLandscapeSheet,
+                        text,
+                        trimmedLen: text.trim().length,
+                    });
                 } catch {
-                    // Ignorar página corrupta individual
+                    // Ignorar página corrupta individual en inspección
                 } finally {
                     try {
                         sText?.destroy?.();
@@ -384,15 +639,136 @@ export async function inspectPdfCandidateVisualPages(
             }
         }
 
+        // Pasada 1b: detectar firmas/logos/timbres repetidos en >= 2 páginas del mismo PDF
+        const signaturePages = new Map<string, Set<number>>();
+        for (const raw of rawPages) {
+            for (const sig of raw.imageSignatures) {
+                let set = signaturePages.get(sig);
+                if (!set) {
+                    set = new Set<number>();
+                    signaturePages.set(sig, set);
+                }
+                set.add(raw.pageIndex);
+            }
+        }
+        const repeatedSignatures = new Set<string>();
+        for (const [sig, pagesSet] of signaturePages.entries()) {
+            if (pagesSet.size >= REPEATED_IMAGE_PAGE_THRESHOLD) {
+                repeatedSignatures.add(sig);
+            }
+        }
+
+        // Descontar encabezados/pies institucionales repetidos (reutiliza `computeEffectivePageTexts`)
+        const effectivePages = computeEffectivePageTexts(
+            rawPages.map((p) => ({
+                pageIndex: p.pageIndex,
+                pageNumber: p.pageNumber,
+                text: p.text,
+            }))
+        );
+        const effectiveBodyByPage = new Map<number, { chars: number; text: string }>();
+        for (const ep of effectivePages) {
+            effectiveBodyByPage.set(ep.pageIndex, {
+                chars: ep.effectiveBodyChars,
+                text: ep.effectiveBodyText,
+            });
+        }
+
+        // Pasada 2: scoring estricto sin logos repetidos, sin grillas de tabla y sin keywords solos
+        const candidates: CandidateVisualPage[] = [];
+        for (const raw of rawPages) {
+            const uniqueImageSigs = raw.imageSignatures.filter((sig) => !repeatedSignatures.has(sig));
+            const repeatedImageCount = raw.imageSignatures.length - uniqueImageSigs.length;
+            const effectiveImageCount = uniqueImageSigs.length;
+            const hasEmbeddedImage = effectiveImageCount > 0;
+
+            const vectorDrawOps = Math.max(raw.deviceVectorOps, raw.sTextVectorOps);
+            const isLikelyTableGrid =
+                raw.orthogonalSegments >= TABLE_ORTHOGONAL_SEGMENTS_THRESHOLD &&
+                raw.nonOrthogonalSegments < 8;
+            const hasCadVectorDrawing =
+                raw.nonOrthogonalSegments >= CAD_NON_ORTHOGONAL_SEGMENTS_THRESHOLD ||
+                (vectorDrawOps >= VECTOR_DRAW_OPS_CAD_THRESHOLD && !isLikelyTableGrid);
+
+            const bodyInfo = effectiveBodyByPage.get(raw.pageIndex);
+            const effectiveBodyChars = bodyInfo ? bodyInfo.chars : raw.trimmedLen;
+            const bodyText = bodyInfo ? bodyInfo.text : raw.text;
+
+            // `isPureLegalText` usa exclusivamente imágenes NO repetidas y significativas + geometría CAD real
+            const isPureLegalText =
+                effectiveBodyChars > PURE_LEGAL_TEXT_CHAR_THRESHOLD &&
+                !hasEmbeddedImage &&
+                !raw.isLandscapeSheet &&
+                !hasCadVectorDrawing;
+            if (isPureLegalText) {
+                continue;
+            }
+
+            // Sin geometría visual real (imagen única significativa, trazos CAD o lámina horizontal),
+            // jamás promover página de texto/tabla por keywords sueltas.
+            if (!hasEmbeddedImage && !hasCadVectorDrawing && !raw.isLandscapeSheet) {
+                continue;
+            }
+
+            const keywordMatches = bodyText.match(VISUAL_SPATIAL_KEYWORDS_REGEX);
+            const keywordHits = keywordMatches ? keywordMatches.length : 0;
+
+            let score = 0;
+            if (hasEmbeddedImage) score += 5 + Math.min(4, effectiveImageCount);
+            if (hasCadVectorDrawing) {
+                score +=
+                    5 +
+                    (raw.nonOrthogonalSegments >= 40 || vectorDrawOps >= 100
+                        ? 3
+                        : vectorDrawOps >= 50
+                        ? 2
+                        : 0);
+            }
+            if (raw.isLandscapeSheet) score += 4;
+            if (keywordHits > 0) {
+                score += Math.min(5, keywordHits * 1.5);
+            }
+            if ((hasEmbeddedImage || hasCadVectorDrawing) && effectiveBodyChars > 0 && keywordHits > 0) {
+                score += 1.5;
+            }
+            if (
+                raw.textBlockCount >= 8 &&
+                effectiveBodyChars / raw.textBlockCount < 60 &&
+                (hasCadVectorDrawing || raw.isLandscapeSheet)
+            ) {
+                score += 1.5;
+            }
+            if (
+                effectiveBodyChars < 350 &&
+                (hasEmbeddedImage || hasCadVectorDrawing || raw.isLandscapeSheet)
+            ) {
+                score += 2;
+            }
+
+            if (score >= 3) {
+                candidates.push({
+                    pageIndex: raw.pageIndex,
+                    pageNumber: raw.pageNumber,
+                    hasEmbeddedImage,
+                    imageBlockCount: effectiveImageCount,
+                    repeatedImageCount,
+                    vectorDrawOps,
+                    orthogonalSegments: raw.orthogonalSegments,
+                    nonOrthogonalSegments: raw.nonOrthogonalSegments,
+                    isLikelyTableGrid,
+                    textBlockCount: raw.textBlockCount,
+                    isLandscapeSheet: raw.isLandscapeSheet,
+                    charCount: raw.trimmedLen,
+                    effectiveBodyChars,
+                    keywordHits,
+                    score,
+                });
+            }
+        }
+
         candidates.sort((a, b) => b.score - a.score || a.pageIndex - b.pageIndex);
         return { totalPages, candidates };
     });
-}
-
-function resolveDigestionProfileForKind(
-    kind: ExtractedProjectMediaKind
-): 'IMAGE_TECHNICAL_HD' | 'IMAGE_FIELD_EVIDENCE' {
-    return kind === 'SITE_PHOTO' ? 'IMAGE_FIELD_EVIDENCE' : 'IMAGE_TECHNICAL_HD';
 }
 
 export class PdfVisualHarvester {
@@ -400,8 +776,7 @@ export class PdfVisualHarvester {
 
     /**
      * Cosecha planos, mapas de ubicación, perfiles, planos de cierre, diagramas de proceso
-     * y fotografías de terreno desde un PDF de PEC o Declaración Minera, optimizándolos
-     * a WebP en `CasStorageService` (`TENANT_PRIVATE`, `PROJECT_SCOPED`).
+     * y fotografías de terreno desde un PDF minero en almacenamiento dual WebP (`thumb` 320px q=65 + `full` 1600px q=82).
      */
     public static async harvestVisualsFromPdf(
         input: HarvestPdfVisualsInput
@@ -411,37 +786,64 @@ export class PdfVisualHarvester {
             throw new Error('PdfVisualHarvester requiere tenantId obligatorio (aislamiento TENANT_PRIVATE).');
         }
         if (!Buffer.isBuffer(input.pdfBuffer) || input.pdfBuffer.length === 0) {
-            return { media: [], inspectedPages: 0, candidatePages: [], renderedPages: [] };
+            return {
+                media: [],
+                inspectedPages: 0,
+                candidatePages: [],
+                renderedPages: [],
+                visualPagesFailed: [],
+                extractedTables: [],
+            };
         }
 
-        const maxPagesToInspect = Math.max(
-            1,
-            Math.min(CAP_MAX_PAGES_TO_INSPECT, input.maxPagesToInspect ?? DEFAULT_MAX_PAGES_TO_INSPECT)
+        // Sin topes duros silenciosos (300/40/48); solo acota si el llamador lo solicita explícitamente
+        const maxPagesToInspect =
+            typeof input.maxPagesToInspect === 'number' &&
+            Number.isFinite(input.maxPagesToInspect) &&
+            input.maxPagesToInspect > 0
+                ? Math.floor(input.maxPagesToInspect)
+                : Number.POSITIVE_INFINITY;
+        const maxCandidatePages =
+            typeof input.maxCandidatePages === 'number' &&
+            Number.isFinite(input.maxCandidatePages) &&
+            input.maxCandidatePages > 0
+                ? Math.floor(input.maxCandidatePages)
+                : Number.POSITIVE_INFINITY;
+        const maxAssets =
+            typeof input.maxAssets === 'number' &&
+            Number.isFinite(input.maxAssets) &&
+            input.maxAssets > 0
+                ? Math.floor(input.maxAssets)
+                : Number.POSITIVE_INFINITY;
+        const renderDpi = Math.max(
+            MIN_VISUAL_RENDER_DPI,
+            Math.min(MAX_VISUAL_RENDER_DPI, input.renderDpi ?? DEFAULT_VISUAL_RENDER_DPI)
         );
-        const maxCandidatePages = Math.max(
-            1,
-            Math.min(CAP_MAX_CANDIDATE_PAGES, input.maxCandidatePages ?? DEFAULT_MAX_CANDIDATE_PAGES)
-        );
-        const maxAssets = Math.max(
-            1,
-            Math.min(CAP_MAX_ASSETS, input.maxAssets ?? DEFAULT_MAX_ASSETS)
-        );
-        const renderDpi = Math.max(140, Math.min(300, input.renderDpi ?? DEFAULT_RENDER_DPI));
         const accessTier: MediaAccessTier = input.accessTier || 'PROJECT_SCOPED';
 
         const inspection = await inspectPdfCandidateVisualPages(input.pdfBuffer, maxPagesToInspect);
-        const selectedCandidates = inspection.candidates.slice(0, maxCandidatePages);
+        const selectedCandidates = Number.isFinite(maxCandidatePages)
+            ? inspection.candidates.slice(0, maxCandidatePages)
+            : inspection.candidates;
+        const inspectedPages = Number.isFinite(maxPagesToInspect)
+            ? Math.min(inspection.totalPages, maxPagesToInspect)
+            : inspection.totalPages;
+
         if (selectedCandidates.length === 0) {
             return {
                 media: [],
-                inspectedPages: Math.min(inspection.totalPages, maxPagesToInspect),
+                inspectedPages,
                 candidatePages: [],
                 renderedPages: [],
+                visualPagesFailed: [],
+                extractedTables: [],
             };
         }
 
         const harvestedMedia: ExtractedProjectMedia[] = [];
+        const extractedTables: HarvestedTableJson[] = [];
         const renderedPageNumbers: number[] = [];
+        const visualPagesFailedSet = new Set<number>();
         const seenSha256 = new Set<string>();
         const seenPhashes: string[] = [];
         const baseFilename = String(input.originalFilename || 'instrumento_minero')
@@ -449,7 +851,6 @@ export class PdfVisualHarvester {
             .replace(/[^a-zA-Z0-9_-]/g, '_')
             .slice(0, 80);
 
-        // Renderizar y procesar páginas en lotes acotados (240 DPI) para nitidez CAD y bajo pico de RAM
         for (
             let start = 0;
             start < selectedCandidates.length && harvestedMedia.length < maxAssets;
@@ -458,10 +859,20 @@ export class PdfVisualHarvester {
             const candidateBatch = selectedCandidates.slice(start, start + this.MAX_BATCH_PAGES);
             const batch: Array<{ pageNumber: number; render: RenderedPdfPagePng }> = [];
             for (const cand of candidateBatch) {
-                const rendered = await renderPdfPageToPng(input.pdfBuffer, cand.pageIndex, renderDpi);
-                if (rendered && rendered.pngBuffer.length > 0) {
-                    batch.push({ pageNumber: cand.pageNumber, render: rendered });
-                    renderedPageNumbers.push(cand.pageNumber);
+                try {
+                    const rendered = await renderPdfPageToPng(input.pdfBuffer, cand.pageIndex, renderDpi);
+                    if (rendered && rendered.pngBuffer.length > 0) {
+                        batch.push({ pageNumber: cand.pageNumber, render: rendered });
+                        renderedPageNumbers.push(cand.pageNumber);
+                    } else {
+                        visualPagesFailedSet.add(cand.pageNumber);
+                    }
+                } catch (err: any) {
+                    visualPagesFailedSet.add(cand.pageNumber);
+                    console.warn(
+                        `[PDF-VISUAL-HARVESTER] Error renderizando página ${cand.pageNumber}:`,
+                        err?.message || err
+                    );
                 }
             }
             if (batch.length === 0) continue;
@@ -478,18 +889,22 @@ export class PdfVisualHarvester {
             const prompt = [
                 'Actúa como Ingeniero de Minas y Especialista en Topografía/Planos SERNAGEOMIN (Chile).',
                 `Analiza las ${batch.length} imágenes adjuntas (${batchMapDescription}) de un documento técnico minero (PEC / Declaración Minera).`,
-                'OBJETIVO: Detectar y delimitar mediante `box_2d` `[ymin, xmin, ymax, xmax]` (coordenadas enteras normalizadas 0..1000) ÚNICAMENTE activos visuales útiles para producción y operación de faena (incluyendo planos vectoriales CAD con cotas, grillas, leyendas y cajetines):',
-                '- `PLAN_LAYOUT`: Plano de planta general de faena, rajo, labores subterráneas, rampas, piques, botaderos o instalaciones.',
-                '- `LOCATION_MAP`: Mapa de ubicación regional/comunal, plano de mensura, pertenencias mineras, linderos, vértices o accesos viales.',
-                '- `CROSS_SECTION`: Perfil transversal/longitudinal, corte geológico, sección de galería o esquema de método de explotación (bancos/taludes/galerías).',
+                'OBJETIVO: Clasificar con enum cerrado y delimitar mediante `box_2d` `[ymin, xmin, ymax, xmax]` (coordenadas enteras 0..1000) ÚNICAMENTE activos visuales útiles para operación de faena:',
+                '- `SITE_LOCATION_MAP`: Mapa de ubicación regional/comunal, plano de mensura, pertenencias, linderos o accesos viales.',
+                '- `MINE_LAYOUT_PLAN`: Plano de planta general de faena, rajo, labores subterráneas, rampas, piques, botaderos o instalaciones.',
                 '- `SITE_PHOTO`: Fotografía real de terreno, boca mina, portal, rajo, frente de extracción, acopio o infraestructura.',
+                '- `CROSS_SECTION`: Perfil transversal/longitudinal, corte geológico, sección de galería o método de explotación.',
                 '- `PROCESS_DIAGRAM`: Diagrama de flujo de proceso minero/metalúrgico, circuito de ventilación, tronadura o gráfico técnico.',
                 '- `CLOSURE_PLAN`: Plano de medidas de Plan de Cierre (bermas, cierres de accesos, señalética, estabilidad).',
-                'PROHIBICIONES ESTRICTAS:',
-                '1. NO incluyas logotipos, timbres notariales, firmas manuscritas, códigos QR ni tablas de texto puro sin gráficos.',
-                '2. Si una página solo contiene texto legal sin planos, diagramas ni fotografías, NO devuelvas entradas para esa página.',
-                '3. `caption` debe ser técnico, conciso, en español (máx. 140 chars), reflejando solo lo visible en la imagen (cero alucinación).',
-                '4. Devuelve ÚNICAMENTE JSON válido con la forma: {"visuals":[{"batch_page_index":1,"kind":"PLAN_LAYOUT","caption":"Plano general de labores e instalaciones","box_2d":[120,80,820,920]}]}',
+                'CLASES DE RECHAZO OBLIGATORIAS (devolver si aplica, con `confidence` real):',
+                '- `REJECT` | `FULL_TEXT` | `LOGO` | `STAMP` | `COVER` | `QR` | `BLANK` | `REPEAT`.',
+                'REGLAS ESTRICTAS:',
+                '1. `confidence` real entre `0.0` y `1.0`. Si tienes duda (< 0.75), baja la confianza o usa `REJECT`.',
+                '2. Si una región es una tabla de texto/coordenadas/cuotas, marca `containsTable: true` y extrae filas en `tableData` JSON estructurado (NO se guardará como captura de pantalla).',
+                '3. NO devuelvas página completa `[0,0,1000,1000]`: acota `box_2d` al gráfico real (área útil `0.06` a `0.88`).',
+                '4. Incluye `factKeywords` (máx. 10 palabras técnicas en español visibles en el plano/foto para vincular a hechos).',
+                '5. `caption` técnico, conciso, en español (máx. 140 chars), reflejando solo lo visible.',
+                '6. Devuelve ÚNICAMENTE JSON válido: {"visuals":[{"batch_page_index":1,"mediaClass":"MINE_LAYOUT_PLAN","confidence":0.92,"containsTable":false,"factKeywords":["rajo","rampa","botadero"],"caption":"Plano general de labores","box_2d":[120,80,820,920]}]}',
             ].join('\n');
 
             let detectedVisuals: Array<z.infer<typeof DetectedBoxSchema>> = [];
@@ -511,15 +926,45 @@ export class PdfVisualHarvester {
                     VisualDetectionResponseSchema
                 );
                 detectedVisuals = Array.isArray(data?.visuals) ? data.visuals : [];
-            } catch {
-                // Fail-safe: no abortar la extracción legal completa si falla el lote óptico
-                detectedVisuals = [];
+            } catch (err: any) {
+                for (const item of batch) {
+                    visualPagesFailedSet.add(item.pageNumber);
+                }
+                console.warn(
+                    `[PDF-VISUAL-HARVESTER] Fallo lote multimodal páginas [${batch
+                        .map((b) => b.pageNumber)
+                        .join(', ')}]:`,
+                    err?.message || err
+                );
+                continue;
             }
 
             for (let vIdx = 0; vIdx < detectedVisuals.length && harvestedMedia.length < maxAssets; vIdx++) {
                 const det = detectedVisuals[vIdx];
                 const batchEntry = batch[det.batch_page_index - 1];
                 if (!batchEntry) continue;
+
+                // Tablas → JSON estructurado, nunca screenshot
+                if (det.containsTable === true) {
+                    if (Array.isArray(det.tableData) && det.tableData.length > 0) {
+                        extractedTables.push({
+                            sourcePage: batchEntry.pageNumber,
+                            caption: det.caption,
+                            rows: det.tableData,
+                            bbox: det.box_2d,
+                        });
+                    }
+                    continue;
+                }
+
+                // Fail-closed: descartar cualquier clase REJECT / no reconocida o confidence < 0.75 (o ausente)
+                const normalized = normalizeDetectedClass(det.mediaClass, det.kind);
+                if (!normalized) continue;
+                const confidence =
+                    typeof det.confidence === 'number' && Number.isFinite(det.confidence)
+                        ? det.confidence
+                        : null;
+                if (confidence === null || confidence < MIN_VISUAL_CONFIDENCE) continue;
 
                 const croppedPng = await cropBox2dFromImage(
                     batchEntry.render.pngBuffer,
@@ -529,12 +974,117 @@ export class PdfVisualHarvester {
                 );
                 if (!croppedPng || croppedPng.length === 0) continue;
 
-                const profile = resolveDigestionProfileForKind(det.kind);
+                // dHash 64-bit y SHA-256 EN MEMORIA ANTES de invocar `digestAndStore` (0 blobs huérfanos)
+                const rawSha256 = MediaDigestorServer.computeSha256Hex(croppedPng);
+                if (seenSha256.has(rawSha256)) continue;
+
+                const candidatePhash = await MediaDigestorServer.computePerceptualHash64(croppedPng);
+                const hasValidPhash =
+                    typeof candidatePhash === 'string' && candidatePhash.trim().length === 16;
+                const normalizedPhash = hasValidPhash ? candidatePhash!.trim().toLowerCase() : '';
+                if (
+                    normalizedPhash &&
+                    seenPhashes.some(
+                        (prev) =>
+                            MediaDigestorServer.hammingDistanceHex64(prev, normalizedPhash) <=
+                            PHASH_DEDUP_MAX_HAMMING
+                    )
+                ) {
+                    continue;
+                }
+
+                // Dedupe perceptual previo en DB (`tenantId + projectId`, Hamming <= 6) antes de subir thumb
+                let existingNearHit: any = null;
+                if (normalizedPhash) {
+                    try {
+                        existingNearHit = await CasStorageService.findNearDuplicateByPhash(
+                            normalizedPhash,
+                            'TENANT_PRIVATE',
+                            cleanTenantId,
+                            PHASH_DEDUP_MAX_HAMMING,
+                            input.projectId,
+                            'full'
+                        );
+                    } catch {
+                        existingNearHit = null;
+                    }
+                }
+
+                seenSha256.add(rawSha256);
+                if (normalizedPhash) {
+                    seenPhashes.push(normalizedPhash);
+                }
+
+                if (existingNearHit?.sha256 && existingNearHit?.downloadUrl) {
+                    const reusedSavingsPct =
+                        typeof existingNearHit.savingsPct === 'number'
+                            ? existingNearHit.savingsPct
+                            : 0;
+                    const reusedThumbUrl =
+                        existingNearHit.thumbDownloadUrl ||
+                        `${existingNearHit.downloadUrl}${existingNearHit.downloadUrl.includes('?') ? '&' : '?'}variant=thumb`;
+                    harvestedMedia.push(
+                        ExtractedProjectMediaSchema.parse({
+                            mediaId: `vis_p${batchEntry.pageNumber}_${String(existingNearHit.sha256).slice(0, 10)}`,
+                            kind: normalized.kind,
+                            mediaClass: normalized.mediaClass,
+                            confidence,
+                            containsTable: false,
+                            ...(Array.isArray(det.factKeywords) && det.factKeywords.length > 0
+                                ? { factKeywords: det.factKeywords }
+                                : {}),
+                            bbox: det.box_2d,
+                            caption: det.caption,
+                            sourcePage: batchEntry.pageNumber,
+                            casSha256: existingNearHit.sha256,
+                            downloadUrl: existingNearHit.downloadUrl,
+                            thumbDownloadUrl: reusedThumbUrl,
+                            variant: 'full',
+                            mimeType: existingNearHit.mimeType || 'image/webp',
+                            originalBytes: existingNearHit.originalBytes || croppedPng.length,
+                            optimizedBytes: existingNearHit.optimizedBytes || croppedPng.length,
+                            savingsPct: reusedSavingsPct,
+                            ...(existingNearHit.width ? { width: existingNearHit.width } : {}),
+                            ...(existingNearHit.height ? { height: existingNearHit.height } : {}),
+                            ...(existingNearHit.phashHex ? { phashHex: existingNearHit.phashHex } : {}),
+                        })
+                    );
+                    continue;
+                }
+
+                const stemName = `${baseFilename}_p${batchEntry.pageNumber}_${normalized.mediaClass.toLowerCase()}_${vIdx + 1}`;
                 try {
+                    // 1) Variante `thumb` (320px, q=65) — dedup perceptual desactivado para no colisionar con `full`
+                    let thumbDesc: any = null;
+                    try {
+                        const thumbRes = await CasStorageService.digestAndStore(
+                            croppedPng,
+                            'image/png',
+                            'IMAGE_THUMBNAIL',
+                            {
+                                scope: 'TENANT_PRIVATE',
+                                tenantId: cleanTenantId,
+                                actorUid: input.actorUid || 'system:pdf-visual-harvester',
+                                accessTier,
+                                projectId: input.projectId,
+                                clientOriginalBytes: croppedPng.length,
+                                originalFilename: `${stemName}_thumb.webp`,
+                                enablePerceptualDedup: false,
+                                variant: 'thumb',
+                                mediaClass: normalized.mediaClass,
+                                mediaOrigin: 'EXTRACTED_PROJECT_MEDIA',
+                            }
+                        );
+                        thumbDesc = thumbRes?.descriptor || null;
+                    } catch {
+                        thumbDesc = null;
+                    }
+
+                    // 2) Variante `full` (1600px, q=82) enlazando la miniatura
                     const { descriptor } = await CasStorageService.digestAndStore(
                         croppedPng,
                         'image/png',
-                        profile,
+                        'IMAGE_TECHNICAL_HD',
                         {
                             scope: 'TENANT_PRIVATE',
                             tenantId: cleanTenantId,
@@ -542,29 +1092,16 @@ export class PdfVisualHarvester {
                             accessTier,
                             projectId: input.projectId,
                             clientOriginalBytes: croppedPng.length,
-                            originalFilename: `${baseFilename}_p${batchEntry.pageNumber}_${det.kind.toLowerCase()}_${vIdx + 1}.webp`,
+                            originalFilename: `${stemName}_full.webp`,
+                            nearDuplicateHammingThreshold: PHASH_DEDUP_MAX_HAMMING,
+                            variant: 'full',
+                            mediaClass: normalized.mediaClass,
+                            mediaOrigin: 'EXTRACTED_PROJECT_MEDIA',
+                            ...(thumbDesc?.sha256 ? { thumbSha256: thumbDesc.sha256 } : {}),
+                            ...(thumbDesc?.downloadUrl ? { thumbDownloadUrl: thumbDesc.downloadUrl } : {}),
+                            ...(thumbDesc?.storagePath ? { thumbStoragePath: thumbDesc.storagePath } : {}),
                         }
                     );
-
-                    if (seenSha256.has(descriptor.sha256)) continue;
-                    const candidatePhash =
-                        typeof descriptor.phashHex === 'string'
-                            ? descriptor.phashHex.trim().toLowerCase()
-                            : '';
-                    if (
-                        candidatePhash.length === 16 &&
-                        seenPhashes.some(
-                            (prev) =>
-                                MediaDigestorServer.hammingDistanceHex64(prev, candidatePhash) <=
-                                PHASH_DEDUP_MAX_HAMMING
-                        )
-                    ) {
-                        continue;
-                    }
-                    seenSha256.add(descriptor.sha256);
-                    if (candidatePhash.length === 16) {
-                        seenPhashes.push(candidatePhash);
-                    }
 
                     const computedSavingsPct =
                         typeof descriptor.savingsPct === 'number'
@@ -578,34 +1115,57 @@ export class PdfVisualHarvester {
                               )
                             : 0;
 
+                    const resolvedThumbUrl =
+                        thumbDesc?.downloadUrl && thumbDesc.sha256 !== descriptor.sha256
+                            ? `${descriptor.downloadUrl}${descriptor.downloadUrl.includes('?') ? '&' : '?'}variant=thumb`
+                            : descriptor.thumbDownloadUrl ||
+                              `${descriptor.downloadUrl}${descriptor.downloadUrl.includes('?') ? '&' : '?'}variant=thumb`;
+
                     const mediaItem = ExtractedProjectMediaSchema.parse({
                         mediaId: `vis_p${batchEntry.pageNumber}_${descriptor.sha256.slice(0, 10)}`,
-                        kind: det.kind,
+                        kind: normalized.kind,
+                        mediaClass: normalized.mediaClass,
+                        confidence,
+                        containsTable: false,
+                        ...(Array.isArray(det.factKeywords) && det.factKeywords.length > 0
+                            ? { factKeywords: det.factKeywords }
+                            : {}),
+                        bbox: det.box_2d,
                         caption: det.caption,
                         sourcePage: batchEntry.pageNumber,
                         casSha256: descriptor.sha256,
                         downloadUrl: descriptor.downloadUrl,
+                        thumbDownloadUrl: resolvedThumbUrl,
+                        variant: 'full',
                         mimeType: descriptor.mimeType || 'image/webp',
                         originalBytes: descriptor.originalBytes,
                         optimizedBytes: descriptor.optimizedBytes,
                         savingsPct: computedSavingsPct,
                         ...(descriptor.width ? { width: descriptor.width } : {}),
                         ...(descriptor.height ? { height: descriptor.height } : {}),
-                        ...(descriptor.phashHex ? { phashHex: descriptor.phashHex } : {}),
+                        ...(descriptor.phashHex || normalizedPhash
+                            ? { phashHex: descriptor.phashHex || normalizedPhash }
+                            : {}),
                     });
 
                     harvestedMedia.push(mediaItem);
-                } catch {
-                    // Continuar con siguientes recortes si uno falla
+                } catch (err: any) {
+                    visualPagesFailedSet.add(batchEntry.pageNumber);
+                    console.warn(
+                        `[PDF-VISUAL-HARVESTER] Fallo persistiendo recorte pág ${batchEntry.pageNumber}:`,
+                        err?.message || err
+                    );
                 }
             }
         }
 
         return {
             media: harvestedMedia,
-            inspectedPages: Math.min(inspection.totalPages, maxPagesToInspect),
+            inspectedPages,
             candidatePages: selectedCandidates.map((c) => c.pageNumber),
             renderedPages: renderedPageNumbers,
+            visualPagesFailed: Array.from(visualPagesFailedSet).sort((a, b) => a - b),
+            extractedTables,
         };
     }
 }

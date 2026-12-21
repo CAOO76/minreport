@@ -33,6 +33,100 @@ import {
     runSegmentedOrSingleStructuredExtraction,
 } from './shared';
 
+const FACT_STOPWORDS = new Set([
+    'para', 'como', 'desde', 'hasta', 'sobre', 'entre', 'donde', 'tiene', 'debe', 'este', 'esta',
+    'estos', 'estas', 'todo', 'toda', 'todos', 'todas', 'según', 'segun', 'tipo', 'valor', 'dato',
+    'datos', 'ficha', 'faena', 'mina', 'minero', 'minera', 'proyecto', 'documento', 'pagina',
+    'resolución', 'resolucion', 'exenta', 'chile', 'sernageomin', 'general', 'anexo',
+]);
+
+function normalizeAffinityTokens(input: string): Set<string> {
+    const tokens = String(input || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, ' ')
+        .split(/\s+/)
+        .filter((t) => t.length >= 4 && !FACT_STOPWORDS.has(t));
+    return new Set(tokens);
+}
+
+const CLASS_AFFINITY_PATTERNS: Record<string, RegExp> = {
+    SITE_LOCATION_MAP: /(?:ubicaci|poligon|vertice|coordenada|utm|mensura|lindero|acceso|mapa|ruta|camino|comuna|pertenencia)/i,
+    LOCATION_MAP: /(?:ubicaci|poligon|vertice|coordenada|utm|mensura|lindero|acceso|mapa|ruta|camino|comuna|pertenencia)/i,
+    MINE_LAYOUT_PLAN: /(?:planta|layout|labor|rajo|rampa|pique|botadero|instalaci|cancha|polvorin|campamento|galeri)/i,
+    PLAN_LAYOUT: /(?:planta|layout|labor|rajo|rampa|pique|botadero|instalaci|cancha|polvorin|campamento|galeri)/i,
+    CLOSURE_PLAN: /(?:cierre|berma|20\.?551|estabilidad|senaletica|abandono|garantia)/i,
+    CROSS_SECTION: /(?:perfil|corte|talud|banco|secci|geologi|manto|subterran)/i,
+    PROCESS_DIAGRAM: /(?:proceso|flujo|diagrama|circuito|ventilaci|tronadura|chancado|lixivi|planta\s+de)/i,
+    SITE_PHOTO: /(?:foto|fotografi|terreno|portal|boca\s*mina|frente|acopio|imagen)/i,
+};
+
+/**
+ * Vincula medios visuales a hechos por afinidad semántica (`factKeywords`, `caption`, `mediaClass`)
+ * usando `sourcePage` solo como desempate cuando existe afinidad real (prohibido join ciego por página).
+ */
+export function computeLinkedMediaIdsForFact(
+    fact: Pick<DynamicContractFact, 'section' | 'label' | 'value' | 'verbatimExcerpt' | 'sourcePage'>,
+    mediaItems: ExtractedProjectMedia[]
+): string[] {
+    if (!Array.isArray(mediaItems) || mediaItems.length === 0) return [];
+    const factText = `${fact.section || ''} ${fact.label || ''} ${fact.value || ''} ${fact.verbatimExcerpt || ''}`;
+    const factNormalized = factText
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase();
+    const factTokens = normalizeAffinityTokens(factText);
+    if (factTokens.size === 0) return [];
+
+    const scored: Array<{ mediaId: string; score: number }> = [];
+    for (const m of mediaItems) {
+        if (!m?.mediaId) continue;
+        let score = 0;
+
+        // 1) Coincidencia directa con `factKeywords` (+3 por keyword)
+        const kwList = Array.isArray(m.factKeywords) ? m.factKeywords : [];
+        for (const kw of kwList) {
+            const kwTokens = normalizeAffinityTokens(kw);
+            for (const tk of kwTokens) {
+                if (factTokens.has(tk)) {
+                    score += 3;
+                    break;
+                }
+            }
+        }
+
+        // 2) Coincidencia con tokens del `caption` (+2 por token coincidente, tope +6)
+        const captionTokens = normalizeAffinityTokens(m.caption || '');
+        let captionHits = 0;
+        for (const tk of captionTokens) {
+            if (factTokens.has(tk)) {
+                captionHits += 1;
+                if (captionHits >= 3) break;
+            }
+        }
+        score += captionHits * 2;
+
+        // 3) Afinidad por clase técnica (`mediaClass` / `kind`)
+        const classKey = String(m.mediaClass || m.kind || '').toUpperCase();
+        const classRegex = CLASS_AFFINITY_PATTERNS[classKey];
+        if (classRegex && classRegex.test(factNormalized)) {
+            score += 2;
+        }
+
+        // Solo considerar `sourcePage` como refuerzo cuando YA existe afinidad semántica/clase
+        if (score >= 2) {
+            if (typeof m.sourcePage === 'number' && m.sourcePage === fact.sourcePage) {
+                score += 1;
+            }
+            scored.push({ mediaId: m.mediaId, score });
+        }
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    return scored.slice(0, 5).map((entry) => entry.mediaId);
+}
+
 export async function runP4InstrumentExtractor(params: {
     pdfBuffer: Buffer;
     pages: ExtractedPdfPageText[];
@@ -119,6 +213,8 @@ export async function runP4InstrumentExtractor(params: {
                       inspectedPages: 0,
                       candidatePages: [],
                       renderedPages: [],
+                      visualPagesFailed: [] as number[],
+                      extractedTables: [] as Array<Record<string, unknown>>,
                   };
               })
             : Promise.resolve({
@@ -126,6 +222,8 @@ export async function runP4InstrumentExtractor(params: {
                   inspectedPages: 0,
                   candidatePages: [],
                   renderedPages: [],
+                  visualPagesFailed: [] as number[],
+                  extractedTables: [] as Array<Record<string, unknown>>,
               }),
     ]);
 
@@ -193,24 +291,20 @@ export async function runP4InstrumentExtractor(params: {
             ? 'REGIMEN_GENERAL_MEDIANA'
             : 'PROYECTO_MINERO_PEQUENA');
 
-    const mediaIdsByPage = new Map<number, string[]>();
-    for (const m of visualHarvest.media || []) {
-        if (typeof m.sourcePage === 'number' && m.mediaId) {
-            const list = mediaIdsByPage.get(m.sourcePage) || [];
-            if (!list.includes(m.mediaId)) list.push(m.mediaId);
-            mediaIdsByPage.set(m.sourcePage, list);
-        }
-    }
+    const harvestedVisualMedia = Array.isArray(visualHarvest.media) ? visualHarvest.media : [];
+    const visualPagesFailed: number[] = Array.isArray(visualHarvest.visualPagesFailed)
+        ? Array.from(new Set(visualHarvest.visualPagesFailed.filter((p) => Number.isInteger(p) && p >= 1))).sort(
+              (a, b) => a - b
+          )
+        : [];
 
     const criticalFacts: DynamicContractFact[] = enrichFactsWithEvidenceRef(
         hydrated.criticalFacts || [],
         'inst_fact'
     ).map((f) => {
-        const linked = mediaIdsByPage.get(f.sourcePage);
-        if (linked && linked.length > 0 && (!f.linkedMediaIds || f.linkedMediaIds.length === 0)) {
-            return { ...f, linkedMediaIds: linked };
-        }
-        return f;
+        if (f.linkedMediaIds && f.linkedMediaIds.length > 0) return f;
+        const linked = computeLinkedMediaIdsForFact(f, harvestedVisualMedia);
+        return linked.length > 0 ? { ...f, linkedMediaIds: linked } : f;
     });
     const baseDeadlines: DynamicExtractedDeadline[] = enrichDeadlinesWithEvidenceRef(
         hydrated.extractedDeadlines || [],
@@ -325,7 +419,8 @@ export async function runP4InstrumentExtractor(params: {
         executiveSummary: hydrated.executiveSummary || null,
         criticalFacts,
         extractedDeadlines,
-        extractedMedia: visualHarvest.media.slice(0, 40),
+        extractedMedia: harvestedVisualMedia,
+        ...(visualPagesFailed.length > 0 ? { visualPagesFailed } : {}),
         casSha256: casMetadata.casSha256,
         downloadUrl: casMetadata.downloadUrl || null,
         fileName: casMetadata.originalFilename || null,
@@ -509,7 +604,8 @@ export async function runP4InstrumentExtractor(params: {
             confidence: f.confidence,
         })),
         criticalFacts,
-        extractedMedia: visualHarvest.media,
+        extractedMedia: harvestedVisualMedia,
+        ...(visualPagesFailed.length > 0 ? { visualPagesFailed } : {}),
         instrumentDigest,
         locationHints: rehydratedLocationHints,
         structuredProposal: {

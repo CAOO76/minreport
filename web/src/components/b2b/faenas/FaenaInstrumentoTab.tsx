@@ -33,8 +33,24 @@ export interface FaenaInstrumentoTabProps {
 const FLAT_ICON_BTN =
     'min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors cursor-pointer rounded-none shadow-none inline-flex items-center justify-center disabled:opacity-40 disabled:cursor-not-allowed';
 
+type ExtendedExtractedMedia = ExtractedProjectMedia & {
+    thumbDownloadUrl?: string | null;
+    mediaClass?: string | null;
+    confidence?: number | null;
+};
+
+type ExtendedInstrumentDigest = NonNullable<MiningProjectProfile['instrumentDigest']> & {
+    visualPagesFailed?: Array<number | string>;
+};
+
 const FLAT_LIGHTBOX_BTN =
     'min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-fib-8 text-[#F3F4F6] hover:text-[#00AEEF] transition-colors cursor-pointer rounded-none shadow-none inline-flex items-center justify-center disabled:opacity-40 disabled:cursor-not-allowed';
+
+function resolveEvidenceIcon(media: ExtendedExtractedMedia | null | undefined, count: number): string {
+    if (count > 1) return 'collections';
+    if (media?.kind === 'LOCATION_MAP' || media?.mediaClass === 'SITE_LOCATION_MAP') return 'map';
+    return 'image';
+}
 
 export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
     project,
@@ -54,7 +70,10 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
     const formatNum = (n: number) => n.toLocaleString(numberLocale);
     const fileInputRef = useRef<HTMLInputElement>(null);
     const [pdfError, setPdfError] = useState<string | null>(null);
-    const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
+    const [lightboxState, setLightboxState] = useState<{
+        mediaIds: string[] | null;
+        index: number;
+    } | null>(null);
     const [zoomScale, setZoomScale] = useState<number>(1);
     const [panOffset, setPanOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
     const dragStartRef = useRef<{ x: number; y: number; origX: number; origY: number } | null>(
@@ -63,7 +82,7 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
     const [isDragging, setIsDragging] = useState(false);
 
     const instrumentCat = resolveInstrumentCategory(project);
-    const digest = project.instrumentDigest || null;
+    const digest = (project.instrumentDigest as ExtendedInstrumentDigest | null | undefined) || null;
     const serna = project.sernageomin;
     const legalDoc =
         legalDocuments.find(
@@ -72,10 +91,44 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                 d.documentCategory === 'RES_SERNAGEOMIN_DM'
         ) || null;
 
-    const extractedMedia: ExtractedProjectMedia[] = digest?.extractedMedia || [];
+    const extractedMedia: ExtendedExtractedMedia[] =
+        (digest?.extractedMedia as ExtendedExtractedMedia[] | undefined) || [];
+    const visualPagesFailed = Array.isArray(digest?.visualPagesFailed)
+        ? digest.visualPagesFailed
+        : [];
+
+    const resolveLinkedMedia = (linkedIds?: string[]): ExtendedExtractedMedia[] => {
+        if (!Array.isArray(linkedIds) || linkedIds.length === 0 || extractedMedia.length === 0) {
+            return [];
+        }
+        const byId = new Map<string, ExtendedExtractedMedia>();
+        for (const item of extractedMedia) {
+            if (item.mediaId && !byId.has(item.mediaId)) {
+                byId.set(item.mediaId, item);
+            }
+        }
+        const resolved: ExtendedExtractedMedia[] = [];
+        const seen = new Set<string>();
+        for (const id of linkedIds) {
+            if (!id || seen.has(id)) continue;
+            const found = byId.get(id);
+            if (found) {
+                seen.add(id);
+                resolved.push(found);
+            }
+        }
+        return resolved;
+    };
+
+    const activeLightboxList: ExtendedExtractedMedia[] = lightboxState
+        ? lightboxState.mediaIds
+            ? resolveLinkedMedia(lightboxState.mediaIds)
+            : extractedMedia
+        : [];
+    const lightboxIdx = lightboxState ? lightboxState.index : null;
     const lightboxMedia =
-        lightboxIdx !== null && lightboxIdx >= 0 && lightboxIdx < extractedMedia.length
-            ? extractedMedia[lightboxIdx]
+        lightboxIdx !== null && lightboxIdx >= 0 && lightboxIdx < activeLightboxList.length
+            ? activeLightboxList[lightboxIdx]
             : null;
 
     const resetZoomPan = () => {
@@ -85,43 +138,48 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
         setIsDragging(false);
     };
 
-    const openLightboxAt = (index: number) => {
+    const openLightboxAt = (index: number, scopedMediaIds?: string[]) => {
         resetZoomPan();
-        setLightboxIdx(index);
+        setLightboxState({
+            mediaIds: scopedMediaIds && scopedMediaIds.length > 0 ? scopedMediaIds : null,
+            index,
+        });
     };
 
     const closeLightbox = () => {
-        setLightboxIdx(null);
+        setLightboxState(null);
         resetZoomPan();
     };
 
     const stepLightbox = (delta: number) => {
-        if (extractedMedia.length === 0 || lightboxIdx === null) return;
-        const nextIdx = (lightboxIdx + delta + extractedMedia.length) % extractedMedia.length;
+        if (activeLightboxList.length === 0 || !lightboxState) return;
+        const nextIdx =
+            (lightboxState.index + delta + activeLightboxList.length) % activeLightboxList.length;
         resetZoomPan();
-        setLightboxIdx(nextIdx);
+        setLightboxState({ ...lightboxState, index: nextIdx });
     };
 
     useEffect(() => {
-        if (lightboxIdx === null) return;
+        if (!lightboxState) return;
+        const listLen = activeLightboxList.length;
         const handleKeyDown = (e: KeyboardEvent) => {
             if (e.key === 'Escape') {
-                setLightboxIdx(null);
+                setLightboxState(null);
                 setZoomScale(1);
                 setPanOffset({ x: 0, y: 0 });
-            } else if (e.key === 'ArrowLeft' && extractedMedia.length > 1) {
+            } else if (e.key === 'ArrowLeft' && listLen > 1) {
                 setZoomScale(1);
                 setPanOffset({ x: 0, y: 0 });
-                setLightboxIdx((prev) =>
+                setLightboxState((prev) =>
                     prev === null
                         ? null
-                        : (prev - 1 + extractedMedia.length) % extractedMedia.length
+                        : { ...prev, index: (prev.index - 1 + listLen) % listLen }
                 );
-            } else if (e.key === 'ArrowRight' && extractedMedia.length > 1) {
+            } else if (e.key === 'ArrowRight' && listLen > 1) {
                 setZoomScale(1);
                 setPanOffset({ x: 0, y: 0 });
-                setLightboxIdx((prev) =>
-                    prev === null ? null : (prev + 1) % extractedMedia.length
+                setLightboxState((prev) =>
+                    prev === null ? null : { ...prev, index: (prev.index + 1) % listLen }
                 );
             } else if (e.key === '+' || e.key === '=') {
                 setZoomScale((s) => Math.min(4, Math.round((s + 0.5) * 10) / 10));
@@ -135,7 +193,7 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
         };
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [lightboxIdx, extractedMedia.length]);
+    }, [lightboxState, activeLightboxList.length]);
 
     const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
         const file = e.target.files?.[0];
@@ -203,6 +261,60 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                 </span>
                 <span>{t('b2b_faenas.page_ref_short', { page })}</span>
             </button>
+        );
+    };
+
+    const renderEvidenceButton = (
+        items: ExtendedExtractedMedia[],
+        scopedMediaIds?: string[],
+        testId?: string
+    ) => {
+        if (items.length === 0) return null;
+        const iconName = resolveEvidenceIcon(items[0], items.length);
+        const label = t('b2b_faenas.open_evidence_aria', {
+            count: items.length,
+            defaultValue: `Abrir evidencia visual (${items.length})`,
+        });
+        return (
+            <button
+                type="button"
+                data-testid={testId}
+                onClick={() => openLightboxAt(0, scopedMediaIds)}
+                title={label}
+                aria-label={label}
+                className="min-w-[48px] min-h-[48px] px-fib-8 bg-transparent border-0 outline-none font-mono text-data-dense font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6] hover:text-[#00AEEF] inline-flex items-center justify-center gap-[4px] cursor-pointer rounded-none shadow-none transition-colors shrink-0"
+            >
+                <span
+                    aria-hidden="true"
+                    className="material-symbols-outlined text-[20px] text-[#00AEEF]"
+                >
+                    {iconName}
+                </span>
+                <span>{items.length}</span>
+            </button>
+        );
+    };
+
+    const renderVisualPagesFailedBadge = () => {
+        if (visualPagesFailed.length === 0) return null;
+        return (
+            <div
+                data-testid="visual-pages-failed-indicator"
+                className="pl-fib-13 py-fib-8 border-l-[3px] border-l-[#C68346] flex items-center gap-fib-8 font-mono text-data-dense tabular-nums text-[#0F172A] dark:text-[#F3F4F6]"
+            >
+                <span
+                    aria-hidden="true"
+                    className="material-symbols-outlined text-[18px] text-[#C68346] shrink-0"
+                >
+                    warning
+                </span>
+                <span>
+                    {t('b2b_faenas.visual_pages_failed_count', {
+                        count: visualPagesFailed.length,
+                        defaultValue: `${visualPagesFailed.length} pág. pendientes`,
+                    })}
+                </span>
+            </div>
         );
     };
 
@@ -429,6 +541,7 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
             extensions.length > 0 ||
             criticalFacts.length > 0 ||
             extractedMedia.length > 0 ||
+            visualPagesFailed.length > 0 ||
             deadlines.length > 0
     );
 
@@ -835,81 +948,39 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                                     </span>
                                 </header>
                                 <div>
-                                    {criticalFacts.map((fact, idx) => (
-                                        <FaenaSpecRow
-                                            key={fact.factId || `${fact.label}_${idx}`}
-                                            label={`${fact.section} · ${fact.label}`}
-                                            value={`${fact.editedValue || fact.value}${fact.unit ? ` ${fact.unit}` : ''}`}
-                                            fallback={undeclaredFallback}
-                                            exception={
-                                                fact.severity === 'CRITICAL'
-                                                    ? 'critical'
-                                                    : fact.severity === 'ATTENTION'
-                                                      ? 'attention'
-                                                      : null
-                                            }
-                                            action={renderPageRefButton(fact.sourcePage)}
-                                        />
-                                    ))}
+                                    {criticalFacts.map((fact, idx) => {
+                                        const linkedItems = resolveLinkedMedia(fact.linkedMediaIds);
+                                        const linkedIds = linkedItems.map((m) => m.mediaId);
+                                        return (
+                                            <FaenaSpecRow
+                                                key={fact.factId || `${fact.label}_${idx}`}
+                                                label={`${fact.section} · ${fact.label}`}
+                                                value={`${fact.editedValue || fact.value}${fact.unit ? ` ${fact.unit}` : ''}`}
+                                                fallback={undeclaredFallback}
+                                                exception={
+                                                    fact.severity === 'CRITICAL'
+                                                        ? 'critical'
+                                                        : fact.severity === 'ATTENTION'
+                                                          ? 'attention'
+                                                          : null
+                                                }
+                                                action={
+                                                    <div className="flex items-center gap-fib-8 shrink-0">
+                                                        {linkedItems.length > 0 &&
+                                                            renderEvidenceButton(
+                                                                linkedItems,
+                                                                linkedIds,
+                                                                `fact-evidence-btn-${fact.factId || idx}`
+                                                            )}
+                                                        {renderPageRefButton(fact.sourcePage)}
+                                                    </div>
+                                                }
+                                            />
+                                        );
+                                    })}
                                 </div>
                             </section>
                         )}
-
-                        {/* Galería de Planos y Figuras (divisores hairline limpios, sin tarjetas de 4 bordes) */}
-                        <section className="space-y-fib-13">
-                            <header className="pb-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
-                                <h3 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
-                                    {t('b2b_faenas.sec_instrument_media')}
-                                </h3>
-                                <span className="font-mono text-body-main tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
-                                    {extractedMedia.length}
-                                </span>
-                            </header>
-
-                            {extractedMedia.length === 0 ? (
-                                <p className="py-fib-13 font-mono text-body-main text-[#64748B] dark:text-[#5A6072]">
-                                    {t('b2b_faenas.no_extracted_media')}
-                                </p>
-                            ) : (
-                                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-x-fib-21 gap-y-fib-21">
-                                    {extractedMedia.map((media, idx) => (
-                                        <button
-                                            key={media.mediaId || `${media.casSha256}_${idx}`}
-                                            type="button"
-                                            onClick={() => openLightboxAt(idx)}
-                                            className="group text-left bg-transparent border-0 border-b border-[#E2E8F0] dark:border-[#12151C] hover:border-[#C68346] pb-fib-13 transition-colors cursor-pointer rounded-none shadow-none flex flex-col gap-fib-8"
-                                        >
-                                            <SecureCasThumbnail
-                                                src={media.downloadUrl}
-                                                alt={media.caption}
-                                                tenantId={accountId || project.tenantId}
-                                                fallbackIcon="image"
-                                                className="w-full aspect-[4/3] border-0"
-                                                imgClassName="w-full h-full object-cover"
-                                            />
-                                            <div className="space-y-[4px] min-w-0">
-                                                <div className="flex items-center justify-between gap-fib-8 font-mono text-data-dense uppercase tabular-nums text-[#475569] dark:text-[#94A3B8]">
-                                                    <span className="truncate font-bold">
-                                                        {t(
-                                                            `b2b_faenas.media_kind_${media.kind}`,
-                                                            media.kind
-                                                        )}
-                                                    </span>
-                                                    <span className="shrink-0 text-[#0F172A] dark:text-[#F3F4F6]">
-                                                        {t('b2b_faenas.page_ref_short', {
-                                                            page: media.sourcePage,
-                                                        })}
-                                                    </span>
-                                                </div>
-                                                <div className="text-body-main font-sans text-[#0F172A] dark:text-[#F3F4F6] line-clamp-2 leading-snug">
-                                                    {media.caption}
-                                                </div>
-                                            </div>
-                                        </button>
-                                    ))}
-                                </div>
-                            )}
-                        </section>
                     </>
                 )}
             </div>
@@ -961,6 +1032,21 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                             {undeclaredFallback}
                         </div>
                     )}
+
+                    {extractedMedia.length > 0 && (
+                        <div className="pt-fib-8 border-t border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
+                            <span className="font-mono text-data-dense uppercase tracking-wider text-[#475569] dark:text-[#94A3B8]">
+                                {t('b2b_faenas.sec_instrument_media')}
+                            </span>
+                            {renderEvidenceButton(
+                                extractedMedia,
+                                undefined,
+                                'doc-source-evidence-btn'
+                            )}
+                        </div>
+                    )}
+
+                    {renderVisualPagesFailedBadge()}
                 </section>
 
                 <section className="space-y-fib-13">
@@ -1050,12 +1136,12 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                                 {t('b2b_faenas.page_ref_short', {
                                     page: lightboxMedia.sourcePage,
                                 })}{' '}
-                                · {lightboxIdx + 1}/{extractedMedia.length}
+                                · {lightboxIdx + 1}/{activeLightboxList.length}
                             </span>
                         </div>
 
                         <div className="flex flex-wrap items-center gap-fib-8 shrink-0">
-                            {extractedMedia.length > 1 && (
+                            {activeLightboxList.length > 1 && (
                                 <>
                                     <button
                                         type="button"
@@ -1228,6 +1314,8 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                         >
                             <SecureCasThumbnail
                                 src={lightboxMedia.downloadUrl}
+                                thumbUrl={lightboxMedia.thumbDownloadUrl}
+                                variant="full"
                                 alt={lightboxMedia.caption}
                                 tenantId={accountId || project.tenantId}
                                 fallbackIcon="image"

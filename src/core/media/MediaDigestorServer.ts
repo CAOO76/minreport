@@ -44,11 +44,20 @@ const IMAGE_PROFILE_SPECS: Record<
     'IMAGE_TECHNICAL_HD' | 'IMAGE_FIELD_EVIDENCE' | 'IMAGE_THUMBNAIL' | 'IMAGE_ISO_SYMBOL',
     { maxDim: number; quality: number; nearLossless?: boolean; autoTrimAlpha?: boolean }
 > = {
-    IMAGE_TECHNICAL_HD: { maxDim: 2048, quality: 86 },
+    IMAGE_TECHNICAL_HD: { maxDim: 1600, quality: 82 },
     IMAGE_FIELD_EVIDENCE: { maxDim: 1280, quality: 76 },
-    IMAGE_THUMBNAIL: { maxDim: 420, quality: 62 },
+    IMAGE_THUMBNAIL: { maxDim: 320, quality: 65 },
     IMAGE_ISO_SYMBOL: { maxDim: 512, quality: 92, nearLossless: true, autoTrimAlpha: true },
 };
+
+export interface ImageQualityMetrics {
+    entropy: number;
+    whiteRatio: number;
+    stdDev: number;
+    dynamicRange: number;
+    width: number;
+    height: number;
+}
 
 const MAX_MUPDF_CONCURRENCY = 2;
 let activeMupdfTasks = 0;
@@ -166,6 +175,121 @@ export class MediaDigestorServer {
         } catch {
             return 64;
         }
+    }
+
+    /**
+     * Calcula métricas de entropía Shannon (bits 0..8), proporción de píxeles casi blancos,
+     * desviación estándar y rango dinámico para descartar recortes vacíos o planos.
+     */
+    public static async computeImageQualityMetrics(imageBuffer: Buffer): Promise<ImageQualityMetrics> {
+        const { data, info } = await sharp(imageBuffer, { failOn: 'none' })
+            .grayscale()
+            .resize({ width: 512, height: 512, fit: 'inside', withoutEnlargement: true })
+            .raw()
+            .toBuffer({ resolveWithObject: true });
+
+        const total = data.length;
+        if (total === 0) {
+            return { entropy: 0, whiteRatio: 1, stdDev: 0, dynamicRange: 0, width: info.width, height: info.height };
+        }
+
+        const hist = new Uint32Array(256);
+        let sum = 0;
+        let whiteCount = 0;
+        let minVal = 255;
+        let maxVal = 0;
+        for (let i = 0; i < total; i++) {
+            const v = data[i];
+            hist[v] += 1;
+            sum += v;
+            if (v >= 245) whiteCount += 1;
+            if (v < minVal) minVal = v;
+            if (v > maxVal) maxVal = v;
+        }
+
+        const mean = sum / total;
+        let varianceSum = 0;
+        let entropy = 0;
+        for (let bin = 0; bin < 256; bin++) {
+            const count = hist[bin];
+            if (count === 0) continue;
+            const p = count / total;
+            entropy -= p * Math.log2(p);
+            const diff = bin - mean;
+            varianceSum += diff * diff * count;
+        }
+
+        return {
+            entropy: Number(entropy.toFixed(4)),
+            whiteRatio: Number((whiteCount / total).toFixed(4)),
+            stdDev: Number(Math.sqrt(varianceSum / total).toFixed(2)),
+            dynamicRange: maxVal - minVal,
+            width: info.width,
+            height: info.height,
+        };
+    }
+
+    /**
+     * Genera variantes WebP duales para activos visuales derivados de planos/fotos técnicas:
+     * - `full`: máx. 1600px, q=82
+     * - `thumb`: máx. 320px, q=65
+     */
+    public static async digestDualImageVariants(
+        inputBuffer: Buffer
+    ): Promise<{ full: DigestedBinaryOutput; thumb: DigestedBinaryOutput }> {
+        const [full, thumb] = await Promise.all([
+            this.digestImageVariant(inputBuffer, 'full'),
+            this.digestImageVariant(inputBuffer, 'thumb'),
+        ]);
+        return { full, thumb };
+    }
+
+    public static async digestImageVariant(
+        inputBuffer: Buffer,
+        variant: 'full' | 'thumb'
+    ): Promise<DigestedBinaryOutput> {
+        const rawInputSha256 = this.computeSha256Hex(inputBuffer);
+        const originalBytes = inputBuffer.length;
+        const maxDim = variant === 'thumb' ? 320 : 1600;
+        const quality = variant === 'thumb' ? 65 : 82;
+        const profile: ExtendedMediaDigestionProfile =
+            variant === 'thumb' ? 'IMAGE_THUMBNAIL' : 'IMAGE_TECHNICAL_HD';
+
+        const { data: webpBuffer, info } = await sharp(inputBuffer, { failOn: 'none' })
+            .rotate()
+            .resize({
+                width: maxDim,
+                height: maxDim,
+                fit: 'inside',
+                withoutEnlargement: true,
+            })
+            .webp({ quality, effort: 4 })
+            .toBuffer({ resolveWithObject: true });
+
+        const phashHex = await this.computePerceptualHash64(webpBuffer);
+        const sha256 = this.computeSha256Hex(webpBuffer);
+        const optimizedBytes = webpBuffer.length;
+        const savingsRatio =
+            originalBytes > 0
+                ? Math.max(0, Number(((originalBytes - optimizedBytes) / originalBytes).toFixed(4)))
+                : 0;
+        const savingsPct = Number((savingsRatio * 100).toFixed(1));
+
+        return {
+            buffer: webpBuffer,
+            sha256,
+            rawInputSha256,
+            phashHex,
+            mimeType: 'image/webp',
+            extension: 'webp',
+            profile,
+            originalBytes,
+            optimizedBytes,
+            savingsRatio,
+            savingsPct,
+            width: info.width,
+            height: info.height,
+        };
     }
 
     /**

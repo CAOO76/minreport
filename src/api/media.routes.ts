@@ -88,6 +88,11 @@ export interface PrivateMediaRegistryMeta {
     accessTier?: string;
     projectId?: string;
     projectIds?: string[];
+    variant?: string;
+    mediaClass?: string;
+    mediaOrigin?: string;
+    thumbSha256?: string;
+    thumbStoragePath?: string;
 }
 
 export interface PrivateMediaAccessDecision {
@@ -95,6 +100,30 @@ export interface PrivateMediaAccessDecision {
     statusCode: 200 | 401 | 403 | 404;
     reason?: string;
     cacheControl: string;
+}
+
+/**
+ * Determina si una entrada privada corresponde a una imagen WebP técnica derivada
+ * (planos/mapas/fotos de `extractedMedia`), única categoría autorizada para caché
+ * HTTP privado de 1h + `ETag` (`304`). PDFs legales y docs contractuales mantienen
+ * `Cache-Control: private, no-store` estricto.
+ */
+export function isTechnicalDerivedVisualEntry(entry: PrivateMediaRegistryMeta | null | undefined): boolean {
+    if (!entry) return false;
+    const mimeLower = String(entry.mimeType || '').trim().toLowerCase();
+    const profileUpper = String(entry.profile || '').trim().toUpperCase();
+    const tierUpper = String(entry.accessTier || '').trim().toUpperCase();
+    if (mimeLower !== 'image/webp') return false;
+    if (profileUpper === 'PDF_LEGAL_MINING') return false;
+    if (tierUpper === 'CONTRACTUAL_PRIVATE') return false;
+    const variantLower = String(entry.variant || '').trim().toLowerCase();
+    const originUpper = String(entry.mediaOrigin || '').trim().toUpperCase();
+    return (
+        variantLower === 'thumb' ||
+        variantLower === 'full' ||
+        originUpper === 'EXTRACTED_PROJECT_MEDIA' ||
+        Boolean(typeof entry.mediaClass === 'string' && entry.mediaClass.trim())
+    );
 }
 
 function normalizeOptionalAccessTier(raw: unknown): MediaAccessTier | undefined {
@@ -110,7 +139,8 @@ function normalizeOptionalAccessTier(raw: unknown): MediaAccessTier | undefined 
  * - `CONTRACTUAL_PRIVATE` (o `PDF_LEGAL_MINING` sin tier explícito): solo `CONTRACTUAL_ADMIN` / `OWNER` / `SUPER_ADMIN` (`DEV_ROOT`).
  * - `PROJECT_SCOPED`: requiere `CONTRACTUAL_ADMIN`/`OWNER`/`SUPER_ADMIN` o pertenencia del `projectId` en `assignedProjectIds`.
  * - `TENANT_OPERATIONAL`: cualquier miembro autenticado del mismo `tenantId`.
- * - Documentos privados/legales responden siempre `Cache-Control: private, no-store`.
+ * - Imágenes WebP técnicas derivadas (`thumb`/`full` de planos/fotos): `Cache-Control: private, max-age=3600` + `ETag`.
+ * - PDFs legales y demás documentos privados: siempre `Cache-Control: private, no-store`.
  */
 export function evaluatePrivateMediaAccess(
     actor: PrivateMediaAccessActor | null | undefined,
@@ -128,6 +158,9 @@ export function evaluatePrivateMediaAccess(
     const scopeUpper = String(entry.scope || '').trim().toUpperCase();
     const profileUpper = String(entry.profile || '').trim().toUpperCase();
     const isPrivate = scopeUpper === 'TENANT_PRIVATE' || profileUpper === 'PDF_LEGAL_MINING';
+    const allowedCacheControl = isTechnicalDerivedVisualEntry(entry)
+        ? 'private, max-age=3600'
+        : 'private, no-store';
 
     if (!isPrivate) {
         return {
@@ -172,7 +205,7 @@ export function evaluatePrivateMediaAccess(
         return {
             allowed: true,
             statusCode: 200,
-            cacheControl: 'private, no-store',
+            cacheControl: allowedCacheControl,
         };
     }
 
@@ -200,7 +233,7 @@ export function evaluatePrivateMediaAccess(
             return {
                 allowed: true,
                 statusCode: 200,
-                cacheControl: 'private, no-store',
+                cacheControl: allowedCacheControl,
             };
         }
         const allowedEntryProjects = Array.from(
@@ -230,14 +263,14 @@ export function evaluatePrivateMediaAccess(
         return {
             allowed: true,
             statusCode: 200,
-            cacheControl: 'private, no-store',
+            cacheControl: allowedCacheControl,
         };
     }
 
     return {
         allowed: true,
         statusCode: 200,
-        cacheControl: 'private, no-store',
+        cacheControl: allowedCacheControl,
     };
 }
 
@@ -310,6 +343,42 @@ async function resolvePrivateMediaActor(
     };
 }
 
+function isIfNoneMatchHit(ifNoneMatchHeader: string | string[] | undefined, etagValue: string): boolean {
+    if (!ifNoneMatchHeader) return false;
+    const raw = Array.isArray(ifNoneMatchHeader) ? ifNoneMatchHeader.join(',') : String(ifNoneMatchHeader);
+    const normalizedTarget = etagValue.replace(/^W\//i, '').trim();
+    return raw
+        .split(',')
+        .map((part) => part.trim())
+        .some((candidate) => candidate === '*' || candidate.replace(/^W\//i, '').trim() === normalizedTarget);
+}
+
+/**
+ * Resuelve encabezados HTTP de caché para respuestas CAS y evalúa revalidación condicional `If-None-Match` (`304`).
+ */
+export function resolveCasCacheHeaders(options: {
+    sha256: string;
+    cacheControl: string;
+    variant?: 'thumb' | 'full';
+    ifNoneMatch?: string | string[];
+}): { headers: Record<string, string>; notModified: boolean } {
+    const isNoStore = options.cacheControl.includes('no-store');
+    const headers: Record<string, string> = {
+        'Cache-Control': options.cacheControl,
+        'X-Content-Type-Options': 'nosniff',
+    };
+    if (isNoStore) {
+        headers.Pragma = 'no-cache';
+        return { headers, notModified: false };
+    }
+    const etagValue = options.variant ? `"${options.sha256}-${options.variant}"` : `"${options.sha256}"`;
+    headers.ETag = etagValue;
+    return {
+        headers,
+        notModified: isIfNoneMatchHit(options.ifNoneMatch, etagValue),
+    };
+}
+
 function pipeCasStreamToResponse(
     req: Request,
     res: Response,
@@ -317,23 +386,25 @@ function pipeCasStreamToResponse(
     options: {
         sha256: string;
         cacheControl: string;
+        variant?: 'thumb' | 'full';
         crossOriginResourcePolicy?: string;
     }
 ): Response | void {
-    const etagValue = `"${options.sha256}"`;
+    const { headers, notModified } = resolveCasCacheHeaders({
+        sha256: options.sha256,
+        cacheControl: options.cacheControl,
+        variant: options.variant,
+        ifNoneMatch: req.headers['if-none-match'],
+    });
     res.setHeader('Content-Type', blobStream.contentType);
-    res.setHeader('Cache-Control', options.cacheControl);
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    if (options.cacheControl.includes('no-store')) {
-        res.setHeader('Pragma', 'no-cache');
-    } else {
-        res.setHeader('ETag', etagValue);
+    for (const [key, val] of Object.entries(headers)) {
+        res.setHeader(key, val);
     }
     if (options.crossOriginResourcePolicy) {
         res.setHeader('Cross-Origin-Resource-Policy', options.crossOriginResourcePolicy);
     }
 
-    if (!options.cacheControl.includes('no-store') && req.headers['if-none-match'] === etagValue) {
+    if (notModified) {
         const destroyable = blobStream.stream as NodeJS.ReadableStream & { destroy?: () => void };
         if (typeof destroyable.destroy === 'function') {
             destroyable.destroy();
@@ -430,8 +501,21 @@ mediaRouter.get(
             });
         }
 
+        const requestedVariant =
+            String(req.query.variant || '').trim().toLowerCase() === 'thumb'
+                ? 'thumb'
+                : String(req.query.variant || '').trim().toLowerCase() === 'full'
+                ? 'full'
+                : undefined;
+        const resolvedBlobPath =
+            requestedVariant === 'thumb' && entry.thumbStoragePath
+                ? entry.thumbStoragePath
+                : entry.storagePath;
+        const resolvedEtagSha =
+            requestedVariant === 'thumb' && entry.thumbSha256 ? entry.thumbSha256 : sha256;
+
         const blobStream = await CasStorageService.openCasBlobStream(
-            entry.storagePath,
+            resolvedBlobPath,
             isPrivateScope
                 ? {
                       scope: 'TENANT_PRIVATE',
@@ -445,8 +529,9 @@ mediaRouter.get(
         }
 
         return pipeCasStreamToResponse(req, res, blobStream, {
-            sha256,
+            sha256: resolvedEtagSha,
             cacheControl: accessDecision.cacheControl,
+            variant: requestedVariant,
             crossOriginResourcePolicy: isPrivateScope ? undefined : 'cross-origin',
         });
     }
@@ -533,14 +618,26 @@ mediaRouter.get(
             });
         }
 
+        const requestedVariant =
+            String(req.query.variant || '').trim().toLowerCase() === 'thumb'
+                ? 'thumb'
+                : String(req.query.variant || '').trim().toLowerCase() === 'full'
+                ? 'full'
+                : undefined;
         const storagePath =
-            registryEntry?.storagePath ||
+            (requestedVariant === 'thumb' && registryEntry?.thumbStoragePath
+                ? registryEntry.thumbStoragePath
+                : registryEntry?.storagePath) ||
             CasStorageService.buildStoragePath(
                 'TENANT_PRIVATE',
                 parsed.sha256,
                 parsed.ext,
                 requestedTenant
             );
+        const resolvedEtagSha =
+            requestedVariant === 'thumb' && registryEntry?.thumbSha256
+                ? registryEntry.thumbSha256
+                : parsed.sha256;
         const blobStream = await CasStorageService.openCasBlobStream(storagePath, {
             scope: 'TENANT_PRIVATE',
             tenantId: requestedTenant,
@@ -551,8 +648,9 @@ mediaRouter.get(
         }
 
         return pipeCasStreamToResponse(req, res, blobStream, {
-            sha256: parsed.sha256,
+            sha256: resolvedEtagSha,
             cacheControl: accessDecision.cacheControl,
+            variant: requestedVariant,
         });
     }
 );

@@ -357,13 +357,37 @@ export const ExtractedProjectMediaKindSchema = z.enum([
 ]);
 export type ExtractedProjectMediaKind = z.infer<typeof ExtractedProjectMediaKindSchema>;
 
+export const ExtractedProjectMediaClassSchema = z.enum([
+    'SITE_LOCATION_MAP',
+    'MINE_LAYOUT_PLAN',
+    'SITE_PHOTO',
+    'CROSS_SECTION',
+    'PROCESS_DIAGRAM',
+    'CLOSURE_PLAN',
+]);
+export type ExtractedProjectMediaClass = z.infer<typeof ExtractedProjectMediaClassSchema>;
+
 export const ExtractedProjectMediaSchema = z.object({
     mediaId: z.string().trim().min(1).max(128),
     kind: ExtractedProjectMediaKindSchema,
+    mediaClass: ExtractedProjectMediaClassSchema.optional(),
+    confidence: z.number().min(0).max(1).optional(),
+    containsTable: z.boolean().optional(),
+    factKeywords: z.array(z.string().trim().min(1).max(80)).max(24).optional(),
+    bbox: z
+        .tuple([
+            z.number().min(0).max(1000),
+            z.number().min(0).max(1000),
+            z.number().min(0).max(1000),
+            z.number().min(0).max(1000),
+        ])
+        .optional(),
     caption: z.string().trim().min(1).max(320),
     sourcePage: z.number().int().min(1),
     casSha256: Sha256HexSchema,
     downloadUrl: z.string().trim().min(1).max(1024),
+    thumbDownloadUrl: z.string().trim().min(1).max(1024).optional(),
+    variant: z.enum(['thumb', 'full']).optional(),
     mimeType: z.string().trim().min(3).max(80),
     originalBytes: z.number().int().nonnegative(),
     optimizedBytes: z.number().int().nonnegative(),
@@ -905,7 +929,8 @@ export const InstrumentDigestSchema = z.object({
     executiveSummary: z.string().trim().max(4000).nullable().optional(),
     criticalFacts: z.array(DynamicContractFactSchema).max(200).default([]),
     extractedDeadlines: z.array(DynamicExtractedDeadlineSchema).max(100).default([]),
-    extractedMedia: z.array(ExtractedProjectMediaSchema).max(40).default([]),
+    extractedMedia: z.array(ExtractedProjectMediaSchema).default([]),
+    visualPagesFailed: z.array(z.number().int().min(1)).optional(),
     casSha256: Sha256HexSchema.nullable().optional(),
     downloadUrl: z.string().trim().max(1024).nullable().optional(),
     fileName: z.string().trim().max(240).nullable().optional(),
@@ -2236,7 +2261,7 @@ export const PillarExtractionRecordSchema = z.object({
     deadlines: z.array(DynamicExtractedDeadlineSchema).max(100).optional(),
     criticalFacts: z.array(DynamicContractFactSchema).max(200).optional(),
     privateEconomicFacts: z.array(DynamicContractFactSchema).max(120).optional(),
-    extractedMedia: z.array(ExtractedProjectMediaSchema).max(40).optional(),
+    extractedMedia: z.array(ExtractedProjectMediaSchema).optional(),
     executiveSummary: z.string().trim().max(4000).nullable().optional(),
     findings: z.array(PillarFindingSchema).optional(),
     deterministicValidations: PillarDeterministicValidationsSchema.optional(),

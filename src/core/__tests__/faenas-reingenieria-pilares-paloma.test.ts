@@ -639,13 +639,27 @@ async function testCompuerta4PdfVisualHarvesterCadVectorial(): Promise<void> {
             color: rgb(0, 0, 0),
         });
         for (let k = 0; k < 32; k++) {
+            // Geometría CAD distinta por lámina (para que cada plano tenga dHash perceptual único)
+            const variant = p - 2;
+            const xStart = (40 + k * 20 + variant * 73) % 780;
+            const xEnd = (120 + k * 23 + (variant % 3) * 190) % 780;
+            const yStart = 60 + ((k * 17 + variant * 53) % 180);
+            const yEnd = 320 + ((k * 13 + variant * 67) % 210);
             cadPage.drawLine({
-                start: { x: 40 + k * 20, y: 80 },
-                end: { x: 80 + k * 20, y: 500 },
-                thickness: 1,
+                start: { x: xStart, y: yStart },
+                end: { x: xEnd, y: yEnd },
+                thickness: 1.5,
                 color: rgb(0.1, 0.1, 0.1),
             });
         }
+        // Bloque/polígono sólido distinto en cada lámina para reforzar diversidad visual
+        cadPage.drawRectangle({
+            x: 80 + ((p - 2) * 95) % 600,
+            y: 120 + ((p - 2) * 55) % 260,
+            width: 110 + ((p - 2) % 3) * 45,
+            height: 90 + ((p - 2) % 2) * 55,
+            color: rgb(0.15, 0.15, 0.15),
+        });
     }
 
     const pdfBytes = await pdfDoc.save();
@@ -671,16 +685,22 @@ async function testCompuerta4PdfVisualHarvesterCadVectorial(): Promise<void> {
     // Verificar defaults `maxCandidatePages >= 40` / `maxAssets >= 48` cosechando > 2 figuras con mock determinista
     const origGenerateStructured = ResilientAIClient.generateStructured;
     const origDigestAndStore = CasStorageService.digestAndStore;
+    const origFindNearDuplicate = CasStorageService.findNearDuplicateByPhash;
     let storeSeq = 0;
 
     try {
+        (CasStorageService as any).findNearDuplicateByPhash = async () => null;
         (ResilientAIClient as any).generateStructured = async (req: { media?: unknown[] }) => {
             const count = Array.isArray(req.media) ? req.media.length : 0;
             return {
                 data: {
                     visuals: Array.from({ length: count }, (_, idx) => ({
                         batch_page_index: idx + 1,
+                        mediaClass: 'MINE_LAYOUT_PLAN',
                         kind: 'PLAN_LAYOUT',
+                        confidence: 0.92,
+                        containsTable: false,
+                        factKeywords: ['plano', 'planta', 'faena'],
                         caption: `Plano vectorial CAD #${idx + 1}`,
                         box_2d: [50, 50, 950, 950],
                     })),
@@ -721,6 +741,7 @@ async function testCompuerta4PdfVisualHarvesterCadVectorial(): Promise<void> {
     } finally {
         (ResilientAIClient as any).generateStructured = origGenerateStructured;
         (CasStorageService as any).digestAndStore = origDigestAndStore;
+        (CasStorageService as any).findNearDuplicateByPhash = origFindNearDuplicate;
     }
 }
 

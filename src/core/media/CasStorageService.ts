@@ -53,7 +53,18 @@ export function buildMediaRegistryDocId(
 export type ExtendedDigestedMediaDescriptor = DigestedMediaDescriptor & {
     projectIds?: string[];
     rawInputSha256?: string;
+    variant?: 'thumb' | 'full';
+    mediaClass?: string;
+    mediaOrigin?: string;
+    thumbSha256?: string;
+    thumbDownloadUrl?: string;
+    thumbStoragePath?: string;
 };
+
+/**
+ * Umbral unificado `dHash` 64-bit Hamming (compartido por `PdfVisualHarvester` y `CasStorageService`).
+ */
+export const UNIFIED_PHASH_HAMMING_THRESHOLD = 6;
 
 const ACCESS_TIER_RANK: Record<MediaAccessTier, number> = {
     TENANT_OPERATIONAL: 1,
@@ -79,6 +90,12 @@ export interface PersistDigestedOptions {
     enablePerceptualDedup?: boolean;
     accessTier?: MediaAccessTier;
     projectId?: string;
+    variant?: 'thumb' | 'full';
+    mediaClass?: string;
+    mediaOrigin?: string;
+    thumbSha256?: string;
+    thumbDownloadUrl?: string;
+    thumbStoragePath?: string;
 }
 
 export interface CasBlobStreamHandle {
@@ -149,6 +166,22 @@ export class CasStorageService {
             ...(projectIds.length > 0 ? { projectIds } : {}),
             storagePath: data.storagePath,
             downloadUrl: data.downloadUrl,
+            ...(data.variant === 'thumb' || data.variant === 'full' ? { variant: data.variant } : {}),
+            ...(typeof data.mediaClass === 'string' && data.mediaClass.trim()
+                ? { mediaClass: data.mediaClass.trim() }
+                : {}),
+            ...(typeof data.mediaOrigin === 'string' && data.mediaOrigin.trim()
+                ? { mediaOrigin: data.mediaOrigin.trim() }
+                : {}),
+            ...(typeof data.thumbSha256 === 'string' && /^[a-f0-9]{64}$/i.test(data.thumbSha256.trim())
+                ? { thumbSha256: data.thumbSha256.trim().toLowerCase() }
+                : {}),
+            ...(typeof data.thumbDownloadUrl === 'string' && data.thumbDownloadUrl.trim()
+                ? { thumbDownloadUrl: data.thumbDownloadUrl.trim() }
+                : {}),
+            ...(typeof data.thumbStoragePath === 'string' && data.thumbStoragePath.trim()
+                ? { thumbStoragePath: data.thumbStoragePath.trim() }
+                : {}),
             deduplicatedHit,
             nearDuplicateOf,
             createdAt: data.createdAt || new Date().toISOString(),
@@ -441,18 +474,22 @@ export class CasStorageService {
     }
 
     /**
-     * Busca cuasi-duplicados visuales por `phashHex` (distancia Hamming <= umbral) dentro del mismo ámbito
+     * Busca cuasi-duplicados visuales por `phashHex` (distancia Hamming <= umbral unificado `6`)
+     * dentro del mismo ámbito (`tenantId` + `projectId` opcional + `variant` opcional).
      */
     public static async findNearDuplicateByPhash(
         phashHex: string,
         scope: CasStorageScope,
         tenantId?: string,
-        maxHamming: number = 4
+        maxHamming: number = UNIFIED_PHASH_HAMMING_THRESHOLD,
+        projectId?: string,
+        variant?: 'thumb' | 'full'
     ): Promise<ExtendedDigestedMediaDescriptor | null> {
         const normalizedPhash = String(phashHex || '').trim().toLowerCase();
         if (!normalizedPhash || normalizedPhash.length !== 16) return null;
 
         const cleanTenant = String(tenantId || '').trim();
+        const cleanProjectId = String(projectId || '').trim();
         // Fail-closed multi-tenant: JAMÁS ejecutar búsqueda perceptual TENANT_PRIVATE sin tenantId explícito
         if (scope === 'TENANT_PRIVATE' && !cleanTenant) {
             return null;
@@ -467,7 +504,7 @@ export class CasStorageService {
 
         try {
             // En TENANT_PRIVATE consultar por `tenantId` (índice simple sin requerir índice compuesto)
-            // y verificar frontera de scope+tenantId también en memoria (defensa en profundidad).
+            // y verificar frontera de scope+tenantId+projectId también en memoria (defensa en profundidad).
             const query: FirebaseFirestore.Query =
                 scope === 'TENANT_PRIVATE'
                     ? db.collection(this.REGISTRY_COLLECTION).where('tenantId', '==', cleanTenant)
@@ -481,7 +518,19 @@ export class CasStorageService {
                 if (scope === 'TENANT_PRIVATE') {
                     const docTenant = String(d.tenantId || d.tenant_id || '').trim();
                     if (!docTenant || docTenant !== cleanTenant) continue;
+                    if (cleanProjectId) {
+                        const docProjectId = String(d.projectId || '').trim();
+                        const docProjectIds = Array.isArray(d.projectIds)
+                            ? d.projectIds.map((p: unknown) => String(p || '').trim()).filter(Boolean)
+                            : [];
+                        if (docProjectId !== cleanProjectId && !docProjectIds.includes(cleanProjectId)) {
+                            continue;
+                        }
+                    }
                 }
+                if (variant && d.variant && String(d.variant) !== variant) continue;
+                if (variant === 'thumb' && !d.variant) continue;
+                if (variant === 'full' && d.variant === 'thumb') continue;
                 if (!d.phashHex) continue;
                 const dist = MediaDigestorServer.hammingDistanceHex64(normalizedPhash, d.phashHex);
                 if (dist <= maxHamming) {
@@ -738,14 +787,16 @@ export class CasStorageService {
             }
         }
 
-        // 2. Verificar cuasi-duplicado perceptual (`dHash` 64-bit) en OEM/Simbología (<=3) y TENANT_PRIVATE aislado (<=2)
+        // 2. Verificar cuasi-duplicado perceptual (`dHash` 64-bit) unificado Hamming <= 6
         if (options.enablePerceptualDedup !== false && digested.phashHex) {
             if (options.scope === 'GLOBAL_OEM' || options.scope === 'SYMBOLOGY_MASTER') {
                 const nearHit = await this.findNearDuplicateByPhash(
                     digested.phashHex,
                     options.scope,
                     undefined,
-                    options.nearDuplicateHammingThreshold ?? 3
+                    options.nearDuplicateHammingThreshold ?? UNIFIED_PHASH_HAMMING_THRESHOLD,
+                    undefined,
+                    options.variant
                 );
                 if (nearHit) {
                     return nearHit;
@@ -755,7 +806,9 @@ export class CasStorageService {
                     digested.phashHex,
                     'TENANT_PRIVATE',
                     options.tenantId.trim(),
-                    options.nearDuplicateHammingThreshold ?? 2
+                    options.nearDuplicateHammingThreshold ?? UNIFIED_PHASH_HAMMING_THRESHOLD,
+                    cleanProjectId,
+                    options.variant
                 );
                 if (nearHit) {
                     return nearHit;
@@ -777,14 +830,26 @@ export class CasStorageService {
         );
 
         const isPublicImmutable = options.scope === 'GLOBAL_OEM' || options.scope === 'SYMBOLOGY_MASTER';
+        const isTechnicalDerivedImage =
+            !isPublicImmutable &&
+            digested.mimeType === 'image/webp' &&
+            !isLegalMiningProfile &&
+            resolvedAccessTier !== 'CONTRACTUAL_PRIVATE' &&
+            (options.mediaOrigin === 'EXTRACTED_PROJECT_MEDIA' ||
+                options.variant === 'thumb' ||
+                options.variant === 'full' ||
+                Boolean(options.mediaClass));
         const isStrictNoStorePrivate =
             !isPublicImmutable &&
+            !isTechnicalDerivedImage &&
             (isLegalMiningProfile ||
                 resolvedAccessTier === 'CONTRACTUAL_PRIVATE' ||
                 resolvedAccessTier === 'PROJECT_SCOPED' ||
                 digested.mimeType === 'application/pdf');
         const cacheControl = isPublicImmutable
             ? 'public, max-age=31536000, immutable'
+            : isTechnicalDerivedImage
+            ? 'private, max-age=3600'
             : isStrictNoStorePrivate
             ? 'private, no-store'
             : 'private, max-age=86400, immutable';
@@ -853,6 +918,12 @@ export class CasStorageService {
             preservedVectorPages: digested.preservedVectorPages ?? null,
             storagePath,
             downloadUrl,
+            ...(options.variant ? { variant: options.variant } : {}),
+            ...(options.mediaClass ? { mediaClass: options.mediaClass } : {}),
+            ...(options.mediaOrigin ? { mediaOrigin: options.mediaOrigin } : {}),
+            ...(options.thumbSha256 ? { thumbSha256: options.thumbSha256 } : {}),
+            ...(options.thumbDownloadUrl ? { thumbDownloadUrl: options.thumbDownloadUrl } : {}),
+            ...(options.thumbStoragePath ? { thumbStoragePath: options.thumbStoragePath } : {}),
             refCount: 1,
             createdBy: options.actorUid || 'system',
             createdAt: nowIso,
@@ -893,6 +964,12 @@ export class CasStorageService {
             preservedVectorPages: digested.preservedVectorPages,
             storagePath,
             downloadUrl,
+            ...(options.variant ? { variant: options.variant } : {}),
+            ...(options.mediaClass ? { mediaClass: options.mediaClass } : {}),
+            ...(options.mediaOrigin ? { mediaOrigin: options.mediaOrigin } : {}),
+            ...(options.thumbSha256 ? { thumbSha256: options.thumbSha256 } : {}),
+            ...(options.thumbDownloadUrl ? { thumbDownloadUrl: options.thumbDownloadUrl } : {}),
+            ...(options.thumbStoragePath ? { thumbStoragePath: options.thumbStoragePath } : {}),
             deduplicatedHit: false,
             createdAt: nowIso,
         };

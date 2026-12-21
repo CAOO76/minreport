@@ -832,7 +832,6 @@ function buildPillarExtractionFirestoreDoc(params: {
         if (seenMediaHashes.has(mKey)) continue;
         seenMediaHashes.add(mKey);
         safeExtractedMedia.push(parsedM.data);
-        if (safeExtractedMedia.length >= 40) break;
     }
 
     const baseCandidate: Record<string, any> = {
@@ -902,6 +901,69 @@ function buildPillarExtractionFirestoreDoc(params: {
     };
 }
 
+const ALLOWED_COVER_MEDIA_CLASSES = new Set([
+    'SITE_LOCATION_MAP',
+    'MINE_LAYOUT_PLAN',
+    'SITE_PHOTO',
+]);
+const MIN_COVER_MEDIA_CONFIDENCE = 0.85;
+
+/**
+ * Promueve `coverMediaUrl` EXCLUSIVAMENTE desde activos verificados de clase
+ * `SITE_LOCATION_MAP`, `MINE_LAYOUT_PLAN` o `SITE_PHOTO` con `confidence >= 0.85`.
+ * Nunca promueve `extractedMedia[0]` a ciegas ni activos `LOGO`/`REJECT`/baja confianza.
+ */
+export function selectEligibleCoverMediaUrl(mediaList: unknown): string | null {
+    if (!Array.isArray(mediaList) || mediaList.length === 0) return null;
+
+    const candidates: Array<{ url: string; confidence: number; classRank: number }> = [];
+    for (const item of mediaList) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, any>;
+        const rawMediaClass = String(rec.mediaClass || '').trim().toUpperCase();
+        const rawKind = String(rec.kind || '').trim().toUpperCase();
+
+        // Rechazo explícito si viene marcado como REJECT / LOGO / STAMP / etc.
+        if (
+            rawMediaClass &&
+            (rawMediaClass.startsWith('REJECT') || !ALLOWED_COVER_MEDIA_CLASSES.has(rawMediaClass))
+        ) {
+            continue;
+        }
+        const normalizedClass =
+            rawMediaClass ||
+            (rawKind === 'LOCATION_MAP'
+                ? 'SITE_LOCATION_MAP'
+                : rawKind === 'PLAN_LAYOUT'
+                ? 'MINE_LAYOUT_PLAN'
+                : rawKind === 'SITE_PHOTO'
+                ? 'SITE_PHOTO'
+                : '');
+        if (!ALLOWED_COVER_MEDIA_CLASSES.has(normalizedClass)) continue;
+
+        const confidence =
+            typeof rec.confidence === 'number' && Number.isFinite(rec.confidence)
+                ? rec.confidence
+                : null;
+        if (confidence === null || confidence < MIN_COVER_MEDIA_CONFIDENCE) continue;
+
+        const url = typeof rec.downloadUrl === 'string' ? rec.downloadUrl.trim() : '';
+        if (!url) continue;
+
+        const classRank =
+            normalizedClass === 'SITE_PHOTO'
+                ? 3
+                : normalizedClass === 'MINE_LAYOUT_PLAN'
+                ? 2
+                : 1;
+        candidates.push({ url, confidence, classRank });
+    }
+
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => b.confidence - a.confidence || b.classRank - a.classRank);
+    return candidates[0].url;
+}
+
 function enrichProjectListRecord(raw: Record<string, any>): Record<string, any> {
     const rawPrecision = String(raw.locationPrecision || '').trim().toUpperCase();
     const hasExactGeoCoords = Boolean(
@@ -949,7 +1011,7 @@ function enrichProjectListRecord(raw: Record<string, any>): Record<string, any> 
         : elevationM !== null && elevationM >= 3000;
     const coverMediaUrl =
         raw.coverMediaUrl ??
-        raw.instrumentDigest?.extractedMedia?.[0]?.downloadUrl ??
+        selectEligibleCoverMediaUrl(raw.instrumentDigest?.extractedMedia) ??
         null;
 
     const computedInstrumentSummary = buildInstrumentSummaryFromProject(raw);
@@ -4374,8 +4436,13 @@ b2bProjectsRouter.patch(
                 : String(updatedProject.commune || '').trim()
                 ? 'COMMUNE_CENTROID'
                 : 'NONE';
-            if (!updatedProject.coverMediaUrl && updatedProject.instrumentDigest?.extractedMedia?.[0]?.downloadUrl) {
-                updatedProject.coverMediaUrl = updatedProject.instrumentDigest.extractedMedia[0].downloadUrl;
+            if (!updatedProject.coverMediaUrl) {
+                const eligibleCover = selectEligibleCoverMediaUrl(
+                    updatedProject.instrumentDigest?.extractedMedia
+                );
+                if (eligibleCover) {
+                    updatedProject.coverMediaUrl = eligibleCover;
+                }
             }
             updatedProject.passiveModuleSnapshot = buildPassiveModuleSnapshot({
                 projectId,
@@ -7242,7 +7309,6 @@ b2bProjectsRouter.post(
                 if (seenHitlMediaKeys.has(k)) continue;
                 seenHitlMediaKeys.add(k);
                 mergedExtractedMedia.push(parsedM.data);
-                if (mergedExtractedMedia.length >= 40) break;
             }
 
             if (validatedInstrumentDigest && mergedExtractedMedia.length > 0) {
@@ -7484,20 +7550,24 @@ b2bProjectsRouter.post(
                     ) {
                         projectUpdate.mineralTargets = validatedInstrumentDigest.mineralTargets;
                     }
-                    if (
-                        !projectData.coverMediaUrl &&
-                        validatedInstrumentDigest.extractedMedia?.[0]?.downloadUrl
-                    ) {
-                        projectUpdate.coverMediaUrl =
-                            validatedInstrumentDigest.extractedMedia[0].downloadUrl;
+                    if (!projectData.coverMediaUrl) {
+                        const eligibleCover = selectEligibleCoverMediaUrl(
+                            validatedInstrumentDigest.extractedMedia
+                        );
+                        if (eligibleCover) {
+                            projectUpdate.coverMediaUrl = eligibleCover;
+                        }
                     }
                 } else if (mergedExtractedMedia.length > 0 && projectData.instrumentDigest) {
                     projectUpdate.instrumentDigest = {
                         ...projectData.instrumentDigest,
                         extractedMedia: mergedExtractedMedia,
                     };
-                    if (!projectData.coverMediaUrl && mergedExtractedMedia[0]?.downloadUrl) {
-                        projectUpdate.coverMediaUrl = mergedExtractedMedia[0].downloadUrl;
+                    if (!projectData.coverMediaUrl) {
+                        const eligibleCover = selectEligibleCoverMediaUrl(mergedExtractedMedia);
+                        if (eligibleCover) {
+                            projectUpdate.coverMediaUrl = eligibleCover;
+                        }
                     }
                 }
                 if (isEnamiCategory) {
