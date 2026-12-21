@@ -26,6 +26,118 @@ export type ExtendedMediaDigestionProfile =
 
 export type MediaImageVariant = 'thumb' | 'medium' | 'full' | 'hd_cad';
 
+export const PDF_SCANNED_TEXT_THRESHOLD_CHARS = 160;
+export const PDF_RASTER_SCAN_MIN_AREA_RATIO = 0.65;
+export const PDF_PHASE2_PAGE_BATCH_SIZE = 50;
+
+const PDF_PAGE_NUMBER_ONLY_REGEX = /^(?:pag(?:ina)?|page)?\s*#(?:\s*(?:de|\||\/|-)\s*#)?$/i;
+const PDF_INSTITUTIONAL_LINE_REGEX =
+    /(?:sernageomin|antonino\s+toro|www\.|https?:|fono|telefono|casilla|direccion|servicio\s+nacional|ministerio|conservador|tesoreria)/i;
+
+/**
+ * Normaliza una línea de texto PDF para detección determinista de pies de página / encabezados
+ * institucionales repetidos (sin crear dependencia circular con `PdfPageExtractor.ts`).
+ */
+export function normalizePdfInstitutionalLine(line: string): string {
+    return String(line || '')
+        .replace(/\u00a0/g, ' ')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/\s+/g, ' ')
+        .trim()
+        .replace(/\bpag(?:ina)?\.?\s*\d+\s*(?:de|\||\/|-)\s*\d+\b/g, 'pag #/#')
+        .replace(/\bpage\.?\s*\d+\s*(?:of|\||\/|-)\s*\d+\b/g, 'pag #/#')
+        .replace(/\b\d+\s*[|/]\s*\d+\b/g, '#/#')
+        .replace(/\d+/g, '#')
+        .trim();
+}
+
+/**
+ * Determina el conjunto de líneas institucionales repetidas a partir de un conteo por página:
+ * - Para PDFs de >= 3 páginas: líneas presentes en `>= 3` páginas o `>= 40%` de páginas.
+ * - Para PDFs de 2 páginas: líneas presentes en ambas páginas con longitud/patrón institucional.
+ */
+export function collectRepeatedInstitutionalLines(
+    linePageCounts: Map<string, number>,
+    totalPages: number
+): Set<string> {
+    const repeated = new Set<string>();
+    if (!Number.isFinite(totalPages) || totalPages < 2) {
+        return repeated;
+    }
+
+    const minRatioPages = Math.max(2, Math.ceil(totalPages * 0.4));
+    for (const [normLine, count] of linePageCounts.entries()) {
+        if (!normLine) continue;
+        const isPageNumber = PDF_PAGE_NUMBER_ONLY_REGEX.test(normLine);
+        if (normLine.length < 6 && !isPageNumber) continue;
+
+        if (totalPages === 2) {
+            if (
+                count >= 2 &&
+                (normLine.length >= 8 || isPageNumber || PDF_INSTITUTIONAL_LINE_REGEX.test(normLine))
+            ) {
+                repeated.add(normLine);
+            }
+            continue;
+        }
+
+        if (count >= 3 || count >= minRatioPages) {
+            repeated.add(normLine);
+        }
+    }
+    return repeated;
+}
+
+/**
+ * Helper puro equivalente a `PdfPageExtractor` para detectar líneas institucionales repetidas
+ * a partir de los textos extraídos por página.
+ */
+export function detectRepeatedInstitutionalLinesForPdf(pageTexts: string[]): Set<string> {
+    if (!Array.isArray(pageTexts) || pageTexts.length < 2) {
+        return new Set<string>();
+    }
+    const linePageCounts = new Map<string, number>();
+    for (const rawText of pageTexts) {
+        const seenOnPage = new Set<string>();
+        const lines = String(rawText || '').split(/\r?\n/);
+        for (const rawLine of lines) {
+            const norm = normalizePdfInstitutionalLine(rawLine);
+            if (!norm || seenOnPage.has(norm)) continue;
+            seenOnPage.add(norm);
+            linePageCounts.set(norm, (linePageCounts.get(norm) || 0) + 1);
+        }
+    }
+    return collectRepeatedInstitutionalLines(linePageCounts, pageTexts.length);
+}
+
+/**
+ * Calcula la longitud de texto neto real de una página PDF descontando las líneas institucionales repetidas.
+ */
+export function computeNetPdfPageTextLength(rawText: string, repeatedLines: Set<string>): number {
+    const text = String(rawText || '');
+    if (!repeatedLines || repeatedLines.size === 0) {
+        return text.trim().length;
+    }
+    const keptLines: string[] = [];
+    for (const rawLine of text.split(/\r?\n/)) {
+        const norm = normalizePdfInstitutionalLine(rawLine);
+        if (!norm || repeatedLines.has(norm)) continue;
+        keptLines.push(rawLine.trim());
+    }
+    return keptLines.join('\n').trim().length;
+}
+
+export interface PdfPageRasterVectorAnalysis {
+    pageAreaPt2: number;
+    rasterCoverageRatio: number;
+    maxSingleRasterAreaRatio: number;
+    significantRasterCount: number;
+    vectorPathOps: number;
+    isRealScannedRaster: boolean;
+}
+
 export const AVIF_MIN_SAVINGS_FACTOR = 0.85;
 
 /**
@@ -650,15 +762,24 @@ export class MediaDigestorServer {
             | 'IMAGE_TECHNICAL_HD'
             | 'IMAGE_FIELD_EVIDENCE'
             | 'IMAGE_THUMBNAIL'
-            | 'IMAGE_ISO_SYMBOL' = 'IMAGE_FIELD_EVIDENCE'
+            | 'IMAGE_ISO_SYMBOL' = 'IMAGE_FIELD_EVIDENCE',
+        options?: { maxDim?: number }
     ): Promise<DigestedBinaryOutput> {
         if (profile === 'IMAGE_CAD_SHARP') {
-            return this.digestCadSharp(inputBuffer, { maxDim: 2400 });
+            const cadMaxDim =
+                typeof options?.maxDim === 'number' && Number.isFinite(options.maxDim) && options.maxDim > 0
+                    ? Math.floor(options.maxDim)
+                    : 2400;
+            return this.digestCadSharp(inputBuffer, { maxDim: cadMaxDim });
         }
 
         const rawInputSha256 = this.computeSha256Hex(inputBuffer);
         const originalBytes = inputBuffer.length;
         const spec = IMAGE_PROFILE_SPECS[profile] || IMAGE_PROFILE_SPECS.IMAGE_FIELD_EVIDENCE;
+        const resolvedMaxDim =
+            typeof options?.maxDim === 'number' && Number.isFinite(options.maxDim) && options.maxDim > 0
+                ? Math.max(64, Math.min(4096, Math.floor(options.maxDim)))
+                : spec.maxDim;
 
         let pipeline = sharp(inputBuffer, { failOn: 'none' }).rotate(); // Auto-orienta según EXIF y descarta metadatos EXIF/GPS
 
@@ -683,8 +804,8 @@ export class MediaDigestorServer {
         }
 
         const resized = pipeline.resize({
-            width: spec.maxDim,
-            height: spec.maxDim,
+            width: resolvedMaxDim,
+            height: resolvedMaxDim,
             fit: 'inside',
             withoutEnlargement: true,
         });
@@ -723,10 +844,243 @@ export class MediaDigestorServer {
     }
 
     /**
+     * Inspecciona una página PDF con `mupdf.Device` (fallback `toStructuredText('preserve-images')`)
+     * para distinguir páginas escaneadas reales (imagen raster de fondo cubriendo `>= 65%` del área)
+     * vs planos CAD vectoriales puros (predominio de caminos vectoriales sin raster full-page).
+     * Libera determinísticamente todo objeto WASM en bloques `finally`.
+     */
+    private static inspectPdfPageRasterVsVector(mupdf: any, muPage: any): PdfPageRasterVectorAnalysis {
+        const bounds = muPage.getBounds?.();
+        const px0 = Array.isArray(bounds) ? Number(bounds[0] || 0) : 0;
+        const py0 = Array.isArray(bounds) ? Number(bounds[1] || 0) : 0;
+        const px1 = Array.isArray(bounds) ? Number(bounds[2] || 0) : 0;
+        const py1 = Array.isArray(bounds) ? Number(bounds[3] || 0) : 0;
+        const minX = Math.min(px0, px1);
+        const maxX = Math.max(px0, px1);
+        const minY = Math.min(py0, py1);
+        const maxY = Math.max(py0, py1);
+        const pageW = Math.max(1, maxX - minX);
+        const pageH = Math.max(1, maxY - minY);
+        const pageAreaPt2 = pageW * pageH;
+
+        const GRID_N = 25;
+        const coverageGrid = new Uint8Array(GRID_N * GRID_N);
+        let significantRasterCount = 0;
+        let maxSingleRasterAreaRatio = 0;
+        let vectorPathOps = 0;
+        let deviceRan = false;
+
+        const recordRasterBox = (
+            rawX0: number,
+            rawY0: number,
+            rawX1: number,
+            rawY1: number,
+            pixelW: number,
+            pixelH: number
+        ) => {
+            // Descartar fondos sólidos 1x1 / micro-patrones (< 32x32 px) estirados detrás de CAD vectorial
+            if ((pixelW > 0 || pixelH > 0) && pixelW * pixelH < 1024) {
+                return;
+            }
+            const x0 = Math.max(minX, Math.min(maxX, Math.min(rawX0, rawX1)));
+            const x1 = Math.max(minX, Math.min(maxX, Math.max(rawX0, rawX1)));
+            const y0 = Math.max(minY, Math.min(maxY, Math.min(rawY0, rawY1)));
+            const y1 = Math.max(minY, Math.min(maxY, Math.max(rawY0, rawY1)));
+            const visW = Math.max(0, x1 - x0);
+            const visH = Math.max(0, y1 - y0);
+            if (visW <= 0 || visH <= 0) return;
+
+            significantRasterCount += 1;
+            const singleRatio = (visW * visH) / pageAreaPt2;
+            if (singleRatio > maxSingleRasterAreaRatio) {
+                maxSingleRasterAreaRatio = singleRatio;
+            }
+
+            const colStart = Math.max(0, Math.min(GRID_N - 1, Math.floor(((x0 - minX) / pageW) * GRID_N)));
+            const colEnd = Math.max(0, Math.min(GRID_N, Math.ceil(((x1 - minX) / pageW) * GRID_N)));
+            const rowStart = Math.max(0, Math.min(GRID_N - 1, Math.floor(((y0 - minY) / pageH) * GRID_N)));
+            const rowEnd = Math.max(0, Math.min(GRID_N, Math.ceil(((y1 - minY) / pageH) * GRID_N)));
+            for (let r = rowStart; r < rowEnd; r++) {
+                const cy = minY + ((r + 0.5) / GRID_N) * pageH;
+                if (cy < y0 || cy > y1) continue;
+                const rowOff = r * GRID_N;
+                for (let c = colStart; c < colEnd; c++) {
+                    const cx = minX + ((c + 0.5) / GRID_N) * pageW;
+                    if (cx >= x0 && cx <= x1) {
+                        coverageGrid[rowOff + c] = 1;
+                    }
+                }
+            }
+        };
+
+        const recordImageFromCtm = (image: any, ctm: any) => {
+            if (!Array.isArray(ctm) || ctm.length < 6) return;
+            const pixelW = Math.round(Number(image?.getWidth?.() || 0));
+            const pixelH = Math.round(Number(image?.getHeight?.() || 0));
+            const a = Number(ctm[0] || 0);
+            const b = Number(ctm[1] || 0);
+            const c = Number(ctm[2] || 0);
+            const d = Number(ctm[3] || 0);
+            const e = Number(ctm[4] || 0);
+            const f = Number(ctm[5] || 0);
+            const xMin = Math.min(e, a + e, c + e, a + c + e);
+            const xMax = Math.max(e, a + e, c + e, a + c + e);
+            const yMin = Math.min(f, b + f, d + f, b + d + f);
+            const yMax = Math.max(f, b + f, d + f, b + d + f);
+            recordRasterBox(xMin, yMin, xMax, yMax, pixelW, pixelH);
+        };
+
+        if (typeof mupdf.Device === 'function' && typeof muPage.run === 'function') {
+            let device: any = null;
+            try {
+                device = new mupdf.Device({
+                    fillPath(path: any, _evenOdd: boolean, _ctm: any, colorspace: any) {
+                        vectorPathOps += 1;
+                        try {
+                            path?.destroy?.();
+                        } catch {
+                            // noop
+                        }
+                        try {
+                            colorspace?.destroy?.();
+                        } catch {
+                            // noop
+                        }
+                    },
+                    strokePath(path: any, stroke: any, _ctm: any, colorspace: any) {
+                        vectorPathOps += 1;
+                        try {
+                            path?.destroy?.();
+                        } catch {
+                            // noop
+                        }
+                        try {
+                            stroke?.destroy?.();
+                        } catch {
+                            // noop
+                        }
+                        try {
+                            colorspace?.destroy?.();
+                        } catch {
+                            // noop
+                        }
+                    },
+                    fillImage(image: any, ctm: any) {
+                        try {
+                            recordImageFromCtm(image, ctm);
+                        } finally {
+                            try {
+                                image?.destroy?.();
+                            } catch {
+                                // noop
+                            }
+                        }
+                    },
+                    fillImageMask(image: any, ctm: any, colorspace: any) {
+                        try {
+                            recordImageFromCtm(image, ctm);
+                        } finally {
+                            try {
+                                image?.destroy?.();
+                            } catch {
+                                // noop
+                            }
+                            try {
+                                colorspace?.destroy?.();
+                            } catch {
+                                // noop
+                            }
+                        }
+                    },
+                });
+                muPage.run(device, mupdf.Matrix.identity);
+                deviceRan = true;
+            } catch {
+                deviceRan = false;
+            } finally {
+                try {
+                    device?.close?.();
+                } catch {
+                    // noop
+                }
+                try {
+                    device?.destroy?.();
+                } catch {
+                    // noop
+                }
+            }
+        }
+
+        // Fallback seguro si `mupdf.Device` no corrió: inspeccionar bloques de imagen vía `toStructuredText`
+        if (!deviceRan) {
+            let stextImg: any = null;
+            try {
+                stextImg = muPage.toStructuredText?.('preserve-images');
+                if (typeof stextImg?.walk === 'function') {
+                    stextImg.walk({
+                        onImageBlock(bbox: number[], _transform: any, image: any) {
+                            try {
+                                if (!Array.isArray(bbox) || bbox.length < 4) return;
+                                const pixelW = Math.round(Number(image?.getWidth?.() || 0));
+                                const pixelH = Math.round(Number(image?.getHeight?.() || 0));
+                                recordRasterBox(
+                                    Number(bbox[0] || 0),
+                                    Number(bbox[1] || 0),
+                                    Number(bbox[2] || 0),
+                                    Number(bbox[3] || 0),
+                                    pixelW,
+                                    pixelH
+                                );
+                            } finally {
+                                try {
+                                    image?.destroy?.();
+                                } catch {
+                                    // noop
+                                }
+                            }
+                        },
+                        onVector() {
+                            vectorPathOps += 1;
+                        },
+                    });
+                }
+            } catch {
+                // Fail-safe: si no se puede verificar raster, jamás rasterizar
+            } finally {
+                try {
+                    stextImg?.destroy?.();
+                } catch {
+                    // noop
+                }
+            }
+        }
+
+        let coveredCells = 0;
+        for (let i = 0; i < coverageGrid.length; i++) {
+            coveredCells += coverageGrid[i];
+        }
+        const unionCoverageRatio = coveredCells / (GRID_N * GRID_N);
+        const rasterCoverageRatio = Math.min(1, Math.max(maxSingleRasterAreaRatio, unionCoverageRatio));
+        const isRealScannedRaster =
+            significantRasterCount > 0 && rasterCoverageRatio >= PDF_RASTER_SCAN_MIN_AREA_RATIO;
+
+        return {
+            pageAreaPt2,
+            rasterCoverageRatio: Number(rasterCoverageRatio.toFixed(4)),
+            maxSingleRasterAreaRatio: Number(Math.min(1, maxSingleRasterAreaRatio).toFixed(4)),
+            significantRasterCount,
+            vectorPathOps,
+            isRealScannedRaster,
+        };
+    }
+
+    /**
      * Digestor Híbrido de PDFs (`PDF_HYBRID_OEM` y `PDF_LEGAL_MINING`):
      * - Fase 1: Compresión sin pérdida estructural con `pdf-lib` (`useObjectStreams: true`) + purga fail-closed de metadatos privados/XMP.
-     * - Fase 2: Analiza página por página con `mupdf` WASM: conserva 100% intactas las páginas vectoriales/textuales (`>= 160` chars)
-     *   y re-muestrea exclusivamente páginas escaneadas pesadas (`< 160` chars) a `160 DPI` (`PDF_HYBRID_OEM`) o `180 DPI` (`PDF_LEGAL_MINING`).
+     * - Fase 2: Analiza página por página en lotes acotados (`mupdf` WASM sin tope duro de 450 págs):
+     *   descuenta pies/encabezados institucionales repetidos (`>= 3` págs o `>= 40%`), protege 100% los planos CAD
+     *   vectoriales puros (sin raster de fondo `>= 65%` del área) y re-muestrea exclusivamente páginas escaneadas
+     *   raster reales (`< 160` chars netos + cobertura raster `>= 65%`) a `160 DPI` (`PDF_HYBRID_OEM`) o `180 DPI` (`PDF_LEGAL_MINING`).
      */
     public static async digestPdf(
         pdfBuffer: Buffer,
@@ -830,77 +1184,226 @@ export class MediaDigestorServer {
         let preservedVectorPages = pageCount;
 
         const avgBytesPerPage = bestBuffer.length / Math.max(1, pageCount);
+        // Sin tope duro silencioso `pageCount <= 450`: procesa en lotes paginados acotados liberando memoria WASM
         const shouldInspectForHeavyScans = isLegalMining
-            ? enableSelectiveRaster && bestBuffer.length > 200_000 && avgBytesPerPage > 120_000 && pageCount <= 450
-            : enableSelectiveRaster && bestBuffer.length > 900_000 && avgBytesPerPage > 260_000 && pageCount <= 450;
+            ? enableSelectiveRaster &&
+              ((bestBuffer.length > 200_000 && avgBytesPerPage > 120_000) || bestBuffer.length > 4_000_000)
+            : enableSelectiveRaster &&
+              ((bestBuffer.length > 900_000 && avgBytesPerPage > 260_000) || bestBuffer.length > 10_000_000);
 
-        if (shouldInspectForHeavyScans) {
+        if (shouldInspectForHeavyScans && pageCount > 0) {
             try {
                 await withMupdfSemaphore(async () => {
                     const mupdfMod = await importEsm<any>('mupdf');
                     const mupdf = mupdfMod.default || mupdfMod;
-                    let muDoc: any = null;
-                    try {
-                        muDoc = mupdf.Document.openDocument(bestBuffer, 'application/pdf');
-                        const hybridDoc = await PDFDocument.create();
-                        this.applyDeterministicPdfMetadata(hybridDoc, isLegalMining);
+                    const batchSize = PDF_PHASE2_PAGE_BATCH_SIZE;
+                    const usePaginatedDocRecycle = pageCount > batchSize;
+                    const cacheRawTexts = pageCount <= 450;
+                    const cachedPageTexts: string[] = cacheRawTexts ? new Array(pageCount) : [];
+                    const linePageCounts = new Map<string, number>();
 
-                        const scale = targetDpi / 72;
-                        const scaleMatrix = mupdf.Matrix.scale(scale, scale);
-
-                        let candidateResampled = 0;
-                        let candidatePreserved = 0;
-
-                        for (let i = 0; i < pageCount; i++) {
-                            const muPage = muDoc.loadPage(i);
-                            let textLen = 0;
+                    const extractMuPageText = (muPage: any): string => {
+                        let stext: any = null;
+                        try {
+                            stext = muPage.toStructuredText('preserve-whitespace');
+                            return String(stext?.asText?.() || '');
+                        } catch {
+                            return '';
+                        } finally {
                             try {
-                                const stext = muPage.toStructuredText('preserve-whitespace');
-                                textLen = stext.asText().trim().length;
-                                stext.destroy?.();
+                                stext?.destroy?.();
                             } catch {
-                                textLen = 0;
+                                // noop
                             }
+                        }
+                    };
 
-                            // Solo rasterizamos si la página carece prácticamente de texto vectorial (< 160 chars),
-                            // protegiendo 100% texto nativo seleccionable, planos CAD y escrituras digitales.
-                            if (textLen < 160) {
-                                const bounds = muPage.getBounds(); // [x0, y0, x1, y1] en puntos PDF (72 DPI)
-                                const pageWidthPt = Math.max(72, bounds[2] - bounds[0]);
-                                const pageHeightPt = Math.max(72, bounds[3] - bounds[1]);
+                    let sharedMuDoc: any = null;
+                    try {
+                        if (!usePaginatedDocRecycle) {
+                            sharedMuDoc = mupdf.Document.openDocument(bestBuffer, 'application/pdf');
+                        }
 
-                                const pixmap = muPage.toPixmap(scaleMatrix, mupdf.ColorSpace.DeviceRGB, false, true);
-                                const pngBytes = Buffer.from(pixmap.asPNG());
-                                pixmap.destroy?.();
-                                muPage.destroy?.();
-
-                                const jpegBytes = await sharp(pngBytes)
-                                    .jpeg({ quality: isLegalMining ? 80 : 78, mozjpeg: true, progressive: true })
-                                    .toBuffer();
-
-                                const embeddedJpg = await hybridDoc.embedJpg(jpegBytes);
-                                const newPage = hybridDoc.addPage([pageWidthPt, pageHeightPt]);
-                                newPage.drawImage(embeddedJpg, {
-                                    x: 0,
-                                    y: 0,
-                                    width: pageWidthPt,
-                                    height: pageHeightPt,
-                                });
-                                candidateResampled++;
-                            } else {
-                                muPage.destroy?.();
-                                const [copiedPage] = await hybridDoc.copyPages(srcDoc, [i]);
-                                hybridDoc.addPage(copiedPage);
-                                candidatePreserved++;
+                        // Pasada 1: conteo de líneas institucionales repetidas en lotes acotados (liberando `muPage` por hoja)
+                        for (let batchStart = 0; batchStart < pageCount; batchStart += batchSize) {
+                            const batchEnd = Math.min(pageCount, batchStart + batchSize);
+                            let muDoc: any = sharedMuDoc;
+                            try {
+                                if (usePaginatedDocRecycle) {
+                                    muDoc = mupdf.Document.openDocument(bestBuffer, 'application/pdf');
+                                }
+                                for (let i = batchStart; i < batchEnd; i++) {
+                                    let muPage: any = null;
+                                    try {
+                                        muPage = muDoc.loadPage(i);
+                                        const rawText = extractMuPageText(muPage);
+                                        if (cacheRawTexts) {
+                                            cachedPageTexts[i] = rawText;
+                                        }
+                                        const seenOnPage = new Set<string>();
+                                        for (const rawLine of rawText.split(/\r?\n/)) {
+                                            const norm = normalizePdfInstitutionalLine(rawLine);
+                                            if (!norm || seenOnPage.has(norm)) continue;
+                                            seenOnPage.add(norm);
+                                            linePageCounts.set(norm, (linePageCounts.get(norm) || 0) + 1);
+                                        }
+                                    } finally {
+                                        try {
+                                            muPage?.destroy?.();
+                                        } catch {
+                                            // noop
+                                        }
+                                    }
+                                }
+                            } finally {
+                                if (usePaginatedDocRecycle) {
+                                    try {
+                                        muDoc?.destroy?.();
+                                    } catch {
+                                        // noop
+                                    }
+                                }
                             }
                         }
 
-                        if (candidateResampled > 0) {
+                        const repeatedLines = collectRepeatedInstitutionalLines(linePageCounts, pageCount);
+
+                        // Pasada 2: rasterización selectiva EXCLUSIVA de páginas escaneadas reales
+                        // (texto neto < 160 chars tras descontar pies institucionales + imagen raster de fondo >= 65% del área).
+                        // Planos CAD vectoriales puros y texto nativo se copian 100% lossless sin rasterizar.
+                        const scale = targetDpi / 72;
+                        const scaleMatrix = mupdf.Matrix.scale(scale, scale);
+
+                        let hybridDoc: PDFDocument | null = null;
+                        let nextUnwrittenPage = 0;
+                        let candidateResampled = 0;
+
+                        const flushPreservedPagesRange = async (
+                            targetDoc: PDFDocument,
+                            fromInclusive: number,
+                            toExclusive: number
+                        ) => {
+                            for (let startIdx = fromInclusive; startIdx < toExclusive; startIdx += batchSize) {
+                                const endIdx = Math.min(toExclusive, startIdx + batchSize);
+                                const indices: number[] = [];
+                                for (let idx = startIdx; idx < endIdx; idx++) {
+                                    indices.push(idx);
+                                }
+                                if (indices.length > 0) {
+                                    const copied = await targetDoc.copyPages(srcDoc, indices);
+                                    for (const cp of copied) {
+                                        targetDoc.addPage(cp);
+                                    }
+                                }
+                            }
+                        };
+
+                        for (let batchStart = 0; batchStart < pageCount; batchStart += batchSize) {
+                            const batchEnd = Math.min(pageCount, batchStart + batchSize);
+                            let muDoc: any = sharedMuDoc;
+                            try {
+                                if (usePaginatedDocRecycle) {
+                                    muDoc = mupdf.Document.openDocument(bestBuffer, 'application/pdf');
+                                }
+                                for (let i = batchStart; i < batchEnd; i++) {
+                                    let muPage: any = null;
+                                    let pixmap: any = null;
+                                    try {
+                                        muPage = muDoc.loadPage(i);
+                                        const rawText = cacheRawTexts
+                                            ? cachedPageTexts[i] || ''
+                                            : extractMuPageText(muPage);
+                                        const netTextLen = computeNetPdfPageTextLength(rawText, repeatedLines);
+
+                                        if (netTextLen < PDF_SCANNED_TEXT_THRESHOLD_CHARS) {
+                                            const rasterCheck = this.inspectPdfPageRasterVsVector(mupdf, muPage);
+                                            if (rasterCheck.isRealScannedRaster) {
+                                                const bounds = muPage.getBounds(); // [x0, y0, x1, y1] en puntos PDF (72 DPI)
+                                                const pageWidthPt = Math.max(72, Math.abs(bounds[2] - bounds[0]));
+                                                const pageHeightPt = Math.max(72, Math.abs(bounds[3] - bounds[1]));
+
+                                                pixmap = muPage.toPixmap(
+                                                    scaleMatrix,
+                                                    mupdf.ColorSpace.DeviceRGB,
+                                                    false,
+                                                    true
+                                                );
+                                                const pngBytes = Buffer.from(pixmap.asPNG());
+                                                try {
+                                                    pixmap.destroy?.();
+                                                } catch {
+                                                    // noop
+                                                }
+                                                pixmap = null;
+                                                try {
+                                                    muPage.destroy?.();
+                                                } catch {
+                                                    // noop
+                                                }
+                                                muPage = null;
+
+                                                const jpegBytes = await sharp(pngBytes)
+                                                    .jpeg({
+                                                        quality: isLegalMining ? 80 : 78,
+                                                        mozjpeg: true,
+                                                        progressive: true,
+                                                    })
+                                                    .toBuffer();
+
+                                                if (!hybridDoc) {
+                                                    hybridDoc = await PDFDocument.create();
+                                                    this.applyDeterministicPdfMetadata(hybridDoc, isLegalMining);
+                                                }
+                                                if (nextUnwrittenPage < i) {
+                                                    await flushPreservedPagesRange(hybridDoc, nextUnwrittenPage, i);
+                                                }
+
+                                                const embeddedJpg = await hybridDoc.embedJpg(jpegBytes);
+                                                const newPage = hybridDoc.addPage([pageWidthPt, pageHeightPt]);
+                                                newPage.drawImage(embeddedJpg, {
+                                                    x: 0,
+                                                    y: 0,
+                                                    width: pageWidthPt,
+                                                    height: pageHeightPt,
+                                                });
+                                                nextUnwrittenPage = i + 1;
+                                                candidateResampled += 1;
+                                            }
+                                        }
+                                    } finally {
+                                        try {
+                                            pixmap?.destroy?.();
+                                        } catch {
+                                            // noop
+                                        }
+                                        try {
+                                            muPage?.destroy?.();
+                                        } catch {
+                                            // noop
+                                        }
+                                    }
+                                }
+                            } finally {
+                                if (usePaginatedDocRecycle) {
+                                    try {
+                                        muDoc?.destroy?.();
+                                    } catch {
+                                        // noop
+                                    }
+                                }
+                            }
+                        }
+
+                        if (candidateResampled > 0 && hybridDoc) {
+                            if (nextUnwrittenPage < pageCount) {
+                                await flushPreservedPagesRange(hybridDoc, nextUnwrittenPage, pageCount);
+                            }
                             hybridDoc.setCreationDate(new Date(0));
                             hybridDoc.setModificationDate(new Date(0));
                             const phase2Uint8 = await hybridDoc.save({
                                 useObjectStreams: true,
                                 addDefaultPage: false,
+                                objectsPerTick: 100,
                             });
                             const phase2Buffer = Buffer.from(
                                 phase2Uint8.buffer,
@@ -910,13 +1413,15 @@ export class MediaDigestorServer {
                             if (phase2Buffer.length < bestBuffer.length * 0.94) {
                                 bestBuffer = phase2Buffer;
                                 resampledPages = candidateResampled;
-                                preservedVectorPages = candidatePreserved;
+                                preservedVectorPages = Math.max(0, pageCount - candidateResampled);
                             }
                         }
                     } finally {
                         try {
-                            muDoc?.destroy?.();
-                        } catch {}
+                            sharedMuDoc?.destroy?.();
+                        } catch {
+                            // noop
+                        }
                     }
                 });
             } catch (err: any) {
@@ -954,7 +1459,7 @@ export class MediaDigestorServer {
         inputBuffer: Buffer,
         mimeType: string,
         requestedProfile?: ExtendedMediaDigestionProfile,
-        options?: { enableSelectiveRaster?: boolean }
+        options?: { enableSelectiveRaster?: boolean; variant?: MediaImageVariant; maxDim?: number }
     ): Promise<DigestedBinaryOutput> {
         const lowerMime = (mimeType || '').toLowerCase();
 
@@ -1047,7 +1552,18 @@ export class MediaDigestorServer {
                 requestedProfile === 'IMAGE_ISO_SYMBOL'
                     ? requestedProfile
                     : 'IMAGE_FIELD_EVIDENCE';
-            return this.digestImage(inputBuffer, imgProfile);
+            if (imgProfile === 'IMAGE_CAD_SHARP') {
+                const resolvedCadMaxDim =
+                    typeof options?.maxDim === 'number' &&
+                    Number.isFinite(options.maxDim) &&
+                    options.maxDim > 0
+                        ? Math.floor(options.maxDim)
+                        : options?.variant && VARIANT_SPECS[options.variant]
+                        ? VARIANT_SPECS[options.variant].maxDim
+                        : 2400;
+                return this.digestCadSharp(inputBuffer, { maxDim: resolvedCadMaxDim });
+            }
+            return this.digestImage(inputBuffer, imgProfile, { maxDim: options?.maxDim });
         }
 
         // Video pre-digerido desde el cliente WebCodecs u otro binario optimizado: sellar SHA-256 sin inflación

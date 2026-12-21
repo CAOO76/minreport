@@ -43,8 +43,23 @@ export interface AvifTranscodeZeroPiiPayload {
 
 export const AVIF_TRANSCODE_MIN_BYTES = 150_000;
 const AVIF_TRANSCODE_DISPATCH_DEADLINE_SECONDS = 300;
+const PHASH_NEAR_DUP_SCAN_LIMIT = 500;
+const NON_FULL_VARIANT_KEYS: readonly CasMediaVariantKey[] = ['thumb', 'medium', 'hd_cad'];
 const VALID_VARIANT_KEYS = new Set<CasMediaVariantKey>(['thumb', 'medium', 'full', 'hd_cad']);
 const VALID_FORMAT_KEYS = new Set<CasMediaFormatKey>(['webp', 'avif', 'png']);
+
+function resolveNonFullVariant(variant?: CasMediaVariantKey): CasMediaVariantKey | undefined {
+    if (!variant || variant === 'full' || !VALID_VARIANT_KEYS.has(variant)) return undefined;
+    return variant;
+}
+
+function normalizeVariantForMatch(raw: unknown): CasMediaVariantKey {
+    const val = String(raw || '').trim().toLowerCase();
+    if (val === 'thumb' || val === 'medium' || val === 'hd_cad' || val === 'full') {
+        return val;
+    }
+    return 'full';
+}
 
 let avifTasksClient: Pick<CloudTasksClient, 'queuePath' | 'createTask'> | null = null;
 
@@ -141,10 +156,13 @@ function resolveFormatFromExtensionOrMime(extension?: string, mimeType?: string)
 export function buildMediaRegistryDocId(
     sha256: string,
     scope: CasStorageScope | string,
-    tenantId?: string | null
+    tenantId?: string | null,
+    variant?: CasMediaVariantKey
 ): string {
     const cleanHash = String(sha256 || '').trim().toLowerCase();
     const normalizedScope = String(scope || 'GLOBAL_OEM').trim().toUpperCase();
+    const nonFull = resolveNonFullVariant(variant);
+    const variantSuffix = nonFull ? `_${nonFull}` : '';
 
     if (normalizedScope === 'TENANT_PRIVATE') {
         const safeTenant = String(tenantId || '')
@@ -153,11 +171,11 @@ export function buildMediaRegistryDocId(
         if (!safeTenant) {
             throw new Error('tenantId es obligatorio para media_registry con scope TENANT_PRIVATE.');
         }
-        return `tenant_${safeTenant}_${cleanHash}`;
+        return `tenant_${safeTenant}_${cleanHash}${variantSuffix}`;
     }
 
     const safeScope = normalizedScope.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
-    return `${safeScope}_${cleanHash}`;
+    return `${safeScope}_${cleanHash}${variantSuffix}`;
 }
 
 export type ExtendedDigestedMediaDescriptor = DigestedMediaDescriptor & {
@@ -204,11 +222,17 @@ export interface PersistDigestedOptions {
     projectId?: string;
     variant?: CasMediaVariantKey;
     variants?: CasVariantsMap;
+    maxDim?: number;
     mediaClass?: string;
     mediaOrigin?: string;
     thumbSha256?: string;
     thumbDownloadUrl?: string;
     thumbStoragePath?: string;
+    thumbBytes?: number;
+    thumbWidth?: number;
+    thumbHeight?: number;
+    thumbMimeType?: string;
+    thumbExtension?: string;
 }
 
 export interface CasBlobStreamHandle {
@@ -336,15 +360,23 @@ export class CasStorageService {
         cleanHash: string,
         scope: CasStorageScope | string,
         tenantId?: string,
-        allowCrossTenantAudit: boolean = false
+        allowCrossTenantAudit: boolean = false,
+        variant?: CasMediaVariantKey
     ): Promise<{ docId: string; data: Record<string, any>; isLegacyFallback: boolean } | null> {
         const normalizedScope = String(scope || 'GLOBAL_OEM').trim().toUpperCase();
+        const nonFullVariant = resolveNonFullVariant(variant);
+
         if (normalizedScope === 'TENANT_PRIVATE' && (!tenantId || !tenantId.trim())) {
             if (!allowCrossTenantAudit) {
                 return null;
             }
         } else {
-            const compositeDocId = buildMediaRegistryDocId(cleanHash, normalizedScope, tenantId);
+            const compositeDocId = buildMediaRegistryDocId(
+                cleanHash,
+                normalizedScope,
+                tenantId,
+                nonFullVariant
+            );
             const compositeSnap = await db.collection(this.REGISTRY_COLLECTION).doc(compositeDocId).get();
             if (compositeSnap.exists) {
                 const data = compositeSnap.data()!;
@@ -361,16 +393,46 @@ export class CasStorageService {
             }
         }
 
-        // Fallback de solo lectura a `.doc(sha256)` para retrocompatibilidad con activos previos de OPERMAQ
-        const legacySnap = await db.collection(this.REGISTRY_COLLECTION).doc(cleanHash).get();
-        if (!legacySnap.exists) return null;
-
-        const legacyData = legacySnap.data()!;
-        if (!this.isLegacyDocAllowedForScope(legacyData, normalizedScope, tenantId, allowCrossTenantAudit)) {
+        // Las variantes distintas de `full` (`hd_cad`, `thumb`, `medium`) jamás hacen fallback
+        // al documento primario ni al legacy `.doc(sha256)` para evitar colisión/pisado.
+        if (nonFullVariant) {
             return null;
         }
 
-        return { docId: cleanHash, data: legacyData, isLegacyFallback: true };
+        // Fallback de solo lectura a `.doc(sha256)` para retrocompatibilidad con activos previos de OPERMAQ
+        const legacySnap = await db.collection(this.REGISTRY_COLLECTION).doc(cleanHash).get();
+        if (legacySnap.exists) {
+            const legacyData = legacySnap.data()!;
+            if (this.isLegacyDocAllowedForScope(legacyData, normalizedScope, tenantId, allowCrossTenantAudit)) {
+                return { docId: cleanHash, data: legacyData, isLegacyFallback: true };
+            }
+        }
+
+        // Si es una lectura sin variante explícita (ej. GET directo a blob `_thumb` / `_hd_cad`),
+        // intentar resolver entradas registradas bajo sufijo de variante dentro del mismo tenant/scope.
+        if (
+            variant === undefined &&
+            (normalizedScope !== 'TENANT_PRIVATE' || Boolean(tenantId && tenantId.trim()))
+        ) {
+            for (const candidateVar of NON_FULL_VARIANT_KEYS) {
+                const varDocId = buildMediaRegistryDocId(cleanHash, normalizedScope, tenantId, candidateVar);
+                const varSnap = await db.collection(this.REGISTRY_COLLECTION).doc(varDocId).get();
+                if (!varSnap.exists) continue;
+                const data = varSnap.data()!;
+                if (
+                    normalizedScope === 'TENANT_PRIVATE' &&
+                    !allowCrossTenantAudit &&
+                    data.tenantId &&
+                    tenantId &&
+                    String(data.tenantId).trim() !== tenantId.trim()
+                ) {
+                    continue;
+                }
+                return { docId: varDocId, data, isLegacyFallback: false };
+            }
+        }
+
+        return null;
     }
 
     public static sanitizeTenantIdForPath(tenantId: string): string {
@@ -552,12 +614,19 @@ export class CasStorageService {
             return null;
         }
 
-        // Sin scope explícito: 1) tenant activo (si aplica), 2) ámbitos globales, 3) fallback legacy `.doc(sha256)`
+        // Sin scope explícito: 1) tenant activo (si aplica), 2) ámbitos globales, 3) fallback legacy `.doc(sha256)`, 4) variantes != full
         if (cleanTenant) {
             const tenantCompositeId = buildMediaRegistryDocId(cleanHash, 'TENANT_PRIVATE', cleanTenant);
             const tenantSnap = await db.collection(this.REGISTRY_COLLECTION).doc(tenantCompositeId).get();
             if (tenantSnap.exists) {
                 return this.mapRegistryDataToDescriptor(cleanHash, tenantSnap.data()!, true);
+            }
+            for (const candidateVar of NON_FULL_VARIANT_KEYS) {
+                const varDocId = buildMediaRegistryDocId(cleanHash, 'TENANT_PRIVATE', cleanTenant, candidateVar);
+                const varSnap = await db.collection(this.REGISTRY_COLLECTION).doc(varDocId).get();
+                if (varSnap.exists) {
+                    return this.mapRegistryDataToDescriptor(cleanHash, varSnap.data()!, true);
+                }
             }
         }
 
@@ -645,17 +714,27 @@ export class CasStorageService {
                 if (variant) {
                     compositeQuery = compositeQuery.where('variant', '==', variant);
                 }
-                snap = await compositeQuery.limit(150).get();
+                snap = await compositeQuery.limit(PHASH_NEAR_DUP_SCAN_LIMIT).get();
             } catch {
                 const fallbackQuery: FirebaseFirestore.Query =
                     scope === 'TENANT_PRIVATE'
                         ? db.collection(this.REGISTRY_COLLECTION).where('tenantId', '==', cleanTenant)
                         : db.collection(this.REGISTRY_COLLECTION).where('scope', '==', scope);
-                snap = await fallbackQuery.limit(150).get();
+                snap = await fallbackQuery.limit(PHASH_NEAR_DUP_SCAN_LIMIT).get();
             }
+
+            const requestedVariant = normalizeVariantForMatch(variant);
+            const matchedCandidates: Array<{
+                docId: string;
+                data: Record<string, any>;
+                sha256: string;
+                createdAt: string;
+                dist: number;
+            }> = [];
 
             for (const docSnap of snap.docs) {
                 const d = docSnap.data() || {};
+                if (d.status === 'DELETED' || d.deleted === true || d.active === false) continue;
                 const docScope = String(d.scope || '').trim().toUpperCase();
                 if (docScope !== scope) continue;
                 if (scope === 'TENANT_PRIVATE') {
@@ -671,26 +750,49 @@ export class CasStorageService {
                         }
                     }
                 }
-                if (variant && d.variant && String(d.variant) !== variant) continue;
-                if (variant === 'thumb' && !d.variant) continue;
-                if (variant === 'full' && d.variant === 'thumb') continue;
+                const docVariant = normalizeVariantForMatch(d.variant);
+                if (docVariant !== requestedVariant) continue;
                 if (!d.phashHex) continue;
                 const dist = MediaDigestorServer.hammingDistanceHex64(normalizedPhash, d.phashHex);
                 if (dist <= maxHamming) {
                     const realSha = String(d.sha256 || docSnap.id).trim().toLowerCase();
-                    await db
-                        .collection(this.REGISTRY_COLLECTION)
-                        .doc(docSnap.id)
-                        .set(
-                            {
-                                refCount: FieldValue.increment(1),
-                                lastReferencedAt: new Date().toISOString(),
-                            },
-                            { merge: true }
-                        )
-                        .catch(() => {});
-                    return this.mapRegistryDataToDescriptor(realSha, d, true, realSha);
+                    const createdAt =
+                        typeof d.createdAt === 'string' && d.createdAt.trim()
+                            ? d.createdAt.trim()
+                            : '9999-12-31T23:59:59.999Z';
+                    matchedCandidates.push({
+                        docId: docSnap.id,
+                        data: d,
+                        sha256: realSha,
+                        createdAt,
+                        dist,
+                    });
                 }
+            }
+
+            if (matchedCandidates.length > 0) {
+                // Orden determinista en memoria sin requerir índices compuestos adicionales en Firestore:
+                // 1) menor distancia Hamming, 2) createdAt más antiguo, 3) sha256 asc, 4) docId asc.
+                matchedCandidates.sort(
+                    (a, b) =>
+                        a.dist - b.dist ||
+                        a.createdAt.localeCompare(b.createdAt) ||
+                        a.sha256.localeCompare(b.sha256) ||
+                        a.docId.localeCompare(b.docId)
+                );
+                const best = matchedCandidates[0];
+                await db
+                    .collection(this.REGISTRY_COLLECTION)
+                    .doc(best.docId)
+                    .set(
+                        {
+                            refCount: FieldValue.increment(1),
+                            lastReferencedAt: new Date().toISOString(),
+                        },
+                        { merge: true }
+                    )
+                    .catch(() => {});
+                return this.mapRegistryDataToDescriptor(best.sha256, best.data, true, best.sha256);
             }
         } catch {
             // Si falta índice en emulador, no bloquear escritura
@@ -700,14 +802,15 @@ export class CasStorageService {
 
     /**
      * Busca una entrada activa existente en `media_registry` por `rawInputSha256` dentro del mismo
-     * ámbito/tenant (y perfil compatible) para evitar crear blobs CAS duplicados ante re-subidas del
-     * mismo archivo crudo (ej. mismo CDV/PEC subido múltiples veces).
+     * ámbito/tenant, perfil compatible y variante (`full` vs `hd_cad` vs `thumb` vs `medium`)
+     * para evitar colisiones entre variantes derivadas del mismo archivo crudo.
      */
     public static async findActiveByRawInputSha256(
         rawInputSha256: string,
         scope: CasStorageScope,
         tenantId?: string,
-        profile?: ExtendedMediaDigestionProfile
+        profile?: ExtendedMediaDigestionProfile,
+        variant?: CasMediaVariantKey
     ): Promise<{ docId: string; data: Record<string, any> } | null> {
         const cleanRawHash = String(rawInputSha256 || '').trim().toLowerCase();
         if (!/^[a-f0-9]{64}$/.test(cleanRawHash)) return null;
@@ -716,6 +819,8 @@ export class CasStorageService {
         if (scope === 'TENANT_PRIVATE' && !cleanTenant) {
             return null;
         }
+
+        const requestedVariant = normalizeVariantForMatch(variant);
 
         try {
             // Alineado al índice compuesto `(scope, tenantId, rawInputSha256)`, con fallback seguro
@@ -729,14 +834,16 @@ export class CasStorageService {
                     compositeQuery = compositeQuery.where('tenantId', '==', cleanTenant);
                 }
                 compositeQuery = compositeQuery.where('rawInputSha256', '==', cleanRawHash);
-                snap = await compositeQuery.limit(20).get();
+                snap = await compositeQuery.limit(30).get();
             } catch {
                 snap = await db
                     .collection(this.REGISTRY_COLLECTION)
                     .where('rawInputSha256', '==', cleanRawHash)
-                    .limit(20)
+                    .limit(30)
                     .get();
             }
+
+            const matched: Array<{ docId: string; data: Record<string, any>; createdAt: string; sha256: string }> = [];
 
             for (const docSnap of snap.docs) {
                 const d = docSnap.data() || {};
@@ -752,8 +859,21 @@ export class CasStorageService {
                     continue;
                 }
 
-                if (profile && d.profile && String(d.profile) !== String(profile)) {
+                const docVariant = normalizeVariantForMatch(d.variant);
+                if (docVariant !== requestedVariant) {
                     continue;
+                }
+
+                if (profile) {
+                    if (profile === 'IMAGE_CAD_SHARP') {
+                        const isDocCad =
+                            String(d.digestionProfile || '') === 'IMAGE_CAD_SHARP' ||
+                            String(d.profile || '') === 'IMAGE_CAD_SHARP';
+                        if (!isDocCad) continue;
+                    } else if (d.profile) {
+                        if (String(d.profile) !== String(profile)) continue;
+                        if (String(d.digestionProfile || '') === 'IMAGE_CAD_SHARP') continue;
+                    }
                 }
 
                 const existingSha = String(d.sha256 || '').trim().toLowerCase();
@@ -761,7 +881,25 @@ export class CasStorageService {
                     continue;
                 }
 
-                return { docId: docSnap.id, data: d };
+                matched.push({
+                    docId: docSnap.id,
+                    data: d,
+                    sha256: existingSha,
+                    createdAt:
+                        typeof d.createdAt === 'string' && d.createdAt.trim()
+                            ? d.createdAt.trim()
+                            : '9999-12-31T23:59:59.999Z',
+                });
+            }
+
+            if (matched.length > 0) {
+                matched.sort(
+                    (a, b) =>
+                        a.createdAt.localeCompare(b.createdAt) ||
+                        a.sha256.localeCompare(b.sha256) ||
+                        a.docId.localeCompare(b.docId)
+                );
+                return { docId: matched[0].docId, data: matched[0].data };
             }
         } catch {
             // Si falta índice o el mock no soporta query por rawInputSha256, no bloquear persistencia
@@ -805,12 +943,15 @@ export class CasStorageService {
                       : 'TENANT_OPERATIONAL')
                 : undefined;
 
-        // 1. Verificar hit exacto SHA-256 (ID compuesto primero + fallback de solo lectura a `.doc(sha256)`)
+        const nonFullVariant = resolveNonFullVariant(options.variant);
+
+        // 1. Verificar hit exacto SHA-256 (ID compuesto con sufijo de variante para variantes != full + fallback legacy)
         const existingLookup = await this.lookupRegistryDocWithFallback(
             cleanHash,
             options.scope,
             options.tenantId,
-            false
+            false,
+            options.variant
         );
         if (existingLookup) {
             const existingTier = normalizeAccessTier(existingLookup.data.accessTier);
@@ -876,13 +1017,14 @@ export class CasStorageService {
             );
         }
 
-        // 1.5. Verificar deduplicación activa por `rawInputSha256` dentro del mismo tenant/scope y perfil
+        // 1.5. Verificar deduplicación activa por `rawInputSha256` dentro del mismo tenant/scope, perfil y variante
         if (cleanRawInputHash) {
             const existingRawHit = await this.findActiveByRawInputSha256(
                 cleanRawInputHash,
                 options.scope,
                 options.tenantId,
-                digested.profile
+                digested.profile,
+                options.variant
             );
             if (existingRawHit) {
                 const existingSha = String(existingRawHit.data.sha256).trim().toLowerCase();
@@ -977,24 +1119,30 @@ export class CasStorageService {
             options.scope,
             cleanHash,
             digested.extension,
-            options.tenantId
+            options.tenantId,
+            nonFullVariant
         );
         const downloadUrl = this.buildGatewayUrl(
             options.scope,
             cleanHash,
             digested.extension,
-            options.tenantId
+            options.tenantId,
+            nonFullVariant
         );
 
         const isPublicImmutable = options.scope === 'GLOBAL_OEM' || options.scope === 'SYMBOLOGY_MASTER';
         const isTechnicalDerivedImage =
             !isPublicImmutable &&
-            digested.mimeType === 'image/webp' &&
+            (digested.mimeType === 'image/webp' ||
+                digested.mimeType === 'image/png' ||
+                digested.mimeType === 'image/avif') &&
             !isLegalMiningProfile &&
             resolvedAccessTier !== 'CONTRACTUAL_PRIVATE' &&
             (options.mediaOrigin === 'EXTRACTED_PROJECT_MEDIA' ||
                 options.variant === 'thumb' ||
+                options.variant === 'medium' ||
                 options.variant === 'full' ||
+                options.variant === 'hd_cad' ||
                 Boolean(options.mediaClass));
         const isStrictNoStorePrivate =
             !isPublicImmutable &&
@@ -1049,7 +1197,12 @@ export class CasStorageService {
 
         const initialProjectIds =
             options.scope === 'TENANT_PRIVATE' && cleanProjectId ? [cleanProjectId] : [];
-        const registryDocId = buildMediaRegistryDocId(cleanHash, options.scope, options.tenantId);
+        const registryDocId = buildMediaRegistryDocId(
+            cleanHash,
+            options.scope,
+            options.tenantId,
+            nonFullVariant
+        );
 
         const initialVariants: CasVariantsMap = {
             ...(sanitizeVariantsMap(options.variants) || {}),
@@ -1071,15 +1224,89 @@ export class CasStorageService {
             };
         }
         if (options.thumbSha256 && options.thumbStoragePath) {
+            const cleanThumbSha = options.thumbSha256.trim().toLowerCase();
+            let resolvedThumbBytes =
+                typeof options.thumbBytes === 'number' &&
+                Number.isFinite(options.thumbBytes) &&
+                options.thumbBytes > 0
+                    ? Math.round(options.thumbBytes)
+                    : Number(initialVariants.thumb?.webp?.bytes || 0);
+            let resolvedThumbWidth =
+                typeof options.thumbWidth === 'number' && options.thumbWidth > 0
+                    ? Math.round(options.thumbWidth)
+                    : initialVariants.thumb?.webp?.width;
+            let resolvedThumbHeight =
+                typeof options.thumbHeight === 'number' && options.thumbHeight > 0
+                    ? Math.round(options.thumbHeight)
+                    : initialVariants.thumb?.webp?.height;
+            let resolvedThumbMime = options.thumbMimeType || 'image/webp';
+            let resolvedThumbExt = (options.thumbExtension || 'webp').replace(/^\.+/, '').toLowerCase();
+
+            // Si no se proveyó `thumbBytes` explícito, resolver tamaño real desde `media_registry` o Storage (nunca registrar 0 silenciosamente)
+            if (resolvedThumbBytes <= 0 && /^[a-f0-9]{64}$/.test(cleanThumbSha)) {
+                try {
+                    const thumbDoc =
+                        (await this.lookupRegistryDocWithFallback(
+                            cleanThumbSha,
+                            options.scope,
+                            options.tenantId,
+                            false,
+                            'thumb'
+                        )) ||
+                        (await this.lookupRegistryDocWithFallback(
+                            cleanThumbSha,
+                            options.scope,
+                            options.tenantId,
+                            false
+                        ));
+                    if (thumbDoc?.data) {
+                        const docBytes = Number(thumbDoc.data.optimizedBytes || 0);
+                        if (Number.isFinite(docBytes) && docBytes > 0) {
+                            resolvedThumbBytes = Math.round(docBytes);
+                        }
+                        if (!resolvedThumbWidth && typeof thumbDoc.data.width === 'number' && thumbDoc.data.width > 0) {
+                            resolvedThumbWidth = Math.round(thumbDoc.data.width);
+                        }
+                        if (!resolvedThumbHeight && typeof thumbDoc.data.height === 'number' && thumbDoc.data.height > 0) {
+                            resolvedThumbHeight = Math.round(thumbDoc.data.height);
+                        }
+                        if (typeof thumbDoc.data.mimeType === 'string' && thumbDoc.data.mimeType.trim()) {
+                            resolvedThumbMime = thumbDoc.data.mimeType.trim().toLowerCase();
+                        }
+                        if (typeof thumbDoc.data.extension === 'string' && thumbDoc.data.extension.trim()) {
+                            resolvedThumbExt = thumbDoc.data.extension.replace(/^\.+/, '').trim().toLowerCase();
+                        }
+                    }
+                } catch {
+                    // Continuar al fallback de metadatos del blob
+                }
+            }
+
+            if (resolvedThumbBytes <= 0) {
+                try {
+                    const [thumbMeta] = await bucket.file(options.thumbStoragePath).getMetadata();
+                    const metaSize = Number(thumbMeta?.size || 0);
+                    if (Number.isFinite(metaSize) && metaSize > 0) {
+                        resolvedThumbBytes = Math.round(metaSize);
+                    }
+                } catch {
+                    // Si el storage es mock sin metadata, conservar valor disponible
+                }
+            }
+
+            const thumbFormat: CasMediaFormatKey =
+                resolveFormatFromExtensionOrMime(resolvedThumbExt, resolvedThumbMime) || 'webp';
             initialVariants.thumb = {
                 ...(initialVariants.thumb || {}),
-                webp: {
-                    sha256: options.thumbSha256.toLowerCase(),
+                [thumbFormat]: {
+                    sha256: cleanThumbSha,
                     storagePath: options.thumbStoragePath,
                     ...(options.thumbDownloadUrl ? { downloadUrl: options.thumbDownloadUrl } : {}),
-                    mimeType: 'image/webp',
-                    extension: 'webp',
-                    bytes: 0,
+                    mimeType: resolvedThumbMime,
+                    extension: resolvedThumbExt || thumbFormat,
+                    bytes: resolvedThumbBytes,
+                    ...(resolvedThumbWidth ? { width: resolvedThumbWidth } : {}),
+                    ...(resolvedThumbHeight ? { height: resolvedThumbHeight } : {}),
                 },
             };
         }
@@ -1192,6 +1419,8 @@ export class CasStorageService {
         }
         const digested = await MediaDigestorServer.digestAny(rawBuffer, mimeType, profile, {
             enableSelectiveRaster: options.enableSelectiveRaster,
+            variant: options.variant,
+            maxDim: options.maxDim,
         });
         const descriptor = await this.persistDigestedBinary(digested, options);
         return { descriptor, digested };

@@ -105,6 +105,8 @@ export const CAD_SELECTIVE_MIN_DPI = 220;
 export const CAD_SELECTIVE_MAX_DPI = 240;
 export const MAX_CAD_RENDER_MEGAPIXELS = 12_000_000;
 export const HD_CAD_SOURCE_THRESHOLD_PX = 1800;
+export const CAD_FULL_MAX_DIM = 1600;
+export const CAD_HD_MAX_DIM = 2400;
 
 /**
  * Clases gráficas CAD / mapas / cortes / diagramas donde `.normalise()` está prohibido
@@ -153,7 +155,7 @@ export function computeSelectiveRenderDpi(
 }
 export const MIN_VISUAL_CONFIDENCE = 0.75;
 export const MIN_CROP_AREA_RATIO = 0.06;
-export const MAX_CROP_AREA_RATIO = 0.88;
+export const MAX_CROP_AREA_RATIO = 0.98;
 export const MIN_VISUAL_ENTROPY_BITS = 0.18;
 export const MAX_VISUAL_WHITE_RATIO = 0.985;
 export const MIN_VISUAL_STDDEV = 8;
@@ -164,6 +166,13 @@ const VECTOR_DRAW_OPS_CAD_THRESHOLD = 25;
 const CAD_NON_ORTHOGONAL_SEGMENTS_THRESHOLD = 10;
 const TABLE_ORTHOGONAL_SEGMENTS_THRESHOLD = 8;
 const PURE_LEGAL_TEXT_CHAR_THRESHOLD = 1500;
+const MAX_SIGNATURE_PIXMAP_PIXELS = 64_000_000;
+
+const CARTOGRAPHIC_OR_CAJETIN_REGEX =
+    /\b(?:plano|planos|planta|perfil|perfiles|corte|cortes|secci[oó]n|secciones|croquis|diagrama|diagramas|l[aá]mina|l[aá]minas|simbolog[ií]a|leyenda|cajet[ií]n|norte\s+magn[eé]tico|escala\s+(?:gr[aá]fica|1\s*:\s*\d+)|proyecci[oó]n|datum|psad\s*-?\s*56|wgs\s*-?\s*84|sirgas|dibuj[oó]|revis[oó]|galer[ií]a|galer[ií]as|rampa|rampas|pique|piques|botadero|botaderos|rajo|rajos|chimenea|chimeneas|pol[ií]gono|mensura|mensuras|lindero|linderos|mapa|mapas|plan\s+de\s+cierre)\b/i;
+
+const TABULAR_GRID_HEADER_REGEX =
+    /\b(?:cuadro|tabla|v[eé]rtice|v[eé]rtices|coordenada|coordenadas|n[°º]\s*item|cronograma|presupuesto|listado|n[oó]mina|resumen\s+de\s+costos|detalle\s+de\s+patentes)\b/i;
 
 export const REJECT_VISUAL_CLASSES = new Set([
     'REJECT',
@@ -256,12 +265,19 @@ function normalizeDetectedClass(
     }
 }
 
-function computeImageSignature(
+/**
+ * Calcula una firma determinista con huella perceptual de píxeles (9x8 dHash + 16x16 FNV-1a)
+ * para TODA imagen con `toPixmap()` (incluidas imágenes `> 600px` como fotos o planos a tamaño completo),
+ * evitando descartar falsamente como `repeatedSignatures` dos planos o fotos distintas con igual
+ * tamaño y posición en páginas diferentes.
+ */
+export function computeImageSignature(
     bw: number,
     bh: number,
     x0: number,
     y0: number,
-    image: any
+    image: any,
+    pageIndex?: number
 ): string {
     let pixelW = 0;
     let pixelH = 0;
@@ -269,26 +285,68 @@ function computeImageSignature(
     try {
         pixelW = Math.round(Number(image?.getWidth?.() || 0));
         pixelH = Math.round(Number(image?.getHeight?.() || 0));
-        // Para imágenes tipo logo/timbre (<= 600px), tomar muestra rápida determinista de bytes
-        // para detectar repeticiones incluso si cambia levemente la coordenada Y en cada página.
         if (
             pixelW > 0 &&
             pixelH > 0 &&
-            Math.max(pixelW, pixelH) <= 600 &&
+            pixelW * pixelH <= MAX_SIGNATURE_PIXMAP_PIXELS &&
             typeof image?.toPixmap === 'function'
         ) {
             let pix: any = null;
             try {
                 pix = image.toPixmap();
                 const pixels = pix?.getPixels?.();
+                const pW = Math.max(1, Math.round(Number(pix?.getWidth?.() || pixelW)));
+                const pH = Math.max(1, Math.round(Number(pix?.getHeight?.() || pixelH)));
                 if (pixels && typeof pixels.length === 'number' && pixels.length > 0) {
-                    const stride = Math.max(1, Math.floor(pixels.length / 64));
-                    let h1 = 2166136261;
-                    for (let idx = 0; idx < pixels.length; idx += stride) {
-                        h1 ^= pixels[idx];
-                        h1 = Math.imul(h1, 16777619);
+                    const nComp = Math.max(
+                        1,
+                        Math.round(
+                            Number(pix?.getNumberOfComponents?.() || Math.floor(pixels.length / (pW * pH)) || 1)
+                        )
+                    );
+                    const sampleLumaAt = (sx: number, sy: number): number => {
+                        const px = Math.max(0, Math.min(pW - 1, sx));
+                        const py = Math.max(0, Math.min(pH - 1, sy));
+                        const base = (py * pW + px) * nComp;
+                        if (base >= pixels.length) return 0;
+                        if (nComp >= 3 && base + 2 < pixels.length) {
+                            return (pixels[base] * 77 + pixels[base + 1] * 150 + pixels[base + 2] * 29) >> 8;
+                        }
+                        return pixels[base];
+                    };
+
+                    // 1) dHash perceptual 64-bit (grilla 9x8 en luminancia)
+                    let dhashBits = 0n;
+                    for (let row = 0; row < 8; row++) {
+                        const sy = Math.floor(((row + 0.5) / 8) * pH);
+                        for (let col = 0; col < 8; col++) {
+                            const sxL = Math.floor(((col + 0.5) / 9) * pW);
+                            const sxR = Math.floor(((col + 1.5) / 9) * pW);
+                            const lumaL = sampleLumaAt(sxL, sy);
+                            const lumaR = sampleLumaAt(sxR, sy);
+                            dhashBits = (dhashBits << 1n) | (lumaL > lumaR ? 1n : 0n);
+                        }
                     }
-                    contentTag = `p${(h1 >>> 0).toString(16)}`;
+                    const dhashHex = dhashBits.toString(16).padStart(16, '0');
+
+                    // 2) Hash FNV-1a sobre grilla espacial 16x16 (distingue detalles/colores en planos con marco igual)
+                    let fnv = 2166136261;
+                    const gridDim = 16;
+                    for (let r = 0; r < gridDim; r++) {
+                        const sy = Math.min(pH - 1, Math.floor(((r + 0.5) / gridDim) * pH));
+                        for (let c = 0; c < gridDim; c++) {
+                            const sx = Math.min(pW - 1, Math.floor(((c + 0.5) / gridDim) * pW));
+                            const base = (sy * pW + sx) * nComp;
+                            const channelsToHash = Math.min(3, nComp);
+                            for (let ch = 0; ch < channelsToHash; ch++) {
+                                if (base + ch < pixels.length) {
+                                    fnv ^= pixels[base + ch];
+                                    fnv = Math.imul(fnv, 16777619);
+                                }
+                            }
+                        }
+                    }
+                    contentTag = `p${dhashHex}_${(fnv >>> 0).toString(16).padStart(8, '0')}`;
                 }
             } finally {
                 try {
@@ -309,7 +367,72 @@ function computeImageSignature(
     }
     const qX = Math.round(x0 / 8) * 8;
     const qY = Math.round(y0 / 8) * 8;
-    return `geo_${pixelW}x${pixelH}_${qbW}x${qbH}@${qX},${qY}`;
+    // Fail-safe para imágenes > 600px sin pixmap accesible: nunca colapsar fotos/planos distintos como logo repetido
+    const pageDisc =
+        Math.max(pixelW, pixelH) > 600 && typeof pageIndex === 'number' && Number.isFinite(pageIndex)
+            ? `_pg${pageIndex}`
+            : '';
+    return `geo_${pixelW}x${pixelH}_${qbW}x${qbH}@${qX},${qY}${pageDisc}`;
+}
+
+/**
+ * Evalúa si una página con trazos ortogonales corresponde realmente a una grilla tabular pura
+ * y NO a un plano minero ortogonal simple (exige evidencia adicional de tabla: alta densidad de
+ * texto corto en múltiples filas/columnas o encabezado tabular explícito + ausencia de rasgos
+ * cartográficos/cajetín).
+ */
+export function evaluateIsLikelyTableGridPage(params: {
+    orthogonalSegments: number;
+    nonOrthogonalSegments: number;
+    textBlockCount: number;
+    effectiveBodyChars: number;
+    rawText: string;
+    bodyText: string;
+    isLandscapeSheet: boolean;
+}): boolean {
+    if (
+        params.orthogonalSegments < TABLE_ORTHOGONAL_SEGMENTS_THRESHOLD ||
+        params.nonOrthogonalSegments >= 8
+    ) {
+        return false;
+    }
+
+    const rawText = String(params.rawText || '');
+    const bodyText = String(params.bodyText || '');
+    const nonEmptyLines = bodyText
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0);
+    const shortLines = nonEmptyLines.filter((l) => l.length <= 60);
+    const shortLineRatio = nonEmptyLines.length > 0 ? shortLines.length / nonEmptyLines.length : 0;
+    const avgCharsPerBlock =
+        params.textBlockCount > 0 ? params.effectiveBodyChars / params.textBlockCount : params.effectiveBodyChars;
+
+    const hasHighShortTextDensity =
+        (params.textBlockCount >= 8 && avgCharsPerBlock <= 55) ||
+        (nonEmptyLines.length >= 8 && shortLineRatio >= 0.65 && params.effectiveBodyChars >= 80) ||
+        (params.textBlockCount >= 6 && shortLines.length >= 6);
+
+    const hasCartographicTraits = CARTOGRAPHIC_OR_CAJETIN_REGEX.test(rawText);
+    const hasTabularHeader = TABULAR_GRID_HEADER_REGEX.test(rawText);
+
+    // Proteger planos ortogonales con rasgos cartográficos o cajetín (solo marcar tabla si es grilla densa inequívoca)
+    if (hasCartographicTraits) {
+        return (
+            !params.isLandscapeSheet &&
+            hasTabularHeader &&
+            params.textBlockCount >= 18 &&
+            avgCharsPerBlock <= 35
+        );
+    }
+
+    // Proteger láminas horizontales de ingeniería salvo grilla tabular densa pura sin rasgos cartográficos
+    if (params.isLandscapeSheet) {
+        return params.textBlockCount >= 18 && avgCharsPerBlock <= 35;
+    }
+
+    // Hoja vertical sin rasgos cartográficos ni cajetín: exigir evidencia tabular (densidad de celdas cortas o cabecera tabular)
+    return hasHighShortTextDensity || hasTabularHeader;
 }
 
 function classifyPathSegments(path: any): { orthogonal: number; nonOrthogonal: number } {
@@ -375,7 +498,7 @@ function classifyPathSegments(path: any): { orthogonal: number; nonOrthogonal: n
 
 /**
  * Recorta una región normalizada `box_2d` `[ymin, xmin, ymax, xmax]` (`0..1000`) desde una imagen de página:
- * - Valida área `0.06 <= area <= 0.88` (rechaza página completa `[0,0,1000,1000]` y micro-recortes).
+ * - Valida área `0.06 <= area <= 0.98` para láminas CAD/planos/mapas/fotos (rechaza `[0,0,1000,1000]`, clases REJECT y micro-recortes).
  * - Aplica `rotate()` (auto-orientación), `trim()` (recorte de bordes planos), y control de entropía/píxeles blancos.
  * - Omite `.normalise()` en clases CAD/mapa/corte/cierre/diagrama para preservar trazos 1px y texto UTM;
  *   lo aplica únicamente en `SITE_PHOTO` de bajo contraste (`dynamicRange < 170`).
@@ -389,6 +512,11 @@ export async function cropBox2dFromImage(
 ): Promise<Buffer | null> {
     if (!Buffer.isBuffer(pageImageBuffer) || pageImageBuffer.length === 0) return null;
     if (!Number.isFinite(pageWidth) || !Number.isFinite(pageHeight) || pageWidth < 100 || pageHeight < 100) {
+        return null;
+    }
+
+    const upperClass = String(mediaClass || '').trim().toUpperCase();
+    if (upperClass && (REJECT_VISUAL_CLASSES.has(upperClass) || upperClass.startsWith('REJECT'))) {
         return null;
     }
 
@@ -532,7 +660,7 @@ export async function inspectPdfCandidateVisualPages(
                                             : 0;
                                         if (isSignificantImageGeometry(bw, bh)) {
                                             pageImageSignatures.add(
-                                                computeImageSignature(bw, bh, x0, y0, image)
+                                                computeImageSignature(bw, bh, x0, y0, image, i)
                                             );
                                         }
                                     } finally {
@@ -572,7 +700,7 @@ export async function inspectPdfCandidateVisualPages(
                                     const y0 = Number(ctm[5] || 0);
                                     if (isSignificantImageGeometry(bw, bh)) {
                                         pageImageSignatures.add(
-                                            computeImageSignature(bw, bh, x0, y0, image)
+                                            computeImageSignature(bw, bh, x0, y0, image, i)
                                         );
                                     }
                                 } finally {
@@ -742,17 +870,23 @@ export async function inspectPdfCandidateVisualPages(
             const effectiveImageCount = uniqueImageSigs.length;
             const hasEmbeddedImage = effectiveImageCount > 0;
 
-            const vectorDrawOps = Math.max(raw.deviceVectorOps, raw.sTextVectorOps);
-            const isLikelyTableGrid =
-                raw.orthogonalSegments >= TABLE_ORTHOGONAL_SEGMENTS_THRESHOLD &&
-                raw.nonOrthogonalSegments < 8;
-            const hasCadVectorDrawing =
-                raw.nonOrthogonalSegments >= CAD_NON_ORTHOGONAL_SEGMENTS_THRESHOLD ||
-                (vectorDrawOps >= VECTOR_DRAW_OPS_CAD_THRESHOLD && !isLikelyTableGrid);
-
             const bodyInfo = effectiveBodyByPage.get(raw.pageIndex);
             const effectiveBodyChars = bodyInfo ? bodyInfo.chars : raw.trimmedLen;
             const bodyText = bodyInfo ? bodyInfo.text : raw.text;
+
+            const vectorDrawOps = Math.max(raw.deviceVectorOps, raw.sTextVectorOps);
+            const isLikelyTableGrid = evaluateIsLikelyTableGridPage({
+                orthogonalSegments: raw.orthogonalSegments,
+                nonOrthogonalSegments: raw.nonOrthogonalSegments,
+                textBlockCount: raw.textBlockCount,
+                effectiveBodyChars,
+                rawText: raw.text,
+                bodyText,
+                isLandscapeSheet: raw.isLandscapeSheet,
+            });
+            const hasCadVectorDrawing =
+                raw.nonOrthogonalSegments >= CAD_NON_ORTHOGONAL_SEGMENTS_THRESHOLD ||
+                (vectorDrawOps >= VECTOR_DRAW_OPS_CAD_THRESHOLD && !isLikelyTableGrid);
 
             // `isPureLegalText` usa exclusivamente imágenes NO repetidas y significativas + geometría CAD real
             const isPureLegalText =
@@ -965,7 +1099,7 @@ export class PdfVisualHarvester {
                 'REGLAS ESTRICTAS:',
                 '1. `confidence` real entre `0.0` y `1.0`. Si tienes duda (< 0.75), baja la confianza o usa `REJECT`.',
                 '2. Si una región es una tabla de texto/coordenadas/cuotas, marca `containsTable: true` y extrae filas en `tableData` JSON estructurado (NO se guardará como captura de pantalla).',
-                '3. NO devuelvas página completa `[0,0,1000,1000]`: acota `box_2d` al gráfico real (área útil `0.06` a `0.88`).',
+                '3. NO devuelvas página completa `[0,0,1000,1000]`: acota `box_2d` al gráfico/plano real (área útil `0.06` a `0.96` en planos o láminas de mensura a hoja completa).',
                 '4. Incluye `factKeywords` (máx. 10 palabras técnicas en español visibles en el plano/foto para vincular a hechos).',
                 '5. `caption` técnico, conciso, en español (máx. 140 chars), reflejando solo lo visible.',
                 '6. Devuelve ÚNICAMENTE JSON válido: {"visuals":[{"batch_page_index":1,"mediaClass":"MINE_LAYOUT_PLAN","confidence":0.92,"containsTable":false,"factKeywords":["rajo","rampa","botadero"],"caption":"Plano general de labores","box_2d":[120,80,820,920]}]}',
@@ -1085,9 +1219,20 @@ export class PdfVisualHarvester {
                         typeof existingNearHit.savingsPct === 'number'
                             ? existingNearHit.savingsPct
                             : 0;
+                    const existingHasRealThumb = Boolean(
+                        existingNearHit.thumbStoragePath ||
+                            existingNearHit.variants?.thumb?.webp?.storagePath ||
+                            existingNearHit.variants?.thumb?.png?.storagePath
+                    );
+                    const existingMediumFallback =
+                        existingNearHit.variants?.medium?.webp?.downloadUrl ||
+                        existingNearHit.variants?.medium?.png?.downloadUrl ||
+                        undefined;
                     const reusedThumbUrl =
                         existingNearHit.thumbDownloadUrl ||
-                        `${existingNearHit.downloadUrl}${existingNearHit.downloadUrl.includes('?') ? '&' : '?'}variant=thumb`;
+                        (existingHasRealThumb
+                            ? `${existingNearHit.downloadUrl}${existingNearHit.downloadUrl.includes('?') ? '&' : '?'}variant=thumb`
+                            : existingMediumFallback || existingNearHit.downloadUrl || undefined);
                     harvestedMedia.push(
                         ExtractedProjectMediaSchema.parse({
                             mediaId: `vis_p${batchEntry.pageNumber}_${String(existingNearHit.sha256).slice(0, 10)}`,
@@ -1103,7 +1248,7 @@ export class PdfVisualHarvester {
                             sourcePage: batchEntry.pageNumber,
                             casSha256: existingNearHit.sha256,
                             downloadUrl: existingNearHit.downloadUrl,
-                            thumbDownloadUrl: reusedThumbUrl,
+                            ...(reusedThumbUrl ? { thumbDownloadUrl: reusedThumbUrl } : {}),
                             variant: 'full',
                             mimeType: existingNearHit.mimeType || 'image/webp',
                             originalBytes: existingNearHit.originalBytes || croppedPng.length,
@@ -1146,7 +1291,8 @@ export class PdfVisualHarvester {
                     }
 
                     // 2) Variante `full`:
-                    //    - Clases CAD/mapa/corte/cierre/diagrama -> `IMAGE_CAD_SHARP` (+ `hd_cad` si max(origW, origH) > 1800px)
+                    //    - Clases CAD/mapa/corte/cierre/diagrama -> `IMAGE_CAD_SHARP` acotado a `1600px`
+                    //      (reservando `2400px` exclusivamente para `hd_cad` cuando max(origW, origH) > 1800px)
                     //    - `SITE_PHOTO` -> `IMAGE_FIELD_EVIDENCE` (WebP q=78) + cola AVIF async si > 150 KB
                     const isCadClass = isCadSharpMediaClass(normalized.mediaClass);
                     const fullProfile = isCadClass ? 'IMAGE_CAD_SHARP' : 'IMAGE_FIELD_EVIDENCE';
@@ -1165,15 +1311,27 @@ export class PdfVisualHarvester {
                             originalFilename: `${stemName}_full.webp`,
                             nearDuplicateHammingThreshold: PHASH_DEDUP_MAX_HAMMING,
                             variant: 'full',
+                            ...(isCadClass ? { maxDim: CAD_FULL_MAX_DIM } : {}),
                             mediaClass: normalized.mediaClass,
                             mediaOrigin: 'EXTRACTED_PROJECT_MEDIA',
                             ...(thumbDesc?.sha256 ? { thumbSha256: thumbDesc.sha256 } : {}),
                             ...(thumbDesc?.downloadUrl ? { thumbDownloadUrl: thumbDesc.downloadUrl } : {}),
                             ...(thumbDesc?.storagePath ? { thumbStoragePath: thumbDesc.storagePath } : {}),
+                            ...(typeof thumbDesc?.optimizedBytes === 'number' && thumbDesc.optimizedBytes > 0
+                                ? { thumbBytes: thumbDesc.optimizedBytes }
+                                : {}),
+                            ...(typeof thumbDesc?.width === 'number' && thumbDesc.width > 0
+                                ? { thumbWidth: thumbDesc.width }
+                                : {}),
+                            ...(typeof thumbDesc?.height === 'number' && thumbDesc.height > 0
+                                ? { thumbHeight: thumbDesc.height }
+                                : {}),
+                            ...(thumbDesc?.mimeType ? { thumbMimeType: thumbDesc.mimeType } : {}),
+                            ...(thumbDesc?.extension ? { thumbExtension: thumbDesc.extension } : {}),
                         }
                     );
 
-                    // Variante `hd_cad` (2400w) en láminas CAD de alta resolución (> 1800px)
+                    // Variante `hd_cad` (exclusivamente 2400w) en láminas CAD de alta resolución (> 1800px)
                     if (isCadClass) {
                         try {
                             const cropMeta = await sharp(croppedPng).metadata();
@@ -1193,6 +1351,7 @@ export class PdfVisualHarvester {
                                         originalFilename: `${stemName}_hd_cad.webp`,
                                         enablePerceptualDedup: false,
                                         variant: 'hd_cad',
+                                        maxDim: CAD_HD_MAX_DIM,
                                         mediaClass: normalized.mediaClass,
                                         mediaOrigin: 'EXTRACTED_PROJECT_MEDIA',
                                     }
@@ -1251,11 +1410,33 @@ export class PdfVisualHarvester {
                               )
                             : 0;
 
-                    const resolvedThumbUrl =
-                        thumbDesc?.downloadUrl && thumbDesc.sha256 !== descriptor.sha256
-                            ? `${descriptor.downloadUrl}${descriptor.downloadUrl.includes('?') ? '&' : '?'}variant=thumb`
-                            : descriptor.thumbDownloadUrl ||
-                              `${descriptor.downloadUrl}${descriptor.downloadUrl.includes('?') ? '&' : '?'}variant=thumb`;
+                    // Cero URL `?variant=thumb` rota: solo emitirla si existe thumb real; en caso contrario caer limpiamente a medium o full
+                    const hasExistingThumbOnDescriptor = Boolean(
+                        descriptor.thumbStoragePath ||
+                            descriptor.variants?.thumb?.webp?.storagePath ||
+                            descriptor.variants?.thumb?.png?.storagePath
+                    );
+                    const mediumFallbackUrl =
+                        descriptor.variants?.medium?.webp?.downloadUrl ||
+                        descriptor.variants?.medium?.png?.downloadUrl ||
+                        undefined;
+
+                    let resolvedThumbUrl: string | undefined;
+                    if (
+                        thumbDesc?.sha256 &&
+                        thumbDesc?.downloadUrl &&
+                        thumbDesc.sha256 !== descriptor.sha256
+                    ) {
+                        resolvedThumbUrl = `${descriptor.downloadUrl}${descriptor.downloadUrl.includes('?') ? '&' : '?'}variant=thumb`;
+                    } else if (hasExistingThumbOnDescriptor && descriptor.thumbDownloadUrl) {
+                        resolvedThumbUrl = descriptor.thumbDownloadUrl;
+                    } else if (hasExistingThumbOnDescriptor && descriptor.downloadUrl) {
+                        resolvedThumbUrl = `${descriptor.downloadUrl}${descriptor.downloadUrl.includes('?') ? '&' : '?'}variant=thumb`;
+                    } else if (mediumFallbackUrl) {
+                        resolvedThumbUrl = mediumFallbackUrl;
+                    } else {
+                        resolvedThumbUrl = descriptor.downloadUrl || undefined;
+                    }
 
                     const mediaItem = ExtractedProjectMediaSchema.parse({
                         mediaId: `vis_p${batchEntry.pageNumber}_${descriptor.sha256.slice(0, 10)}`,
@@ -1271,7 +1452,7 @@ export class PdfVisualHarvester {
                         sourcePage: batchEntry.pageNumber,
                         casSha256: descriptor.sha256,
                         downloadUrl: descriptor.downloadUrl,
-                        thumbDownloadUrl: resolvedThumbUrl,
+                        ...(resolvedThumbUrl ? { thumbDownloadUrl: resolvedThumbUrl } : {}),
                         variant: 'full',
                         mimeType: descriptor.mimeType || 'image/webp',
                         originalBytes: descriptor.originalBytes,
