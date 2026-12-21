@@ -1,13 +1,10 @@
-import React, { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { useAuth } from '../../../context/AuthContext';
 import { cn } from '../../../utils/cn';
 import M3LinearProgress from '../../common/M3LinearProgress';
-import HitlDiffList, {
-    getHitlDiffItemKey,
-    type HitlComparisonDiffItem,
-} from '../../common/HitlDiffList';
+import type { HitlComparisonDiffItem } from '../../common/HitlDiffList';
 import AdminStepUpOtpModal, {
     type AdminStepUpOtpConfirmResult,
 } from '../AdminStepUpOtpModal';
@@ -24,16 +21,18 @@ import FaenaPoderesCompraTab from './FaenaPoderesCompraTab';
 import {
     extractCoordsFromProject,
     extractUtmFromProject,
-    FAENAS_PRIMARY_BTN,
+    formatCasTelemetry,
     formatClpAmount,
     formatIsoToChileanDate,
     formatTgrInscriptionRef,
     isPrivateEconomicFact,
+    resolveAlertTargetTab,
     resolveInstrumentCategory,
     resolveTgrDocumentSubtype,
     resolveTgrPaidYearsFromRaw,
     type FaenaTab,
     type GeneralFormState,
+    type PdfJobProgressView,
     type PendingStepUpAction,
 } from './faenasFormTypes';
 import { StaffService, type B2BMemberRecord } from '../../../services/StaffService';
@@ -42,6 +41,7 @@ import {
     evaluateCorporateEmailClient,
     type CommitHitlDocumentExtendedPayload,
     type MiningProjectDetailResponse,
+    type PdfIngestionJobResponse,
 } from '../../../services/b2bProjectsService';
 import type {
     ComplianceAlert,
@@ -52,6 +52,8 @@ import type {
     MiningProjectProfile,
     MiningTenure,
     OperationalTopology,
+    PillarFinding,
+    PillarFindingsBucketKey,
     UpdateMiningProjectPayload,
 } from '../../../contracts/mining-projects.contracts';
 
@@ -139,12 +141,27 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
     const [uploadingDocKind, setUploadingDocKind] = useState<UploadingDocBucket>(null);
 
     const [activeTab, setActiveTab] = useState<ShellTab>('OVERVIEW');
+    const [focusedFindingId, setFocusedFindingId] = useState<string | null>(null);
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
     const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
+    const [lastTelemetryByTab, setLastTelemetryByTab] = useState<
+        Partial<Record<ShellTab, string>>
+    >({});
+    const [pdfJobsByTab, setPdfJobsByTab] = useState<
+        Partial<Record<ShellTab, PdfJobProgressView>>
+    >({});
 
     const [draftDialogOpen, setDraftDialogOpen] = useState(false);
     const [showTopologyUpgrade, setShowTopologyUpgrade] = useState(false);
     const [upgradeManagerUid, setUpgradeManagerUid] = useState('');
+
+    const createdDraftIdRef = useRef<string | null>(null);
+    const clarificationInputRef = useRef<HTMLInputElement | null>(null);
+    const pendingClarificationTargetRef = useRef<{
+        findingId: string;
+        ruleCode: string;
+        title: string;
+    } | null>(null);
 
     const [editingGeneral, setEditingGeneral] = useState(false);
     const [generalForm, setGeneralForm] = useState<GeneralFormState>({
@@ -156,16 +173,6 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
         operationalStatus: 'ACTIVE',
         geoFix: null,
     });
-
-    const [pendingReview, setPendingReview] = useState<{
-        title: string;
-        description: string;
-        diffItems: HitlComparisonDiffItem[];
-        approvedMap: Record<string, boolean>;
-        buildCommitPayload: (
-            approvedMap: Record<string, boolean>
-        ) => Omit<CommitHitlDocumentExtendedPayload, 'confirmationKeyword' | 'stepUpProof'>;
-    } | null>(null);
 
     const [pendingStepUp, setPendingStepUp] = useState<PendingStepUpAction | null>(null);
     const [executingStepUp, setExecutingStepUp] = useState(false);
@@ -271,29 +278,156 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
     }, [loadProjectsAndAlerts]);
 
     useEffect(() => {
-        setPendingReview(null);
+        setFocusedFindingId(null);
+        setPdfJobsByTab({});
+        setLastTelemetryByTab({});
         if (selectedProjectId) {
             setEditingGeneral(false);
-            setActiveTab('OVERVIEW');
+            if (createdDraftIdRef.current === selectedProjectId) {
+                createdDraftIdRef.current = null;
+                setActiveTab('DOMINIO');
+            } else {
+                setActiveTab('OVERVIEW');
+            }
             void loadProjectDetail(selectedProjectId);
         } else {
             setDetail(null);
         }
     }, [selectedProjectId, loadProjectDetail]);
 
-    const handleNavigateTab = useCallback(
-        (tab: FaenaTab | ShellTab | 'SERNAGEOMIN' | 'COMPRADORES') => {
-            if (tab === 'SERNAGEOMIN') {
-                setActiveTab('INSTRUMENTO');
-                return;
-            }
-            if (tab === 'COMPRADORES') {
-                setActiveTab('PODERES_COMPRA');
-                return;
-            }
-            setActiveTab(tab);
+    const handleJumpToTab = useCallback(
+        (tab: FaenaTab | ShellTab | 'SERNAGEOMIN' | 'COMPRADORES', findingId?: string | null) => {
+            const target: ShellTab =
+                tab === 'SERNAGEOMIN'
+                    ? 'INSTRUMENTO'
+                    : tab === 'COMPRADORES'
+                      ? 'PODERES_COMPRA'
+                      : tab;
+            setActiveTab(target);
+            setFocusedFindingId(findingId ?? null);
         },
         []
+    );
+
+    const handleNavigateTab = useCallback(
+        (tab: FaenaTab | ShellTab | 'SERNAGEOMIN' | 'COMPRADORES') => {
+            handleJumpToTab(tab, null);
+        },
+        [handleJumpToTab]
+    );
+
+    const updatePdfJobProgress = useCallback((tab: ShellTab, job: PdfIngestionJobResponse) => {
+        setPdfJobsByTab((prev) => ({
+            ...prev,
+            [tab]: {
+                jobId: job.jobId,
+                status: job.status,
+                pagesTotal: job.pagesTotal,
+                pagesDigested: job.pagesDigested,
+                pagesFailed: job.pagesFailed,
+            },
+        }));
+    }, []);
+
+    const handleRetryPdfJobForTab = useCallback(
+        async (tab: ShellTab, jobId: string) => {
+            if (!selectedProjectId || readOnly || !jobId) return;
+            setErrorMsg(null);
+            try {
+                const initial = await b2bProjectsService.retryPdfIngestionJob(
+                    selectedProjectId,
+                    jobId,
+                    { accountId }
+                );
+                updatePdfJobProgress(tab, initial);
+                await b2bProjectsService.pollPdfIngestionJobUntilSettled(
+                    selectedProjectId,
+                    initial,
+                    {
+                        accountId,
+                        onJobProgress: (prog) => updatePdfJobProgress(tab, prog),
+                    }
+                );
+                await refreshAfterMutation(selectedProjectId);
+            } catch (err: any) {
+                setErrorMsg(err?.message || t('b2b_digest.err_extract'));
+            }
+        },
+        [accountId, readOnly, refreshAfterMutation, selectedProjectId, t, updatePdfJobProgress]
+    );
+
+    const handleTriggerClarificationUpload = useCallback(
+        (findingId: string, ruleCode: string, title: string) => {
+            if (readOnly) return;
+            pendingClarificationTargetRef.current = { findingId, ruleCode, title };
+            clarificationInputRef.current?.click();
+        },
+        [readOnly]
+    );
+
+    const handleClarificationFileSelected = useCallback(
+        async (e: React.ChangeEvent<HTMLInputElement>) => {
+            const file = e.target.files?.[0];
+            e.target.value = '';
+            const target = pendingClarificationTargetRef.current;
+            pendingClarificationTargetRef.current = null;
+            if (!file || !target || !selectedProjectId || !detail?.project || readOnly) return;
+
+            setUploadingDocKind('CONTRATO_TERCERO');
+            setErrorMsg(null);
+            try {
+                const uploaded = await b2bProjectsService.digestAndUploadLegalPdf(file, {
+                    accountId,
+                    projectId: selectedProjectId,
+                    accessTier: 'CONTRACTUAL_PRIVATE',
+                });
+                const commitPayload: Omit<
+                    CommitHitlDocumentExtendedPayload,
+                    'confirmationKeyword' | 'stepUpProof'
+                > = {
+                    documentCategory: 'OTRO',
+                    slotHint: 'P5_CLARIFICATION',
+                    accessTier: 'CONTRACTUAL_PRIVATE',
+                    casSha256: uploaded.sha256,
+                    originalFilename: uploaded.filename,
+                    originalBytes: uploaded.originalBytes,
+                    optimizedBytes: uploaded.optimizedBytes,
+                    savingsPct: uploaded.savingsPct,
+                    approvedFacts: [],
+                    approvedDeadlines: [],
+                    approvedStructuredPatch: {
+                        documentCategoryAlias: 'ACLARACION_DOCUMENTAL',
+                        linkedFindingId: target.findingId,
+                        linkedAlertCode: target.ruleCode,
+                        documentTitle: file.name,
+                    },
+                };
+                setPendingStepUp({
+                    actionType: 'DOCUMENT_COMMIT_HITL',
+                    title: t('b2b_faenas.attach_clarification_aria'),
+                    description: `${target.title} · ${uploaded.filename}`,
+                    payloadForHash: commitPayload,
+                    execute: async (res) => {
+                        await b2bProjectsService.commitHitlDocument(
+                            selectedProjectId,
+                            {
+                                ...commitPayload,
+                                confirmationKeyword: 'ACTUALIZAR',
+                                stepUpProof: res.stepUpProof,
+                            },
+                            accountId
+                        );
+                        setNoticeMsg(t('b2b_faenas.clarification_attached_ok'));
+                        await refreshAfterMutation(selectedProjectId);
+                    },
+                });
+            } catch (err: any) {
+                setErrorMsg(err?.message || t('b2b_digest.err_extract'));
+            } finally {
+                setUploadingDocKind(null);
+            }
+        },
+        [accountId, detail?.project, readOnly, refreshAfterMutation, selectedProjectId, t]
     );
 
     const eligibleUpgradeManagers = useMemo(() => {
@@ -386,16 +520,127 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
         }
     }, [accountId, readOnly, refreshAfterMutation, reprocessingCas, selectedProjectId, t]);
 
+    const projectAlerts = useMemo(() => {
+        if (!selectedProjectId) return [];
+        if (detail?.alerts && detail.alerts.length > 0) return detail.alerts;
+        return alerts.filter((a) => a.projectId === selectedProjectId);
+    }, [alerts, detail?.alerts, selectedProjectId]);
+
+    const projectFindings = useMemo<PillarFinding[]>(() => {
+        if (Array.isArray(detail?.findings) && detail.findings.length > 0) {
+            return detail.findings;
+        }
+        const fromExtractions = (detail?.pillarExtractions || []).flatMap((ex) =>
+            Array.isArray(ex.findings) ? ex.findings : []
+        );
+        return fromExtractions;
+    }, [detail?.findings, detail?.pillarExtractions]);
+
     const handleConsolidateDraft = () => {
         if (readOnly || !selectedProjectId || !project) return;
         setErrorMsg(null);
         setNoticeMsg(null);
+
+        const openFindings = projectFindings.filter(
+            (f) => f.status !== 'RESOLVED_BY_DOC' && f.status !== 'RESOLVED_AUTO'
+        );
+        const blockingReasons = openFindings.filter((f) => f.blockingOperation === true);
+        const openGaps = openFindings.filter(
+            (f) =>
+                !f.blockingOperation &&
+                (f.kind === 'MISSING_CRITICAL' ||
+                    f.kind === 'CONFLICT_CROSS_PILLAR' ||
+                    f.severity === 'CRITICAL')
+        );
 
         const payloadBase = {
             projectName: project.projectName,
             operationalStatus: project.operationalStatus || 'ACTIVE',
             activateDraft: true,
         };
+
+        const nonBlockingSummary =
+            blockingReasons.length > 0 || openGaps.length > 0 ? (
+                <div className="space-y-fib-13 border-t border-b border-[#E2E8F0] dark:border-[#12151C] py-fib-13">
+                    {blockingReasons.length > 0 && (
+                        <div className="space-y-fib-8">
+                            <div className="font-mono text-data-dense font-bold uppercase text-[#C68346]">
+                                {t('b2b_faenas.consolidation_blocking_title', {
+                                    count: blockingReasons.length,
+                                })}
+                            </div>
+                            <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C]">
+                                {blockingReasons.map((f) => (
+                                    <div
+                                        key={f.findingId}
+                                        className="pl-fib-13 py-fib-8 border-l-[3px] border-l-[#C68346] flex items-center justify-between gap-fib-8"
+                                    >
+                                        <span className="font-sans text-data-dense text-[#0F172A] dark:text-[#F3F4F6] min-w-0 break-words">
+                                            {f.title}
+                                        </span>
+                                        <button
+                                            type="button"
+                                            onClick={() =>
+                                                handleTriggerClarificationUpload(
+                                                    f.findingId,
+                                                    f.ruleCode,
+                                                    f.title
+                                                )
+                                            }
+                                            title={t('b2b_faenas.attach_clarification_aria')}
+                                            aria-label={t('b2b_faenas.attach_clarification_aria')}
+                                            className={FLAT_ICON_BTN}
+                                        >
+                                            <span className="material-symbols-outlined text-[20px]">
+                                                upload_file
+                                            </span>
+                                        </button>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    )}
+
+                    {openGaps.length > 0 && (
+                        <div className="space-y-fib-8">
+                            <div className="font-mono text-data-dense font-bold uppercase text-[#475569] dark:text-[#8A93A6]">
+                                {t('b2b_faenas.consolidation_open_gaps_title', {
+                                    count: openGaps.length,
+                                })}
+                            </div>
+                            <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C]">
+                                {openGaps.slice(0, 8).map((f) => (
+                                    <div
+                                        key={f.findingId}
+                                        className="pl-fib-13 py-fib-8 border-l-[3px] border-l-[#94A3B8] dark:border-l-[#475569] flex items-center justify-between gap-fib-8"
+                                    >
+                                        <span className="font-sans text-data-dense text-[#0F172A] dark:text-[#F3F4F6] min-w-0 break-words">
+                                            {f.title}
+                                        </span>
+                                        <button
+                                            type="button"
+                                            onClick={() =>
+                                                handleTriggerClarificationUpload(
+                                                    f.findingId,
+                                                    f.ruleCode,
+                                                    f.title
+                                                )
+                                            }
+                                            title={t('b2b_faenas.attach_clarification_aria')}
+                                            aria-label={t('b2b_faenas.attach_clarification_aria')}
+                                            className={FLAT_ICON_BTN}
+                                        >
+                                            <span className="material-symbols-outlined text-[20px]">
+                                                upload_file
+                                            </span>
+                                        </button>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    )}
+                </div>
+            ) : undefined;
 
         setPendingStepUp({
             actionType: 'PROJECT_UPDATE',
@@ -411,6 +656,7 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                 },
             ],
             granularSelection: false,
+            extraContent: nonBlockingSummary,
             execute: async (res) => {
                 await b2bProjectsService.updateProject(
                     selectedProjectId,
@@ -652,6 +898,18 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
         const isOfftakeKind =
             kind === 'PRIVATE_BUYER_CONTRACT' || kind === 'MAQUILA_AGREEMENT';
 
+        const uploadTab: ShellTab = isEnamiKind
+            ? 'ENAMI'
+            : isOfftakeKind
+              ? 'PODERES_COMPRA'
+              : kind === 'CDV'
+                ? 'DOMINIO'
+                : kind === 'PATENTE_TGR'
+                  ? 'PATENTE'
+                  : kind === 'CONTRATO_TERCERO'
+                    ? 'TIPO_USO'
+                    : 'INSTRUMENTO';
+
         setUploadingDocKind(
             isEnamiKind ? 'ENAMI' : isOfftakeKind ? 'PODERES_COMPRA' : kind
         );
@@ -678,7 +936,8 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                     selectedProjectId,
                     file,
                     kind,
-                    accountId
+                    accountId,
+                    (job) => updatePdfJobProgress(uploadTab, job)
                 );
                 uploaded = res.uploaded;
                 ext = res.extraction;
@@ -688,7 +947,8 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                     selectedProjectId,
                     file,
                     kind,
-                    accountId
+                    accountId,
+                    (job) => updatePdfJobProgress(uploadTab, job)
                 );
                 uploaded = res.uploaded;
                 ext = res.extraction;
@@ -1730,49 +1990,55 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                         ? t('b2b_faenas.btn_upload_third_party')
                         : t('b2b_faenas.btn_upload_instrument');
 
-            const openStepUpWithPayload = (
-                commitPayload: Omit<
-                    CommitHitlDocumentExtendedPayload,
-                    'confirmationKeyword' | 'stepUpProof'
-                >
-            ) => {
-                setPendingStepUp({
-                    actionType: 'DOCUMENT_COMMIT_HITL',
-                    title: actionTitle,
-                    description: uploaded.filename,
-                    payloadForHash: commitPayload,
-                    granularSelection: false,
-                    execute: async (res) => {
-                        await b2bProjectsService.commitHitlDocument(
-                            selectedProjectId,
-                            {
-                                ...commitPayload,
-                                confirmationKeyword: 'ACTUALIZAR',
-                                stepUpProof: res.stepUpProof,
-                            },
-                            accountId
-                        );
-                        setNoticeMsg(t('b2b_faenas.saved_ok'));
-                        await refreshAfterMutation(selectedProjectId);
-                    },
-                });
-            };
-
-            if (diffItems.length > 0) {
-                const initialApprovedMap: Record<string, boolean> = {};
-                diffItems.forEach((item, idx) => {
-                    initialApprovedMap[getHitlDiffItemKey(item, idx)] = true;
-                });
-                setPendingReview({
-                    title: actionTitle,
-                    description: uploaded.filename,
-                    diffItems,
-                    approvedMap: initialApprovedMap,
-                    buildCommitPayload: buildFilteredCommitPayload,
-                });
-            } else {
-                openStepUpWithPayload(buildFilteredCommitPayload({}));
+            const telemetryLine = formatCasTelemetry(
+                uploaded.originalBytes,
+                uploaded.optimizedBytes,
+                uploaded.savingsPct
+            );
+            if (telemetryLine) {
+                setLastTelemetryByTab((prev) => ({
+                    ...prev,
+                    [uploadTab]: telemetryLine,
+                }));
             }
+
+            const basePayloadForOtp = buildFilteredCommitPayload({});
+            const modalDescription = telemetryLine
+                ? `${uploaded.filename} · ${telemetryLine}`
+                : uploaded.filename;
+
+            // Diálogo único unificado: revisión granular 1-a-1 + Step-Up OTP + "ACTUALIZAR"
+            setPendingStepUp({
+                actionType: 'DOCUMENT_COMMIT_HITL',
+                title: actionTitle,
+                description: modalDescription,
+                payloadForHash: basePayloadForOtp,
+                comparisonDiff: diffItems.length > 0 ? diffItems : undefined,
+                granularSelection: diffItems.length > 0,
+                resolvePayloadForHash:
+                    diffItems.length > 0 ? buildFilteredCommitPayload : undefined,
+                execute: async (res) => {
+                    const finalCommitPayload =
+                        diffItems.length > 0 && res.approvedMap
+                            ? buildFilteredCommitPayload(res.approvedMap)
+                            : basePayloadForOtp;
+                    await b2bProjectsService.commitHitlDocument(
+                        selectedProjectId,
+                        {
+                            ...finalCommitPayload,
+                            confirmationKeyword: 'ACTUALIZAR',
+                            stepUpProof: res.stepUpProof,
+                        },
+                        accountId
+                    );
+                    setNoticeMsg(
+                        telemetryLine
+                            ? `${t('b2b_faenas.saved_ok')} · ${telemetryLine}`
+                            : t('b2b_faenas.saved_ok')
+                    );
+                    await refreshAfterMutation(selectedProjectId);
+                },
+            });
         } catch (err: any) {
             setErrorMsg(err?.message || t('b2b_digest.err_extract'));
         } finally {
@@ -1802,12 +2068,6 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                 : null,
         [detail?.project, projects, selectedProjectId]
     );
-
-    const projectAlerts = useMemo(() => {
-        if (!selectedProjectId) return [];
-        if (detail?.alerts && detail.alerts.length > 0) return detail.alerts;
-        return alerts.filter((a) => a.projectId === selectedProjectId);
-    }, [alerts, detail?.alerts, selectedProjectId]);
 
     const effectiveManagerName = useMemo(() => {
         const uid = project?.effectiveManagerUid || project?.primaryManagerUid || null;
@@ -1965,6 +2225,7 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                         onCancel={() => setDraftDialogOpen(false)}
                         onCreated={(createdProject) => {
                             setDraftDialogOpen(false);
+                            createdDraftIdRef.current = createdProject.projectId;
                             setProjects((prev) => [
                                 createdProject,
                                 ...prev.filter((p) => p.projectId !== createdProject.projectId),
@@ -1986,6 +2247,8 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                         comparisonDiff={pendingStepUp?.comparisonDiff}
                         granularSelection={pendingStepUp?.granularSelection}
                         beforeVerify={pendingStepUp?.beforeVerify}
+                        resolvePayloadForHash={pendingStepUp?.resolvePayloadForHash}
+                        extraContent={pendingStepUp?.extraContent}
                         loading={executingStepUp}
                         onConfirmed={handleStepUpConfirmed}
                         onCancel={() => {
@@ -2033,6 +2296,88 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
         { id: 'UBICACION', label: t('b2b_faenas.tab_ubicacion') },
     ];
 
+    const TAB_TO_BUCKET: Partial<Record<ShellTab, PillarFindingsBucketKey>> = {
+        DOMINIO: 'P1_CDV',
+        PATENTE: 'P2_TGR',
+        TIPO_USO: 'P3_THIRD_PARTY',
+        INSTRUMENTO: 'P4_SERNAGEOMIN',
+        ENAMI: 'P6_ENAMI',
+        PODERES_COMPRA: 'P7_COMPRADORES',
+        UBICACION: 'UBICACION',
+    };
+
+    const getFindingsForTab = (tabId: ShellTab): PillarFinding[] =>
+        projectFindings.filter((f) => f.remediationTab === tabId);
+
+    const getAlertsForTab = (tabId: ShellTab): ComplianceAlert[] =>
+        projectAlerts.filter(
+            (a) => a.status !== 'RESOLVED' && resolveAlertTargetTab(a) === tabId
+        );
+
+    const getTabIndicatorStatus = (tabId: ShellTab): 'exception' | 'verified' | 'nominal' => {
+        if (tabId === 'OVERVIEW') {
+            if (eligibility === 'BLOCKED_LEGAL' || eligibility === 'ELIGIBLE_WITH_GAPS') {
+                return 'exception';
+            }
+            if (eligibility === 'ELIGIBLE' && !isDraft) return 'verified';
+            return 'nominal';
+        }
+        const bucketKey = TAB_TO_BUCKET[tabId];
+        const bucket = bucketKey ? project?.findingsSummary?.byPillar?.[bucketKey] : undefined;
+        const tabFindings = getFindingsForTab(tabId).filter(
+            (f) => f.status !== 'RESOLVED_BY_DOC' && f.status !== 'RESOLVED_AUTO'
+        );
+        const tabAlerts = getAlertsForTab(tabId);
+        const hasException =
+            Boolean(
+                bucket &&
+                    (bucket.applicable !== false) &&
+                    (bucket.criticalMissing > 0 || bucket.conflicts > 0 || bucket.blockingCount > 0)
+            ) ||
+            tabFindings.some(
+                (f) =>
+                    f.blockingOperation ||
+                    f.severity === 'CRITICAL' ||
+                    f.kind === 'MISSING_CRITICAL' ||
+                    f.kind === 'CONFLICT_CROSS_PILLAR'
+            ) ||
+            tabAlerts.some((a) => a.blocking === true || a.severity === 'CRITICAL');
+        if (hasException) return 'exception';
+        if (
+            bucket &&
+            bucket.applicable !== false &&
+            bucket.criticalMissing === 0 &&
+            bucket.conflicts === 0 &&
+            bucket.blockingCount === 0
+        ) {
+            return 'verified';
+        }
+        return 'nominal';
+    };
+
+    const coreDraftTabs: ShellTab[] = [
+        'DOMINIO',
+        'PATENTE',
+        'TIPO_USO',
+        'INSTRUMENTO',
+        'UBICACION',
+    ];
+    const completedCoreCount = coreDraftTabs.filter(
+        (tabId) => getTabIndicatorStatus(tabId) === 'verified'
+    ).length;
+    const nextIncompleteDraftTab: ShellTab | null =
+        coreDraftTabs.find((tabId) => getTabIndicatorStatus(tabId) !== 'verified') || null;
+
+    const activePdfJob = pdfJobsByTab[activeTab] ?? null;
+    const activePdfJobPct =
+        activePdfJob && activePdfJob.pagesTotal > 0
+            ? Math.min(100, Math.round((activePdfJob.pagesDigested / activePdfJob.pagesTotal) * 100))
+            : 0;
+    const activePdfJobFailed = Boolean(
+        activePdfJob && (activePdfJob.pagesFailed > 0 || activePdfJob.status === 'FAILED')
+    );
+    const activeTelemetryLine = lastTelemetryByTab[activeTab] ?? null;
+
     const isAnyBusy =
         loadingDetail ||
         reprocessingCas ||
@@ -2073,18 +2418,47 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                 <div className="flex items-center gap-fib-8 shrink-0">
                     {/* 1 único indicador real de estado/excepción (silencioso si nominal) */}
                     {isDraft ? (
-                        <span className="inline-flex items-center gap-fib-8 font-mono text-data-dense font-bold uppercase tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
+                        <div className="inline-flex items-center gap-fib-8 font-mono text-data-dense font-bold uppercase tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
                             <span className="material-symbols-outlined text-[20px] text-[#C68346]">
                                 edit_note
                             </span>
-                            <span>{t('b2b_faenas.draft_badge')}</span>
-                        </span>
+                            <span>
+                                {t('b2b_faenas.draft_progress_short', {
+                                    done: completedCoreCount,
+                                    total: coreDraftTabs.length,
+                                })}
+                            </span>
+                            {nextIncompleteDraftTab && nextIncompleteDraftTab !== activeTab && (
+                                <button
+                                    type="button"
+                                    onClick={() => handleJumpToTab(nextIncompleteDraftTab, null)}
+                                    title={t('b2b_faenas.btn_go_remediate')}
+                                    aria-label={t('b2b_faenas.btn_go_remediate')}
+                                    className={FLAT_ICON_BTN}
+                                >
+                                    <span className="material-symbols-outlined text-[20px]">
+                                        arrow_forward
+                                    </span>
+                                </button>
+                            )}
+                        </div>
                     ) : isBlockedLegal ? (
                         <span className="inline-flex items-center gap-fib-8 font-mono text-data-dense font-bold uppercase tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
                             <span className="material-symbols-outlined text-[20px] text-[#C68346]">
                                 warning
                             </span>
                             <span>{t('b2b_faenas.eligibility_blocked_short')}</span>
+                        </span>
+                    ) : eligibility === 'ELIGIBLE_WITH_GAPS' ? (
+                        <span className="inline-flex items-center gap-fib-8 font-mono text-data-dense font-bold uppercase tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
+                            <span className="material-symbols-outlined text-[20px] text-[#C68346]">
+                                warning
+                            </span>
+                            <span>
+                                {openCriticalCount > 0
+                                    ? `${t('b2b_faenas.eligibility_with_gaps_short')} (${openCriticalCount})`
+                                    : t('b2b_faenas.eligibility_with_gaps_short')}
+                            </span>
                         </span>
                     ) : openCriticalCount > 0 ? (
                         <span className="inline-flex items-center gap-fib-8 font-mono text-data-dense font-bold uppercase tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
@@ -2133,11 +2507,54 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                 </div>
             </header>
 
-            {isAnyBusy && (
+            <input
+                ref={clarificationInputRef}
+                type="file"
+                accept="application/pdf,.pdf"
+                className="hidden"
+                onChange={(e) => void handleClarificationFileSelected(e)}
+            />
+
+            {activePdfJob && activePdfJob.pagesTotal > 0 ? (
+                <div className="shrink-0 px-fib-21 py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center gap-fib-13">
+                    <div className="flex-1 min-w-0">
+                        <M3LinearProgress
+                            value={activePdfJobFailed ? Math.min(99, activePdfJobPct) : activePdfJobPct}
+                            ariaLabel={t('b2b_faenas.pdf_job_progress_label', {
+                                digested: activePdfJob.pagesDigested,
+                                total: activePdfJob.pagesTotal,
+                            })}
+                        />
+                    </div>
+                    <span className="font-mono text-data-dense tabular-nums text-[#475569] dark:text-[#8A93A6] shrink-0">
+                        {t('b2b_faenas.pdf_job_progress_label', {
+                            digested: activePdfJob.pagesDigested,
+                            total: activePdfJob.pagesTotal,
+                        })}
+                    </span>
+                    {activePdfJobFailed && !readOnly && (
+                        <button
+                            type="button"
+                            onClick={() => void handleRetryPdfJobForTab(activeTab, activePdfJob.jobId)}
+                            title={t('b2b_faenas.pdf_job_retry_aria')}
+                            aria-label={t('b2b_faenas.pdf_job_retry_aria')}
+                            className={FLAT_COPPER_ICON_BTN}
+                        >
+                            <span className="material-symbols-outlined text-[20px]">refresh</span>
+                        </button>
+                    )}
+                </div>
+            ) : isAnyBusy ? (
                 <M3LinearProgress
                     indeterminate
                     ariaLabel={project?.projectName || t('b2b_faenas.title')}
                 />
+            ) : null}
+
+            {activeTelemetryLine && (
+                <div className="shrink-0 px-fib-21 py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] font-mono text-data-dense tabular-nums text-[#475569] dark:text-[#8A93A6]">
+                    {activeTelemetryLine}
+                </div>
             )}
 
             {errorMsg && (
@@ -2180,21 +2597,33 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                         <div role="tablist" className="flex items-center gap-fib-8 min-w-max">
                             {tabs.map((tab) => {
                                 const isActive = activeTab === tab.id;
+                                const tabStatus = getTabIndicatorStatus(tab.id);
                                 return (
                                     <button
                                         key={tab.id}
                                         type="button"
                                         role="tab"
                                         aria-selected={isActive}
-                                        onClick={() => setActiveTab(tab.id)}
+                                        onClick={() => handleJumpToTab(tab.id, null)}
                                         className={cn(
-                                            'min-h-[48px] px-fib-13 py-fib-8 font-mono text-data-dense uppercase whitespace-nowrap border-0 border-b-2 bg-transparent cursor-pointer rounded-none shadow-none transition-colors shrink-0',
+                                            'min-h-[48px] px-fib-13 py-fib-8 font-mono text-data-dense uppercase whitespace-nowrap border-0 border-b-2 bg-transparent cursor-pointer rounded-none shadow-none transition-colors shrink-0 inline-flex items-center gap-fib-8',
                                             isActive
                                                 ? 'border-[#C68346] text-[#0F172A] dark:text-[#F3F4F6] font-bold'
                                                 : 'border-transparent text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
                                         )}
                                     >
-                                        {tab.label}
+                                        <span
+                                            aria-hidden="true"
+                                            className={cn(
+                                                'w-[3px] h-4 shrink-0 block',
+                                                tabStatus === 'exception'
+                                                    ? 'bg-[#C68346]'
+                                                    : tabStatus === 'verified'
+                                                      ? 'bg-[#00AEEF]'
+                                                      : 'bg-transparent'
+                                            )}
+                                        />
+                                        <span>{tab.label}</span>
                                     </button>
                                 );
                             })}
@@ -2208,7 +2637,9 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                                 project={project}
                                 tenures={detail?.tenures || []}
                                 alerts={projectAlerts}
+                                findings={projectFindings}
                                 digests={detail?.digests || []}
+                                legalDocuments={detail?.legalDocuments || []}
                                 readOnly={readOnly}
                                 hidePrivateEconomicTerms={readOnly}
                                 managerDisplayName={effectiveManagerName}
@@ -2217,6 +2648,7 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                                     readOnly ? undefined : () => setEditingGeneral((v) => !v)
                                 }
                                 onNavigateTab={handleNavigateTab}
+                                onJumpToTab={handleJumpToTab}
                                 form={readOnly ? undefined : generalForm}
                                 setForm={readOnly ? undefined : setGeneralForm}
                                 onSubmit={readOnly ? undefined : handleSubmitGeneralUpdate}
@@ -2229,6 +2661,16 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                                 accountId={accountId}
                                 tenures={detail?.tenures || []}
                                 legalDocuments={detail?.legalDocuments || []}
+                                findings={getFindingsForTab('DOMINIO')}
+                                alerts={getAlertsForTab('DOMINIO')}
+                                focusedFindingId={focusedFindingId}
+                                pdfJobProgress={pdfJobsByTab.DOMINIO ?? null}
+                                onRetryPdfJob={
+                                    readOnly
+                                        ? undefined
+                                        : (jobId) => void handleRetryPdfJobForTab('DOMINIO', jobId)
+                                }
+                                onJumpToTab={handleJumpToTab}
                                 readOnly={readOnly}
                                 renewing={uploadingDocKind === 'CDV'}
                                 reprocessing={reprocessingCas}
@@ -2248,6 +2690,16 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                                 accountId={accountId}
                                 tenures={detail?.tenures || []}
                                 legalDocuments={detail?.legalDocuments || []}
+                                findings={getFindingsForTab('PATENTE')}
+                                alerts={getAlertsForTab('PATENTE')}
+                                focusedFindingId={focusedFindingId}
+                                pdfJobProgress={pdfJobsByTab.PATENTE ?? null}
+                                onRetryPdfJob={
+                                    readOnly
+                                        ? undefined
+                                        : (jobId) => void handleRetryPdfJobForTab('PATENTE', jobId)
+                                }
+                                onJumpToTab={handleJumpToTab}
                                 readOnly={readOnly}
                                 uploading={uploadingDocKind === 'PATENTE_TGR'}
                                 reprocessing={reprocessingCas}
@@ -2275,6 +2727,16 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                                 tenures={detail?.tenures || []}
                                 digests={detail?.digests || []}
                                 legalDocuments={detail?.legalDocuments || []}
+                                findings={getFindingsForTab('TIPO_USO')}
+                                alerts={getAlertsForTab('TIPO_USO')}
+                                focusedFindingId={focusedFindingId}
+                                pdfJobProgress={pdfJobsByTab.TIPO_USO ?? null}
+                                onRetryPdfJob={
+                                    readOnly
+                                        ? undefined
+                                        : (jobId) => void handleRetryPdfJobForTab('TIPO_USO', jobId)
+                                }
+                                onJumpToTab={handleJumpToTab}
                                 readOnly={readOnly}
                                 hidePrivateEconomicTerms={readOnly}
                                 uploading={uploadingDocKind === 'CONTRATO_TERCERO'}
@@ -2302,6 +2764,17 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                                 project={project}
                                 accountId={accountId}
                                 legalDocuments={detail?.legalDocuments || []}
+                                findings={getFindingsForTab('INSTRUMENTO')}
+                                alerts={getAlertsForTab('INSTRUMENTO')}
+                                focusedFindingId={focusedFindingId}
+                                pdfJobProgress={pdfJobsByTab.INSTRUMENTO ?? null}
+                                onRetryPdfJob={
+                                    readOnly
+                                        ? undefined
+                                        : (jobId) =>
+                                              void handleRetryPdfJobForTab('INSTRUMENTO', jobId)
+                                }
+                                onJumpToTab={handleJumpToTab}
                                 readOnly={readOnly}
                                 uploading={uploadingDocKind === 'INSTRUMENTO'}
                                 onUploadInstrumentPdf={
@@ -2319,6 +2792,16 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                                 tenures={detail?.tenures || []}
                                 legalDocuments={detail?.legalDocuments || []}
                                 digests={detail?.digests || []}
+                                findings={getFindingsForTab('ENAMI')}
+                                alerts={getAlertsForTab('ENAMI')}
+                                focusedFindingId={focusedFindingId}
+                                pdfJobProgress={pdfJobsByTab.ENAMI ?? null}
+                                onRetryPdfJob={
+                                    readOnly
+                                        ? undefined
+                                        : (jobId) => void handleRetryPdfJobForTab('ENAMI', jobId)
+                                }
+                                onJumpToTab={handleJumpToTab}
                                 readOnly={readOnly}
                                 hidePrivateEconomicTerms={readOnly}
                                 uploading={uploadingDocKind === 'ENAMI'}
@@ -2341,6 +2824,17 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                                     readOnly ? [] : detail?.privateLegalRecords || []
                                 }
                                 legalDocuments={detail?.legalDocuments || []}
+                                findings={getFindingsForTab('PODERES_COMPRA')}
+                                alerts={getAlertsForTab('PODERES_COMPRA')}
+                                focusedFindingId={focusedFindingId}
+                                pdfJobProgress={pdfJobsByTab.PODERES_COMPRA ?? null}
+                                onRetryPdfJob={
+                                    readOnly
+                                        ? undefined
+                                        : (jobId) =>
+                                              void handleRetryPdfJobForTab('PODERES_COMPRA', jobId)
+                                }
+                                onJumpToTab={handleJumpToTab}
                                 readOnly={readOnly}
                                 hidePrivateEconomicTerms={readOnly}
                                 uploading={uploadingDocKind === 'PODERES_COMPRA'}
@@ -2373,6 +2867,9 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                                     locationPrecision={project.locationPrecision ?? null}
                                     hasExactLocation={project.hasExactLocation ?? null}
                                     hasDocuments={hasDocuments}
+                                    findings={getFindingsForTab('UBICACION')}
+                                    alerts={getAlertsForTab('UBICACION')}
+                                    focusedFindingId={focusedFindingId}
                                     readOnly={readOnly}
                                     canEditOperationalGis={canEditOperationalGis}
                                     onReprocessCas={readOnly ? undefined : handleReprocessCas}
@@ -2386,111 +2883,6 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                 </>
             )}
 
-            {/* Panel Limpio de Revisión Granular 1-a-1 previo al Step-Up OTP */}
-            {!readOnly && pendingReview && (
-                <div
-                    role="dialog"
-                    aria-modal="true"
-                    aria-label={pendingReview.title}
-                    className="fixed inset-0 z-[190] flex items-center justify-center p-fib-21 bg-black/75 select-none overflow-y-auto"
-                >
-                    <div className="w-full max-w-2xl bg-[#FFFFFF] dark:bg-[#07090D] border border-[#E2E8F0] dark:border-[#12151C] rounded-none shadow-none my-auto">
-                        <header className="h-14 px-fib-21 bg-[#FFFFFF] dark:bg-[#000000] border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-13">
-                            <div className="min-w-0">
-                                <h2 className="text-h2-section font-semibold text-[#0F172A] dark:text-[#F3F4F6] truncate leading-tight">
-                                    {pendingReview.title}
-                                </h2>
-                                <p className="font-mono text-data-dense text-[#475569] dark:text-[#8A93A6] truncate leading-tight">
-                                    {pendingReview.description}
-                                </p>
-                            </div>
-                            <button
-                                type="button"
-                                onClick={() => setPendingReview(null)}
-                                title={t('core_common.close')}
-                                aria-label={t('core_common.close')}
-                                className={FLAT_ICON_BTN}
-                            >
-                                <span className="material-symbols-outlined text-[22px]">close</span>
-                            </button>
-                        </header>
-                        <div className="p-fib-21 space-y-fib-21">
-                            <HitlDiffList
-                                items={pendingReview.diffItems}
-                                granularSelection={true}
-                                approvedMap={pendingReview.approvedMap}
-                                onToggleKey={(key) =>
-                                    setPendingReview((prev) =>
-                                        prev
-                                            ? {
-                                                  ...prev,
-                                                  approvedMap: {
-                                                      ...prev.approvedMap,
-                                                      [key]: !(prev.approvedMap[key] !== false),
-                                                  },
-                                              }
-                                            : null
-                                    )
-                                }
-                                onSetAll={(val) =>
-                                    setPendingReview((prev) => {
-                                        if (!prev) return null;
-                                        const next: Record<string, boolean> = {};
-                                        prev.diffItems.forEach((it, idx) => {
-                                            next[getHitlDiffItemKey(it, idx)] = val;
-                                        });
-                                        return { ...prev, approvedMap: next };
-                                    })
-                                }
-                                maxHeightClass="max-h-[55vh]"
-                            />
-                            <div className="flex flex-wrap items-center justify-end gap-fib-13 pt-fib-8 border-t border-[#E2E8F0] dark:border-[#12151C]">
-                                <button
-                                    type="button"
-                                    onClick={() => setPendingReview(null)}
-                                    className="min-h-[48px] px-fib-13 bg-transparent border-0 text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] font-mono text-data-dense font-bold uppercase cursor-pointer rounded-none shadow-none transition-colors"
-                                >
-                                    {t('b2b_stepup.cancel_btn')}
-                                </button>
-                                <button
-                                    type="button"
-                                    onClick={() => {
-                                        const review = pendingReview;
-                                        const commitPayload = review.buildCommitPayload(
-                                            review.approvedMap
-                                        );
-                                        setPendingReview(null);
-                                        setPendingStepUp({
-                                            actionType: 'DOCUMENT_COMMIT_HITL',
-                                            title: review.title,
-                                            description: review.description,
-                                            payloadForHash: commitPayload,
-                                            granularSelection: false,
-                                            execute: async (res) => {
-                                                await b2bProjectsService.commitHitlDocument(
-                                                    selectedProjectId,
-                                                    {
-                                                        ...commitPayload,
-                                                        confirmationKeyword: 'ACTUALIZAR',
-                                                        stepUpProof: res.stepUpProof,
-                                                    },
-                                                    accountId
-                                                );
-                                                setNoticeMsg(t('b2b_faenas.saved_ok'));
-                                                await refreshAfterMutation(selectedProjectId);
-                                            },
-                                        });
-                                    }}
-                                    className={FAENAS_PRIMARY_BTN}
-                                >
-                                    {t('b2b_faenas.btn_continue_auth')}
-                                </button>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            )}
-
             {!readOnly && (
                 <AdminStepUpOtpModal
                     open={Boolean(pendingStepUp)}
@@ -2502,6 +2894,8 @@ export const FaenaWorkspaceShell: React.FC<FaenaWorkspaceShellProps> = ({ mode }
                     comparisonDiff={pendingStepUp?.comparisonDiff}
                     granularSelection={pendingStepUp?.granularSelection}
                     beforeVerify={pendingStepUp?.beforeVerify}
+                    resolvePayloadForHash={pendingStepUp?.resolvePayloadForHash}
+                    extraContent={pendingStepUp?.extraContent}
                     loading={executingStepUp}
                     onConfirmed={handleStepUpConfirmed}
                     onCancel={() => {

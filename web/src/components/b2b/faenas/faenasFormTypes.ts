@@ -1,7 +1,10 @@
 import type { CanonicalGeoFix } from '../../../contracts/geo.contracts';
 import type {
     ClarificationResolutionStatus,
+    ComplianceAlert,
     MiningProjectProfile,
+    OperationalEligibility,
+    PillarFinding,
     ProjectOperationalStatus,
     StepUpActionType,
     TgrDocumentSubtype,
@@ -36,6 +39,23 @@ export type FaenaTab =
     | 'PODERES_COMPRA'
     | 'UBICACION';
 
+export interface PdfJobProgressView {
+    jobId: string;
+    status: string;
+    pagesTotal: number;
+    pagesDigested: number;
+    pagesFailed: number;
+}
+
+export interface FaenaPillarTabSharedProps {
+    findings?: PillarFinding[];
+    alerts?: ComplianceAlert[];
+    focusedFindingId?: string | null;
+    pdfJobProgress?: PdfJobProgressView | null;
+    onRetryPdfJob?: (jobId: string) => void;
+    onJumpToTab?: (tab: FaenaTab, findingId?: string | null) => void;
+}
+
 export type FaenaListFilter = 'ALL' | 'ALERTS' | 'PEC' | 'DECLARACION_MINERA' | 'PROYECTO';
 
 export type InstrumentSimpleCategory = 'PROYECTO' | 'PEC' | 'DECLARACION_MINERA';
@@ -48,6 +68,8 @@ export interface PendingStepUpAction {
     comparisonDiff?: HitlComparisonDiffItem[];
     granularSelection?: boolean;
     beforeVerify?: () => string | null;
+    resolvePayloadForHash?: (approvedMap: Record<string, boolean>) => unknown;
+    extraContent?: React.ReactNode;
     execute: (res: AdminStepUpOtpConfirmResult) => Promise<void>;
 }
 
@@ -571,14 +593,118 @@ function addMonthsPreservingEndClient(isoDate: string, monthsToAdd: number): str
 }
 
 /**
- * Derivación local determinista de vencimiento para instrumentos SERNAGEOMIN
- * cuando el extractor entrega `resolutionDate` / `art21NoticeDate` + `usefulLifeYears`.
+ * Alineado 1:1 con `ChileanLegalDateParser.addYearsPreservingLeap`.
+ */
+export function addYearsPreservingLeap(isoDate: string, years: number): string | null {
+    const clean = isoDate.slice(0, 10);
+    const match = clean.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!match || !Number.isFinite(years) || years <= 0) return null;
+    if (!Number.isInteger(years)) {
+        return addMonthsPreservingEndClient(clean, Math.round(years * 12));
+    }
+    const targetYear = Number(match[1]) + years;
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const maxDay = new Date(Date.UTC(targetYear, month, 0)).getUTCDate();
+    const clampedDay = Math.min(day, maxDay);
+    return new Date(Date.UTC(targetYear, month - 1, clampedDay)).toISOString().slice(0, 10);
+}
+
+const SPANISH_INT_WORDS: Record<string, number> = {
+    un: 1,
+    uno: 1,
+    una: 1,
+    dos: 2,
+    tres: 3,
+    cuatro: 4,
+    cinco: 5,
+    seis: 6,
+    siete: 7,
+    ocho: 8,
+    nueve: 9,
+    diez: 10,
+    once: 11,
+    doce: 12,
+    trece: 13,
+    catorce: 14,
+    quince: 15,
+    dieciseis: 16,
+    diecisiete: 17,
+    dieciocho: 18,
+    diecinueve: 19,
+    veinte: 20,
+    veinticuatro: 24,
+    treinta: 30,
+};
+
+function extractRelativeDurationClient(
+    rawText?: string | null
+): { amount: number; unit: 'years' | 'months'; fromNotification: boolean } | null {
+    if (typeof rawText !== 'string' || !rawText.trim()) return null;
+    const norm = rawText
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/\s+/g, ' ')
+        .trim();
+    const numTok =
+        '(\\d+(?:[.,]\\d+)?|un|uno|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce|trece|catorce|quince|dieciseis|diecisiete|dieciocho|diecinueve|veinte|veinticuatro|treinta)';
+
+    const notifMatch = new RegExp(
+        `${numTok}\\s+(anos?|mes(?:es)?)\\s+(?:contad[oa]s?\\s+)?(?:desde|a\\s+contar\\s+de|a\\s+partir\\s+de)\\s+(?:la\\s+)?(?:fecha\\s+de\\s+)?(?:su\\s+)?notificacion`
+    ).exec(norm);
+    if (notifMatch) {
+        const amt = parseChileanDecimalNumber(notifMatch[1]) ?? SPANISH_INT_WORDS[notifMatch[1]] ?? null;
+        if (amt !== null && amt > 0 && amt <= 200) {
+            return {
+                amount: amt,
+                unit: notifMatch[2].startsWith('mes') ? 'months' : 'years',
+                fromNotification: true,
+            };
+        }
+    }
+
+    const lifeMatch = new RegExp(
+        `(?:vida\\s+util(?:\\s+estimada)?|plazo\\s+de\\s+vigencia|vigencia|duracion)(?:\\s+(?:de|del\\s+proyecto\\s+de|estimada\\s+de))?\\s+${numTok}\\s+(anos?|mes(?:es)?)`
+    ).exec(norm);
+    if (lifeMatch) {
+        const amt = parseChileanDecimalNumber(lifeMatch[1]) ?? SPANISH_INT_WORDS[lifeMatch[1]] ?? null;
+        if (amt !== null && amt > 0 && amt <= 200) {
+            return {
+                amount: amt,
+                unit: lifeMatch[2].startsWith('mes') ? 'months' : 'years',
+                fromNotification:
+                    /desde\s+(?:la\s+)?notificacion/.test(norm) && !/vida\s+util/.test(lifeMatch[0]),
+            };
+        }
+    }
+
+    const resMatch = new RegExp(
+        `${numTok}\\s+(anos?|mes(?:es)?)\\s+(?:contad[oa]s?\\s+)?(?:desde|a\\s+contar\\s+de|a\\s+partir\\s+de)\\s+(?:la\\s+)?(?:fecha\\s+de\\s+)?(?:la\\s+)?(?:presente\\s+)?resolucion`
+    ).exec(norm);
+    if (resMatch) {
+        const amt = parseChileanDecimalNumber(resMatch[1]) ?? SPANISH_INT_WORDS[resMatch[1]] ?? null;
+        if (amt !== null && amt > 0 && amt <= 200) {
+            return {
+                amount: amt,
+                unit: resMatch[2].startsWith('mes') ? 'months' : 'years',
+                fromNotification: false,
+            };
+        }
+    }
+    return null;
+}
+
+/**
+ * Derivación local determinista alineada 1:1 con `ChileanLegalDateParser.deriveInstrumentExpiryDate`
+ * (`addYearsPreservingLeap` + plazo relativo legal desde notificación/resolución).
  */
 export function deriveInstrumentExpiryLocal(input: {
     explicitExpiryDate?: string | null;
     resolutionDate?: string | null;
     notificationDate?: string | null;
     usefulLifeYears?: unknown;
+    rawText?: string | null;
 }): {
     expiryDate: string | null;
     expiryBasis: 'EXPLICIT_DATE' | 'COMPUTED_FROM_USEFUL_LIFE' | 'RELATIVE_FROM_NOTIFICATION' | 'UNVERIFIED';
@@ -587,21 +713,158 @@ export function deriveInstrumentExpiryLocal(input: {
     if (/^\d{4}-\d{2}-\d{2}$/.test(cleanExplicit)) {
         return { expiryDate: cleanExplicit, expiryBasis: 'EXPLICIT_DATE' };
     }
+    const cleanRes = String(input.resolutionDate || '').trim().slice(0, 10);
+    const cleanNotif = String(input.notificationDate || '').trim().slice(0, 10);
+    const hasRes = /^\d{4}-\d{2}-\d{2}$/.test(cleanRes);
+    const hasNotif = /^\d{4}-\d{2}-\d{2}$/.test(cleanNotif);
     const years = parseChileanDecimalNumber(input.usefulLifeYears);
+    const textDuration = extractRelativeDurationClient(input.rawText);
+
     if (years !== null && years > 0 && years <= 200) {
-        const cleanRes = String(input.resolutionDate || '').trim().slice(0, 10);
-        const cleanNotif = String(input.notificationDate || '').trim().slice(0, 10);
-        const months = Math.round(years * 12);
-        if (/^\d{4}-\d{2}-\d{2}$/.test(cleanRes)) {
-            const derived = addMonthsPreservingEndClient(cleanRes, months);
+        const prefersNotif =
+            hasNotif &&
+            (textDuration?.fromNotification === true ||
+                (!hasRes && typeof input.rawText === 'string' && /notificaci[oó]n/i.test(input.rawText)));
+        if (prefersNotif) {
+            const derived = addYearsPreservingLeap(cleanNotif, years);
+            if (derived) return { expiryDate: derived, expiryBasis: 'RELATIVE_FROM_NOTIFICATION' };
+        }
+        if (hasRes) {
+            const derived = addYearsPreservingLeap(cleanRes, years);
             if (derived) return { expiryDate: derived, expiryBasis: 'COMPUTED_FROM_USEFUL_LIFE' };
         }
-        if (/^\d{4}-\d{2}-\d{2}$/.test(cleanNotif)) {
-            const derived = addMonthsPreservingEndClient(cleanNotif, months);
+        if (hasNotif) {
+            const derived = addYearsPreservingLeap(cleanNotif, years);
             if (derived) return { expiryDate: derived, expiryBasis: 'RELATIVE_FROM_NOTIFICATION' };
         }
     }
+
+    if (textDuration) {
+        if (textDuration.fromNotification && hasNotif) {
+            const derived =
+                textDuration.unit === 'months'
+                    ? addMonthsPreservingEndClient(cleanNotif, textDuration.amount)
+                    : addYearsPreservingLeap(cleanNotif, textDuration.amount);
+            if (derived) return { expiryDate: derived, expiryBasis: 'RELATIVE_FROM_NOTIFICATION' };
+        } else if (hasRes || hasNotif) {
+            const baseIso = hasRes ? cleanRes : cleanNotif;
+            const derived =
+                textDuration.unit === 'months'
+                    ? addMonthsPreservingEndClient(baseIso, textDuration.amount)
+                    : addYearsPreservingLeap(baseIso, textDuration.amount);
+            if (derived) {
+                return {
+                    expiryDate: derived,
+                    expiryBasis:
+                        !hasRes && hasNotif
+                            ? 'RELATIVE_FROM_NOTIFICATION'
+                            : 'COMPUTED_FROM_USEFUL_LIFE',
+                };
+            }
+        }
+    }
     return { expiryDate: null, expiryBasis: 'UNVERIFIED' };
+}
+
+/**
+ * Evaluación honesta de habilitación operacional compartida entre `RESUMEN` y `FaenasListPanel`.
+ * Nunca devuelve `ELIGIBLE` si existen hallazgos críticos, conflictos o alertas críticas abiertas.
+ */
+export function resolveProjectRealEligibility(
+    project: MiningProjectProfile,
+    alerts: ComplianceAlert[] = [],
+    findings: PillarFinding[] = []
+): OperationalEligibility {
+    const isDraft = project.lifecycleState === 'DRAFT';
+    const activeAlerts = alerts.filter((a) => a.status !== 'RESOLVED');
+    const openFindings = findings.filter(
+        (f) => f.status !== 'RESOLVED_BY_DOC' && f.status !== 'RESOLVED_AUTO'
+    );
+    const summaryTop = Array.isArray(project.alertsSummary?.topAlerts)
+        ? project.alertsSummary.topAlerts
+        : [];
+    const findingsSummary = project.findingsSummary ?? null;
+
+    const derivedExpiry = deriveInstrumentExpiryLocal({
+        explicitExpiryDate:
+            project.instrumentSummary?.expiryDate ||
+            project.instrumentDigest?.expiryDate ||
+            project.sernageomin?.expiryDate ||
+            null,
+        resolutionDate:
+            project.instrumentDigest?.resolutionDate ||
+            project.sernageomin?.resolutionDate ||
+            null,
+        notificationDate:
+            project.instrumentDigest?.art21NoticeDate ||
+            project.sernageomin?.art21NoticeDate ||
+            null,
+        usefulLifeYears: project.instrumentDigest?.usefulLifeYears ?? null,
+    }).expiryDate;
+
+    const isClosurePlanExpired =
+        isIsoDateExpired(project.instrumentDigest?.closurePlanExpiryDate) ||
+        isIsoDateExpired(project.sernageomin?.closurePlanExpiryDate);
+
+    const blockingRuleCodes = new Set([
+        'INSTRUMENT_EXPIRED',
+        'INSTRUMENT_EXPIRY_UNVERIFIED',
+        'CLOSURE_PLAN_EXPIRED',
+        'DM_EXCEEDS_1000_TPM_DS1_2024',
+    ]);
+
+    const explicit =
+        project.operationalEligibility || project.alertsSummary?.operationalEligibility;
+
+    const hasBlockingFlag =
+        !isDraft &&
+        (isIsoDateExpired(project.effectiveLegalExpiryDate) ||
+            isIsoDateExpired(project.instrumentSummary?.expiryDate) ||
+            isIsoDateExpired(project.instrumentDigest?.expiryDate) ||
+            isIsoDateExpired(project.sernageomin?.expiryDate) ||
+            isIsoDateExpired(derivedExpiry) ||
+            isClosurePlanExpired ||
+            Boolean(project.instrumentSummary?.isExpired) ||
+            project.operationalStatus === 'TITLE_EXPIRED' ||
+            explicit === 'BLOCKED_LEGAL' ||
+            (project.alertsSummary?.blockingCount ?? 0) > 0 ||
+            (findingsSummary?.totalBlocking ?? 0) > 0 ||
+            activeAlerts.some(
+                (a) => a.blocking === true || blockingRuleCodes.has(String(a.ruleCode || '').toUpperCase())
+            ) ||
+            summaryTop.some(
+                (a) => a.blocking === true || blockingRuleCodes.has(String(a.ruleCode || '').toUpperCase())
+            ) ||
+            openFindings.some((f) => f.blockingOperation === true));
+
+    if (hasBlockingFlag) {
+        return 'BLOCKED_LEGAL';
+    }
+    if (
+        project.regulatoryStage === 'DESIGN_NO_EXPLOITATION' ||
+        explicit === 'DESIGN_ONLY'
+    ) {
+        return 'DESIGN_ONLY';
+    }
+
+    const hasGaps =
+        explicit === 'ELIGIBLE_WITH_GAPS' ||
+        (findingsSummary?.totalCriticalMissing ?? 0) > 0 ||
+        (findingsSummary?.totalConflicts ?? 0) > 0 ||
+        (project.alertsSummary?.criticalCount ?? 0) > 0 ||
+        activeAlerts.some((a) => a.severity === 'CRITICAL') ||
+        summaryTop.some((a) => a.severity === 'CRITICAL') ||
+        openFindings.some(
+            (f) =>
+                f.severity === 'CRITICAL' ||
+                f.kind === 'MISSING_CRITICAL' ||
+                f.kind === 'CONFLICT_CROSS_PILLAR'
+        );
+
+    if (hasGaps) {
+        return 'ELIGIBLE_WITH_GAPS';
+    }
+    return 'ELIGIBLE';
 }
 
 export type GlobalGapUploadTarget =
@@ -821,13 +1084,92 @@ const ALERT_CLARIFICATION_RULE_MAP: Record<
         remediationTab: 'PODERES_COMPRA',
         suggestionKey: 'b2b_faenas.clarify_doc_offtake',
     },
+    DM_EXCEEDS_1000_TPM_DS1_2024: {
+        remediationTab: 'INSTRUMENTO',
+        suggestionKey: 'b2b_faenas.clarify_doc_instrument_expired',
+    },
+    CLOSURE_PLAN_MISSING: {
+        remediationTab: 'INSTRUMENTO',
+        suggestionKey: 'b2b_faenas.clarify_doc_instrument_unverified',
+    },
+    CLOSURE_PLAN_EXPIRY_UNVERIFIED: {
+        remediationTab: 'INSTRUMENTO',
+        suggestionKey: 'b2b_faenas.clarify_doc_instrument_unverified',
+    },
+    MISSING_PATENT_PAYER_CLAUSE: {
+        remediationTab: 'TIPO_USO',
+        suggestionKey: 'b2b_faenas.clarify_doc_default',
+    },
+    INVALID_CHILEAN_RUT_MOD11: {
+        remediationTab: 'DOMINIO',
+        suggestionKey: 'b2b_faenas.clarify_doc_default',
+    },
 };
 
-export function resolveAlertClarificationMeta(alertCode?: string | null): AlertClarificationMapping {
-    const code = String(alertCode || '').trim().toUpperCase();
+function resolveAlertTabByCategory(category?: string | null): FaenaTab | null {
+    switch (String(category || '').toUpperCase()) {
+        case 'ENAMI_PADRON':
+            return 'ENAMI';
+        case 'BUYER_CONTRACT_DEADLINE':
+            return 'PODERES_COMPRA';
+        case 'TGR_PATENT':
+        case 'CROSS_PILLAR_CONFLICT':
+            return 'PATENTE';
+        case 'CDV_ENAMI_AGING':
+        case 'CONCESSION_STATUS':
+            return 'DOMINIO';
+        case 'THIRD_PARTY_CONTRACT':
+        case 'THIRD_PARTY_TITLE':
+            return 'TIPO_USO';
+        case 'SERNAGEOMIN_RESOLUTION':
+            return 'INSTRUMENTO';
+        case 'DS594_HYPOBARIA':
+        case 'SITE_LOCATION':
+            return 'UBICACION';
+        default:
+            return null;
+    }
+}
+
+/**
+ * Fuente única cliente para enrutar alertas/hallazgos a su pestaña de remediación
+ * y documento aclaratorio sugerido (unifica `resolveAlertClarificationMeta` + `resolveAlertTargetTab`).
+ */
+export function resolveAlertClarificationMeta(
+    alertOrCode?: string | Partial<ComplianceAlert> | null
+): AlertClarificationMapping {
+    const isObj = Boolean(alertOrCode && typeof alertOrCode === 'object');
+    const code = String(isObj ? (alertOrCode as Partial<ComplianceAlert>).ruleCode || '' : alertOrCode || '')
+        .trim()
+        .toUpperCase();
+    const explicitTab = isObj
+        ? ((alertOrCode as Partial<ComplianceAlert>).remediationTab as FaenaTab | undefined)
+        : undefined;
+    const categoryTab = isObj
+        ? resolveAlertTabByCategory((alertOrCode as Partial<ComplianceAlert>).category)
+        : null;
+
     const mapped = ALERT_CLARIFICATION_RULE_MAP[code];
     if (mapped) {
-        return { ruleCode: code, ...mapped };
+        return {
+            ruleCode: code,
+            ...mapped,
+            remediationTab: explicitTab || mapped.remediationTab,
+        };
+    }
+
+    const suggestionKey =
+        code.startsWith('ENAMI_')
+            ? 'b2b_faenas.clarify_doc_enami'
+            : code.startsWith('OFFTAKE_') || code.startsWith('COMERCIAL_')
+              ? 'b2b_faenas.clarify_doc_offtake'
+              : 'b2b_faenas.clarify_doc_default';
+
+    if (explicitTab) {
+        return { ruleCode: code, remediationTab: explicitTab, suggestionKey };
+    }
+    if (categoryTab) {
+        return { ruleCode: code, remediationTab: categoryTab, suggestionKey };
     }
     if (code.startsWith('THIRD_PARTY') || code.includes('VALIDITY') || code.includes('ART169')) {
         return {
@@ -850,7 +1192,7 @@ export function resolveAlertClarificationMeta(alertCode?: string | null): AlertC
             suggestionKey: 'b2b_faenas.clarify_doc_default',
         };
     }
-    if (code.startsWith('INSTRUMENT') || code.includes('CLOSURE_PLAN')) {
+    if (code.startsWith('INSTRUMENT') || code.includes('CLOSURE_PLAN') || code.startsWith('DM_EXCEEDS')) {
         return {
             ruleCode: code,
             remediationTab: 'INSTRUMENTO',
@@ -860,7 +1202,8 @@ export function resolveAlertClarificationMeta(alertCode?: string | null): AlertC
     if (
         code.includes('COORD') ||
         code.includes('COMMUNE_CONFLICT') ||
-        code.includes('LOCATION')
+        code.includes('LOCATION') ||
+        code.includes('HIPOBARIA')
     ) {
         return {
             ruleCode: code,
@@ -887,6 +1230,11 @@ export function resolveAlertClarificationMeta(alertCode?: string | null): AlertC
         remediationTab: 'OVERVIEW',
         suggestionKey: 'b2b_faenas.clarify_doc_default',
     };
+}
+
+export function resolveAlertTargetTab(al: Partial<ComplianceAlert>): FaenaTab | null {
+    const tab = resolveAlertClarificationMeta(al).remediationTab;
+    return tab === 'OVERVIEW' && !al.remediationTab ? null : tab;
 }
 
 export function isAlertForFaenaTab(alertCode: string | undefined | null, tab: FaenaTab): boolean {

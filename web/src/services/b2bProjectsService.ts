@@ -29,6 +29,7 @@ import {
     OperationalTopologySchema,
     OwnershipMatchResultSchema,
     PillarExtractionRecordSchema,
+    PillarFindingSchema,
     ReprocessCasResponseSchema,
     SiteDailyAuditRecordSchema,
     SiteEnvironmentalOperationsSnapshotSchema,
@@ -76,6 +77,7 @@ import {
     type OperationalTopology,
     type OwnershipMatchResult,
     type PillarExtractionRecord,
+    type PillarFinding,
     type ProjectAlertsSummary,
     type ReprocessCasDocumentOutcome,
     type ReprocessCasResponse,
@@ -361,6 +363,7 @@ export interface MiningProjectDetailResponse {
     }>;
     privateLegalRecords?: PrivateLegalRecord[];
     alerts?: ComplianceAlert[];
+    findings?: PillarFinding[];
     pillarExtractions?: PillarExtractionRecord[];
     managerHistory?: Array<{
         assignmentId?: string;
@@ -567,6 +570,38 @@ export interface ClarificationExtractionProposal {
     verifiedEffectiveExpiryDate?: string | null;
     verifiedGrantorOrHolderName?: string | null;
     suggestedResolutionStatus?: ClarificationResolutionStatus;
+}
+
+export interface PdfIngestionJobResponse {
+    success?: boolean;
+    jobId: string;
+    projectId?: string;
+    status:
+        | 'PENDING'
+        | 'PROCESSING'
+        | 'RETRYING'
+        | 'COMPLETED'
+        | 'PARTIAL_WITH_ERRORS'
+        | 'FAILED'
+        | string;
+    pagesTotal: number;
+    pagesDigested: number;
+    pagesFailed: number;
+    failedWindowRanges?: Array<{ fromPage: number; toPage: number; error?: string }>;
+    truncatedCollections?: string[];
+    result?: DocumentExtractionResponse | null;
+    extraction?: DocumentExtractionResponse | null;
+    retriedWindowsCount?: number;
+    createdAt?: string | number;
+    updatedAt?: string | number;
+    completedAt?: string | number | null;
+}
+
+export interface ExtractProjectDocumentOptions {
+    accountId?: string;
+    pollIntervalMs?: number;
+    maxPollAttempts?: number;
+    onJobProgress?: (job: PdfIngestionJobResponse) => void;
 }
 
 export interface DocumentExtractionPreviewResponse {
@@ -1151,6 +1186,7 @@ export const b2bProjectsService = {
                 ? (raw.privateLegalRecords as PrivateLegalRecord[])
                 : [],
             alerts: parseArrayItemsWithSchema(rawAlerts, ComplianceAlertSchema),
+            findings: parseArrayItemsWithSchema(raw.findings, PillarFindingSchema),
             pillarExtractions: parseArrayItemsWithSchema(
                 raw.pillarExtractions,
                 PillarExtractionRecordSchema
@@ -1216,25 +1252,150 @@ export const b2bProjectsService = {
         };
     },
 
+    async getPdfIngestionJob(
+        projectId: string,
+        jobId: string,
+        accountId?: string
+    ): Promise<PdfIngestionJobResponse> {
+        const res = await requestJson<PdfIngestionJobResponse>(
+            `/api/b2b/projects/${encodeURIComponent(projectId)}/pdf-jobs/${encodeURIComponent(jobId)}`,
+            {
+                method: 'GET',
+                accountId,
+            }
+        );
+        if (!res || typeof res.jobId !== 'string') {
+            throw createCodedError('b2b_errors.invalid_response', 'INVALID_RESPONSE');
+        }
+        return {
+            ...res,
+            pagesTotal: Number(res.pagesTotal ?? 0),
+            pagesDigested: Number(res.pagesDigested ?? 0),
+            pagesFailed: Number(res.pagesFailed ?? 0),
+            failedWindowRanges: Array.isArray(res.failedWindowRanges) ? res.failedWindowRanges : [],
+            truncatedCollections: Array.isArray(res.truncatedCollections)
+                ? res.truncatedCollections
+                : [],
+        };
+    },
+
+    async retryPdfIngestionJob(
+        projectId: string,
+        jobId: string,
+        options: { accountId?: string; runSync?: boolean } = {}
+    ): Promise<PdfIngestionJobResponse> {
+        const res = await requestJson<PdfIngestionJobResponse>(
+            `/api/b2b/projects/${encodeURIComponent(projectId)}/pdf-jobs/${encodeURIComponent(jobId)}/retry`,
+            {
+                method: 'POST',
+                accountId: options.accountId,
+                body: options.runSync !== undefined ? { runSync: options.runSync } : {},
+            }
+        );
+        if (!res || typeof res.jobId !== 'string') {
+            throw createCodedError('b2b_errors.invalid_response', 'INVALID_RESPONSE');
+        }
+        return {
+            ...res,
+            pagesTotal: Number(res.pagesTotal ?? 0),
+            pagesDigested: Number(res.pagesDigested ?? 0),
+            pagesFailed: Number(res.pagesFailed ?? 0),
+            failedWindowRanges: Array.isArray(res.failedWindowRanges) ? res.failedWindowRanges : [],
+            truncatedCollections: Array.isArray(res.truncatedCollections)
+                ? res.truncatedCollections
+                : [],
+        };
+    },
+
+    async pollPdfIngestionJobUntilSettled(
+        projectId: string,
+        initialJob: PdfIngestionJobResponse,
+        options: ExtractProjectDocumentOptions = {}
+    ): Promise<PdfIngestionJobResponse> {
+        const terminalStatuses = new Set(['COMPLETED', 'PARTIAL_WITH_ERRORS', 'FAILED']);
+        let current = initialJob;
+        options.onJobProgress?.(current);
+        if (terminalStatuses.has(String(current.status || '').toUpperCase())) {
+            return current;
+        }
+        const pollMs = Math.max(250, options.pollIntervalMs ?? 1200);
+        const maxAttempts = Math.max(1, options.maxPollAttempts ?? 120);
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            await new Promise((resolve) => setTimeout(resolve, pollMs));
+            current = await this.getPdfIngestionJob(projectId, initialJob.jobId, options.accountId);
+            options.onJobProgress?.(current);
+            if (terminalStatuses.has(String(current.status || '').toUpperCase())) {
+                return current;
+            }
+        }
+        return current;
+    },
+
     async extractProjectDocument(
         projectId: string,
         payload: ExtractProjectDocumentPayload,
-        accountId?: string
+        accountIdOrOptions?: string | ExtractProjectDocumentOptions
     ): Promise<DocumentExtractionResponse> {
+        const opts: ExtractProjectDocumentOptions =
+            typeof accountIdOrOptions === 'string'
+                ? { accountId: accountIdOrOptions }
+                : accountIdOrOptions || {};
         const validated = parseOutboundPayload(ExtractProjectDocumentPayloadSchema, payload);
         const outboundBody: ExtractProjectDocumentPayload = {
             ...validated,
             ...(payload.slotHint !== undefined ? { slotHint: payload.slotHint } : {}),
         };
-        const res = await requestJson<{ extraction?: DocumentExtractionResponse } & DocumentExtractionResponse>(
-            `/api/b2b/projects/${encodeURIComponent(projectId)}/documents/extract`,
-            {
-                method: 'POST',
-                accountId,
-                body: outboundBody,
+        const res = await requestJson<
+            Partial<PdfIngestionJobResponse> & {
+                extraction?: DocumentExtractionResponse;
+                result?: DocumentExtractionResponse;
+            } & Partial<DocumentExtractionResponse>
+        >(`/api/b2b/projects/${encodeURIComponent(projectId)}/documents/extract`, {
+            method: 'POST',
+            accountId: opts.accountId,
+            body: outboundBody,
+        });
+
+        let resolvedExtraction = res?.extraction || res?.result;
+
+        if (typeof res?.jobId === 'string' && res.jobId.trim()) {
+            const initialJob: PdfIngestionJobResponse = {
+                jobId: res.jobId,
+                projectId,
+                status: String(res.status || (resolvedExtraction ? 'COMPLETED' : 'PENDING')),
+                pagesTotal: Number(res.pagesTotal ?? 0),
+                pagesDigested: Number(res.pagesDigested ?? 0),
+                pagesFailed: Number(res.pagesFailed ?? 0),
+                failedWindowRanges: Array.isArray(res.failedWindowRanges)
+                    ? res.failedWindowRanges
+                    : [],
+                truncatedCollections: Array.isArray(res.truncatedCollections)
+                    ? res.truncatedCollections
+                    : [],
+                result: resolvedExtraction || null,
+            };
+            const settledJob = await this.pollPdfIngestionJobUntilSettled(
+                projectId,
+                initialJob,
+                opts
+            );
+            resolvedExtraction =
+                settledJob.result || settledJob.extraction || resolvedExtraction;
+            if (!resolvedExtraction) {
+                const err = new Error(
+                    String(
+                        settledJob.status === 'FAILED'
+                            ? i18n.t('b2b_digest.err_extract', 'No fue posible procesar el documento PDF.')
+                            : i18n.t('b2b_digest.err_extract', 'No fue posible procesar el documento PDF.')
+                    )
+                ) as B2BServiceCodedError;
+                err.code = settledJob.status || 'PDF_JOB_INCOMPLETE';
+                throw err;
             }
-        );
-        const extraction = (res?.extraction || res) as DocumentExtractionResponse;
+            return resolvedExtraction;
+        }
+
+        const extraction = (resolvedExtraction || res) as DocumentExtractionResponse;
         if (!extraction || typeof extraction !== 'object') {
             throw createCodedError('b2b_errors.invalid_response', 'INVALID_RESPONSE');
         }
@@ -1292,7 +1453,8 @@ export const b2bProjectsService = {
         projectId: string,
         file: File,
         category: EnamiPadronDocumentCategory,
-        accountId?: string
+        accountId?: string,
+        onJobProgress?: (job: PdfIngestionJobResponse) => void
     ): Promise<{
         uploaded: LegalPdfCasUploadResult;
         extraction: DocumentExtractionResponse;
@@ -1313,7 +1475,7 @@ export const b2bProjectsService = {
                 hintCategory: category,
                 accessTier: 'CONTRACTUAL_PRIVATE',
             },
-            accountId
+            { accountId, onJobProgress }
         );
         return { uploaded, extraction };
     },
@@ -1322,7 +1484,8 @@ export const b2bProjectsService = {
         projectId: string,
         file: File,
         category: 'PRIVATE_BUYER_CONTRACT' | 'MAQUILA_AGREEMENT',
-        accountId?: string
+        accountId?: string,
+        onJobProgress?: (job: PdfIngestionJobResponse) => void
     ): Promise<{
         uploaded: LegalPdfCasUploadResult;
         extraction: DocumentExtractionResponse;
@@ -1343,7 +1506,7 @@ export const b2bProjectsService = {
                 hintCategory: category,
                 accessTier: 'CONTRACTUAL_PRIVATE',
             },
-            accountId
+            { accountId, onJobProgress }
         );
         return { uploaded, extraction };
     },

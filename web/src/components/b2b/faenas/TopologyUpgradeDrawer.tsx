@@ -31,10 +31,10 @@ export const TopologyUpgradeDrawer: React.FC<TopologyUpgradeDrawerProps> = ({
             onSubmit={onSubmit}
             autoComplete="off"
             spellCheck={false}
-            className="border border-[#C68346] bg-[#F8FAFC] dark:bg-[#07090D] p-fib-21 space-y-fib-13 rounded-none shadow-none"
+            className="border border-[#E2E8F0] dark:border-[#12151C] border-l-[3px] border-l-[#C68346] bg-[#F8FAFC] dark:bg-[#07090D] p-fib-21 space-y-fib-13 rounded-none shadow-none"
         >
             <div className="flex items-center justify-between border-b border-[#E2E8F0] dark:border-[#12151C] pb-fib-8">
-                <span className="font-mono text-microcopy uppercase font-bold text-[#C68346]">
+                <span className="font-mono text-data-dense uppercase font-bold text-[#0F172A] dark:text-[#F3F4F6]">
                     {t('b2b_topology.upgrade_title')}
                 </span>
                 <button
@@ -44,7 +44,7 @@ export const TopologyUpgradeDrawer: React.FC<TopologyUpgradeDrawerProps> = ({
                     aria-label={t('core_common.close')}
                     className={FAENAS_FLAT_ICON_BTN}
                 >
-                    <span className="material-symbols-outlined text-[18px]">close</span>
+                    <span className="material-symbols-outlined text-[20px]">close</span>
                 </button>
             </div>
 
@@ -72,7 +72,7 @@ export const TopologyUpgradeDrawer: React.FC<TopologyUpgradeDrawerProps> = ({
                 <div className="flex items-center justify-between md:justify-end gap-fib-13">
                     <Link
                         to="/b2b/equipo"
-                        className="min-h-[48px] px-fib-13 py-fib-8 border border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000] font-mono text-microcopy uppercase text-[#00AEEF] hover:border-[#00AEEF] inline-flex items-center rounded-none shadow-none transition-colors"
+                        className="min-h-[48px] px-fib-13 py-fib-8 border border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000] font-mono text-data-dense uppercase text-[#0F172A] dark:text-[#F3F4F6] hover:border-[#475569] dark:hover:border-[#8A93A6] inline-flex items-center rounded-none shadow-none transition-colors"
                     >
                         {t('b2b_faenas.manage_team_link')}
                     </Link>

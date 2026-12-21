@@ -14,9 +14,6 @@ export interface FaenaDraftCreateDialogProps {
 const FLAT_ICON_BTN =
     'min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer rounded-none shadow-none inline-flex items-center justify-center shrink-0';
 
-const CONFIRM_ICON_BTN =
-    'min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-fib-8 text-[#C68346] hover:opacity-80 disabled:opacity-40 disabled:cursor-not-allowed transition-opacity cursor-pointer rounded-none shadow-none inline-flex items-center justify-center shrink-0';
-
 export const FaenaDraftCreateDialog: React.FC<FaenaDraftCreateDialogProps> = ({
     open,
     accountId,
@@ -118,33 +115,20 @@ export const FaenaDraftCreateDialog: React.FC<FaenaDraftCreateDialogProps> = ({
                         >
                             {t('b2b_faenas.field_name')}
                         </label>
-                        <div className="flex items-center gap-fib-8">
-                            <input
-                                ref={inputRef}
-                                id={inputId}
-                                type="text"
-                                value={projectName}
-                                onChange={(e) => setProjectName(e.target.value)}
-                                disabled={submitting}
-                                autoComplete="off"
-                                spellCheck={false}
-                                minLength={2}
-                                maxLength={180}
-                                required
-                                className="flex-1 min-w-0 h-14 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] px-fib-13 text-body-main font-sans text-[#0F172A] dark:text-[#F3F4F6] focus:outline-none focus:border-[#C68346] rounded-none shadow-none transition-colors disabled:opacity-50 select-text"
-                            />
-                            <button
-                                type="submit"
-                                disabled={!canSubmit}
-                                title={t('b2b_faenas.draft_create_btn')}
-                                aria-label={t('b2b_faenas.draft_create_btn')}
-                                className={CONFIRM_ICON_BTN}
-                            >
-                                <span className="material-symbols-outlined text-[24px]">
-                                    arrow_forward
-                                </span>
-                            </button>
-                        </div>
+                        <input
+                            ref={inputRef}
+                            id={inputId}
+                            type="text"
+                            value={projectName}
+                            onChange={(e) => setProjectName(e.target.value)}
+                            disabled={submitting}
+                            autoComplete="off"
+                            spellCheck={false}
+                            minLength={2}
+                            maxLength={180}
+                            required
+                            className="w-full h-14 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] px-fib-13 text-body-main font-sans text-[#0F172A] dark:text-[#F3F4F6] focus:outline-none focus:border-[#C68346] rounded-none shadow-none transition-colors disabled:opacity-50 select-text"
+                        />
                     </div>
 
                     {errorMsg && (
@@ -152,6 +136,31 @@ export const FaenaDraftCreateDialog: React.FC<FaenaDraftCreateDialogProps> = ({
                             {errorMsg}
                         </div>
                     )}
+
+                    <div className="flex items-center justify-end gap-fib-13 pt-fib-8 border-t border-[#E2E8F0] dark:border-[#12151C]">
+                        <button
+                            type="button"
+                            onClick={onCancel}
+                            disabled={submitting}
+                            className="min-h-[48px] px-fib-13 bg-transparent border-0 text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] font-mono text-data-dense font-bold uppercase cursor-pointer rounded-none shadow-none transition-colors disabled:opacity-40"
+                        >
+                            {t('b2b_stepup.cancel_btn')}
+                        </button>
+                        <button
+                            type="submit"
+                            disabled={!canSubmit}
+                            aria-label={t('b2b_faenas.draft_create_btn')}
+                            className="min-h-[48px] px-fib-21 bg-[#C68346] hover:opacity-90 text-[#000000] font-mono text-data-dense font-bold uppercase border-0 cursor-pointer rounded-none shadow-none transition-opacity disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center justify-center gap-fib-8"
+                        >
+                            <span>{t('b2b_faenas.draft_create_btn')}</span>
+                            <span
+                                aria-hidden="true"
+                                className="material-symbols-outlined text-[20px]"
+                            >
+                                arrow_forward
+                            </span>
+                        </button>
+                    </div>
                 </form>
             </div>
         </div>

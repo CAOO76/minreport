@@ -7,8 +7,11 @@ import type {
     MiningProjectProfile,
     MiningTenure,
     OperationalEligibility,
+    PillarFinding,
+    PillarFindingsBucketKey,
     ProjectOperationalStatus,
 } from '../../../contracts/mining-projects.contracts';
+import type { MiningProjectDetailResponse } from '../../../services/b2bProjectsService';
 import {
     computeDaysUntilIso,
     deriveInstrumentExpiryLocal,
@@ -19,23 +22,30 @@ import {
     formatIsoToChileanDate,
     isIsoDateExpired,
     isPrivateCommercialFact,
+    resolveAlertTargetTab,
     resolveInstrumentCategory,
+    resolveProjectRealEligibility,
     type FaenaTab,
     type GeneralFormState,
 } from './faenasFormTypes';
 import { FaenaSpecRow } from './FaenaSpecRow';
 
+export { resolveAlertTargetTab, resolveProjectRealEligibility };
+
 export interface FaenaOverviewTabProps {
     project: MiningProjectProfile;
     tenures?: MiningTenure[];
     alerts?: ComplianceAlert[];
+    findings?: PillarFinding[];
     digests?: DynamicContractDigest[];
+    legalDocuments?: MiningProjectDetailResponse['legalDocuments'];
     readOnly?: boolean;
     hidePrivateEconomicTerms?: boolean;
     managerDisplayName?: string | null;
     isEditing?: boolean;
     onToggleEdit?: () => void;
     onNavigateTab?: (tab: FaenaTab) => void;
+    onJumpToTab?: (tab: FaenaTab, findingId?: string | null) => void;
     form?: GeneralFormState;
     setForm?: React.Dispatch<React.SetStateAction<GeneralFormState>>;
     onSubmit?: (e: React.FormEvent) => void;
@@ -50,131 +60,74 @@ const EDIT_LABEL_CLS =
 const EDIT_INPUT_CLS =
     'w-full min-h-[48px] bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] px-fib-13 py-fib-8 text-body-main font-mono text-[#0F172A] dark:text-[#F3F4F6] focus:outline-none focus:border-[#C68346] rounded-none shadow-none transition-colors disabled:opacity-50 select-text';
 
-export function resolveAlertTargetTab(al: ComplianceAlert): FaenaTab | null {
-    if (al.remediationTab) return al.remediationTab as FaenaTab;
-    const rule = String(al.ruleCode || '').toUpperCase();
-    if (al.category === 'ENAMI_PADRON' || rule.startsWith('ENAMI_')) {
-        return 'ENAMI';
-    }
-    if (
-        al.category === 'BUYER_CONTRACT_DEADLINE' ||
-        rule.startsWith('COMERCIAL_') ||
-        rule.startsWith('OFFTAKE_')
-    ) {
-        return 'PODERES_COMPRA';
-    }
-    if (
-        al.category === 'TGR_PATENT' ||
-        rule.startsWith('TGR_') ||
-        rule.startsWith('ROL_') ||
-        rule === 'CROSS_PILLAR_ROL_CONFLICT'
-    ) {
-        return 'PATENTE';
-    }
-    if (
-        al.category === 'CDV_ENAMI_AGING' ||
-        al.category === 'CONCESSION_STATUS' ||
-        rule.startsWith('CDV_')
-    ) {
-        return 'DOMINIO';
-    }
-    if (
-        al.category === 'THIRD_PARTY_CONTRACT' ||
-        al.category === 'THIRD_PARTY_TITLE' ||
-        rule.startsWith('THIRD_PARTY_') ||
-        rule.startsWith('ART169_')
-    ) {
-        return 'TIPO_USO';
-    }
-    if (
-        al.category === 'SERNAGEOMIN_RESOLUTION' ||
-        rule.startsWith('INSTRUMENT_') ||
-        rule === 'CLOSURE_PLAN_EXPIRED'
-    ) {
-        return 'INSTRUMENTO';
-    }
-    if (
-        al.category === 'DS594_HYPOBARIA' ||
-        al.category === 'SITE_LOCATION' ||
-        rule === 'SITE_EXACT_COORDS_MISSING' ||
-        rule === 'CROSS_PILLAR_COMMUNE_CONFLICT'
-    ) {
-        return 'UBICACION';
-    }
-    if (al.category === 'CROSS_PILLAR_CONFLICT') {
-        return 'PATENTE';
-    }
-    return null;
-}
+const MATRIX_ROWS_CONFIG: Array<{
+    bucket: PillarFindingsBucketKey;
+    pillarIds: readonly string[];
+    defaultTab: FaenaTab;
+    labelKey: string;
+}> = [
+    {
+        bucket: 'P1_CDV',
+        pillarIds: ['P1_CDV'],
+        defaultTab: 'DOMINIO',
+        labelKey: 'b2b_faenas.matrix_pillar_P1_CDV',
+    },
+    {
+        bucket: 'P2_TGR',
+        pillarIds: ['P2_TGR'],
+        defaultTab: 'PATENTE',
+        labelKey: 'b2b_faenas.matrix_pillar_P2_TGR',
+    },
+    {
+        bucket: 'P3_THIRD_PARTY',
+        pillarIds: ['P3_THIRD_PARTY'],
+        defaultTab: 'TIPO_USO',
+        labelKey: 'b2b_faenas.matrix_pillar_P3_THIRD_PARTY',
+    },
+    {
+        bucket: 'P4_SERNAGEOMIN',
+        pillarIds: ['P4_SERNAGEOMIN'],
+        defaultTab: 'INSTRUMENTO',
+        labelKey: 'b2b_faenas.matrix_pillar_P4_SERNAGEOMIN',
+    },
+    {
+        bucket: 'P5_KYC',
+        pillarIds: ['P5_KYC'],
+        defaultTab: 'OVERVIEW',
+        labelKey: 'b2b_faenas.matrix_pillar_P5_KYC',
+    },
+    {
+        bucket: 'P6_ENAMI',
+        pillarIds: ['P6_ENAMI'],
+        defaultTab: 'ENAMI',
+        labelKey: 'b2b_faenas.matrix_pillar_P6_ENAMI',
+    },
+    {
+        bucket: 'P7_COMPRADORES',
+        pillarIds: ['P7_COMPRADORES'],
+        defaultTab: 'PODERES_COMPRA',
+        labelKey: 'b2b_faenas.matrix_pillar_P7_COMPRADORES',
+    },
+    {
+        bucket: 'UBICACION',
+        pillarIds: ['P8_GLOBAL'],
+        defaultTab: 'UBICACION',
+        labelKey: 'b2b_faenas.matrix_pillar_UBICACION',
+    },
+];
 
-export function resolveProjectRealEligibility(
-    project: MiningProjectProfile,
-    alerts: ComplianceAlert[] = []
-): OperationalEligibility {
-    const active = alerts.filter((a) => a.status !== 'RESOLVED');
-    const summaryTop = Array.isArray(project.alertsSummary?.topAlerts)
-        ? project.alertsSummary.topAlerts
-        : [];
-
-    const derivedExpiry = deriveInstrumentExpiryLocal({
-        explicitExpiryDate:
-            project.instrumentSummary?.expiryDate ||
-            project.instrumentDigest?.expiryDate ||
-            project.sernageomin?.expiryDate ||
-            null,
-        resolutionDate:
-            project.instrumentDigest?.resolutionDate ||
-            project.sernageomin?.resolutionDate ||
-            null,
-        notificationDate:
-            project.instrumentDigest?.art21NoticeDate ||
-            project.sernageomin?.art21NoticeDate ||
-            null,
-        usefulLifeYears: project.instrumentDigest?.usefulLifeYears ?? null,
-    }).expiryDate;
-
-    const isClosurePlanExpired =
-        isIsoDateExpired(project.instrumentDigest?.closurePlanExpiryDate) ||
-        isIsoDateExpired(project.sernageomin?.closurePlanExpiryDate);
-
-    const hasRealExpiryOrBlocking =
-        isIsoDateExpired(project.effectiveLegalExpiryDate) ||
-        isIsoDateExpired(project.instrumentSummary?.expiryDate) ||
-        isIsoDateExpired(project.instrumentDigest?.expiryDate) ||
-        isIsoDateExpired(project.sernageomin?.expiryDate) ||
-        isIsoDateExpired(derivedExpiry) ||
-        isClosurePlanExpired ||
-        Boolean(project.instrumentSummary?.isExpired) ||
-        project.operationalStatus === 'TITLE_EXPIRED' ||
-        active.some(
-            (a) =>
-                a.blocking === true ||
-                a.ruleCode === 'INSTRUMENT_EXPIRED' ||
-                a.ruleCode === 'INSTRUMENT_EXPIRY_UNVERIFIED' ||
-                a.ruleCode === 'CLOSURE_PLAN_EXPIRED'
-        ) ||
-        summaryTop.some(
-            (a) =>
-                a.blocking === true ||
-                a.ruleCode === 'INSTRUMENT_EXPIRED' ||
-                a.ruleCode === 'INSTRUMENT_EXPIRY_UNVERIFIED' ||
-                a.ruleCode === 'CLOSURE_PLAN_EXPIRED'
-        ) ||
-        (project.alertsSummary?.blockingCount ?? 0) > 0;
-
-    const explicit =
-        project.operationalEligibility || project.alertsSummary?.operationalEligibility;
-
-    if (hasRealExpiryOrBlocking || explicit === 'BLOCKED_LEGAL') {
-        return 'BLOCKED_LEGAL';
-    }
-    if (
-        project.regulatoryStage === 'DESIGN_NO_EXPLOITATION' ||
-        explicit === 'DESIGN_ONLY'
-    ) {
-        return 'DESIGN_ONLY';
-    }
-    return 'ELIGIBLE';
+interface MatrixRowView {
+    bucket: PillarFindingsBucketKey;
+    label: string;
+    criticalPresent: number;
+    criticalTotal: number;
+    criticalMissing: number;
+    conflicts: number;
+    blockingCount: number;
+    clarificationsPending: number;
+    applicable: boolean;
+    remediationTab: FaenaTab;
+    focusFindingId: string | null;
 }
 
 interface OverviewSectionHeaderProps {
@@ -229,18 +182,28 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
     project,
     tenures = [],
     alerts = [],
+    findings = [],
     digests = [],
+    legalDocuments = [],
     readOnly = false,
     hidePrivateEconomicTerms = false,
     managerDisplayName = null,
     isEditing = false,
     onToggleEdit,
     onNavigateTab,
+    onJumpToTab,
     form,
     setForm,
     onSubmit,
 }) => {
     const { t } = useTranslation();
+    const jumpTo = (tab: FaenaTab, findingId?: string | null) => {
+        if (onJumpToTab) {
+            onJumpToTab(tab, findingId ?? null);
+        } else {
+            onNavigateTab?.(tab);
+        }
+    };
     const primaryTenure = tenures[0] || null;
     const instrumentCat = resolveInstrumentCategory(project);
     const utmFormatted = extractUtmFromProject(project);
@@ -559,17 +522,17 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
 
     // ── Bloque 03: Tipo de Uso / Contrato ────────────────────────────────────────
     const thirdPartyContract = primaryTenure?.thirdPartyContract || null;
-    const isOwnUse =
+    const hasExplicitOwnTenure =
         !thirdPartyContract &&
-        (Boolean(ownershipSummary?.isOwn) ||
-            !primaryTenure ||
-            primaryTenure.exploitationTitleType === 'OWNED');
+        Boolean(ownershipSummary?.isOwn || primaryTenure?.exploitationTitleType === 'OWNED');
+    const hasAnyTenureRecord = Boolean(primaryTenure || thirdPartyContract || ownershipSummary?.isOwn);
+    const isOwnUse = hasExplicitOwnTenure;
     const titleTypeCode =
-        thirdPartyContract?.contractType || primaryTenure?.exploitationTitleType || 'OWNED';
+        thirdPartyContract?.contractType || primaryTenure?.exploitationTitleType || null;
     const modalityDisplay = isOwnUse
         ? t('b2b_faenas.title_OWNED', 'PROPIO')
         : thirdPartyContract?.customTitleLabel ||
-          t(`b2b_faenas.title_${titleTypeCode}`, titleTypeCode);
+          (titleTypeCode ? t(`b2b_faenas.title_${titleTypeCode}`, titleTypeCode) : null);
 
     // Prohibido heredar titular CDV como otorgante de contrato tercero
     const grantorDisplay = isOwnUse
@@ -600,6 +563,7 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
         titleTypeCode === 'PURCHASE_OPTION_ART169' &&
         thirdPartyContract?.hipotecasInscribed !== true;
     const block03HasException =
+        !hasAnyTenureRecord ||
         contractExpired ||
         art169Blocked ||
         activeAlerts.some((a) => resolveAlertTargetTab(a) === 'TIPO_USO' && a.severity === 'CRITICAL');
@@ -637,6 +601,8 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
     const block04HasException =
         isInstrumentExpired ||
         isClosurePlanExpired ||
+        !effectiveInstrumentExpiry ||
+        !closurePlanDisplay ||
         activeAlerts.some(
             (a) => resolveAlertTargetTab(a) === 'INSTRUMENTO' && a.severity === 'CRITICAL'
         );
@@ -678,11 +644,19 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
               : null;
     const enamiEffectiveExpiry =
         enamiPadron?.expiryDate || enamiSummary?.earliestExpiryDate || null;
+    const hasEnamiLegalDocs = useMemo(
+        () =>
+            (legalDocuments || []).some((d) =>
+                String(d.documentCategory || '').toUpperCase().startsWith('ENAMI_')
+            ),
+        [legalDocuments]
+    );
     const showEnamiBlock = Boolean(
         enamiPadron?.enrolled ||
             (enamiPadron?.documents?.length ?? 0) > 0 ||
             Boolean(enamiPadron?.padronCasSha256) ||
-            (enamiSummary?.activeContractCount ?? 0) > 0
+            (enamiSummary?.activeContractCount ?? 0) > 0 ||
+            hasEnamiLegalDocs
     );
     const enamiExpired = isIsoDateExpired(enamiEffectiveExpiry);
     const block06HasException =
@@ -700,10 +674,19 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
             ),
         [digests]
     );
+    const hasOfftakeLegalDocs = useMemo(
+        () =>
+            (legalDocuments || []).some((d) => {
+                const cat = String(d.documentCategory || '').toUpperCase();
+                return cat === 'PRIVATE_BUYER_CONTRACT' || cat === 'MAQUILA_AGREEMENT';
+            }),
+        [legalDocuments]
+    );
     const showOfftakeBlock = Boolean(
         (buyersSummary?.activeContractCount ?? 0) > 0 ||
             (project.offtakeSummary?.activeContractCount ?? 0) > 0 ||
-            offtakeDigests.length > 0
+            offtakeDigests.length > 0 ||
+            hasOfftakeLegalDocs
     );
     const offtakeBuyersDisplay = useMemo(() => {
         const names = new Set<string>();
@@ -789,10 +772,238 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
 
     const criticalAlertsCount = activeAlerts.filter((a) => a.severity === 'CRITICAL').length;
 
+    const realEligibility: OperationalEligibility = useMemo(
+        () => resolveProjectRealEligibility(project, activeAlerts, findings),
+        [activeAlerts, findings, project]
+    );
+
+    const eligibilityLabel =
+        realEligibility === 'BLOCKED_LEGAL'
+            ? t('b2b_faenas.eligibility_blocked_short')
+            : realEligibility === 'ELIGIBLE_WITH_GAPS'
+              ? t('b2b_faenas.eligibility_with_gaps_short')
+              : realEligibility === 'DESIGN_ONLY'
+                ? t('b2b_faenas.eligibility_design_short')
+                : t('b2b_faenas.eligibility_eligible_short');
+
+    const matrixRows: MatrixRowView[] = useMemo(() => {
+        const openFindings = findings.filter(
+            (f) => f.status !== 'RESOLVED_BY_DOC' && f.status !== 'RESOLVED_AUTO'
+        );
+        const byPillarSummary = project.findingsSummary?.byPillar ?? null;
+
+        return MATRIX_ROWS_CONFIG.map((cfg) => {
+            const bucket = byPillarSummary?.[cfg.bucket] ?? null;
+            const bucketFindings = openFindings.filter((f) =>
+                cfg.bucket === 'UBICACION'
+                    ? f.remediationTab === 'UBICACION'
+                    : cfg.pillarIds.includes(f.pillarId) || f.remediationTab === cfg.defaultTab
+            );
+            const bucketAlerts = activeAlerts.filter(
+                (al) => resolveAlertTargetTab(al) === cfg.defaultTab
+            );
+            const conflicts =
+                bucket?.conflicts ??
+                bucketFindings.filter((f) => f.kind === 'CONFLICT_CROSS_PILLAR').length;
+            const criticalMissing =
+                bucket?.criticalMissing ??
+                bucketFindings.filter((f) => f.kind === 'MISSING_CRITICAL').length;
+            const blockingCount =
+                bucket?.blockingCount ??
+                Math.max(
+                    bucketFindings.filter((f) => f.blockingOperation).length,
+                    bucketAlerts.filter((a) => a.blocking === true).length
+                );
+            const clarificationsPending =
+                bucket?.clarificationsPending ??
+                bucketFindings.filter((f) => f.status === 'CLARIFIED_PENDING_REVIEW').length;
+            const fallbackTotal = Math.max(
+                1,
+                bucketFindings.filter(
+                    (f) => f.kind === 'MISSING_CRITICAL' || f.severity === 'CRITICAL'
+                ).length
+            );
+            const criticalTotal = bucket?.criticalTotal ?? fallbackTotal;
+            const criticalPresent =
+                bucket?.criticalPresent ?? Math.max(0, criticalTotal - criticalMissing);
+            const applicable =
+                bucket?.applicable !== undefined
+                    ? bucket.applicable
+                    : cfg.bucket === 'P6_ENAMI'
+                      ? showEnamiBlock || bucketFindings.length > 0 || bucketAlerts.length > 0
+                      : cfg.bucket === 'P7_COMPRADORES'
+                        ? showOfftakeBlock || bucketFindings.length > 0 || bucketAlerts.length > 0
+                        : true;
+            const priorityFinding =
+                bucketFindings.find((f) => f.blockingOperation) ||
+                bucketFindings.find((f) => f.severity === 'CRITICAL') ||
+                bucketFindings[0] ||
+                null;
+            return {
+                bucket: cfg.bucket,
+                label: t(cfg.labelKey),
+                criticalPresent,
+                criticalTotal,
+                criticalMissing,
+                conflicts,
+                blockingCount,
+                clarificationsPending,
+                applicable,
+                remediationTab: (bucket?.remediationTab as FaenaTab) || cfg.defaultTab,
+                focusFindingId: priorityFinding?.findingId ?? null,
+            };
+        });
+    }, [activeAlerts, findings, project.findingsSummary, showEnamiBlock, showOfftakeBlock, t]);
+
     return (
         <div className="flex flex-col lg:flex-row min-h-full w-full bg-[#FFFFFF] dark:bg-[#000000] text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none">
-            {/* 61.8% Área Mayor: Ficha Maestra + Bloques Densos 01..07 */}
+            {/* 61.8% Área Mayor: Matriz de Completitud y Conflictos + Ficha Maestra + Bloques 01..07 */}
             <section className="w-full lg:w-[61.8%] min-w-0 bg-[#FFFFFF] dark:bg-[#000000] px-fib-13 sm:px-fib-21 py-fib-21 space-y-fib-34">
+                {/* Matriz de Completitud y Conflictos (8 filas hairline 1px, P1..P7 + UBICACIÓN) */}
+                <section aria-label={t('b2b_faenas.sec_completeness_matrix')} className="space-y-fib-8">
+                    <header className="min-h-[48px] py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-13">
+                        <h2 className="text-body-main font-semibold uppercase tracking-wide text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                            {t('b2b_faenas.sec_completeness_matrix')}
+                        </h2>
+                        <span
+                            data-testid="overview-real-eligibility"
+                            className="inline-flex items-center gap-[6px] font-mono text-data-dense font-bold uppercase tabular-nums shrink-0"
+                        >
+                            <span
+                                aria-hidden="true"
+                                className={cn(
+                                    'material-symbols-outlined text-[18px]',
+                                    realEligibility === 'BLOCKED_LEGAL' ||
+                                        realEligibility === 'ELIGIBLE_WITH_GAPS'
+                                        ? 'text-[#C68346]'
+                                        : realEligibility === 'ELIGIBLE'
+                                          ? 'text-[#00AEEF]'
+                                          : 'text-[#64748B] dark:text-[#8A93A6]'
+                                )}
+                            >
+                                {realEligibility === 'ELIGIBLE'
+                                    ? 'verified'
+                                    : realEligibility === 'DESIGN_ONLY'
+                                      ? 'architecture'
+                                      : 'warning'}
+                            </span>
+                            <span className="text-[#0F172A] dark:text-[#F3F4F6]">
+                                {eligibilityLabel}
+                            </span>
+                        </span>
+                    </header>
+
+                    <div className="overflow-x-auto">
+                        <div className="min-w-[520px] divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
+                            <div className="grid grid-cols-[minmax(150px,1.4fr)_minmax(80px,0.7fr)_minmax(80px,0.7fr)_minmax(80px,0.7fr)_48px] gap-fib-8 py-fib-8 pl-fib-13 font-mono text-data-dense uppercase text-[#475569] dark:text-[#8A93A6]">
+                                <span>{t('b2b_faenas.matrix_col_pillar')}</span>
+                                <span className="text-right tabular-nums">
+                                    {t('b2b_faenas.matrix_col_completeness')}
+                                </span>
+                                <span className="text-right tabular-nums">
+                                    {t('b2b_faenas.matrix_col_conflicts')}
+                                </span>
+                                <span className="text-right tabular-nums">
+                                    {t('b2b_faenas.matrix_col_clarifications')}
+                                </span>
+                                <span className="sr-only">{t('b2b_faenas.btn_go_remediate')}</span>
+                            </div>
+
+                            {matrixRows.map((row) => {
+                                const hasException =
+                                    row.applicable &&
+                                    (row.criticalMissing > 0 ||
+                                        row.conflicts > 0 ||
+                                        row.blockingCount > 0);
+                                const isVerified =
+                                    row.applicable &&
+                                    row.criticalMissing === 0 &&
+                                    row.conflicts === 0 &&
+                                    row.blockingCount === 0;
+                                const isBlocking = row.blockingCount > 0;
+                                return (
+                                    <div
+                                        key={row.bucket}
+                                        data-testid={`matrix-row-${row.bucket}`}
+                                        className={cn(
+                                            'min-h-[48px] grid grid-cols-[minmax(150px,1.4fr)_minmax(80px,0.7fr)_minmax(80px,0.7fr)_minmax(80px,0.7fr)_48px] gap-fib-8 items-center pl-fib-13 border-l-[3px]',
+                                            hasException
+                                                ? 'border-l-[#C68346]'
+                                                : 'border-l-transparent'
+                                        )}
+                                    >
+                                        <div className="flex items-center gap-fib-8 min-w-0">
+                                            {isBlocking ? (
+                                                <span
+                                                    aria-hidden="true"
+                                                    className="material-symbols-outlined text-[18px] text-[#C68346] shrink-0"
+                                                >
+                                                    warning
+                                                </span>
+                                            ) : isVerified ? (
+                                                <span
+                                                    aria-hidden="true"
+                                                    className="material-symbols-outlined text-[18px] text-[#00AEEF] shrink-0"
+                                                >
+                                                    verified
+                                                </span>
+                                            ) : null}
+                                            <span
+                                                className={cn(
+                                                    'font-mono text-data-dense font-semibold uppercase truncate',
+                                                    row.applicable
+                                                        ? 'text-[#0F172A] dark:text-[#F3F4F6]'
+                                                        : 'text-[#64748B] dark:text-[#5A6072]'
+                                                )}
+                                            >
+                                                {row.label}
+                                            </span>
+                                        </div>
+
+                                        <span className="font-mono text-data-dense tabular-nums text-right text-[#0F172A] dark:text-[#F3F4F6]">
+                                            {row.applicable
+                                                ? `${row.criticalPresent}/${row.criticalTotal}`
+                                                : '—'}
+                                        </span>
+
+                                        <span
+                                            className={cn(
+                                                'font-mono text-data-dense tabular-nums text-right',
+                                                row.conflicts > 0
+                                                    ? 'font-bold text-[#C68346]'
+                                                    : 'text-[#475569] dark:text-[#8A93A6]'
+                                            )}
+                                        >
+                                            {row.applicable ? row.conflicts : '—'}
+                                        </span>
+
+                                        <span className="font-mono text-data-dense tabular-nums text-right text-[#475569] dark:text-[#8A93A6]">
+                                            {row.applicable ? row.clarificationsPending : '—'}
+                                        </span>
+
+                                        <button
+                                            type="button"
+                                            onClick={() =>
+                                                jumpTo(row.remediationTab, row.focusFindingId)
+                                            }
+                                            title={t('b2b_faenas.matrix_jump_aria', {
+                                                pillar: row.label,
+                                            })}
+                                            aria-label={t('b2b_faenas.matrix_jump_aria', {
+                                                pillar: row.label,
+                                            })}
+                                            className={FLAT_ICON_BTN}
+                                        >
+                                            <span className="material-symbols-outlined text-[20px]">
+                                                arrow_forward
+                                            </span>
+                                        </button>
+                                    </div>
+                                );
+                            })}
+                        </div>
+                    </div>
+                </section>
                 {/* Datos Maestros Operativos + Edición Quirúrgica por Lápiz */}
                 <section className="space-y-fib-8">
                     <header className="min-h-[48px] py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
@@ -1055,6 +1266,7 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
                         <FaenaSpecRow
                             label={t('b2b_faenas.field_title_type')}
                             value={modalityDisplay}
+                            exception={!hasAnyTenureRecord ? 'critical' : null}
                         />
                         {grantorDisplay && (
                             <FaenaSpecRow
@@ -1066,7 +1278,11 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
                         <FaenaSpecRow
                             label={t('b2b_faenas.field_contract_validity')}
                             value={contractValidityDisplay}
-                            exception={contractExpired || art169Blocked ? 'critical' : null}
+                            exception={
+                                !hasAnyTenureRecord || contractExpired || art169Blocked
+                                    ? 'critical'
+                                    : null
+                            }
                         />
                     </div>
                 </section>
@@ -1092,12 +1308,20 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
                         <FaenaSpecRow
                             label={t('b2b_faenas.field_permit_expiry')}
                             value={formatIsoToChileanDate(effectiveInstrumentExpiry)}
-                            exception={isInstrumentExpired ? 'critical' : null}
+                            exception={
+                                isInstrumentExpired || !effectiveInstrumentExpiry
+                                    ? 'critical'
+                                    : null
+                            }
                         />
                         <FaenaSpecRow
                             label={t('b2b_faenas.field_closure_plan', 'Plan de Cierre (Ley 20.551)')}
                             value={closurePlanDisplay}
-                            exception={isClosurePlanExpired ? 'critical' : null}
+                            exception={
+                                isClosurePlanExpired || !closurePlanDisplay
+                                    ? 'critical'
+                                    : null
+                            }
                         />
                     </div>
                 </section>
@@ -1292,10 +1516,10 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
                                         )}
                                     </div>
 
-                                    {onNavigateTab && targetTab && (
+                                    {(onJumpToTab || onNavigateTab) && targetTab && (
                                         <button
                                             type="button"
-                                            onClick={() => onNavigateTab(targetTab)}
+                                            onClick={() => jumpTo(targetTab, null)}
                                             title={t('b2b_faenas.btn_go_remediate')}
                                             aria-label={t('b2b_faenas.btn_go_remediate')}
                                             className={FLAT_ICON_BTN}

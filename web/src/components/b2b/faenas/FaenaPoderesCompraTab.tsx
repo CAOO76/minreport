@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '../../../utils/cn';
 import M3LinearProgress from '../../common/M3LinearProgress';
@@ -9,17 +9,22 @@ import {
 } from '../../common/SecureCasThumbnail';
 import type { MiningProjectDetailResponse } from '../../../services/b2bProjectsService';
 import type {
+    ComplianceAlert,
     DynamicContractDigest,
     DynamicContractFact,
     DynamicExtractedDeadline,
     MiningProjectProfile,
+    PillarFinding,
 } from '../../../contracts/mining-projects.contracts';
 import {
     computeDaysUntilIso,
+    formatCasTelemetry,
     formatIsoToChileanDate,
     isPrivateCommercialFact,
     isPrivateEconomicSection,
     isPrivateEconomicText,
+    type FaenaTab,
+    type PdfJobProgressView,
 } from './faenasFormTypes';
 import { FaenaEmptyPillarState, FaenaSpecRow } from './FaenaSpecRow';
 
@@ -34,10 +39,18 @@ export interface FaenaPoderesCompraTabProps {
     readOnly?: boolean;
     hidePrivateEconomicTerms?: boolean;
     uploading?: boolean;
+    reprocessing?: boolean;
     onUploadOfftakePdf?: (
         file: File,
         category: 'PRIVATE_BUYER_CONTRACT' | 'MAQUILA_AGREEMENT'
     ) => Promise<void> | void;
+    onReprocess?: () => Promise<void> | void;
+    findings?: PillarFinding[];
+    alerts?: ComplianceAlert[];
+    focusedFindingId?: string | null;
+    pdfJobProgress?: PdfJobProgressView | null;
+    onRetryPdfJob?: (jobId: string) => void;
+    onJumpToTab?: (tab: FaenaTab, findingId?: string | null) => void;
 }
 
 const OFFTAKE_CATEGORIES: ReadonlySet<string> = new Set([
@@ -47,6 +60,10 @@ const OFFTAKE_CATEGORIES: ReadonlySet<string> = new Set([
 
 const FLAT_ICON_BTN =
     'min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors cursor-pointer rounded-none shadow-none inline-flex items-center justify-center shrink-0 disabled:opacity-40 disabled:cursor-not-allowed';
+
+function isFindingActive(status?: string | null): boolean {
+    return status !== 'RESOLVED_BY_DOC' && status !== 'RESOLVED_AUTO' && status !== 'RESOLVED';
+}
 
 async function openOfftakePdfAtPage(
     tenantId: string,
@@ -107,7 +124,14 @@ export const FaenaPoderesCompraTab: React.FC<FaenaPoderesCompraTabProps> = ({
     readOnly = false,
     hidePrivateEconomicTerms = false,
     uploading = false,
+    reprocessing = false,
     onUploadOfftakePdf,
+    onReprocess,
+    findings = [],
+    alerts = [],
+    focusedFindingId = null,
+    pdfJobProgress = null,
+    onRetryPdfJob,
 }) => {
     const { t, i18n } = useTranslation();
     const numberLocale = i18n.language?.startsWith('en')
@@ -118,14 +142,27 @@ export const FaenaPoderesCompraTab: React.FC<FaenaPoderesCompraTabProps> = ({
     const formatNum = (n: number) => n.toLocaleString(numberLocale);
 
     const fileInputRef = useRef<HTMLInputElement>(null);
+    const focusedRef = useRef<HTMLDivElement>(null);
     const pendingUploadCategoryRef = useRef<OfftakeUploadCategory>('PRIVATE_BUYER_CONTRACT');
     const [specifyMaquila, setSpecifyMaquila] = useState(false);
     const [selectedContractKey, setSelectedContractKey] = useState<string>('ALL');
+    const [expandedAccordions, setExpandedAccordions] = useState<Record<string, boolean>>({});
     const [pdfError, setPdfError] = useState<string | null>(null);
 
+    const isBusy = uploading || reprocessing;
     const effectiveTenantId = accountId || project.tenantId;
     const defaultBuyerLabel = t('b2b_faenas.default_buyer_label');
     const defaultSectionLabel = t('b2b_faenas.default_section_general');
+
+    useEffect(() => {
+        if (focusedFindingId && focusedRef.current) {
+            focusedRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+    }, [focusedFindingId]);
+
+    const toggleAccordion = (accKey: string) => {
+        setExpandedAccordions((prev) => ({ ...prev, [accKey]: !prev[accKey] }));
+    };
 
     const offtakeContracts = useMemo(() => {
         const list: DynamicContractDigest[] = digests.filter((d) =>
@@ -177,21 +214,20 @@ export const FaenaPoderesCompraTab: React.FC<FaenaPoderesCompraTabProps> = ({
         return dups;
     }, [offtakeContracts, defaultBuyerLabel]);
 
-    const visibleContracts = useMemo(() => {
-        if (selectedContractKey === 'ALL') return offtakeContracts;
-        const found = offtakeContracts.filter(
-            (c, idx) => (c.digestId || `${c.casSha256}_${idx}`) === selectedContractKey
+    const selectedContract = useMemo(() => {
+        if (selectedContractKey === 'ALL') return null;
+        return (
+            offtakeContracts.find(
+                (c, idx) => (c.digestId || `${c.casSha256}_${idx}`) === selectedContractKey
+            ) || null
         );
-        return found.length > 0 ? found : offtakeContracts;
     }, [offtakeContracts, selectedContractKey]);
 
-    const isConsolidatedScope =
-        selectedContractKey === 'ALL' || visibleContracts.length !== 1;
+    const isConsolidatedScope = !selectedContract;
 
     const summaryStats = useMemo(() => {
         const s = project.buyersSummary ?? project.offtakeSummary;
-        const fallbackCount = s?.activeContractCount ?? offtakeContracts.length;
-        const count = isConsolidatedScope ? fallbackCount : 1;
+        const count = isConsolidatedScope ? (s?.activeContractCount ?? offtakeContracts.length) : 1;
 
         const buyers = isConsolidatedScope
             ? s?.buyers && s.buyers.length > 0
@@ -199,15 +235,26 @@ export const FaenaPoderesCompraTab: React.FC<FaenaPoderesCompraTabProps> = ({
                 : Array.from(
                       new Set(offtakeContracts.map((c) => c.buyerEntityName).filter(Boolean))
                   )
-            : Array.from(new Set(visibleContracts.map((c) => c.buyerEntityName).filter(Boolean)));
+            : selectedContract?.buyerEntityName
+              ? [selectedContract.buyerEntityName]
+              : [];
 
-        const totalTms = isConsolidatedScope
-            ? typeof s?.totalMonthlyTms === 'number'
-                ? s.totalMonthlyTms
-                : typeof project.offtakeSummary?.totalMonthlyTms === 'number'
-                  ? project.offtakeSummary.totalMonthlyTms
-                  : null
-            : null;
+        let totalTms: number | null = null;
+        if (isConsolidatedScope) {
+            if (typeof s?.totalMonthlyTms === 'number') {
+                totalTms = s.totalMonthlyTms;
+            } else {
+                const summed = offtakeContracts.reduce<number | null>((acc, c) => {
+                    if (typeof c.monthlyVolumeLimitTms === 'number' && Number.isFinite(c.monthlyVolumeLimitTms)) {
+                        return (acc ?? 0) + c.monthlyVolumeLimitTms;
+                    }
+                    return acc;
+                }, null);
+                totalTms = summed;
+            }
+        } else if (typeof selectedContract?.monthlyVolumeLimitTms === 'number') {
+            totalTms = selectedContract.monthlyVolumeLimitTms;
+        }
 
         let earliestExp: string | null = null;
         if (isConsolidatedScope) {
@@ -215,7 +262,8 @@ export const FaenaPoderesCompraTab: React.FC<FaenaPoderesCompraTabProps> = ({
                 s?.earliestExpiryDate ?? project.offtakeSummary?.earliestExpiryDate ?? null;
         }
         if (!earliestExp) {
-            const candidateDates = visibleContracts
+            const sourceList = selectedContract ? [selectedContract] : offtakeContracts;
+            const candidateDates = sourceList
                 .flatMap((c) => [
                     c.effectiveDates?.endsAt || null,
                     ...(c.extractedDeadlines || []).map((dl) => dl.dueDate),
@@ -231,18 +279,45 @@ export const FaenaPoderesCompraTab: React.FC<FaenaPoderesCompraTabProps> = ({
         offtakeContracts,
         project.buyersSummary,
         project.offtakeSummary,
-        visibleContracts,
+        selectedContract,
     ]);
 
     const sernaTpm =
         project.instrumentDigest?.authorizedMonthlyTpm ??
         project.sernageomin?.authorizedMonthlyTpm ??
         null;
+    const p6EnamiTms =
+        typeof project.enamiPadron?.authorizedMonthlyTms === 'number' &&
+        Number.isFinite(project.enamiPadron.authorizedMonthlyTms)
+            ? project.enamiPadron.authorizedMonthlyTms
+            : null;
+    const p7TotalConsolidatedTms = useMemo(() => {
+        const s = project.buyersSummary ?? project.offtakeSummary;
+        if (typeof s?.totalMonthlyTms === 'number' && Number.isFinite(s.totalMonthlyTms)) {
+            return s.totalMonthlyTms;
+        }
+        return offtakeContracts.reduce<number | null>((acc, c) => {
+            if (typeof c.monthlyVolumeLimitTms === 'number' && Number.isFinite(c.monthlyVolumeLimitTms)) {
+                return (acc ?? 0) + c.monthlyVolumeLimitTms;
+            }
+            return acc;
+        }, null);
+    }, [project.buyersSummary, project.offtakeSummary, offtakeContracts]);
+
+    const combinedQuotaTms =
+        p6EnamiTms !== null && p7TotalConsolidatedTms !== null
+            ? p6EnamiTms + p7TotalConsolidatedTms
+            : null;
     const quotaExceedsTpm =
         summaryStats.totalTms !== null &&
         typeof sernaTpm === 'number' &&
         sernaTpm > 0 &&
         summaryStats.totalTms > sernaTpm;
+    const combinedQuotaExceedsTpm =
+        combinedQuotaTms !== null &&
+        typeof sernaTpm === 'number' &&
+        sernaTpm > 0 &&
+        combinedQuotaTms > sernaTpm;
 
     const earliestDaysRemaining = computeDaysUntilIso(summaryStats.earliestExp);
     const earliestIsExpired = earliestDaysRemaining !== null && earliestDaysRemaining < 0;
@@ -255,6 +330,91 @@ export const FaenaPoderesCompraTab: React.FC<FaenaPoderesCompraTabProps> = ({
         ? formatIsoToChileanDate(summaryStats.earliestExp) ||
           summaryStats.earliestExp.slice(0, 10)
         : null;
+
+    const optimizationLine = useMemo(() => {
+        if (selectedContract) {
+            return formatCasTelemetry(
+                selectedContract.originalBytes,
+                selectedContract.optimizedBytes,
+                selectedContract.savingsPct
+            );
+        }
+        let totalOrig = 0;
+        let totalOpt = 0;
+        let hasBytes = false;
+        for (const c of offtakeContracts) {
+            if (typeof c.originalBytes === 'number' && typeof c.optimizedBytes === 'number' && c.originalBytes > 0) {
+                totalOrig += c.originalBytes;
+                totalOpt += c.optimizedBytes;
+                hasBytes = true;
+            }
+        }
+        return hasBytes ? formatCasTelemetry(totalOrig, totalOpt) : null;
+    }, [selectedContract, offtakeContracts]);
+
+    const exceptionParts: string[] = [];
+    if (earliestHasException && earliestFormatted) {
+        exceptionParts.push(
+            earliestIsExpired
+                ? t('b2b_faenas.offtake_expiry_expired_banner', { date: earliestFormatted })
+                : t('b2b_faenas.offtake_expiry_soon_banner', {
+                      days: earliestDaysRemaining ?? 0,
+                      date: earliestFormatted,
+                  })
+        );
+    }
+    if (combinedQuotaExceedsTpm && combinedQuotaTms !== null && sernaTpm !== null) {
+        exceptionParts.push(
+            t('b2b_faenas.combined_quota_exceeds_banner', {
+                combined: formatNum(combinedQuotaTms),
+                unit: t('b2b_faenas.unit_tms_month'),
+                tpm: formatNum(sernaTpm),
+                tpmUnit: t('b2b_faenas.unit_t_month'),
+                defaultValue: `Cuota sumada (${formatNum(combinedQuotaTms)} ${t('b2b_faenas.unit_tms_month')}) supera capacidad autorizada (${formatNum(sernaTpm)} ${t('b2b_faenas.unit_t_month')})`,
+            })
+        );
+    } else if (quotaExceedsTpm && summaryStats.totalTms !== null && sernaTpm !== null) {
+        exceptionParts.push(
+            t('b2b_faenas.offtake_quota_exceeds_banner', {
+                quota: formatNum(summaryStats.totalTms),
+                unit: t('b2b_faenas.unit_tms_month'),
+                tpm: formatNum(sernaTpm),
+                tpmUnit: t('b2b_faenas.unit_t_month'),
+            })
+        );
+    }
+    const singleExceptionLine = exceptionParts.length > 0 ? exceptionParts.join(' · ') : null;
+
+    const mergedIssues = useMemo(
+        () => [
+            ...findings.map((f) => ({
+                id: f.findingId,
+                title: f.title,
+                severity: f.severity,
+                status: f.status,
+                blocking: f.blockingOperation,
+                sourcePage: f.sourcePage ?? null,
+            })),
+            ...alerts
+                .filter((al) => !findings.some((f) => f.findingId === (al.findingId || al.alertId)))
+                .map((al) => ({
+                    id: al.findingId || al.alertId,
+                    title: al.title,
+                    severity: al.severity,
+                    status: al.status,
+                    blocking: Boolean(al.blockingOperation ?? al.blocking),
+                    sourcePage: al.sourcePage ?? null,
+                })),
+        ],
+        [findings, alerts]
+    );
+
+    const jobPct =
+        pdfJobProgress && pdfJobProgress.pagesTotal > 0
+            ? Math.min(100, Math.round((pdfJobProgress.pagesDigested / pdfJobProgress.pagesTotal) * 100))
+            : 0;
+    const jobHasFailed = Boolean(pdfJobProgress && pdfJobProgress.pagesFailed > 0);
+    const completenessPct = offtakeContracts.length > 0 ? (earliestIsExpired ? 50 : 100) : 0;
 
     const handleTriggerUpload = (category?: OfftakeUploadCategory) => {
         pendingUploadCategoryRef.current =
@@ -325,39 +485,6 @@ export const FaenaPoderesCompraTab: React.FC<FaenaPoderesCompraTabProps> = ({
         return t('b2b_faenas.offtake_party_OTHER');
     };
 
-    const compactUploadControls = !readOnly && onUploadOfftakePdf && (
-        <div className="flex items-center gap-fib-8 shrink-0">
-            <button
-                type="button"
-                aria-pressed={specifyMaquila}
-                onClick={() => setSpecifyMaquila((prev) => !prev)}
-                disabled={uploading}
-                title={t('b2b_faenas.offtake_specify_maquila_aria')}
-                aria-label={t('b2b_faenas.offtake_specify_maquila_aria')}
-                className={cn(
-                    'min-h-[48px] px-fib-13 bg-transparent border-0 border-b-2 font-mono text-data-dense uppercase cursor-pointer rounded-none shadow-none transition-colors disabled:opacity-40',
-                    specifyMaquila
-                        ? 'border-[#C68346] text-[#0F172A] dark:text-[#F3F4F6] font-bold'
-                        : 'border-transparent text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
-                )}
-            >
-                {t('b2b_faenas.offtake_opt_maquila')}
-            </button>
-            <button
-                type="button"
-                disabled={uploading}
-                onClick={() => handleTriggerUpload()}
-                title={t('b2b_faenas.offtake_upload_auto_aria')}
-                aria-label={t('b2b_faenas.offtake_upload_auto_aria')}
-                className={FLAT_ICON_BTN}
-            >
-                <span className="material-symbols-outlined text-[24px] text-[#C68346]">
-                    upload_file
-                </span>
-            </button>
-        </div>
-    );
-
     const renderPageRefButton = (casSha256: string, page?: number | null) => {
         if (typeof page !== 'number' || !Number.isFinite(page) || page < 1) return undefined;
         return (
@@ -376,8 +503,671 @@ export const FaenaPoderesCompraTab: React.FC<FaenaPoderesCompraTabProps> = ({
         );
     };
 
+    const renderContractDetail = (contract: DynamicContractDigest, cKey: string) => {
+        const isMaquila = contract.documentCategory === 'MAQUILA_AGREEMENT';
+        const displayTitle = contract.contractTitle?.trim() || contract.buyerEntityName;
+        const typeBadge =
+            contract.contractTypeLabel?.trim() ||
+            (isMaquila ? t('b2b_faenas.offtake_cat_maquila') : t('b2b_faenas.offtake_cat_sale'));
+
+        const eff = contract.effectiveDates;
+        const hasEffectiveDates = Boolean(
+            eff?.signedAt || eff?.startsAt || eff?.endsAt || eff?.renewalClause
+        );
+
+        const visibleDynamicSections = (contract.dynamicSections || [])
+            .filter((sec) => (hidePrivateEconomicTerms ? !isPrivateEconomicSection(sec) : true))
+            .map((sec) => ({
+                ...sec,
+                items: (sec.items || []).filter((it) =>
+                    hidePrivateEconomicTerms ? !isPrivateCommercialFact(it) : true
+                ),
+            }))
+            .filter((sec) => sec.items.length > 0);
+
+        const visibleKeyClauses = (contract.keyClauses || []).filter((cl) => {
+            if (!hidePrivateEconomicTerms) return true;
+            if (cl.isPrivateEconomic) return false;
+            return !isPrivateEconomicText(`${cl.title} ${cl.summary}`);
+        });
+
+        const visibleTables = (contract.tables || []).filter((tbl) => {
+            if (!hidePrivateEconomicTerms) return true;
+            if (tbl.isPrivateEconomic) return false;
+            return !isPrivateEconomicText(tbl.title);
+        });
+
+        const deliverables = contract.deliverables || [];
+        const obligations = contract.obligations || [];
+
+        const visiblePenalties = (contract.penalties || []).filter((pen) => {
+            if (!hidePrivateEconomicTerms) return true;
+            if (pen.isPrivateEconomic) return false;
+            return !isPrivateEconomicText(`${pen.trigger} ${pen.consequence}`);
+        });
+
+        const financialTerms = hidePrivateEconomicTerms ? [] : contract.financialTerms || [];
+        const deadlines: DynamicExtractedDeadline[] = contract.extractedDeadlines || [];
+
+        const hasAdaptiveBody =
+            visibleDynamicSections.length > 0 ||
+            visibleKeyClauses.length > 0 ||
+            visibleTables.length > 0 ||
+            deliverables.length > 0 ||
+            obligations.length > 0 ||
+            visiblePenalties.length > 0;
+
+        const safeLegacyFacts = (contract.criticalFacts || []).filter((f) =>
+            hidePrivateEconomicTerms ? !isPrivateCommercialFact(f) : true
+        );
+        const groupedLegacySections = !hasAdaptiveBody
+            ? groupFactsBySection(safeLegacyFacts, defaultSectionLabel)
+            : [];
+
+        const privateFacts = findMatchingPrivateFacts(contract);
+        const hasAnyRenderableBody =
+            hasEffectiveDates ||
+            typeof contract.monthlyVolumeLimitTms === 'number' ||
+            Boolean(contract.documentSummary?.trim()) ||
+            hasAdaptiveBody ||
+            groupedLegacySections.length > 0 ||
+            deadlines.length > 0 ||
+            financialTerms.length > 0 ||
+            privateFacts.length > 0;
+
+        const clausesOpen = Boolean(expandedAccordions[`${cKey}_clauses`]);
+        const tablesOpen = Boolean(expandedAccordions[`${cKey}_tables`]);
+        const penaltiesOpen = Boolean(expandedAccordions[`${cKey}_penalties`]);
+
+        const firstClausePage = visibleKeyClauses.find((c) => typeof c.sourcePage === 'number' && c.sourcePage >= 1)?.sourcePage;
+        const firstTablePage = visibleTables.find((tb) => typeof tb.sourcePage === 'number' && tb.sourcePage >= 1)?.sourcePage;
+        const firstPenaltyPage = visiblePenalties.find((p) => typeof p.sourcePage === 'number' && p.sourcePage >= 1)?.sourcePage;
+
+        return (
+            <article
+                key={cKey}
+                className="space-y-fib-21 pb-fib-21 border-b border-[#E2E8F0] dark:border-[#12151C]"
+            >
+                <header className="pb-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-13">
+                    <div className="min-w-0 space-y-[4px]">
+                        <div className="font-mono text-data-dense uppercase text-[#475569] dark:text-[#94A3B8]">
+                            {typeBadge} · {contract.modality}
+                        </div>
+                        <h3 className="text-h2-section font-semibold text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                            {displayTitle}
+                        </h3>
+                        {contract.contractTitle?.trim() &&
+                            contract.buyerEntityName &&
+                            contract.contractTitle.trim() !== contract.buyerEntityName.trim() && (
+                                <div className="font-mono text-data-dense text-[#475569] dark:text-[#94A3B8] truncate">
+                                    {contract.buyerEntityName}
+                                </div>
+                            )}
+                    </div>
+                    <button
+                        type="button"
+                        onClick={() => void handleOpenDoc(contract.casSha256, 1)}
+                        title={t('b2b_faenas.btn_open_pdf')}
+                        aria-label={`${t('b2b_faenas.btn_open_pdf')}: ${displayTitle}`}
+                        className={cn(FLAT_ICON_BTN, 'text-[#00AEEF]')}
+                    >
+                        <span className="material-symbols-outlined text-[22px]">
+                            picture_as_pdf
+                        </span>
+                    </button>
+                </header>
+
+                {/* Datos principales del contrato (incluye monthlyVolumeLimitTms y documentSummary) */}
+                {(typeof contract.monthlyVolumeLimitTms === 'number' ||
+                    contract.documentSummary?.trim() ||
+                    hasEffectiveDates) && (
+                    <section className="space-y-fib-8">
+                        <h4 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8] pb-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C]">
+                            {t('b2b_faenas.offtake_effective_dates')}
+                        </h4>
+                        <div>
+                            {typeof contract.monthlyVolumeLimitTms === 'number' && (
+                                <FaenaSpecRow
+                                    label={t('b2b_faenas.offtake_monthly_limit_tms', {
+                                        defaultValue: 'Tope mensual',
+                                    })}
+                                    value={`${formatNum(contract.monthlyVolumeLimitTms)} ${t('b2b_faenas.unit_tms_month')}`}
+                                    exception={
+                                        typeof sernaTpm === 'number' &&
+                                        sernaTpm > 0 &&
+                                        contract.monthlyVolumeLimitTms > sernaTpm
+                                            ? 'critical'
+                                            : null
+                                    }
+                                />
+                            )}
+                            {eff?.signedAt && (
+                                <FaenaSpecRow
+                                    label={t('b2b_faenas.offtake_signed_at')}
+                                    value={
+                                        formatIsoToChileanDate(eff.signedAt) ||
+                                        eff.signedAt.slice(0, 10)
+                                    }
+                                />
+                            )}
+                            {(eff?.startsAt || eff?.endsAt) && (
+                                <FaenaSpecRow
+                                    label={t('b2b_faenas.field_contract_validity')}
+                                    value={
+                                        [
+                                            eff.startsAt
+                                                ? formatIsoToChileanDate(eff.startsAt) ||
+                                                  eff.startsAt.slice(0, 10)
+                                                : null,
+                                            eff.endsAt
+                                                ? formatIsoToChileanDate(eff.endsAt) ||
+                                                  eff.endsAt.slice(0, 10)
+                                                : null,
+                                        ]
+                                            .filter(Boolean)
+                                            .join(' ➔ ') || null
+                                    }
+                                />
+                            )}
+                            {eff?.renewalClause && (
+                                <FaenaSpecRow
+                                    label={t('b2b_faenas.offtake_renewal_clause')}
+                                    value={eff.renewalClause}
+                                    mono={false}
+                                />
+                            )}
+                            {contract.documentSummary?.trim() && (
+                                <FaenaSpecRow
+                                    label={t('b2b_faenas.offtake_document_summary', {
+                                        defaultValue: 'Resumen contractual',
+                                    })}
+                                    value={contract.documentSummary.trim()}
+                                    mono={false}
+                                />
+                            )}
+                        </div>
+                    </section>
+                )}
+
+                {/* Secciones Dinámicas (open_in_new solo en cabecera de bloque) */}
+                {visibleDynamicSections.length > 0 && (
+                    <div className="space-y-fib-21">
+                        {visibleDynamicSections.map((sec) => {
+                            const secPage =
+                                sec.evidenceRef?.sourcePage ??
+                                sec.items.find((it) => typeof it.sourcePage === 'number' && it.sourcePage >= 1)?.sourcePage;
+                            return (
+                                <section key={sec.sectionId} className="space-y-fib-8">
+                                    <div className="pb-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
+                                        <h4 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8]">
+                                            {sec.heading}
+                                        </h4>
+                                        {renderPageRefButton(contract.casSha256, secPage)}
+                                    </div>
+                                    <div>
+                                        {sec.items.map((fact, fIdx) => (
+                                            <FaenaSpecRow
+                                                key={fact.factId || `${sec.sectionId}_${fIdx}`}
+                                                label={fact.label}
+                                                value={`${fact.editedValue || fact.value}${fact.unit ? ` ${fact.unit}` : ''}`}
+                                                mono={false}
+                                                fallback={undeclaredFallback}
+                                                exception={
+                                                    fact.severity === 'CRITICAL'
+                                                        ? 'critical'
+                                                        : fact.severity === 'ATTENTION'
+                                                          ? 'attention'
+                                                          : null
+                                                }
+                                            />
+                                        ))}
+                                    </div>
+                                </section>
+                            );
+                        })}
+                    </div>
+                )}
+
+                {/* Acordeón Hairline: Cláusulas Clave (open_in_new solo en cabecera) */}
+                {visibleKeyClauses.length > 0 && (
+                    <section className="border-b border-[#E2E8F0] dark:border-[#12151C]">
+                        <div className="flex items-center justify-between gap-fib-8">
+                            <button
+                                type="button"
+                                aria-expanded={clausesOpen}
+                                onClick={() => toggleAccordion(`${cKey}_clauses`)}
+                                className="flex-1 min-h-[48px] py-fib-8 bg-transparent border-0 outline-none flex items-center gap-fib-8 cursor-pointer rounded-none shadow-none text-left"
+                            >
+                                <span
+                                    aria-hidden="true"
+                                    className="material-symbols-outlined text-[20px] text-[#475569] dark:text-[#94A3B8] shrink-0"
+                                >
+                                    {clausesOpen ? 'expand_less' : 'expand_more'}
+                                </span>
+                                <h4 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8]">
+                                    {t('b2b_faenas.offtake_sec_clauses')}
+                                </h4>
+                                <span className="font-mono text-data-dense font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
+                                    {visibleKeyClauses.length}
+                                </span>
+                            </button>
+                            {renderPageRefButton(contract.casSha256, firstClausePage)}
+                        </div>
+                        {clausesOpen && (
+                            <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-t border-[#E2E8F0] dark:border-[#12151C]">
+                                {visibleKeyClauses.map((cl, clIdx) => (
+                                    <div key={`${cKey}_cl_${clIdx}`} className="py-fib-13 space-y-[4px]">
+                                        <div className="flex flex-wrap items-baseline gap-x-fib-8 font-mono text-data-dense uppercase text-[#475569] dark:text-[#94A3B8]">
+                                            {cl.clauseNumber && (
+                                                <span className="font-bold text-[#0F172A] dark:text-[#F3F4F6] tabular-nums">
+                                                    {t('b2b_faenas.offtake_col_clause')}{' '}
+                                                    {cl.clauseNumber}
+                                                </span>
+                                            )}
+                                            <span>{cl.title}</span>
+                                            {cl.obligationParty && (
+                                                <span>· {partyLabel(cl.obligationParty)}</span>
+                                            )}
+                                        </div>
+                                        <p className="text-body-main font-sans text-[#0F172A] dark:text-[#F3F4F6] leading-snug">
+                                            {cl.summary}
+                                        </p>
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+                    </section>
+                )}
+
+                {/* Acordeón Hairline: Tablas Variables (open_in_new solo en cabecera) */}
+                {visibleTables.length > 0 && (
+                    <section className="border-b border-[#E2E8F0] dark:border-[#12151C]">
+                        <div className="flex items-center justify-between gap-fib-8">
+                            <button
+                                type="button"
+                                aria-expanded={tablesOpen}
+                                onClick={() => toggleAccordion(`${cKey}_tables`)}
+                                className="flex-1 min-h-[48px] py-fib-8 bg-transparent border-0 outline-none flex items-center gap-fib-8 cursor-pointer rounded-none shadow-none text-left"
+                            >
+                                <span
+                                    aria-hidden="true"
+                                    className="material-symbols-outlined text-[20px] text-[#475569] dark:text-[#94A3B8] shrink-0"
+                                >
+                                    {tablesOpen ? 'expand_less' : 'expand_more'}
+                                </span>
+                                <h4 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8]">
+                                    {t('b2b_faenas.offtake_sec_tables')}
+                                </h4>
+                                <span className="font-mono text-data-dense font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
+                                    {visibleTables.length}
+                                </span>
+                            </button>
+                            {renderPageRefButton(contract.casSha256, firstTablePage)}
+                        </div>
+                        {tablesOpen && (
+                            <div className="space-y-fib-21 py-fib-13 border-t border-[#E2E8F0] dark:border-[#12151C]">
+                                {visibleTables.map((tbl, tIdx) => (
+                                    <div key={`${cKey}_tbl_${tIdx}`} className="space-y-fib-8">
+                                        <div className="font-mono text-data-dense font-bold uppercase text-[#0F172A] dark:text-[#F3F4F6]">
+                                            {tbl.title}
+                                        </div>
+                                        <div className="overflow-x-auto">
+                                            <table className="w-full text-left border-collapse">
+                                                {tbl.headers.length > 0 && (
+                                                    <thead>
+                                                        <tr className="border-b border-[#E2E8F0] dark:border-[#12151C] font-mono text-data-dense uppercase text-[#475569] dark:text-[#94A3B8]">
+                                                            {tbl.headers.map((h, hIdx) => (
+                                                                <th
+                                                                    key={hIdx}
+                                                                    className="py-fib-8 pr-fib-13 whitespace-nowrap"
+                                                                >
+                                                                    {h}
+                                                                </th>
+                                                            ))}
+                                                        </tr>
+                                                    </thead>
+                                                )}
+                                                <tbody className="divide-y divide-[#E2E8F0] dark:divide-[#12151C]">
+                                                    {tbl.rows.map((row, rIdx) => (
+                                                        <tr key={rIdx}>
+                                                            {row.map((cell, cellIdx) => (
+                                                                <td
+                                                                    key={cellIdx}
+                                                                    className="py-fib-13 pr-fib-13 font-mono text-body-main tabular-nums text-[#0F172A] dark:text-[#F3F4F6]"
+                                                                >
+                                                                    {cell}
+                                                                </td>
+                                                            ))}
+                                                        </tr>
+                                                    ))}
+                                                </tbody>
+                                            </table>
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+                    </section>
+                )}
+
+                {/* Acordeón Hairline: Penalidades (open_in_new solo en cabecera) */}
+                {visiblePenalties.length > 0 && (
+                    <section className="border-b border-[#E2E8F0] dark:border-[#12151C]">
+                        <div className="flex items-center justify-between gap-fib-8">
+                            <button
+                                type="button"
+                                aria-expanded={penaltiesOpen}
+                                onClick={() => toggleAccordion(`${cKey}_penalties`)}
+                                className="flex-1 min-h-[48px] py-fib-8 bg-transparent border-0 outline-none flex items-center gap-fib-8 cursor-pointer rounded-none shadow-none text-left"
+                            >
+                                <span
+                                    aria-hidden="true"
+                                    className="material-symbols-outlined text-[20px] text-[#475569] dark:text-[#94A3B8] shrink-0"
+                                >
+                                    {penaltiesOpen ? 'expand_less' : 'expand_more'}
+                                </span>
+                                <h4 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8]">
+                                    {t('b2b_faenas.offtake_sec_penalties')}
+                                </h4>
+                                <span className="font-mono text-data-dense font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
+                                    {visiblePenalties.length}
+                                </span>
+                            </button>
+                            {renderPageRefButton(contract.casSha256, firstPenaltyPage)}
+                        </div>
+                        {penaltiesOpen && (
+                            <div className="overflow-x-auto border-t border-[#E2E8F0] dark:border-[#12151C]">
+                                <table className="w-full text-left border-collapse">
+                                    <thead>
+                                        <tr className="border-b border-[#E2E8F0] dark:border-[#12151C] font-mono text-data-dense uppercase text-[#475569] dark:text-[#94A3B8]">
+                                            <th className="py-fib-8 pr-fib-13">
+                                                {t('b2b_faenas.offtake_col_trigger')}
+                                            </th>
+                                            <th className="py-fib-8">
+                                                {t('b2b_faenas.offtake_col_consequence')}
+                                            </th>
+                                        </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-[#E2E8F0] dark:divide-[#12151C]">
+                                        {visiblePenalties.map((pen, pIdx) => (
+                                            <tr key={`${cKey}_pen_${pIdx}`}>
+                                                <td className="py-fib-13 pr-fib-13 text-body-main font-medium text-[#0F172A] dark:text-[#F3F4F6]">
+                                                    {pen.trigger}
+                                                </td>
+                                                <td className="py-fib-13 text-body-main text-[#475569] dark:text-[#94A3B8]">
+                                                    {pen.consequence}
+                                                </td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        )}
+                    </section>
+                )}
+
+                {/* Entregables */}
+                {deliverables.length > 0 && (
+                    <section className="space-y-fib-8">
+                        <div className="pb-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
+                            <h4 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8]">
+                                {t('b2b_faenas.offtake_sec_deliverables')}
+                            </h4>
+                            {renderPageRefButton(
+                                contract.casSha256,
+                                deliverables.find((d) => typeof d.sourcePage === 'number' && d.sourcePage >= 1)?.sourcePage
+                            )}
+                        </div>
+                        <div className="overflow-x-auto">
+                            <table className="w-full text-left border-collapse">
+                                <thead>
+                                    <tr className="border-b border-[#E2E8F0] dark:border-[#12151C] font-mono text-data-dense uppercase text-[#475569] dark:text-[#94A3B8]">
+                                        <th className="py-fib-8 pr-fib-13">
+                                            {t('b2b_faenas.offtake_col_detail')}
+                                        </th>
+                                        <th className="py-fib-8">
+                                            {t('b2b_faenas.offtake_col_frequency')}
+                                        </th>
+                                    </tr>
+                                </thead>
+                                <tbody className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
+                                    {deliverables.map((del, dIdx) => (
+                                        <tr key={`${cKey}_del_${dIdx}`}>
+                                            <td className="py-fib-13 pr-fib-13">
+                                                <div className="text-body-main font-medium text-[#0F172A] dark:text-[#F3F4F6]">
+                                                    {del.label}
+                                                </div>
+                                                <div className="text-data-dense text-[#475569] dark:text-[#94A3B8]">
+                                                    {del.detail}
+                                                </div>
+                                            </td>
+                                            <td className="py-fib-13 font-mono text-body-main text-[#475569] dark:text-[#94A3B8] whitespace-nowrap">
+                                                {del.frequency || '—'}
+                                            </td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+                )}
+
+                {/* Obligaciones */}
+                {obligations.length > 0 && (
+                    <section className="space-y-fib-8">
+                        <div className="pb-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
+                            <h4 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8]">
+                                {t('b2b_faenas.offtake_sec_obligations')}
+                            </h4>
+                            {renderPageRefButton(
+                                contract.casSha256,
+                                obligations.find((o) => typeof o.sourcePage === 'number' && o.sourcePage >= 1)?.sourcePage
+                            )}
+                        </div>
+                        <div className="overflow-x-auto">
+                            <table className="w-full text-left border-collapse">
+                                <thead>
+                                    <tr className="border-b border-[#E2E8F0] dark:border-[#12151C] font-mono text-data-dense uppercase text-[#475569] dark:text-[#94A3B8]">
+                                        <th className="py-fib-8 pr-fib-13">
+                                            {t('b2b_faenas.offtake_col_party')}
+                                        </th>
+                                        <th className="py-fib-8">
+                                            {t('b2b_faenas.offtake_col_detail')}
+                                        </th>
+                                    </tr>
+                                </thead>
+                                <tbody className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
+                                    {obligations.map((ob, oIdx) => (
+                                        <tr key={`${cKey}_ob_${oIdx}`}>
+                                            <td className="py-fib-13 pr-fib-13 font-mono text-data-dense font-bold uppercase text-[#0F172A] dark:text-[#F3F4F6] whitespace-nowrap">
+                                                {partyLabel(ob.party)}
+                                            </td>
+                                            <td className="py-fib-13 text-body-main text-[#0F172A] dark:text-[#F3F4F6]">
+                                                {ob.summary}
+                                            </td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+                )}
+
+                {/* Fallback legacy: criticalFacts agrupado */}
+                {groupedLegacySections.length > 0 && (
+                    <div className="space-y-fib-21">
+                        {groupedLegacySections.map((group) => {
+                            const grpPage = group.items.find((f) => typeof f.sourcePage === 'number' && f.sourcePage >= 1)?.sourcePage;
+                            return (
+                                <section key={group.section} className="space-y-fib-8">
+                                    <div className="pb-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
+                                        <h4 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8]">
+                                            {group.section}
+                                        </h4>
+                                        {renderPageRefButton(contract.casSha256, grpPage)}
+                                    </div>
+                                    <div>
+                                        {group.items.map((fact, fIdx) => (
+                                            <FaenaSpecRow
+                                                key={fact.factId || `${group.section}_${fIdx}`}
+                                                label={fact.label}
+                                                value={`${fact.editedValue || fact.value}${fact.unit ? ` ${fact.unit}` : ''}`}
+                                                mono={false}
+                                                fallback={undeclaredFallback}
+                                                exception={
+                                                    fact.severity === 'CRITICAL'
+                                                        ? 'critical'
+                                                        : fact.severity === 'ATTENTION'
+                                                          ? 'attention'
+                                                          : null
+                                                }
+                                            />
+                                        ))}
+                                    </div>
+                                </section>
+                            );
+                        })}
+                    </div>
+                )}
+
+                {/* Tabla de Hitos y Vencimientos */}
+                {deadlines.length > 0 && (
+                    <section className="space-y-fib-8">
+                        <div className="pb-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
+                            <h4 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8]">
+                                {t('b2b_faenas.offtake_sec_deadlines')}
+                            </h4>
+                            {renderPageRefButton(
+                                contract.casSha256,
+                                deadlines.find((d) => typeof d.sourcePage === 'number' && d.sourcePage >= 1)?.sourcePage
+                            )}
+                        </div>
+                        <div className="overflow-x-auto">
+                            <table className="w-full text-left border-collapse">
+                                <thead>
+                                    <tr className="border-b border-[#E2E8F0] dark:border-[#12151C] font-mono text-data-dense uppercase text-[#475569] dark:text-[#94A3B8]">
+                                        <th className="py-fib-8 pr-fib-13">
+                                            {t('b2b_faenas.offtake_col_milestone')}
+                                        </th>
+                                        <th className="py-fib-8 pr-fib-13">
+                                            {t('b2b_faenas.offtake_col_consequence')}
+                                        </th>
+                                        <th className="py-fib-8 text-right">
+                                            {t('b2b_faenas.offtake_col_date')}
+                                        </th>
+                                    </tr>
+                                </thead>
+                                <tbody className="divide-y divide-[#E2E8F0] dark:divide-[#12151C]">
+                                    {deadlines.map((dl, dIdx) => {
+                                        const days = computeDaysUntilIso(dl.dueDate);
+                                        const isExpired = days !== null && days < 0;
+                                        const isSoon = days !== null && days >= 0 && days <= 30;
+                                        const isAlert = isExpired || isSoon;
+                                        return (
+                                            <tr
+                                                key={dl.deadlineId || `${cKey}_dl_${dIdx}`}
+                                                className={cn(
+                                                    'border-l-[3px]',
+                                                    isAlert
+                                                        ? 'border-l-[#C68346]'
+                                                        : 'border-l-transparent'
+                                                )}
+                                            >
+                                                <td className="py-fib-13 pl-fib-13 pr-fib-13 text-body-main font-medium text-[#0F172A] dark:text-[#F3F4F6]">
+                                                    {dl.label}
+                                                </td>
+                                                <td className="py-fib-13 pr-fib-13 text-data-dense text-[#475569] dark:text-[#94A3B8]">
+                                                    {dl.consequence}
+                                                </td>
+                                                <td
+                                                    className={cn(
+                                                        'py-fib-13 font-mono text-body-main tabular-nums whitespace-nowrap text-right text-[#0F172A] dark:text-[#F3F4F6]',
+                                                        isAlert && 'font-bold'
+                                                    )}
+                                                >
+                                                    {formatIsoToChileanDate(dl.dueDate) ||
+                                                        dl.dueDate.slice(0, 10)}
+                                                </td>
+                                            </tr>
+                                        );
+                                    })}
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+                )}
+
+                {/* Condiciones Financieras */}
+                {!hidePrivateEconomicTerms && financialTerms.length > 0 && (
+                    <section className="space-y-fib-8 pt-fib-8">
+                        <div className="pb-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
+                            <h4 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6] flex items-center gap-fib-8">
+                                <span
+                                    title={t('b2b_faenas.offtake_private_lock_aria')}
+                                    aria-label={t('b2b_faenas.offtake_private_lock_aria')}
+                                    className="material-symbols-outlined text-[18px] text-[#C68346] shrink-0"
+                                >
+                                    lock
+                                </span>
+                                <span>{t('b2b_faenas.offtake_sec_financial_terms')}</span>
+                            </h4>
+                            {renderPageRefButton(
+                                contract.casSha256,
+                                financialTerms.find((f) => typeof f.sourcePage === 'number' && f.sourcePage >= 1)?.sourcePage
+                            )}
+                        </div>
+                        <div>
+                            {financialTerms.map((ft, ftIdx) => (
+                                <FaenaSpecRow
+                                    key={`${cKey}_ft_${ftIdx}`}
+                                    label={ft.label}
+                                    value={`${ft.value}${ft.unit ? ` ${ft.unit}` : ''}${ft.notes ? ` · ${ft.notes}` : ''}`}
+                                    fallback={undeclaredFallback}
+                                    exception="attention"
+                                />
+                            ))}
+                        </div>
+                    </section>
+                )}
+
+                {/* Hechos Económicos Privados */}
+                {!hidePrivateEconomicTerms && privateFacts.length > 0 && (
+                    <section className="space-y-fib-8 pt-fib-8">
+                        <h4 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6] pb-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center gap-fib-8">
+                            <span
+                                title={t('b2b_faenas.offtake_private_lock_aria')}
+                                aria-label={t('b2b_faenas.offtake_private_lock_aria')}
+                                className="material-symbols-outlined text-[18px] text-[#C68346] shrink-0"
+                            >
+                                lock
+                            </span>
+                            <span>{t('b2b_faenas.offtake_private_terms_title')}</span>
+                        </h4>
+                        <div>
+                            {privateFacts.map((pf, pIdx) => (
+                                <FaenaSpecRow
+                                    key={pf.factId || `${cKey}_priv_${pIdx}`}
+                                    label={`${pf.section} · ${pf.label}`}
+                                    value={`${pf.editedValue || pf.value}${pf.unit ? ` ${pf.unit}` : ''}`}
+                                    fallback={undeclaredFallback}
+                                    exception="attention"
+                                />
+                            ))}
+                        </div>
+                    </section>
+                )}
+
+                {!hasAnyRenderableBody && (
+                    <p className="text-body-main font-mono text-[#64748B] dark:text-[#5A6072]">
+                        {t('core_common.pending_record', '[Pendiente de registro]')}
+                    </p>
+                )}
+            </article>
+        );
+    };
+
     return (
-        <div className="flex flex-col lg:flex-row min-h-full bg-[#FFFFFF] dark:bg-[#000000] rounded-none shadow-none">
+        <div className="flex flex-col lg:flex-row min-h-full w-full bg-[#FFFFFF] dark:bg-[#000000] text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none">
             {!readOnly && onUploadOfftakePdf && (
                 <input
                     ref={fileInputRef}
@@ -388,16 +1178,18 @@ export const FaenaPoderesCompraTab: React.FC<FaenaPoderesCompraTabProps> = ({
                 />
             )}
 
-            {/* 61.8% COLUMNA PRINCIPAL: INFORME TÉCNICO ADAPTATIVO POR CONTRATO */}
-            <div className="w-full lg:w-[61.8%] min-w-0 p-fib-21 lg:p-fib-34 space-y-fib-21">
-                <header className="pb-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] flex flex-wrap items-center justify-between gap-fib-13">
+            {/* 61.8% COLUMNA PRINCIPAL: VISTA ALL = 1 FILA RESUMEN POR CONTRATO · INDIVIDUAL = INFORME ADAPTATIVO */}
+            <div className="w-full lg:w-[61.8%] min-w-0 px-fib-13 sm:px-fib-21 py-fib-21 space-y-fib-21">
+                <header className="pb-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-13">
                     <h2 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
                         {t('b2b_faenas.offtake_sec_title')}
                     </h2>
-                    {offtakeContracts.length > 0 && compactUploadControls}
+                    <span className="font-mono text-data-dense font-bold tabular-nums text-[#475569] dark:text-[#94A3B8]">
+                        {offtakeContracts.length}
+                    </span>
                 </header>
 
-                {uploading && (
+                {isBusy && (
                     <M3LinearProgress indeterminate ariaLabel={t('b2b_faenas.reg_digesting')} />
                 )}
 
@@ -407,59 +1199,22 @@ export const FaenaPoderesCompraTab: React.FC<FaenaPoderesCompraTabProps> = ({
                     </div>
                 )}
 
-                {/* Alertas por excepción (vencimiento / exceso de capacidad SERNAGEOMIN) */}
-                {(earliestHasException || quotaExceedsTpm) && (
-                    <div className="space-y-fib-8">
-                        {earliestHasException && earliestFormatted && (
-                            <div
-                                role="alert"
-                                className="pl-fib-13 py-fib-13 border-l-[3px] border-l-[#C68346] border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center gap-fib-8 font-mono text-body-main text-[#0F172A] dark:text-[#F3F4F6]"
-                            >
-                                <span
-                                    aria-hidden="true"
-                                    className="material-symbols-outlined text-[20px] shrink-0 text-[#C68346]"
-                                >
-                                    warning
-                                </span>
-                                <span>
-                                    {earliestIsExpired
-                                        ? t('b2b_faenas.offtake_expiry_expired_banner', {
-                                              date: earliestFormatted,
-                                          })
-                                        : t('b2b_faenas.offtake_expiry_soon_banner', {
-                                              days: earliestDaysRemaining ?? 0,
-                                              date: earliestFormatted,
-                                          })}
-                                </span>
-                            </div>
-                        )}
-                        {quotaExceedsTpm &&
-                            summaryStats.totalTms !== null &&
-                            sernaTpm !== null && (
-                                <div
-                                    role="alert"
-                                    className="pl-fib-13 py-fib-13 border-l-[3px] border-l-[#C68346] border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center gap-fib-8 font-mono text-body-main text-[#0F172A] dark:text-[#F3F4F6]"
-                                >
-                                    <span
-                                        aria-hidden="true"
-                                        className="material-symbols-outlined text-[20px] shrink-0 text-[#C68346]"
-                                    >
-                                        warning
-                                    </span>
-                                    <span>
-                                        {t('b2b_faenas.offtake_quota_exceeds_banner', {
-                                            quota: formatNum(summaryStats.totalTms),
-                                            unit: t('b2b_faenas.unit_tms_month'),
-                                            tpm: formatNum(sernaTpm),
-                                            tpmUnit: t('b2b_faenas.unit_t_month'),
-                                        })}
-                                    </span>
-                                </div>
-                            )}
+                {singleExceptionLine && (
+                    <div
+                        role="alert"
+                        className="pl-fib-13 py-fib-13 border-l-[3px] border-l-[#C68346] border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center gap-fib-8 font-mono text-body-main font-semibold text-[#0F172A] dark:text-[#F3F4F6]"
+                    >
+                        <span
+                            aria-hidden="true"
+                            className="material-symbols-outlined text-[20px] shrink-0 text-[#C68346]"
+                        >
+                            warning
+                        </span>
+                        <span>{singleExceptionLine}</span>
                     </div>
                 )}
 
-                {/* Selector 1:N hairline con desambiguación por modalidad/archivo */}
+                {/* Selector 1:N hairline */}
                 {offtakeContracts.length > 1 && (
                     <div
                         role="tablist"
@@ -509,16 +1264,20 @@ export const FaenaPoderesCompraTab: React.FC<FaenaPoderesCompraTabProps> = ({
                     </div>
                 )}
 
-                {/* Estado vacío */}
                 {offtakeContracts.length === 0 ? (
                     <FaenaEmptyPillarState
-                        message={t('b2b_faenas.offtake_empty_state')}
-                        readOnly={true}
-                        extraAction={compactUploadControls || undefined}
+                        message={t('core_common.pending_record', '[Pendiente de registro]')}
+                        readOnly
                     />
+                ) : selectedContract ? (
+                    renderContractDetail(
+                        selectedContract,
+                        selectedContract.digestId || selectedContract.casSha256
+                    )
                 ) : (
-                    <div className="space-y-fib-34">
-                        {visibleContracts.map((contract, cIdx) => {
+                    /* Vista ALL: 1 fila resumen por contrato */
+                    <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
+                        {offtakeContracts.map((contract, cIdx) => {
                             const cKey = contract.digestId || `${contract.casSha256}_${cIdx}`;
                             const isMaquila = contract.documentCategory === 'MAQUILA_AGREEMENT';
                             const displayTitle =
@@ -528,108 +1287,69 @@ export const FaenaPoderesCompraTab: React.FC<FaenaPoderesCompraTabProps> = ({
                                 (isMaquila
                                     ? t('b2b_faenas.offtake_cat_maquila')
                                     : t('b2b_faenas.offtake_cat_sale'));
-
-                            const eff = contract.effectiveDates;
-                            const hasEffectiveDates = Boolean(
-                                eff?.signedAt || eff?.startsAt || eff?.endsAt || eff?.renewalClause
-                            );
-
-                            const visibleDynamicSections = (contract.dynamicSections || [])
-                                .filter((sec) =>
-                                    hidePrivateEconomicTerms ? !isPrivateEconomicSection(sec) : true
-                                )
-                                .map((sec) => ({
-                                    ...sec,
-                                    items: (sec.items || []).filter((it) =>
-                                        hidePrivateEconomicTerms
-                                            ? !isPrivateCommercialFact(it)
-                                            : true
-                                    ),
-                                }))
-                                .filter((sec) => sec.items.length > 0);
-
-                            const visibleKeyClauses = (contract.keyClauses || []).filter((cl) => {
-                                if (!hidePrivateEconomicTerms) return true;
-                                if (cl.isPrivateEconomic) return false;
-                                return !isPrivateEconomicText(`${cl.title} ${cl.summary}`);
-                            });
-
-                            const visibleTables = (contract.tables || []).filter((tbl) => {
-                                if (!hidePrivateEconomicTerms) return true;
-                                if (tbl.isPrivateEconomic) return false;
-                                return !isPrivateEconomicText(tbl.title);
-                            });
-
-                            const deliverables = contract.deliverables || [];
-                            const obligations = contract.obligations || [];
-
-                            const visiblePenalties = (contract.penalties || []).filter((pen) => {
-                                if (!hidePrivateEconomicTerms) return true;
-                                if (pen.isPrivateEconomic) return false;
-                                return !isPrivateEconomicText(`${pen.trigger} ${pen.consequence}`);
-                            });
-
-                            const financialTerms = hidePrivateEconomicTerms
-                                ? []
-                                : contract.financialTerms || [];
-
-                            const deadlines: DynamicExtractedDeadline[] =
-                                contract.extractedDeadlines || [];
-
-                            const hasAdaptiveBody =
-                                visibleDynamicSections.length > 0 ||
-                                visibleKeyClauses.length > 0 ||
-                                visibleTables.length > 0 ||
-                                deliverables.length > 0 ||
-                                obligations.length > 0 ||
-                                visiblePenalties.length > 0;
-
-                            // Fallback limpio a criticalFacts agrupados por sección para docs legacy
-                            const safeLegacyFacts = (contract.criticalFacts || []).filter((f) =>
-                                hidePrivateEconomicTerms ? !isPrivateCommercialFact(f) : true
-                            );
-                            const groupedLegacySections = !hasAdaptiveBody
-                                ? groupFactsBySection(safeLegacyFacts, defaultSectionLabel)
-                                : [];
-
-                            const privateFacts = findMatchingPrivateFacts(contract);
-                            const hasAnyRenderableBody =
-                                hasEffectiveDates ||
-                                hasAdaptiveBody ||
-                                groupedLegacySections.length > 0 ||
-                                deadlines.length > 0 ||
-                                financialTerms.length > 0 ||
-                                privateFacts.length > 0;
+                            const endIso = contract.effectiveDates?.endsAt || null;
+                            const endDays = computeDaysUntilIso(endIso);
+                            const isExpired = endDays !== null && endDays < 0;
+                            const isSoon = endDays !== null && endDays >= 0 && endDays <= 30;
+                            const limitExceeded =
+                                typeof contract.monthlyVolumeLimitTms === 'number' &&
+                                typeof sernaTpm === 'number' &&
+                                sernaTpm > 0 &&
+                                contract.monthlyVolumeLimitTms > sernaTpm;
+                            const hasRowException = isExpired || isSoon || limitExceeded;
 
                             return (
-                                <article
+                                <div
                                     key={cKey}
-                                    className="space-y-fib-21 pb-fib-21 border-b border-[#E2E8F0] dark:border-[#12151C]"
+                                    className={cn(
+                                        'pl-fib-13 py-fib-13 border-l-[3px] flex items-center justify-between gap-fib-13',
+                                        hasRowException
+                                            ? 'border-l-[#C68346]'
+                                            : 'border-l-transparent'
+                                    )}
                                 >
-                                    {/* Encabezado plano hairline */}
-                                    <header className="pb-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-13">
-                                        <div className="min-w-0 space-y-[4px]">
-                                            <div className="font-mono text-data-dense uppercase text-[#475569] dark:text-[#94A3B8]">
-                                                {typeBadge} · {contract.modality}
-                                            </div>
-                                            <h3 className="text-h2-section font-semibold text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                                    <div className="min-w-0 flex-1 space-y-[4px]">
+                                        <div className="flex flex-wrap items-center gap-x-fib-13 gap-y-[2px]">
+                                            <span className="text-body-main font-semibold text-[#0F172A] dark:text-[#F3F4F6] truncate">
                                                 {displayTitle}
-                                            </h3>
-                                            {contract.contractTitle?.trim() &&
-                                                contract.buyerEntityName &&
-                                                contract.contractTitle.trim() !==
-                                                    contract.buyerEntityName.trim() && (
-                                                    <div className="font-mono text-data-dense text-[#475569] dark:text-[#94A3B8] truncate">
-                                                        {contract.buyerEntityName}
-                                                    </div>
-                                                )}
-                                            {contract.originalFilename && (
-                                                <div className="font-mono text-data-dense text-[#64748B] dark:text-[#5A6072] truncate">
-                                                    {contract.originalFilename}
-                                                </div>
+                                            </span>
+                                            <span className="font-mono text-data-dense uppercase text-[#475569] dark:text-[#94A3B8]">
+                                                {typeBadge}
+                                            </span>
+                                            {typeof contract.monthlyVolumeLimitTms === 'number' && (
+                                                <span
+                                                    className={cn(
+                                                        'font-mono text-data-dense tabular-nums',
+                                                        limitExceeded
+                                                            ? 'text-[#C68346] font-bold'
+                                                            : 'text-[#0F172A] dark:text-[#F3F4F6]'
+                                                    )}
+                                                >
+                                                    {formatNum(contract.monthlyVolumeLimitTms)}{' '}
+                                                    {t('b2b_faenas.unit_tms_month')}
+                                                </span>
+                                            )}
+                                            {endIso && (
+                                                <span
+                                                    className={cn(
+                                                        'font-mono text-data-dense tabular-nums',
+                                                        isExpired || isSoon
+                                                            ? 'text-[#C68346] font-bold'
+                                                            : 'text-[#475569] dark:text-[#94A3B8]'
+                                                    )}
+                                                >
+                                                    {formatIsoToChileanDate(endIso) ||
+                                                        endIso.slice(0, 10)}
+                                                </span>
                                             )}
                                         </div>
-
+                                        {contract.documentSummary?.trim() && (
+                                            <p className="text-data-dense font-sans text-[#475569] dark:text-[#94A3B8] truncate">
+                                                {contract.documentSummary.trim()}
+                                            </p>
+                                        )}
+                                    </div>
+                                    <div className="flex items-center gap-[4px] shrink-0">
                                         <button
                                             type="button"
                                             onClick={() =>
@@ -637,577 +1357,38 @@ export const FaenaPoderesCompraTab: React.FC<FaenaPoderesCompraTabProps> = ({
                                             }
                                             title={t('b2b_faenas.btn_open_pdf')}
                                             aria-label={`${t('b2b_faenas.btn_open_pdf')}: ${displayTitle}`}
-                                            className={FLAT_ICON_BTN}
+                                            className={cn(FLAT_ICON_BTN, 'text-[#00AEEF]')}
                                         >
-                                            <span className="material-symbols-outlined text-[22px] text-[#00AEEF]">
+                                            <span className="material-symbols-outlined text-[22px]">
                                                 picture_as_pdf
                                             </span>
                                         </button>
-                                    </header>
-
-                                    {/* Vigencia Contractual (si existe) */}
-                                    {hasEffectiveDates && eff && (
-                                        <section className="space-y-fib-8">
-                                            <h4 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8] pb-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C]">
-                                                {t('b2b_faenas.offtake_effective_dates')}
-                                            </h4>
-                                            <div>
-                                                {eff.signedAt && (
-                                                    <FaenaSpecRow
-                                                        label={t('b2b_faenas.offtake_signed_at')}
-                                                        value={
-                                                            formatIsoToChileanDate(eff.signedAt) ||
-                                                            eff.signedAt.slice(0, 10)
-                                                        }
-                                                    />
-                                                )}
-                                                {(eff.startsAt || eff.endsAt) && (
-                                                    <FaenaSpecRow
-                                                        label={t('b2b_faenas.field_contract_validity')}
-                                                        value={
-                                                            [
-                                                                eff.startsAt
-                                                                    ? formatIsoToChileanDate(
-                                                                          eff.startsAt
-                                                                      ) || eff.startsAt.slice(0, 10)
-                                                                    : null,
-                                                                eff.endsAt
-                                                                    ? formatIsoToChileanDate(
-                                                                          eff.endsAt
-                                                                      ) || eff.endsAt.slice(0, 10)
-                                                                    : null,
-                                                            ]
-                                                                .filter(Boolean)
-                                                                .join(' ➔ ') || null
-                                                        }
-                                                    />
-                                                )}
-                                                {eff.renewalClause && (
-                                                    <FaenaSpecRow
-                                                        label={t('b2b_faenas.offtake_renewal_clause')}
-                                                        value={eff.renewalClause}
-                                                        mono={false}
-                                                    />
-                                                )}
-                                            </div>
-                                        </section>
-                                    )}
-
-                                    {/* Secciones Dinámicas Adaptativas */}
-                                    {visibleDynamicSections.length > 0 && (
-                                        <div className="space-y-fib-21">
-                                            {visibleDynamicSections.map((sec) => (
-                                                <section key={sec.sectionId} className="space-y-fib-8">
-                                                    <div className="pb-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
-                                                        <h4 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8]">
-                                                            {sec.heading}
-                                                        </h4>
-                                                        {renderPageRefButton(
-                                                            contract.casSha256,
-                                                            sec.evidenceRef?.sourcePage
-                                                        )}
-                                                    </div>
-                                                    <div>
-                                                        {sec.items.map((fact, fIdx) => (
-                                                            <FaenaSpecRow
-                                                                key={
-                                                                    fact.factId ||
-                                                                    `${sec.sectionId}_${fIdx}`
-                                                                }
-                                                                label={fact.label}
-                                                                value={`${fact.editedValue || fact.value}${fact.unit ? ` ${fact.unit}` : ''}`}
-                                                                mono={false}
-                                                                fallback={undeclaredFallback}
-                                                                exception={
-                                                                    fact.severity === 'CRITICAL'
-                                                                        ? 'critical'
-                                                                        : fact.severity ===
-                                                                            'ATTENTION'
-                                                                          ? 'attention'
-                                                                          : null
-                                                                }
-                                                                action={renderPageRefButton(
-                                                                    contract.casSha256,
-                                                                    fact.sourcePage
-                                                                )}
-                                                            />
-                                                        ))}
-                                                    </div>
-                                                </section>
-                                            ))}
-                                        </div>
-                                    )}
-
-                                    {/* Cláusulas Clave */}
-                                    {visibleKeyClauses.length > 0 && (
-                                        <section className="space-y-fib-8">
-                                            <h4 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8] pb-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C]">
-                                                {t('b2b_faenas.offtake_sec_clauses')}
-                                            </h4>
-                                            <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
-                                                {visibleKeyClauses.map((cl, clIdx) => (
-                                                    <div
-                                                        key={`${cKey}_cl_${clIdx}`}
-                                                        className="py-fib-13 flex items-start justify-between gap-fib-13"
-                                                    >
-                                                        <div className="min-w-0 space-y-[4px]">
-                                                            <div className="flex flex-wrap items-baseline gap-x-fib-8 font-mono text-data-dense uppercase text-[#475569] dark:text-[#94A3B8]">
-                                                                {cl.clauseNumber && (
-                                                                    <span className="font-bold text-[#0F172A] dark:text-[#F3F4F6] tabular-nums">
-                                                                        {t('b2b_faenas.offtake_col_clause')}{' '}
-                                                                        {cl.clauseNumber}
-                                                                    </span>
-                                                                )}
-                                                                <span>{cl.title}</span>
-                                                                {cl.obligationParty && (
-                                                                    <span>
-                                                                        · {partyLabel(cl.obligationParty)}
-                                                                    </span>
-                                                                )}
-                                                            </div>
-                                                            <p className="text-body-main font-sans text-[#0F172A] dark:text-[#F3F4F6] leading-snug">
-                                                                {cl.summary}
-                                                            </p>
-                                                        </div>
-                                                        {renderPageRefButton(
-                                                            contract.casSha256,
-                                                            cl.sourcePage
-                                                        )}
-                                                    </div>
-                                                ))}
-                                            </div>
-                                        </section>
-                                    )}
-
-                                    {/* Tablas / Matrices Variables */}
-                                    {visibleTables.length > 0 && (
-                                        <section className="space-y-fib-21">
-                                            <h4 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8] pb-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C]">
-                                                {t('b2b_faenas.offtake_sec_tables')}
-                                            </h4>
-                                            {visibleTables.map((tbl, tIdx) => (
-                                                <div key={`${cKey}_tbl_${tIdx}`} className="space-y-fib-8">
-                                                    <div className="flex items-center justify-between gap-fib-8">
-                                                        <div className="font-mono text-data-dense font-bold uppercase text-[#0F172A] dark:text-[#F3F4F6]">
-                                                            {tbl.title}
-                                                        </div>
-                                                        {renderPageRefButton(
-                                                            contract.casSha256,
-                                                            tbl.sourcePage
-                                                        )}
-                                                    </div>
-                                                    <div className="overflow-x-auto">
-                                                        <table className="w-full text-left border-collapse">
-                                                            {tbl.headers.length > 0 && (
-                                                                <thead>
-                                                                    <tr className="border-b border-[#E2E8F0] dark:border-[#12151C] font-mono text-data-dense uppercase text-[#475569] dark:text-[#94A3B8]">
-                                                                        {tbl.headers.map((h, hIdx) => (
-                                                                            <th
-                                                                                key={hIdx}
-                                                                                className="py-fib-8 pr-fib-13 whitespace-nowrap"
-                                                                            >
-                                                                                {h}
-                                                                            </th>
-                                                                        ))}
-                                                                    </tr>
-                                                                </thead>
-                                                            )}
-                                                            <tbody className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
-                                                                {tbl.rows.map((row, rIdx) => (
-                                                                    <tr key={rIdx}>
-                                                                        {row.map((cell, cellIdx) => (
-                                                                            <td
-                                                                                key={cellIdx}
-                                                                                className="py-fib-13 pr-fib-13 font-mono text-body-main tabular-nums text-[#0F172A] dark:text-[#F3F4F6]"
-                                                                            >
-                                                                                {cell}
-                                                                            </td>
-                                                                        ))}
-                                                                    </tr>
-                                                                ))}
-                                                            </tbody>
-                                                        </table>
-                                                    </div>
-                                                </div>
-                                            ))}
-                                        </section>
-                                    )}
-
-                                    {/* Entregables */}
-                                    {deliverables.length > 0 && (
-                                        <section className="space-y-fib-8">
-                                            <h4 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8] pb-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C]">
-                                                {t('b2b_faenas.offtake_sec_deliverables')}
-                                            </h4>
-                                            <div className="overflow-x-auto">
-                                                <table className="w-full text-left border-collapse">
-                                                    <thead>
-                                                        <tr className="border-b border-[#E2E8F0] dark:border-[#12151C] font-mono text-data-dense uppercase text-[#475569] dark:text-[#94A3B8]">
-                                                            <th className="py-fib-8 pr-fib-13">
-                                                                {t('b2b_faenas.offtake_col_detail')}
-                                                            </th>
-                                                            <th className="py-fib-8 pr-fib-13">
-                                                                {t('b2b_faenas.offtake_col_frequency')}
-                                                            </th>
-                                                            <th className="py-fib-8 text-right">
-                                                                {t('b2b_faenas.offtake_col_source')}
-                                                            </th>
-                                                        </tr>
-                                                    </thead>
-                                                    <tbody className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
-                                                        {deliverables.map((del, dIdx) => (
-                                                            <tr key={`${cKey}_del_${dIdx}`}>
-                                                                <td className="py-fib-13 pr-fib-13">
-                                                                    <div className="text-body-main font-medium text-[#0F172A] dark:text-[#F3F4F6]">
-                                                                        {del.label}
-                                                                    </div>
-                                                                    <div className="text-data-dense text-[#475569] dark:text-[#94A3B8]">
-                                                                        {del.detail}
-                                                                    </div>
-                                                                </td>
-                                                                <td className="py-fib-13 pr-fib-13 font-mono text-body-main text-[#475569] dark:text-[#94A3B8] whitespace-nowrap">
-                                                                    {del.frequency || '—'}
-                                                                </td>
-                                                                <td className="py-fib-8 text-right whitespace-nowrap">
-                                                                    {renderPageRefButton(
-                                                                        contract.casSha256,
-                                                                        del.sourcePage
-                                                                    )}
-                                                                </td>
-                                                            </tr>
-                                                        ))}
-                                                    </tbody>
-                                                </table>
-                                            </div>
-                                        </section>
-                                    )}
-
-                                    {/* Obligaciones */}
-                                    {obligations.length > 0 && (
-                                        <section className="space-y-fib-8">
-                                            <h4 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8] pb-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C]">
-                                                {t('b2b_faenas.offtake_sec_obligations')}
-                                            </h4>
-                                            <div className="overflow-x-auto">
-                                                <table className="w-full text-left border-collapse">
-                                                    <thead>
-                                                        <tr className="border-b border-[#E2E8F0] dark:border-[#12151C] font-mono text-data-dense uppercase text-[#475569] dark:text-[#94A3B8]">
-                                                            <th className="py-fib-8 pr-fib-13">
-                                                                {t('b2b_faenas.offtake_col_party')}
-                                                            </th>
-                                                            <th className="py-fib-8 pr-fib-13">
-                                                                {t('b2b_faenas.offtake_col_detail')}
-                                                            </th>
-                                                            <th className="py-fib-8 text-right">
-                                                                {t('b2b_faenas.offtake_col_source')}
-                                                            </th>
-                                                        </tr>
-                                                    </thead>
-                                                    <tbody className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
-                                                        {obligations.map((ob, oIdx) => (
-                                                            <tr key={`${cKey}_ob_${oIdx}`}>
-                                                                <td className="py-fib-13 pr-fib-13 font-mono text-data-dense font-bold uppercase text-[#0F172A] dark:text-[#F3F4F6] whitespace-nowrap">
-                                                                    {partyLabel(ob.party)}
-                                                                </td>
-                                                                <td className="py-fib-13 pr-fib-13 text-body-main text-[#0F172A] dark:text-[#F3F4F6]">
-                                                                    {ob.summary}
-                                                                </td>
-                                                                <td className="py-fib-8 text-right whitespace-nowrap">
-                                                                    {renderPageRefButton(
-                                                                        contract.casSha256,
-                                                                        ob.sourcePage
-                                                                    )}
-                                                                </td>
-                                                            </tr>
-                                                        ))}
-                                                    </tbody>
-                                                </table>
-                                            </div>
-                                        </section>
-                                    )}
-
-                                    {/* Penalidades */}
-                                    {visiblePenalties.length > 0 && (
-                                        <section className="space-y-fib-8">
-                                            <h4 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8] pb-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C]">
-                                                {t('b2b_faenas.offtake_sec_penalties')}
-                                            </h4>
-                                            <div className="overflow-x-auto">
-                                                <table className="w-full text-left border-collapse">
-                                                    <thead>
-                                                        <tr className="border-b border-[#E2E8F0] dark:border-[#12151C] font-mono text-data-dense uppercase text-[#475569] dark:text-[#94A3B8]">
-                                                            <th className="py-fib-8 pr-fib-13">
-                                                                {t('b2b_faenas.offtake_col_trigger')}
-                                                            </th>
-                                                            <th className="py-fib-8 pr-fib-13">
-                                                                {t('b2b_faenas.offtake_col_consequence')}
-                                                            </th>
-                                                            <th className="py-fib-8 text-right">
-                                                                {t('b2b_faenas.offtake_col_source')}
-                                                            </th>
-                                                        </tr>
-                                                    </thead>
-                                                    <tbody className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
-                                                        {visiblePenalties.map((pen, pIdx) => (
-                                                            <tr key={`${cKey}_pen_${pIdx}`}>
-                                                                <td className="py-fib-13 pr-fib-13 text-body-main font-medium text-[#0F172A] dark:text-[#F3F4F6]">
-                                                                    {pen.trigger}
-                                                                </td>
-                                                                <td className="py-fib-13 pr-fib-13 text-body-main text-[#475569] dark:text-[#94A3B8]">
-                                                                    {pen.consequence}
-                                                                </td>
-                                                                <td className="py-fib-8 text-right whitespace-nowrap">
-                                                                    {renderPageRefButton(
-                                                                        contract.casSha256,
-                                                                        pen.sourcePage
-                                                                    )}
-                                                                </td>
-                                                            </tr>
-                                                        ))}
-                                                    </tbody>
-                                                </table>
-                                            </div>
-                                        </section>
-                                    )}
-
-                                    {/* Fallback legacy: criticalFacts agrupado por sección (ej. docs Paloma) */}
-                                    {groupedLegacySections.length > 0 && (
-                                        <div className="space-y-fib-21">
-                                            {groupedLegacySections.map((group) => (
-                                                <section
-                                                    key={group.section}
-                                                    className="space-y-fib-8"
-                                                >
-                                                    <h4 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8] pb-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C]">
-                                                        {group.section}
-                                                    </h4>
-                                                    <div>
-                                                        {group.items.map((fact, fIdx) => (
-                                                            <FaenaSpecRow
-                                                                key={
-                                                                    fact.factId ||
-                                                                    `${group.section}_${fIdx}`
-                                                                }
-                                                                label={fact.label}
-                                                                value={`${fact.editedValue || fact.value}${fact.unit ? ` ${fact.unit}` : ''}`}
-                                                                mono={false}
-                                                                fallback={undeclaredFallback}
-                                                                exception={
-                                                                    fact.severity === 'CRITICAL'
-                                                                        ? 'critical'
-                                                                        : fact.severity ===
-                                                                            'ATTENTION'
-                                                                          ? 'attention'
-                                                                          : null
-                                                                }
-                                                                action={renderPageRefButton(
-                                                                    contract.casSha256,
-                                                                    fact.sourcePage
-                                                                )}
-                                                            />
-                                                        ))}
-                                                    </div>
-                                                </section>
-                                            ))}
-                                        </div>
-                                    )}
-
-                                    {/* Tabla de Hitos y Vencimientos */}
-                                    {deadlines.length > 0 && (
-                                        <section className="space-y-fib-8">
-                                            <h4 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8] pb-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C]">
-                                                {t('b2b_faenas.offtake_sec_deadlines')}
-                                            </h4>
-                                            <div className="overflow-x-auto">
-                                                <table className="w-full text-left border-collapse">
-                                                    <thead>
-                                                        <tr className="border-b border-[#E2E8F0] dark:border-[#12151C] font-mono text-data-dense uppercase text-[#475569] dark:text-[#94A3B8]">
-                                                            <th className="py-fib-8 pr-fib-13">
-                                                                {t(
-                                                                    'b2b_faenas.offtake_col_milestone'
-                                                                )}
-                                                            </th>
-                                                            <th className="py-fib-8 pr-fib-13">
-                                                                {t(
-                                                                    'b2b_faenas.offtake_col_consequence'
-                                                                )}
-                                                            </th>
-                                                            <th className="py-fib-8 pr-fib-13">
-                                                                {t('b2b_faenas.offtake_col_date')}
-                                                            </th>
-                                                            <th className="py-fib-8 text-right">
-                                                                {t('b2b_faenas.offtake_col_source')}
-                                                            </th>
-                                                        </tr>
-                                                    </thead>
-                                                    <tbody className="divide-y divide-[#E2E8F0] dark:divide-[#12151C]">
-                                                        {deadlines.map((dl, dIdx) => {
-                                                            const days = computeDaysUntilIso(
-                                                                dl.dueDate
-                                                            );
-                                                            const isExpired =
-                                                                days !== null && days < 0;
-                                                            const isSoon =
-                                                                days !== null &&
-                                                                days >= 0 &&
-                                                                days <= 30;
-                                                            const isAlert = isExpired || isSoon;
-                                                            return (
-                                                                <tr
-                                                                    key={
-                                                                        dl.deadlineId ||
-                                                                        `${cKey}_dl_${dIdx}`
-                                                                    }
-                                                                    className={cn(
-                                                                        'border-l-[3px]',
-                                                                        isAlert
-                                                                            ? 'border-l-[#C68346]'
-                                                                            : 'border-l-transparent'
-                                                                    )}
-                                                                >
-                                                                    <td className="py-fib-13 pl-fib-13 pr-fib-13 text-body-main font-medium text-[#0F172A] dark:text-[#F3F4F6]">
-                                                                        {dl.label}
-                                                                    </td>
-                                                                    <td className="py-fib-13 pr-fib-13 text-data-dense text-[#475569] dark:text-[#94A3B8]">
-                                                                        {dl.consequence}
-                                                                    </td>
-                                                                    <td
-                                                                        className={cn(
-                                                                            'py-fib-13 pr-fib-13 font-mono text-body-main tabular-nums whitespace-nowrap text-[#0F172A] dark:text-[#F3F4F6]',
-                                                                            isAlert && 'font-bold'
-                                                                        )}
-                                                                    >
-                                                                        {formatIsoToChileanDate(
-                                                                            dl.dueDate
-                                                                        ) ||
-                                                                            dl.dueDate.slice(0, 10)}
-                                                                        {isExpired &&
-                                                                            days !== null && (
-                                                                                <span className="ml-fib-8 text-data-dense text-[#475569] dark:text-[#94A3B8]">
-                                                                                    (
-                                                                                    {t(
-                                                                                        'b2b_faenas.days_overdue',
-                                                                                        {
-                                                                                            days: Math.abs(
-                                                                                                days
-                                                                                            ),
-                                                                                        }
-                                                                                    )}
-                                                                                    )
-                                                                                </span>
-                                                                            )}
-                                                                        {isSoon &&
-                                                                            days !== null && (
-                                                                                <span className="ml-fib-8 text-data-dense text-[#475569] dark:text-[#94A3B8]">
-                                                                                    (
-                                                                                    {t(
-                                                                                        'b2b_faenas.days_remaining',
-                                                                                        { days }
-                                                                                    )}
-                                                                                    )
-                                                                                </span>
-                                                                            )}
-                                                                    </td>
-                                                                    <td className="py-fib-8 text-right whitespace-nowrap">
-                                                                        {renderPageRefButton(
-                                                                            contract.casSha256,
-                                                                            dl.sourcePage
-                                                                        )}
-                                                                    </td>
-                                                                </tr>
-                                                            );
-                                                        })}
-                                                    </tbody>
-                                                </table>
-                                            </div>
-                                        </section>
-                                    )}
-
-                                    {/* Condiciones Financieras (solo cuando !hidePrivateEconomicTerms && > 0) */}
-                                    {!hidePrivateEconomicTerms && financialTerms.length > 0 && (
-                                        <section className="space-y-fib-8 pt-fib-8">
-                                            <h4 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6] pb-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center gap-fib-8">
-                                                <span
-                                                    title={t('b2b_faenas.offtake_private_lock_aria')}
-                                                    aria-label={t(
-                                                        'b2b_faenas.offtake_private_lock_aria'
-                                                    )}
-                                                    className="material-symbols-outlined text-[18px] text-[#C68346] shrink-0"
-                                                >
-                                                    lock
-                                                </span>
-                                                <span>
-                                                    {t('b2b_faenas.offtake_sec_financial_terms')}
-                                                </span>
-                                            </h4>
-                                            <div>
-                                                {financialTerms.map((ft, ftIdx) => (
-                                                    <FaenaSpecRow
-                                                        key={`${cKey}_ft_${ftIdx}`}
-                                                        label={ft.label}
-                                                        value={`${ft.value}${ft.unit ? ` ${ft.unit}` : ''}${ft.notes ? ` · ${ft.notes}` : ''}`}
-                                                        fallback={undeclaredFallback}
-                                                        exception="attention"
-                                                        action={renderPageRefButton(
-                                                            contract.casSha256,
-                                                            ft.sourcePage
-                                                        )}
-                                                    />
-                                                ))}
-                                            </div>
-                                        </section>
-                                    )}
-
-                                    {/* Hechos Económicos Privados desde legal_private (cuando existan) */}
-                                    {!hidePrivateEconomicTerms && privateFacts.length > 0 && (
-                                        <section className="space-y-fib-8 pt-fib-8">
-                                            <h4 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6] pb-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center gap-fib-8">
-                                                <span
-                                                    title={t('b2b_faenas.offtake_private_lock_aria')}
-                                                    aria-label={t(
-                                                        'b2b_faenas.offtake_private_lock_aria'
-                                                    )}
-                                                    className="material-symbols-outlined text-[18px] text-[#C68346] shrink-0"
-                                                >
-                                                    lock
-                                                </span>
-                                                <span>
-                                                    {t('b2b_faenas.offtake_private_terms_title')}
-                                                </span>
-                                            </h4>
-                                            <div>
-                                                {privateFacts.map((pf, pIdx) => (
-                                                    <FaenaSpecRow
-                                                        key={pf.factId || `${cKey}_priv_${pIdx}`}
-                                                        label={`${pf.section} · ${pf.label}`}
-                                                        value={`${pf.editedValue || pf.value}${pf.unit ? ` ${pf.unit}` : ''}`}
-                                                        fallback={undeclaredFallback}
-                                                        exception="attention"
-                                                        action={renderPageRefButton(
-                                                            contract.casSha256,
-                                                            pf.sourcePage
-                                                        )}
-                                                    />
-                                                ))}
-                                            </div>
-                                        </section>
-                                    )}
-
-                                    {!hasAnyRenderableBody && (
-                                        <p className="text-body-main font-mono text-[#64748B] dark:text-[#5A6072]">
-                                            {undeclaredFallback}
-                                        </p>
-                                    )}
-                                </article>
+                                        <button
+                                            type="button"
+                                            onClick={() => setSelectedContractKey(cKey)}
+                                            title={t('b2b_faenas.offtake_view_detail_aria', {
+                                                name: displayTitle,
+                                                defaultValue: `Ver informe de ${displayTitle}`,
+                                            })}
+                                            aria-label={t('b2b_faenas.offtake_view_detail_aria', {
+                                                name: displayTitle,
+                                                defaultValue: `Ver informe de ${displayTitle}`,
+                                            })}
+                                            className={FLAT_ICON_BTN}
+                                        >
+                                            <span className="material-symbols-outlined text-[22px]">
+                                                arrow_forward
+                                            </span>
+                                        </button>
+                                    </div>
+                                </div>
                             );
                         })}
 
-                        {/* Registros económicos privados adicionales si aplica */}
                         {!hidePrivateEconomicTerms &&
-                            selectedContractKey === 'ALL' &&
                             unmatchedPrivateRecords.map((rec) => (
-                                <section key={rec.recordId} className="space-y-fib-8">
-                                    <h4 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6] pb-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center gap-fib-8">
+                                <div key={rec.recordId} className="pt-fib-13 space-y-fib-8">
+                                    <h4 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6] flex items-center gap-fib-8">
                                         <span
                                             title={t('b2b_faenas.offtake_private_lock_aria')}
                                             aria-label={t('b2b_faenas.offtake_private_lock_aria')}
@@ -1228,25 +1409,215 @@ export const FaenaPoderesCompraTab: React.FC<FaenaPoderesCompraTabProps> = ({
                                                 value={`${pf.editedValue || pf.value}${pf.unit ? ` ${pf.unit}` : ''}`}
                                                 fallback={undeclaredFallback}
                                                 exception="attention"
-                                                action={
-                                                    rec.casSha256
-                                                        ? renderPageRefButton(
-                                                              rec.casSha256,
-                                                              pf.sourcePage
-                                                          )
-                                                        : undefined
-                                                }
                                             />
                                         ))}
                                     </div>
-                                </section>
+                                </div>
                             ))}
                     </div>
                 )}
             </div>
 
-            {/* 38.2% PANEL DERECHO: RESUMEN SOLO CON VALORES REALES + ALCANCE + PDFs */}
-            <aside className="w-full lg:w-[38.2%] min-w-0 border-t lg:border-t-0 lg:border-l border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#07090D] p-fib-21 lg:p-fib-34 space-y-fib-34">
+            {/* 38.2% PANEL DERECHO: DOCUMENTO FUENTE + SELECTOR + PROGRESO + HALLAZGOS + RESUMEN */}
+            <aside className="w-full lg:w-[38.2%] min-w-0 border-t lg:border-t-0 lg:border-l border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#07090D] px-fib-13 sm:px-fib-21 py-fib-21 space-y-fib-21">
+                <section className="space-y-fib-13">
+                    <header className="min-h-[48px] py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
+                        <h3 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                            {t('b2b_faenas.sec_instrument_pdf', 'DOCUMENTO FUENTE')}
+                        </h3>
+                        <div className="flex items-center gap-[4px] shrink-0">
+                            {selectedContract && (
+                                <button
+                                    type="button"
+                                    onClick={() =>
+                                        void handleOpenDoc(selectedContract.casSha256, 1)
+                                    }
+                                    title={t('b2b_faenas.btn_open_pdf')}
+                                    aria-label={t('b2b_faenas.btn_open_pdf')}
+                                    className={cn(FLAT_ICON_BTN, 'text-[#00AEEF]')}
+                                >
+                                    <span className="material-symbols-outlined text-[22px]">
+                                        picture_as_pdf
+                                    </span>
+                                </button>
+                            )}
+                            {!readOnly && onUploadOfftakePdf && (
+                                <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => handleTriggerUpload()}
+                                    title={t('b2b_faenas.offtake_upload_auto_aria')}
+                                    aria-label={t('b2b_faenas.offtake_upload_auto_aria')}
+                                    className={cn(FLAT_ICON_BTN, 'text-[#C68346]')}
+                                >
+                                    <span className="material-symbols-outlined text-[22px]">
+                                        upload_file
+                                    </span>
+                                </button>
+                            )}
+                            {!readOnly && onReprocess && offtakeContracts.length > 0 && (
+                                <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => void onReprocess()}
+                                    title={t('b2b_faenas.reprocess_cas_title', 'Reprocesar documentos')}
+                                    aria-label={t('b2b_faenas.reprocess_cas_title', 'Reprocesar documentos')}
+                                    className={FLAT_ICON_BTN}
+                                >
+                                    <span className="material-symbols-outlined text-[22px]">
+                                        refresh
+                                    </span>
+                                </button>
+                            )}
+                        </div>
+                    </header>
+
+                    {!readOnly && onUploadOfftakePdf && (
+                        <button
+                            type="button"
+                            aria-pressed={specifyMaquila}
+                            onClick={() => setSpecifyMaquila((prev) => !prev)}
+                            disabled={isBusy}
+                            title={t('b2b_faenas.offtake_specify_maquila_aria')}
+                            aria-label={t('b2b_faenas.offtake_specify_maquila_aria')}
+                            className={cn(
+                                'w-full min-h-[48px] px-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border font-mono text-data-dense uppercase cursor-pointer rounded-none shadow-none transition-colors disabled:opacity-40 flex items-center justify-between gap-fib-8',
+                                specifyMaquila
+                                    ? 'border-[#C68346] text-[#0F172A] dark:text-[#F3F4F6] font-bold'
+                                    : 'border-[#E2E8F0] dark:border-[#12151C] text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
+                            )}
+                        >
+                            <span>{t('b2b_faenas.offtake_opt_maquila')}</span>
+                            <span aria-hidden="true" className="material-symbols-outlined text-[18px]">
+                                {specifyMaquila ? 'check_box' : 'check_box_outline_blank'}
+                            </span>
+                        </button>
+                    )}
+
+                    {optimizationLine && (
+                        <div className="font-mono text-data-dense tabular-nums text-[#475569] dark:text-[#94A3B8]">
+                            {optimizationLine}
+                        </div>
+                    )}
+
+                    {isBusy ? (
+                        <M3LinearProgress
+                            indeterminate
+                            ariaLabel={t('b2b_faenas.offtake_sec_title')}
+                        />
+                    ) : (
+                        <M3LinearProgress
+                            value={completenessPct}
+                            ariaLabel={t('b2b_faenas.offtake_sec_title')}
+                        />
+                    )}
+
+                    {pdfJobProgress && pdfJobProgress.pagesTotal > 0 && (
+                        <div className="space-y-fib-8 pt-fib-8 border-t border-[#E2E8F0] dark:border-[#12151C]">
+                            <div className="flex items-center justify-between gap-fib-8 font-mono text-data-dense tabular-nums">
+                                <span className={jobHasFailed ? 'text-[#C68346] font-semibold' : 'text-[#475569] dark:text-[#94A3B8]'}>
+                                    {t('b2b_faenas.pdf_job_progress_label', {
+                                        digested: pdfJobProgress.pagesDigested,
+                                        total: pdfJobProgress.pagesTotal,
+                                        defaultValue: `${pdfJobProgress.pagesDigested}/${pdfJobProgress.pagesTotal} pág.`,
+                                    })}
+                                </span>
+                                {jobHasFailed && onRetryPdfJob && (
+                                    <button
+                                        type="button"
+                                        onClick={() => onRetryPdfJob(pdfJobProgress.jobId)}
+                                        title={t('b2b_faenas.pdf_job_retry_aria', {
+                                            defaultValue: 'Reintentar páginas pendientes',
+                                        })}
+                                        aria-label={t('b2b_faenas.pdf_job_retry_aria', {
+                                            defaultValue: 'Reintentar páginas pendientes',
+                                        })}
+                                        className={cn(FLAT_ICON_BTN, 'text-[#C68346]')}
+                                    >
+                                        <span className="material-symbols-outlined text-[20px]">
+                                            refresh
+                                        </span>
+                                    </button>
+                                )}
+                            </div>
+                            <M3LinearProgress
+                                value={jobPct}
+                                ariaLabel={t('b2b_faenas.pdf_job_progress_label', {
+                                    digested: pdfJobProgress.pagesDigested,
+                                    total: pdfJobProgress.pagesTotal,
+                                    defaultValue: `${pdfJobProgress.pagesDigested}/${pdfJobProgress.pagesTotal} pág.`,
+                                })}
+                            />
+                        </div>
+                    )}
+                </section>
+
+                {mergedIssues.length > 0 && (
+                    <section className="space-y-fib-8">
+                        <header className="py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
+                            <h3 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8]">
+                                {t('b2b_faenas.sec_pillar_findings', {
+                                    defaultValue: 'HALLAZGOS Y ALERTAS',
+                                })}
+                            </h3>
+                            <span className="font-mono text-data-dense font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
+                                {mergedIssues.length}
+                            </span>
+                        </header>
+                        <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
+                            {mergedIssues.map((issue) => {
+                                const active = isFindingActive(issue.status);
+                                const isFocused = Boolean(
+                                    focusedFindingId && focusedFindingId === issue.id
+                                );
+                                const isCritical =
+                                    active && (issue.blocking || issue.severity === 'CRITICAL');
+                                return (
+                                    <div
+                                        key={issue.id}
+                                        ref={isFocused ? focusedRef : undefined}
+                                        data-finding-id={issue.id}
+                                        className={cn(
+                                            'pl-fib-13 py-fib-13 border-l-[3px] flex items-start justify-between gap-fib-8',
+                                            isCritical
+                                                ? 'border-l-[#C68346]'
+                                                : active
+                                                  ? 'border-l-[#94A3B8]'
+                                                  : 'border-l-[#00AEEF]',
+                                            isFocused && 'outline outline-1 outline-[#C68346]'
+                                        )}
+                                    >
+                                        <div className="min-w-0 flex items-start gap-fib-8">
+                                            <span
+                                                aria-hidden="true"
+                                                className={cn(
+                                                    'material-symbols-outlined text-[18px] shrink-0 mt-[2px]',
+                                                    isCritical
+                                                        ? 'text-[#C68346]'
+                                                        : !active
+                                                          ? 'text-[#00AEEF]'
+                                                          : 'text-[#475569] dark:text-[#94A3B8]'
+                                                )}
+                                            >
+                                                {!active ? 'verified' : isCritical ? 'warning' : 'info'}
+                                            </span>
+                                            <span className="font-mono text-data-dense text-[#0F172A] dark:text-[#F3F4F6] break-words">
+                                                {issue.title}
+                                            </span>
+                                        </div>
+                                        {issue.sourcePage !== null &&
+                                            selectedContract &&
+                                            renderPageRefButton(
+                                                selectedContract.casSha256,
+                                                issue.sourcePage
+                                            )}
+                                    </div>
+                                );
+                            })}
+                        </div>
+                    </section>
+                )}
+
                 <section className="space-y-fib-8">
                     <header className="pb-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] space-y-[4px]">
                         <h3 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
@@ -1273,7 +1644,7 @@ export const FaenaPoderesCompraTab: React.FC<FaenaPoderesCompraTabProps> = ({
                             <FaenaSpecRow
                                 label={t('b2b_faenas.offtake_quota_tms')}
                                 value={`${formatNum(summaryStats.totalTms)} ${t('b2b_faenas.unit_tms_month')}`}
-                                exception={quotaExceedsTpm ? 'critical' : null}
+                                exception={quotaExceedsTpm || combinedQuotaExceedsTpm ? 'critical' : null}
                             />
                         )}
                         {earliestFormatted && (
@@ -1297,62 +1668,6 @@ export const FaenaPoderesCompraTab: React.FC<FaenaPoderesCompraTabProps> = ({
                             />
                         )}
                     </div>
-                </section>
-
-                <section className="space-y-fib-13">
-                    <header className="pb-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
-                        <h3 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
-                            {t('b2b_faenas.offtake_sec_pdfs')}
-                        </h3>
-                        <span className="font-mono text-data-dense font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
-                            {offtakeContracts.length}
-                        </span>
-                    </header>
-
-                    {offtakeContracts.length === 0 ? (
-                        <div className="font-mono text-body-main text-[#64748B] dark:text-[#5A6072] select-none">
-                            {undeclaredFallback}
-                        </div>
-                    ) : (
-                        <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
-                            {offtakeContracts.map((contract, idx) => {
-                                const cKey = contract.digestId || `${contract.casSha256}_${idx}`;
-                                const label = buildContractSelectorLabel(
-                                    contract,
-                                    duplicateBuyerNames,
-                                    defaultBuyerLabel
-                                );
-                                return (
-                                    <div
-                                        key={cKey}
-                                        className="py-fib-13 flex items-center justify-between gap-fib-13"
-                                    >
-                                        <div className="min-w-0 space-y-[4px]">
-                                            <div className="text-body-main font-sans font-medium text-[#0F172A] dark:text-[#F3F4F6] truncate">
-                                                {label}
-                                            </div>
-                                            <div className="font-mono text-data-dense text-[#475569] dark:text-[#94A3B8] truncate">
-                                                {contract.originalFilename || contract.modality}
-                                            </div>
-                                        </div>
-                                        <button
-                                            type="button"
-                                            onClick={() =>
-                                                void handleOpenDoc(contract.casSha256, 1)
-                                            }
-                                            title={t('b2b_faenas.btn_open_pdf')}
-                                            aria-label={`${t('b2b_faenas.btn_open_pdf')}: ${label}`}
-                                            className={FLAT_ICON_BTN}
-                                        >
-                                            <span className="material-symbols-outlined text-[22px] text-[#00AEEF]">
-                                                picture_as_pdf
-                                            </span>
-                                        </button>
-                                    </div>
-                                );
-                            })}
-                        </div>
-                    )}
                 </section>
             </aside>
         </div>

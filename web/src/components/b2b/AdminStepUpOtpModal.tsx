@@ -33,6 +33,8 @@ export interface AdminStepUpOtpModalProps {
     loading?: boolean;
     /** Validación cliente previa a consumir el OTP; si devuelve un mensaje de error, detiene el envío sin quemar el código. */
     beforeVerify?: () => string | null;
+    /** Permite reconstruir dinámicamente el payload que se firma con OTP cuando la selección granular 1-a-1 cambia. */
+    resolvePayloadForHash?: (approvedMap: Record<string, boolean>) => unknown;
     /** Contenido contextual opcional dentro del flujo de confirmación. */
     extraContent?: React.ReactNode;
     onConfirmed: (result: AdminStepUpOtpConfirmResult) => void | Promise<void>;
@@ -57,6 +59,7 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
     granularSelection = false,
     loading = false,
     beforeVerify,
+    resolvePayloadForHash,
     extraContent,
     onConfirmed,
     onCancel,
@@ -76,6 +79,7 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
     const [isShakingOtp, setIsShakingOtp] = useState<boolean>(false);
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
     const [approvedMap, setApprovedMap] = useState<Record<string, boolean>>({});
+    const [reviewConfirmed, setReviewConfirmed] = useState<boolean>(false);
 
     const wasOpenRef = useRef<boolean>(false);
     const autoSentChallengeRef = useRef<boolean>(false);
@@ -85,6 +89,10 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
 
     const payloadForHashRef = useRef<unknown>(payloadForHash);
     payloadForHashRef.current = payloadForHash;
+    const resolvePayloadForHashRef = useRef(resolvePayloadForHash);
+    resolvePayloadForHashRef.current = resolvePayloadForHash;
+    const approvedMapRef = useRef<Record<string, boolean>>(approvedMap);
+    approvedMapRef.current = approvedMap;
     const actionTypeRef = useRef<StepUpActionType>(actionType);
     actionTypeRef.current = actionType;
     const accountIdRef = useRef<string | undefined>(accountId);
@@ -120,10 +128,13 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
         setSendFailed(false);
         setErrorMsg(null);
         try {
+            const effectivePayload = resolvePayloadForHashRef.current
+                ? resolvePayloadForHashRef.current(approvedMapRef.current)
+                : payloadForHashRef.current;
             const { challenge, payloadHash: computedHash } =
                 await b2bProjectsService.sendStepUpOtpForObject(
                     actionTypeRef.current,
-                    payloadForHashRef.current,
+                    effectivePayload,
                     accountIdRef.current
                 );
             if (!isOpenRef.current) return;
@@ -185,16 +196,23 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
                     init[getHitlDiffItemKey(item, idx)] = true;
                 });
                 setApprovedMap(init);
+                approvedMapRef.current = init;
             } else {
                 setApprovedMap({});
+                approvedMapRef.current = {};
             }
 
-            if (!autoSentChallengeRef.current) {
+            const deferOtpForReview = Boolean(
+                granularSelection && currentDiff && currentDiff.length > 0 && resolvePayloadForHashRef.current
+            );
+            setReviewConfirmed(!deferOtpForReview);
+
+            if (!deferOtpForReview && !autoSentChallengeRef.current) {
                 autoSentChallengeRef.current = true;
                 void handleSendOtp();
             }
         }
-    }, [open, handleSendOtp]);
+    }, [open, granularSelection, handleSendOtp]);
 
     useEffect(() => {
         if (!open || remainingSec <= 0) return;
@@ -224,16 +242,30 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
     const isBusy = sendingOtp || verifyingOtp || loading;
     const canConfirm = isOtpReady && isKeywordReady && isGranularValid && !isBusy;
 
+    const isAwaitingReviewAdvance = Boolean(
+        isGranular && resolvePayloadForHash && !reviewConfirmed
+    );
+
     const toggleItem = (key: string) => {
+        if (!isAwaitingReviewAdvance && resolvePayloadForHash && challengeId) return;
         setApprovedMap((prev) => ({ ...prev, [key]: !(prev[key] !== false) }));
     };
 
     const setAllItems = (val: boolean) => {
+        if (!isAwaitingReviewAdvance && resolvePayloadForHash && challengeId) return;
         const next: Record<string, boolean> = {};
         for (const k of diffKeys) {
             next[k] = val;
         }
         setApprovedMap(next);
+    };
+
+    const handleAdvanceToOtp = () => {
+        if (!isGranularValid || isBusy) return;
+        approvedMapRef.current = approvedMap;
+        setReviewConfirmed(true);
+        setErrorMsg(null);
+        void handleSendOtp();
     };
 
     const handleSubmit = async (e: React.FormEvent) => {
@@ -331,7 +363,7 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
             <div
                 className={cn(
                     'w-full bg-[#FFFFFF] dark:bg-[#07090D] border border-[#E2E8F0] dark:border-[#12151C] rounded-none shadow-none my-auto',
-                    isGranular ? 'max-w-xl' : 'max-w-sm'
+                    isGranular ? 'max-w-2xl' : 'max-w-lg'
                 )}
             >
                 <header className="flex items-start justify-between px-fib-21 py-fib-13 min-h-[55px] bg-[#FFFFFF] dark:bg-[#000000] border-b border-[#E2E8F0] dark:border-[#12151C] gap-fib-13">
@@ -376,7 +408,7 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
                     {hasDiff && comparisonDiff && (
                         <HitlDiffList
                             items={comparisonDiff}
-                            granularSelection={isGranular}
+                            granularSelection={isGranular && (isAwaitingReviewAdvance || !resolvePayloadForHash)}
                             approvedMap={approvedMap}
                             onToggleKey={toggleItem}
                             onSetAll={setAllItems}
@@ -385,12 +417,38 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
                                 selected: approvedCount,
                                 total: comparisonDiff.length,
                             })}
-                            maxHeightClass="max-h-[32vh]"
+                            maxHeightClass="max-h-[42vh]"
                         />
                     )}
 
                     {extraContent}
 
+                    {isAwaitingReviewAdvance ? (
+                        <div className="flex flex-wrap items-center justify-end gap-fib-13 pt-fib-8 border-t border-[#E2E8F0] dark:border-[#12151C]">
+                            <button
+                                type="button"
+                                onClick={onCancel}
+                                disabled={isBusy}
+                                className="min-h-[48px] px-fib-13 bg-transparent border-0 text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] font-mono text-data-dense font-bold uppercase cursor-pointer rounded-none shadow-none transition-colors disabled:opacity-40"
+                            >
+                                {t('b2b_stepup.cancel_btn')}
+                            </button>
+                            <button
+                                type="button"
+                                onClick={handleAdvanceToOtp}
+                                disabled={!isGranularValid || isBusy}
+                                className={cn(
+                                    'min-h-[48px] px-fib-21 font-mono text-data-dense font-bold uppercase tracking-wider rounded-none shadow-none transition-colors',
+                                    isGranularValid && !isBusy
+                                        ? 'bg-[#C68346] border border-[#C68346] text-[#000000] cursor-pointer hover:opacity-90'
+                                        : 'bg-transparent border border-[#E2E8F0] dark:border-[#12151C] text-[#94A3B8] dark:text-[#5A6072] cursor-not-allowed'
+                                )}
+                            >
+                                {t('b2b_faenas.btn_continue_auth')}
+                            </button>
+                        </div>
+                    ) : (
+                    <>
                     {challengeId && maskedEmail && (
                         <div className="flex flex-wrap items-baseline justify-between gap-fib-8 pb-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C]">
                             <span className="font-sans text-data-dense uppercase text-[#475569] dark:text-[#8A93A6]">
@@ -488,7 +546,22 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
                         </div>
                     )}
 
-                    <div className="flex justify-end">
+                    <div className="flex flex-wrap items-center justify-end gap-fib-13">
+                        {isGranular && resolvePayloadForHash && (
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setReviewConfirmed(false);
+                                    setChallengeId('');
+                                    setOtpCode('');
+                                    setErrorMsg(null);
+                                }}
+                                disabled={isBusy}
+                                className="min-h-[48px] px-fib-13 bg-transparent border-0 text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] font-mono text-data-dense font-bold uppercase cursor-pointer rounded-none shadow-none transition-colors disabled:opacity-40"
+                            >
+                                {t('b2b_stepup.back_btn')}
+                            </button>
+                        )}
                         <button
                             type="submit"
                             disabled={!canConfirm}
@@ -503,6 +576,8 @@ export const AdminStepUpOtpModal: React.FC<AdminStepUpOtpModalProps> = ({
                             {t('b2b_stepup.confirm_short')}
                         </button>
                     </div>
+                    </>
+                    )}
                 </form>
             </div>
         </div>

@@ -8,16 +8,21 @@ import SecureCasThumbnail, {
     resolveCasHref,
 } from '../../common/SecureCasThumbnail';
 import type {
+    ComplianceAlert,
     ExtractedProjectMedia,
     MiningProjectProfile,
+    PillarFinding,
 } from '../../../contracts/mining-projects.contracts';
 import type { MiningProjectDetailResponse } from '../../../services/b2bProjectsService';
 import {
     computeDaysUntilIso,
     deriveInstrumentExpiryLocal,
+    formatCasTelemetry,
     formatIsoToChileanDate,
     isIsoDateExpired,
     resolveInstrumentCategory,
+    type FaenaTab,
+    type PdfJobProgressView,
 } from './faenasFormTypes';
 import { FaenaEmptyPillarState, FaenaSpecRow } from './FaenaSpecRow';
 
@@ -27,11 +32,19 @@ export interface FaenaInstrumentoTabProps {
     legalDocuments?: MiningProjectDetailResponse['legalDocuments'];
     readOnly?: boolean;
     uploading?: boolean;
+    reprocessing?: boolean;
     onUploadInstrumentPdf?: (file: File) => Promise<void> | void;
+    onReprocess?: () => Promise<void> | void;
+    findings?: PillarFinding[];
+    alerts?: ComplianceAlert[];
+    focusedFindingId?: string | null;
+    pdfJobProgress?: PdfJobProgressView | null;
+    onRetryPdfJob?: (jobId: string) => void;
+    onJumpToTab?: (tab: FaenaTab, findingId?: string | null) => void;
 }
 
 const FLAT_ICON_BTN =
-    'min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors cursor-pointer rounded-none shadow-none inline-flex items-center justify-center disabled:opacity-40 disabled:cursor-not-allowed';
+    'min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none p-fib-8 text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors cursor-pointer rounded-none shadow-none inline-flex items-center justify-center disabled:opacity-40 disabled:cursor-not-allowed shrink-0';
 
 type ExtendedExtractedMedia = ExtractedProjectMedia & {
     thumbDownloadUrl?: string | null;
@@ -52,13 +65,24 @@ function resolveEvidenceIcon(media: ExtendedExtractedMedia | null | undefined, c
     return 'image';
 }
 
+function isFindingActive(status?: string | null): boolean {
+    return status !== 'RESOLVED_BY_DOC' && status !== 'RESOLVED_AUTO' && status !== 'RESOLVED';
+}
+
 export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
     project,
     accountId,
     legalDocuments = [],
     readOnly = false,
     uploading = false,
+    reprocessing = false,
     onUploadInstrumentPdf,
+    onReprocess,
+    findings = [],
+    alerts = [],
+    focusedFindingId = null,
+    pdfJobProgress = null,
+    onRetryPdfJob,
 }) => {
     const { t, i18n } = useTranslation();
     const numberLocale =
@@ -69,6 +93,7 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
               : 'es-CL';
     const formatNum = (n: number) => n.toLocaleString(numberLocale);
     const fileInputRef = useRef<HTMLInputElement>(null);
+    const focusedRef = useRef<HTMLDivElement>(null);
     const [pdfError, setPdfError] = useState<string | null>(null);
     const [lightboxState, setLightboxState] = useState<{
         mediaIds: string[] | null;
@@ -80,6 +105,12 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
         null
     );
     const [isDragging, setIsDragging] = useState(false);
+
+    useEffect(() => {
+        if (focusedFindingId && focusedRef.current) {
+            focusedRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+    }, [focusedFindingId]);
 
     const instrumentCat = resolveInstrumentCategory(project);
     const digest = (project.instrumentDigest as ExtendedInstrumentDigest | null | undefined) || null;
@@ -212,6 +243,7 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
     };
 
     const undeclaredFallback = t('b2b_faenas.sites_empty');
+    const isBusy = uploading || reprocessing;
 
     const pdfSha = digest?.casSha256 || serna?.resolutionCasSha256 || legalDoc?.casSha256 || null;
     const pdfUrl =
@@ -221,6 +253,39 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
         digest?.fileName ||
         legalDoc?.originalFilename ||
         (pdfSha ? `${instrumentCat}_${pdfSha.slice(0, 8)}.pdf` : null);
+
+    const optimizationLine = formatCasTelemetry(
+        legalDoc?.originalBytes,
+        legalDoc?.optimizedBytes,
+        legalDoc?.savingsPct
+    );
+
+    const mergedIssues = [
+        ...findings.map((f) => ({
+            id: f.findingId,
+            title: f.title,
+            severity: f.severity,
+            status: f.status,
+            blocking: f.blockingOperation,
+            sourcePage: f.sourcePage ?? null,
+        })),
+        ...alerts
+            .filter((al) => !findings.some((f) => f.findingId === (al.findingId || al.alertId)))
+            .map((al) => ({
+                id: al.findingId || al.alertId,
+                title: al.title,
+                severity: al.severity,
+                status: al.status,
+                blocking: Boolean(al.blockingOperation ?? al.blocking),
+                sourcePage: al.sourcePage ?? null,
+            })),
+    ];
+
+    const jobPct =
+        pdfJobProgress && pdfJobProgress.pagesTotal > 0
+            ? Math.min(100, Math.round((pdfJobProgress.pagesDigested / pdfJobProgress.pagesTotal) * 100))
+            : 0;
+    const jobHasFailed = Boolean(pdfJobProgress && pdfJobProgress.pagesFailed > 0);
 
     const handleOpenPdf = async (page?: number) => {
         if (!pdfUrl) return;
@@ -318,6 +383,112 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
         );
     };
 
+    const renderPdfJobProgress = () => {
+        if (!pdfJobProgress || pdfJobProgress.pagesTotal <= 0) return null;
+        return (
+            <div className="space-y-fib-8 pt-fib-8 border-t border-[#E2E8F0] dark:border-[#12151C]">
+                <div className="flex items-center justify-between gap-fib-8 font-mono text-data-dense tabular-nums">
+                    <span className={jobHasFailed ? 'text-[#C68346] font-semibold' : 'text-[#475569] dark:text-[#94A3B8]'}>
+                        {t('b2b_faenas.pdf_job_progress_label', {
+                            digested: pdfJobProgress.pagesDigested,
+                            total: pdfJobProgress.pagesTotal,
+                            defaultValue: `${pdfJobProgress.pagesDigested}/${pdfJobProgress.pagesTotal} pág.`,
+                        })}
+                    </span>
+                    {jobHasFailed && onRetryPdfJob && (
+                        <button
+                            type="button"
+                            onClick={() => onRetryPdfJob(pdfJobProgress.jobId)}
+                            title={t('b2b_faenas.pdf_job_retry_aria', {
+                                defaultValue: 'Reintentar páginas pendientes',
+                            })}
+                            aria-label={t('b2b_faenas.pdf_job_retry_aria', {
+                                defaultValue: 'Reintentar páginas pendientes',
+                            })}
+                            className={cn(FLAT_ICON_BTN, 'text-[#C68346]')}
+                        >
+                            <span className="material-symbols-outlined text-[20px]">
+                                refresh
+                            </span>
+                        </button>
+                    )}
+                </div>
+                <M3LinearProgress
+                    value={jobPct}
+                    ariaLabel={t('b2b_faenas.pdf_job_progress_label', {
+                        digested: pdfJobProgress.pagesDigested,
+                        total: pdfJobProgress.pagesTotal,
+                        defaultValue: `${pdfJobProgress.pagesDigested}/${pdfJobProgress.pagesTotal} pág.`,
+                    })}
+                />
+            </div>
+        );
+    };
+
+    const renderFindingsAside = () => {
+        if (mergedIssues.length === 0) return null;
+        return (
+            <section className="space-y-fib-8">
+                <header className="py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
+                    <h3 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8]">
+                        {t('b2b_faenas.sec_pillar_findings', {
+                            defaultValue: 'HALLAZGOS Y ALERTAS',
+                        })}
+                    </h3>
+                    <span className="font-mono text-data-dense font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
+                        {mergedIssues.length}
+                    </span>
+                </header>
+                <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
+                    {mergedIssues.map((issue) => {
+                        const active = isFindingActive(issue.status);
+                        const isFocused = Boolean(
+                            focusedFindingId && focusedFindingId === issue.id
+                        );
+                        const isCritical =
+                            active && (issue.blocking || issue.severity === 'CRITICAL');
+                        return (
+                            <div
+                                key={issue.id}
+                                ref={isFocused ? focusedRef : undefined}
+                                data-finding-id={issue.id}
+                                className={cn(
+                                    'pl-fib-13 py-fib-13 border-l-[3px] flex items-start justify-between gap-fib-8',
+                                    isCritical
+                                        ? 'border-l-[#C68346]'
+                                        : active
+                                          ? 'border-l-[#94A3B8]'
+                                          : 'border-l-[#00AEEF]',
+                                    isFocused && 'outline outline-1 outline-[#C68346]'
+                                )}
+                            >
+                                <div className="min-w-0 flex items-start gap-fib-8">
+                                    <span
+                                        aria-hidden="true"
+                                        className={cn(
+                                            'material-symbols-outlined text-[18px] shrink-0 mt-[2px]',
+                                            isCritical
+                                                ? 'text-[#C68346]'
+                                                : !active
+                                                  ? 'text-[#00AEEF]'
+                                                  : 'text-[#475569] dark:text-[#94A3B8]'
+                                        )}
+                                    >
+                                        {!active ? 'verified' : isCritical ? 'warning' : 'info'}
+                                    </span>
+                                    <span className="font-mono text-data-dense text-[#0F172A] dark:text-[#F3F4F6] break-words">
+                                        {issue.title}
+                                    </span>
+                                </div>
+                                {issue.sourcePage !== null && pdfUrl && renderPageRefButton(issue.sourcePage)}
+                            </div>
+                        );
+                    })}
+                </div>
+            </section>
+        );
+    };
+
     const hiddenFileInput = !readOnly && onUploadInstrumentPdf && (
         <input
             ref={fileInputRef}
@@ -328,7 +499,58 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
         />
     );
 
-    // Caso 1: PROYECTO (ETAPA DE DISEÑO) — Mantiene split áureo estricto 61.8% / 38.2%
+    const renderDocSourceHeader = () => (
+        <header className="min-h-[48px] py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
+            <h3 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                {t('b2b_faenas.sec_instrument_pdf')}
+            </h3>
+            <div className="flex items-center gap-[4px] shrink-0">
+                {pdfUrl && (
+                    <button
+                        type="button"
+                        onClick={() => void handleOpenPdf()}
+                        title={t('b2b_faenas.btn_open_pdf')}
+                        aria-label={t('b2b_faenas.btn_open_pdf')}
+                        className={cn(FLAT_ICON_BTN, 'text-[#00AEEF]')}
+                    >
+                        <span className="material-symbols-outlined text-[22px]">
+                            picture_as_pdf
+                        </span>
+                    </button>
+                )}
+                {!readOnly && onUploadInstrumentPdf && (
+                    <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={triggerUpload}
+                        title={t('b2b_faenas.btn_upload_instrument')}
+                        aria-label={t('b2b_faenas.btn_upload_instrument')}
+                        className={cn(FLAT_ICON_BTN, 'text-[#C68346]')}
+                    >
+                        <span className="material-symbols-outlined text-[22px]">
+                            upload_file
+                        </span>
+                    </button>
+                )}
+                {!readOnly && onReprocess && pdfSha && (
+                    <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void onReprocess()}
+                        title={t('b2b_faenas.reprocess_cas_title', 'Reprocesar documentos')}
+                        aria-label={t('b2b_faenas.reprocess_cas_title', 'Reprocesar documentos')}
+                        className={FLAT_ICON_BTN}
+                    >
+                        <span className="material-symbols-outlined text-[22px]">
+                            refresh
+                        </span>
+                    </button>
+                )}
+            </div>
+        </header>
+    );
+
+    // Caso 1: PROYECTO (ETAPA DE DISEÑO) — Split áureo 61.8% / 38.2%, cero upload_file duplicado
     if (instrumentCat === 'PROYECTO') {
         const targetLabel =
             project.designTargetInstrument === 'PEC'
@@ -338,18 +560,18 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                   : null;
 
         return (
-            <div className="flex flex-col lg:flex-row min-h-full bg-[#FFFFFF] dark:bg-[#000000] rounded-none shadow-none">
+            <div className="flex flex-col lg:flex-row min-h-full w-full bg-[#FFFFFF] dark:bg-[#000000] text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none">
                 {hiddenFileInput}
 
                 {/* 61.8% Protagonista: Especificación de Diseño */}
-                <div className="w-full lg:w-[61.8%] min-w-0 p-fib-21 lg:p-fib-34 space-y-fib-21">
+                <div className="w-full lg:w-[61.8%] min-w-0 px-fib-13 sm:px-fib-21 py-fib-21 space-y-fib-21">
                     <header className="pb-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C]">
                         <h2 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
                             {t('b2b_faenas.sec_instrument_design')}
                         </h2>
                     </header>
 
-                    {uploading && (
+                    {isBusy && (
                         <M3LinearProgress indeterminate ariaLabel={t('b2b_faenas.reg_digesting')} />
                     )}
 
@@ -363,73 +585,44 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                         <FaenaSpecRow
                             label={t('b2b_faenas.field_instrument')}
                             value={t('b2b_faenas.reg_opt_project')}
-                            fallback={undeclaredFallback}
                         />
-                        <FaenaSpecRow
-                            label={t('b2b_faenas.design_target_label')}
-                            value={targetLabel}
-                            fallback={undeclaredFallback}
-                        />
+                        {targetLabel && (
+                            <FaenaSpecRow
+                                label={t('b2b_faenas.design_target_label')}
+                                value={targetLabel}
+                            />
+                        )}
                         <FaenaSpecRow
                             label={t('b2b_faenas.field_status')}
                             value={t('b2b_faenas.design_stage_status')}
-                            fallback={undeclaredFallback}
                         />
                     </div>
                 </div>
 
-                {/* 38.2% Panel Derecho: Documento Fuente + Carga Plana */}
-                <aside className="w-full lg:w-[38.2%] min-w-0 border-t lg:border-t-0 lg:border-l border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#07090D] p-fib-21 lg:p-fib-34 space-y-fib-21">
+                {/* 38.2% Panel Derecho: Documento Fuente único (sin upload_file duplicado) */}
+                <aside className="w-full lg:w-[38.2%] min-w-0 border-t lg:border-t-0 lg:border-l border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#07090D] px-fib-13 sm:px-fib-21 py-fib-21 space-y-fib-21">
                     <section className="space-y-fib-13">
-                        <header className="pb-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
-                            <h3 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
-                                {t('b2b_faenas.sec_instrument_pdf')}
-                            </h3>
-                            <div className="flex items-center gap-fib-8">
-                                {pdfUrl && (
-                                    <button
-                                        type="button"
-                                        onClick={() => void handleOpenPdf()}
-                                        title={t('b2b_faenas.btn_open_pdf')}
-                                        aria-label={t('b2b_faenas.btn_open_pdf')}
-                                        className={FLAT_ICON_BTN}
-                                    >
-                                        <span className="material-symbols-outlined text-[22px] text-[#00AEEF]">
-                                            picture_as_pdf
-                                        </span>
-                                    </button>
-                                )}
-                                {!readOnly && onUploadInstrumentPdf && (
-                                    <button
-                                        type="button"
-                                        disabled={uploading}
-                                        onClick={triggerUpload}
-                                        title={t('b2b_faenas.btn_upload_instrument')}
-                                        aria-label={t('b2b_faenas.btn_upload_instrument')}
-                                        className={FLAT_ICON_BTN}
-                                    >
-                                        <span className="material-symbols-outlined text-[22px] text-[#C68346]">
-                                            upload_file
-                                        </span>
-                                    </button>
-                                )}
-                            </div>
-                        </header>
+                        {renderDocSourceHeader()}
 
-                        {pdfFileName ? (
+                        <div className="space-y-[4px]">
                             <div className="font-mono text-body-main tabular-nums text-[#0F172A] dark:text-[#F3F4F6] break-all">
-                                {pdfFileName}
+                                {pdfFileName || (
+                                    <span className="text-[#64748B] dark:text-[#5A6072]">
+                                        {t('core_common.pending_record', '[Pendiente de registro]')}
+                                    </span>
+                                )}
                             </div>
-                        ) : (
-                            <FaenaEmptyPillarState
-                                message={t('b2b_faenas.instrument_empty_pdf')}
-                                uploadLabel={t('b2b_faenas.btn_upload_instrument')}
-                                uploading={uploading}
-                                readOnly={readOnly || !onUploadInstrumentPdf}
-                                onUpload={onUploadInstrumentPdf ? triggerUpload : undefined}
-                            />
-                        )}
+                            {optimizationLine && (
+                                <div className="font-mono text-data-dense tabular-nums text-[#475569] dark:text-[#94A3B8]">
+                                    {optimizationLine}
+                                </div>
+                            )}
+                        </div>
+
+                        {renderPdfJobProgress()}
                     </section>
+
+                    {renderFindingsAside()}
                 </aside>
             </div>
         );
@@ -551,13 +744,42 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
     const instrumentDisplayLabel =
         instrumentCat === 'PEC' ? t('b2b_faenas.reg_opt_pec') : t('b2b_faenas.reg_opt_dm');
 
+    // Fusionar los 3 banners en 1 sola línea de excepción
+    const exceptionParts: string[] = [];
+    if (isExpired) {
+        exceptionParts.push(
+            t('b2b_faenas.instrument_expired_banner', { date: expiredDateFormatted })
+        );
+    } else if (isExpiringSoon && daysRemaining !== null) {
+        exceptionParts.push(
+            t('b2b_faenas.instrument_expiring_banner', {
+                days: daysRemaining,
+                date: expiredDateFormatted,
+            })
+        );
+    }
+    if (isClosurePlanExpired && closureExpiryFormatted) {
+        exceptionParts.push(
+            t('b2b_faenas.closure_plan_expired_banner', { date: closureExpiryFormatted })
+        );
+    }
+    const singleExceptionLine = exceptionParts.length > 0 ? exceptionParts.join(' · ') : null;
+
+    const completenessPct = !pdfSha
+        ? 0
+        : isExpired || isClosurePlanExpired
+          ? 0
+          : effectiveExpiry && effectiveResolution
+            ? 100
+            : 50;
+
     return (
-        <div className="flex flex-col lg:flex-row min-h-full bg-[#FFFFFF] dark:bg-[#000000] rounded-none shadow-none">
+        <div className="flex flex-col lg:flex-row min-h-full w-full bg-[#FFFFFF] dark:bg-[#000000] text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none">
             {hiddenFileInput}
 
-            {/* 61.8% Protagonista: Orden Tabular 01..03 + Galería Hairline */}
-            <div className="w-full lg:w-[61.8%] min-w-0 p-fib-21 lg:p-fib-34 space-y-fib-34">
-                {uploading && (
+            {/* 61.8% Protagonista: Orden Tabular 01..03 (solo datos reales) */}
+            <div className="w-full lg:w-[61.8%] min-w-0 px-fib-13 sm:px-fib-21 py-fib-21 space-y-fib-21">
+                {isBusy && (
                     <M3LinearProgress indeterminate ariaLabel={t('b2b_faenas.reg_digesting')} />
                 )}
 
@@ -567,8 +789,7 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                     </div>
                 )}
 
-                {/* Excepción 1 línea limpia de Permiso PEC/DM vencido (sin caja teñida ni botón duplicado) */}
-                {isExpired && (
+                {singleExceptionLine && (
                     <div
                         role="alert"
                         className="pl-fib-13 py-fib-13 border-l-[3px] border-l-[#C68346] border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center gap-fib-8"
@@ -580,50 +801,7 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                             warning
                         </span>
                         <span className="font-mono text-body-main font-bold uppercase tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
-                            {t('b2b_faenas.instrument_expired_banner', {
-                                date: expiredDateFormatted,
-                            })}
-                        </span>
-                    </div>
-                )}
-
-                {/* Excepción preventiva 1 línea cuando el permiso vence en <= 60 días */}
-                {isExpiringSoon && daysRemaining !== null && (
-                    <div
-                        role="alert"
-                        className="pl-fib-13 py-fib-13 border-l-[3px] border-l-[#C68346] border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center gap-fib-8"
-                    >
-                        <span
-                            aria-hidden="true"
-                            className="material-symbols-outlined text-[20px] text-[#C68346] shrink-0"
-                        >
-                            warning
-                        </span>
-                        <span className="font-mono text-body-main font-bold uppercase tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
-                            {t('b2b_faenas.instrument_expiring_banner', {
-                                days: daysRemaining,
-                                date: expiredDateFormatted,
-                            })}
-                        </span>
-                    </div>
-                )}
-
-                {/* Excepción 1 línea limpia de Plan de Cierre Ley 20.551 vencido */}
-                {isClosurePlanExpired && closureExpiryFormatted && (
-                    <div
-                        role="alert"
-                        className="pl-fib-13 py-fib-13 border-l-[3px] border-l-[#C68346] border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center gap-fib-8"
-                    >
-                        <span
-                            aria-hidden="true"
-                            className="material-symbols-outlined text-[20px] text-[#C68346] shrink-0"
-                        >
-                            warning
-                        </span>
-                        <span className="font-mono text-body-main font-bold uppercase tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
-                            {t('b2b_faenas.closure_plan_expired_banner', {
-                                date: closureExpiryFormatted,
-                            })}
+                            {singleExceptionLine}
                         </span>
                     </div>
                 )}
@@ -636,11 +814,8 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                             </h2>
                         </header>
                         <FaenaEmptyPillarState
-                            message={t('b2b_faenas.instrument_empty_pdf')}
-                            uploadLabel={t('b2b_faenas.btn_upload_instrument')}
-                            uploading={uploading}
-                            readOnly={readOnly || !onUploadInstrumentPdf}
-                            onUpload={onUploadInstrumentPdf ? triggerUpload : undefined}
+                            message={t('core_common.pending_record', '[Pendiente de registro]')}
+                            readOnly
                         />
                     </section>
                 ) : (
@@ -657,194 +832,194 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                                 <FaenaSpecRow
                                     label={t('b2b_faenas.field_instrument')}
                                     value={instrumentDisplayLabel}
-                                    fallback={undeclaredFallback}
                                 />
                                 {digest?.regulatorySubRegime && (
                                     <FaenaSpecRow
                                         label={t('b2b_faenas.field_sub_regime')}
                                         value={digest.regulatorySubRegime}
-                                        fallback={undeclaredFallback}
                                     />
                                 )}
-                                <FaenaSpecRow
-                                    label={t('b2b_faenas.field_res_number')}
-                                    value={effectiveResolution}
-                                    copyable={Boolean(effectiveResolution)}
-                                    fallback={undeclaredFallback}
-                                />
-                                <FaenaSpecRow
-                                    label={t('b2b_faenas.field_res_date')}
-                                    value={
-                                        effectiveResDate
-                                            ? formatIsoToChileanDate(effectiveResDate) ||
-                                              effectiveResDate.slice(0, 10)
-                                            : null
-                                    }
-                                    fallback={undeclaredFallback}
-                                />
-                                <FaenaSpecRow
-                                    label={t('b2b_faenas.field_permit_expiry')}
-                                    value={
-                                        effectiveExpiry
-                                            ? formatIsoToChileanDate(effectiveExpiry) ||
-                                              effectiveExpiry.slice(0, 10)
-                                            : null
-                                    }
-                                    copyable={Boolean(effectiveExpiry)}
-                                    fallback={undeclaredFallback}
-                                    exception={
-                                        isExpired ? 'critical' : isExpiringSoon ? 'attention' : null
-                                    }
-                                />
+                                {effectiveResolution && (
+                                    <FaenaSpecRow
+                                        label={t('b2b_faenas.field_res_number')}
+                                        value={effectiveResolution}
+                                        copyable
+                                    />
+                                )}
+                                {effectiveResDate && (
+                                    <FaenaSpecRow
+                                        label={t('b2b_faenas.field_res_date')}
+                                        value={
+                                            formatIsoToChileanDate(effectiveResDate) ||
+                                            effectiveResDate.slice(0, 10)
+                                        }
+                                    />
+                                )}
+                                {effectiveExpiry && (
+                                    <FaenaSpecRow
+                                        label={t('b2b_faenas.field_permit_expiry')}
+                                        value={
+                                            formatIsoToChileanDate(effectiveExpiry) ||
+                                            effectiveExpiry.slice(0, 10)
+                                        }
+                                        copyable
+                                        exception={
+                                            isExpired ? 'critical' : isExpiringSoon ? 'attention' : null
+                                        }
+                                    />
+                                )}
                                 {typeof digest?.usefulLifeYears === 'number' && (
                                     <FaenaSpecRow
                                         label={t('b2b_faenas.field_useful_life')}
                                         value={digest.usefulLifeYears}
-                                        fallback={undeclaredFallback}
                                     />
                                 )}
                             </div>
                         </section>
 
                         {/* 02 · CAPACIDAD, ROL Y SUPERFICIE */}
-                        <section className="space-y-fib-8">
-                            <header className="pb-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C]">
-                                <h2 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
-                                    {t('b2b_faenas.sec_inst_block_02')}
-                                </h2>
-                            </header>
-                            <div>
-                                <FaenaSpecRow
-                                    label={t('b2b_faenas.field_tpm')}
-                                    value={
-                                        effectiveTpm !== null
-                                            ? `${formatNum(effectiveTpm)} ${t('b2b_faenas.unit_t_month')} · ${formatNum(effectiveTpm * 12)} ${t('b2b_faenas.unit_t_year')}`
-                                            : null
-                                    }
-                                    fallback={undeclaredFallback}
-                                />
-                                <FaenaSpecRow
-                                    label={t('b2b_faenas.tenure_rol')}
-                                    value={effectiveRol}
-                                    copyable={Boolean(effectiveRol)}
-                                    fallback={undeclaredFallback}
-                                />
-                                <FaenaSpecRow
-                                    label={t('b2b_faenas.tenure_surface')}
-                                    value={
-                                        effectiveSurfaceHa !== null
-                                            ? `${formatNum(effectiveSurfaceHa)} ${t('b2b_faenas.unit_ha')}`
-                                            : null
-                                    }
-                                    fallback={undeclaredFallback}
-                                />
-                                {concessionsText && (
-                                    <FaenaSpecRow
-                                        label={t('b2b_faenas.field_concessions_covered')}
-                                        value={concessionsText}
-                                        mono={false}
-                                        fallback={undeclaredFallback}
-                                    />
-                                )}
-                                {digest?.extractionMethod && (
-                                    <FaenaSpecRow
-                                        label={t('b2b_faenas.field_extraction_method')}
-                                        value={digest.extractionMethod}
-                                        mono={false}
-                                        fallback={undeclaredFallback}
-                                    />
-                                )}
-                                {mineralTargetsText && (
-                                    <FaenaSpecRow
-                                        label={t('b2b_faenas.field_mineral')}
-                                        value={mineralTargetsText}
-                                        fallback={undeclaredFallback}
-                                    />
-                                )}
-                            </div>
-                        </section>
+                        {(effectiveTpm !== null ||
+                            effectiveRol ||
+                            effectiveSurfaceHa !== null ||
+                            concessionsText ||
+                            digest?.extractionMethod ||
+                            mineralTargetsText) && (
+                            <section className="space-y-fib-8">
+                                <header className="pb-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C]">
+                                    <h2 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
+                                        {t('b2b_faenas.sec_inst_block_02')}
+                                    </h2>
+                                </header>
+                                <div>
+                                    {effectiveTpm !== null && (
+                                        <FaenaSpecRow
+                                            label={t('b2b_faenas.field_tpm')}
+                                            value={`${formatNum(effectiveTpm)} ${t('b2b_faenas.unit_t_month')} · ${formatNum(effectiveTpm * 12)} ${t('b2b_faenas.unit_t_year')}`}
+                                        />
+                                    )}
+                                    {effectiveRol && (
+                                        <FaenaSpecRow
+                                            label={t('b2b_faenas.tenure_rol')}
+                                            value={effectiveRol}
+                                            copyable
+                                        />
+                                    )}
+                                    {effectiveSurfaceHa !== null && (
+                                        <FaenaSpecRow
+                                            label={t('b2b_faenas.tenure_surface')}
+                                            value={`${formatNum(effectiveSurfaceHa)} ${t('b2b_faenas.unit_ha')}`}
+                                        />
+                                    )}
+                                    {concessionsText && (
+                                        <FaenaSpecRow
+                                            label={t('b2b_faenas.field_concessions_covered')}
+                                            value={concessionsText}
+                                            mono={false}
+                                        />
+                                    )}
+                                    {digest?.extractionMethod && (
+                                        <FaenaSpecRow
+                                            label={t('b2b_faenas.field_extraction_method')}
+                                            value={digest.extractionMethod}
+                                            mono={false}
+                                        />
+                                    )}
+                                    {mineralTargetsText && (
+                                        <FaenaSpecRow
+                                            label={t('b2b_faenas.field_mineral')}
+                                            value={mineralTargetsText}
+                                        />
+                                    )}
+                                </div>
+                            </section>
+                        )}
 
                         {/* 03 · PLAN DE CIERRE (LEY 20.551) Y AMBIENTAL */}
-                        <section className="space-y-fib-8">
-                            <header className="pb-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C]">
-                                <h2 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
-                                    {t('b2b_faenas.sec_inst_block_03')}
-                                </h2>
-                            </header>
-                            <div>
-                                <FaenaSpecRow
-                                    label={t('b2b_faenas.field_closure_plan')}
-                                    value={
-                                        effectiveClosureType
-                                            ? t(`b2b_faenas.closure_${effectiveClosureType}`)
-                                            : null
-                                    }
-                                    fallback={undeclaredFallback}
-                                />
-                                <FaenaSpecRow
-                                    label={t('b2b_faenas.field_closure_plan_resolution')}
-                                    value={effectiveClosureRes}
-                                    copyable={Boolean(effectiveClosureRes)}
-                                    fallback={undeclaredFallback}
-                                    exception={isClosurePlanExpired ? 'critical' : null}
-                                />
-                                {effectiveClosureResDate && (
-                                    <FaenaSpecRow
-                                        label={t('b2b_faenas.field_closure_plan_date')}
-                                        value={
-                                            formatIsoToChileanDate(effectiveClosureResDate) ||
-                                            effectiveClosureResDate.slice(0, 10)
-                                        }
-                                        fallback={undeclaredFallback}
-                                    />
-                                )}
-                                <FaenaSpecRow
-                                    label={t('b2b_faenas.field_closure_plan_expiry')}
-                                    value={closureExpiryFormatted}
-                                    copyable={Boolean(closureExpiryFormatted)}
-                                    fallback={undeclaredFallback}
-                                    exception={isClosurePlanExpired ? 'critical' : null}
-                                />
-                                {effectiveClosureGuarantee && (
-                                    <FaenaSpecRow
-                                        label={t('b2b_faenas.field_closure_guarantee')}
-                                        value={effectiveClosureGuarantee}
-                                        fallback={undeclaredFallback}
-                                    />
-                                )}
-                                {closureAuditDueFormatted && (
-                                    <FaenaSpecRow
-                                        label={t('b2b_faenas.field_closure_audit_due')}
-                                        value={closureAuditDueFormatted}
-                                        fallback={undeclaredFallback}
-                                    />
-                                )}
-                                <FaenaSpecRow
-                                    label={t('b2b_faenas.field_rca_sea')}
-                                    value={effectiveRca}
-                                    copyable={Boolean(effectiveRca)}
-                                    fallback={undeclaredFallback}
-                                />
-                                {effectiveArt21Date && (
-                                    <FaenaSpecRow
-                                        label={t('b2b_faenas.field_art21_notice')}
-                                        value={
-                                            formatIsoToChileanDate(effectiveArt21Date) ||
-                                            effectiveArt21Date.slice(0, 10)
-                                        }
-                                        fallback={undeclaredFallback}
-                                    />
-                                )}
-                                {digest?.executiveSummary && (
-                                    <FaenaSpecRow
-                                        label={t('b2b_faenas.field_executive_summary')}
-                                        value={digest.executiveSummary}
-                                        mono={false}
-                                        fallback={undeclaredFallback}
-                                    />
-                                )}
-                            </div>
-                        </section>
+                        {(effectiveClosureType ||
+                            effectiveClosureRes ||
+                            effectiveClosureResDate ||
+                            closureExpiryFormatted ||
+                            effectiveClosureGuarantee ||
+                            closureAuditDueFormatted ||
+                            effectiveRca ||
+                            effectiveArt21Date ||
+                            digest?.executiveSummary) && (
+                            <section className="space-y-fib-8">
+                                <header className="pb-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C]">
+                                    <h2 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
+                                        {t('b2b_faenas.sec_inst_block_03')}
+                                    </h2>
+                                </header>
+                                <div>
+                                    {effectiveClosureType && (
+                                        <FaenaSpecRow
+                                            label={t('b2b_faenas.field_closure_plan')}
+                                            value={t(`b2b_faenas.closure_${effectiveClosureType}`)}
+                                        />
+                                    )}
+                                    {effectiveClosureRes && (
+                                        <FaenaSpecRow
+                                            label={t('b2b_faenas.field_closure_plan_resolution')}
+                                            value={effectiveClosureRes}
+                                            copyable
+                                            exception={isClosurePlanExpired ? 'critical' : null}
+                                        />
+                                    )}
+                                    {effectiveClosureResDate && (
+                                        <FaenaSpecRow
+                                            label={t('b2b_faenas.field_closure_plan_date')}
+                                            value={
+                                                formatIsoToChileanDate(effectiveClosureResDate) ||
+                                                effectiveClosureResDate.slice(0, 10)
+                                            }
+                                        />
+                                    )}
+                                    {closureExpiryFormatted && (
+                                        <FaenaSpecRow
+                                            label={t('b2b_faenas.field_closure_plan_expiry')}
+                                            value={closureExpiryFormatted}
+                                            copyable
+                                            exception={isClosurePlanExpired ? 'critical' : null}
+                                        />
+                                    )}
+                                    {effectiveClosureGuarantee && (
+                                        <FaenaSpecRow
+                                            label={t('b2b_faenas.field_closure_guarantee')}
+                                            value={effectiveClosureGuarantee}
+                                        />
+                                    )}
+                                    {closureAuditDueFormatted && (
+                                        <FaenaSpecRow
+                                            label={t('b2b_faenas.field_closure_audit_due')}
+                                            value={closureAuditDueFormatted}
+                                        />
+                                    )}
+                                    {effectiveRca && (
+                                        <FaenaSpecRow
+                                            label={t('b2b_faenas.field_rca_sea')}
+                                            value={effectiveRca}
+                                            copyable
+                                        />
+                                    )}
+                                    {effectiveArt21Date && (
+                                        <FaenaSpecRow
+                                            label={t('b2b_faenas.field_art21_notice')}
+                                            value={
+                                                formatIsoToChileanDate(effectiveArt21Date) ||
+                                                effectiveArt21Date.slice(0, 10)
+                                            }
+                                        />
+                                    )}
+                                    {digest?.executiveSummary && (
+                                        <FaenaSpecRow
+                                            label={t('b2b_faenas.field_executive_summary')}
+                                            value={digest.executiveSummary}
+                                            mono={false}
+                                        />
+                                    )}
+                                </div>
+                            </section>
+                        )}
 
                         {/* Modificaciones y Prórrogas (si existen) */}
                         {(amendments.length > 0 || extensions.length > 0) && (
@@ -936,7 +1111,7 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                             </section>
                         )}
 
-                        {/* Hechos Dinámicos Extraídos */}
+                        {/* Hechos Dinámicos Extraídos (evidencia visual on demand vinculada) */}
                         {criticalFacts.length > 0 && (
                             <section className="space-y-fib-8">
                                 <header className="pb-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
@@ -985,53 +1160,41 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                 )}
             </div>
 
-            {/* 38.2% Panel Derecho: PDF Fuente Único + Hitos con Fecha */}
-            <aside className="w-full lg:w-[38.2%] min-w-0 border-t lg:border-t-0 lg:border-l border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#07090D] p-fib-21 lg:p-fib-34 space-y-fib-34">
+            {/* 38.2% Panel Derecho: Documento Fuente + Telemetría + Progreso + Evidencia On Demand + Hallazgos + Hitos */}
+            <aside className="w-full lg:w-[38.2%] min-w-0 border-t lg:border-t-0 lg:border-l border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#07090D] px-fib-13 sm:px-fib-21 py-fib-21 space-y-fib-21">
                 <section className="space-y-fib-13">
-                    <header className="pb-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
-                        <h3 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
-                            {t('b2b_faenas.sec_instrument_pdf')}
-                        </h3>
-                        <div className="flex items-center gap-fib-8">
-                            {pdfUrl && (
-                                <button
-                                    type="button"
-                                    onClick={() => void handleOpenPdf()}
-                                    title={t('b2b_faenas.btn_open_pdf')}
-                                    aria-label={t('b2b_faenas.btn_open_pdf')}
-                                    className={FLAT_ICON_BTN}
-                                >
-                                    <span className="material-symbols-outlined text-[22px] text-[#00AEEF]">
-                                        picture_as_pdf
-                                    </span>
-                                </button>
-                            )}
-                            {!readOnly && onUploadInstrumentPdf && (
-                                <button
-                                    type="button"
-                                    disabled={uploading}
-                                    onClick={triggerUpload}
-                                    title={t('b2b_faenas.btn_upload_instrument')}
-                                    aria-label={t('b2b_faenas.btn_upload_instrument')}
-                                    className={FLAT_ICON_BTN}
-                                >
-                                    <span className="material-symbols-outlined text-[22px] text-[#C68346]">
-                                        upload_file
-                                    </span>
-                                </button>
-                            )}
-                        </div>
-                    </header>
+                    {renderDocSourceHeader()}
 
-                    {pdfFileName ? (
-                        <div className="font-mono text-body-main tabular-nums text-[#0F172A] dark:text-[#F3F4F6] break-all">
-                            {pdfFileName}
-                        </div>
+                    {isBusy ? (
+                        <M3LinearProgress
+                            indeterminate
+                            ariaLabel={t('b2b_faenas.tab_instrumento')}
+                        />
                     ) : (
-                        <div className="font-mono text-body-main text-[#64748B] dark:text-[#5A6072] select-none">
-                            {undeclaredFallback}
-                        </div>
+                        <M3LinearProgress
+                            value={completenessPct}
+                            ariaLabel={t('b2b_faenas.sec_instrument_pdf')}
+                        />
                     )}
+
+                    <div className="space-y-[4px]">
+                        {pdfFileName ? (
+                            <div className="font-mono text-body-main tabular-nums text-[#0F172A] dark:text-[#F3F4F6] break-all">
+                                {pdfFileName}
+                            </div>
+                        ) : (
+                            <div className="font-mono text-body-main text-[#64748B] dark:text-[#5A6072] select-none">
+                                {t('core_common.pending_record', '[Pendiente de registro]')}
+                            </div>
+                        )}
+                        {optimizationLine && (
+                            <div className="font-mono text-data-dense tabular-nums text-[#475569] dark:text-[#94A3B8]">
+                                {optimizationLine}
+                            </div>
+                        )}
+                    </div>
+
+                    {renderPdfJobProgress()}
 
                     {extractedMedia.length > 0 && (
                         <div className="pt-fib-8 border-t border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
@@ -1048,6 +1211,8 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
 
                     {renderVisualPagesFailedBadge()}
                 </section>
+
+                {renderFindingsAside()}
 
                 <section className="space-y-fib-13">
                     <header className="pb-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
@@ -1109,7 +1274,7 @@ export const FaenaInstrumentoTab: React.FC<FaenaInstrumentoTabProps> = ({
                 </section>
             </aside>
 
-            {/* Lightbox Plano Fullscreen (Controles 100% planos transparentes 48×48, sin cajas ni tooltip tutorial) */}
+            {/* Lightbox Plano Fullscreen (object-contain + blindaje DOM estricto) */}
             {lightboxMedia && lightboxIdx !== null && (
                 <div
                     role="dialog"

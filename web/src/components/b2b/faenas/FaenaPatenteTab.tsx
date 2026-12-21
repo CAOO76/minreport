@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '../../../utils/cn';
 import CopyButton from '../../common/CopyButton';
@@ -8,8 +8,10 @@ import {
     openPrivateCasDocument,
 } from '../../common/SecureCasThumbnail';
 import type {
+    ComplianceAlert,
     MiningProjectProfile,
     MiningTenure,
+    PillarFinding,
 } from '../../../contracts/mining-projects.contracts';
 import type { MiningProjectDetailResponse } from '../../../services/b2bProjectsService';
 import {
@@ -17,9 +19,12 @@ import {
     collectClarificationDocsForTab,
     evaluateCdvTgrMismatch,
     evaluateTgrPatentClientStatus,
+    formatCasTelemetry,
     formatClpAmount,
     formatIsoToChileanDate,
     formatTgrInscriptionRef,
+    type FaenaTab,
+    type PdfJobProgressView,
 } from './faenasFormTypes';
 import { FaenaEmptyPillarState } from './FaenaSpecRow';
 
@@ -41,6 +46,12 @@ export interface FaenaPatenteTabProps {
     /** Compatibilidad retroactiva con llamadas previas */
     onUploadTgrPatentPdf?: (file: File, targetTenure?: MiningTenure | null) => Promise<void> | void;
     onReprocess?: () => Promise<void> | void;
+    findings?: PillarFinding[];
+    alerts?: ComplianceAlert[];
+    focusedFindingId?: string | null;
+    pdfJobProgress?: PdfJobProgressView | null;
+    onRetryPdfJob?: (jobId: string) => void;
+    onJumpToTab?: (tab: FaenaTab, findingId?: string | null) => void;
 }
 
 const FLAT_ICON_BTN =
@@ -51,10 +62,13 @@ interface UnifiedTgrRow {
     label: string;
     value: string | null;
     origin: string;
-    pendingText: string;
     copyable?: boolean;
     mono?: boolean;
     isCriticalException?: boolean;
+}
+
+function isFindingActive(status?: string | null): boolean {
+    return status !== 'RESOLVED_BY_DOC' && status !== 'RESOLVED_AUTO' && status !== 'RESOLVED';
 }
 
 export const FaenaPatenteTab: React.FC<FaenaPatenteTabProps> = ({
@@ -68,12 +82,24 @@ export const FaenaPatenteTab: React.FC<FaenaPatenteTabProps> = ({
     onUploadTgrPdf,
     onUploadTgrPatentPdf,
     onReprocess,
+    findings = [],
+    alerts = [],
+    focusedFindingId = null,
+    pdfJobProgress = null,
+    onRetryPdfJob,
 }) => {
     const { t } = useTranslation();
     const certInputRef = useRef<HTMLInputElement>(null);
     const receiptInputRef = useRef<HTMLInputElement>(null);
+    const focusedRef = useRef<HTMLDivElement>(null);
     const [selectedIdx, setSelectedIdx] = useState(0);
     const [pdfError, setPdfError] = useState<string | null>(null);
+
+    useEffect(() => {
+        if (focusedFindingId && focusedRef.current) {
+            focusedRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+    }, [focusedFindingId]);
 
     const canUpload = !readOnly && Boolean(onUploadTgrPdf || onUploadTgrPatentPdf);
     const isBusy = uploading || reprocessing;
@@ -128,6 +154,13 @@ export const FaenaPatenteTab: React.FC<FaenaPatenteTabProps> = ({
           (effectiveReceiptSha ? `COMP_TGR_${effectiveReceiptSha.slice(0, 8)}.pdf` : null)
         : null;
 
+    const primaryPdfUrl = certUrl || receiptUrl || null;
+    const optimizationLine = formatCasTelemetry(
+        tenure?.tgrPatentOriginalBytes ?? tgrLegalDoc?.originalBytes,
+        tenure?.tgrPatentOptimizedBytes ?? tgrLegalDoc?.optimizedBytes,
+        tenure?.tgrPatentSavingsPct ?? tgrLegalDoc?.savingsPct
+    );
+
     const tgrDocsCount = (hasCertDoc ? 1 : 0) + (hasReceiptDoc ? 1 : 0);
     const tgrCompletenessPct = tgrDocsCount === 2 ? 100 : tgrDocsCount === 1 ? 50 : 0;
 
@@ -139,6 +172,11 @@ export const FaenaPatenteTab: React.FC<FaenaPatenteTabProps> = ({
             certTaxClean &&
             receiptTaxClean &&
             certTaxClean !== receiptTaxClean
+    );
+
+    const hasLateSurcharge = Boolean(
+        tenure?.tgrLatePaymentWithSurcharge === true ||
+            (typeof tenure?.tgrSancionArt149Clp === 'number' && tenure.tgrSancionArt149Clp > 0)
     );
 
     const paidYearsSet = new Set<number>();
@@ -182,11 +220,15 @@ export const FaenaPatenteTab: React.FC<FaenaPatenteTabProps> = ({
         legalDocuments
     );
 
-    const handleOpenPdfUrl = async (url?: string | null) => {
+    const handleOpenPdfUrl = async (url?: string | null, page?: number) => {
         if (!url) return;
         setPdfError(null);
         try {
-            await openPrivateCasDocument(url, accountId || project.tenantId);
+            const target =
+                typeof page === 'number' && Number.isFinite(page) && page >= 1
+                    ? `${url}#page=${Math.floor(page)}`
+                    : url;
+            await openPrivateCasDocument(target, accountId || project.tenantId);
         } catch {
             setPdfError(t('b2b_faenas.err_open_pdf'));
         }
@@ -289,9 +331,15 @@ export const FaenaPatenteTab: React.FC<FaenaPatenteTabProps> = ({
             .filter(Boolean)
             .join(' · ') || null;
 
-    const amountClpVal = formatClpAmount(
-        tenure?.tgrReceiptTotalPaidClp ?? tenure?.tgrTotalPagadoClp
-    );
+    const rawAmount = tenure?.tgrReceiptTotalPaidClp ?? tenure?.tgrTotalPagadoClp;
+    const currencyTag =
+        tenure?.tgrCurrency && tenure.tgrCurrency.toUpperCase() !== 'CLP'
+            ? tenure.tgrCurrency.toUpperCase()
+            : null;
+    const amountClpVal = formatClpAmount(rawAmount);
+    const amountWithCurrency =
+        amountClpVal && currencyTag ? `${amountClpVal} (${currencyTag})` : amountClpVal;
+
     const rateVal = [
         tenure?.tgrTasaAnual?.trim() || null,
         hasTgrRecord && tenure?.tgrPatentReducedBenefit === true
@@ -303,7 +351,7 @@ export const FaenaPatenteTab: React.FC<FaenaPatenteTabProps> = ({
     ]
         .filter(Boolean)
         .join(' · ');
-    const amountRateVal = [amountClpVal, rateVal || null].filter(Boolean).join(' · ') || null;
+    const amountRateVal = [amountWithCurrency, rateVal || null].filter(Boolean).join(' · ') || null;
 
     const payDateIso = tenure?.tgrReceiptPaymentDate || tenure?.tgrPatentPaymentDate || null;
     const payDateCl = payDateIso
@@ -321,9 +369,6 @@ export const FaenaPatenteTab: React.FC<FaenaPatenteTabProps> = ({
     const certOriginLabel = t('b2b_faenas.tgr_origin_cert');
     const receiptOriginLabel = t('b2b_faenas.tgr_origin_receipt');
     const bothOriginLabel = t('b2b_faenas.tgr_origin_both');
-    const pendingCertText = t('b2b_faenas.tgr_pending_cert');
-    const pendingReceiptText = t('b2b_faenas.tgr_pending_receipt');
-    const pendingEitherText = t('b2b_faenas.tgr_pending_either');
 
     const unifiedRows: UnifiedTgrRow[] = [
         {
@@ -331,7 +376,6 @@ export const FaenaPatenteTab: React.FC<FaenaPatenteTabProps> = ({
             label: t('b2b_faenas.tenure_rol'),
             value: rolValue,
             origin: certOriginLabel,
-            pendingText: pendingCertText,
             copyable: true,
         },
         {
@@ -339,7 +383,6 @@ export const FaenaPatenteTab: React.FC<FaenaPatenteTabProps> = ({
             label: t('b2b_faenas.tenure_name'),
             value: concessionValue,
             origin: certOriginLabel,
-            pendingText: pendingCertText,
             mono: false,
             isCriticalException: cdvMismatch.hasMismatch,
         },
@@ -348,21 +391,18 @@ export const FaenaPatenteTab: React.FC<FaenaPatenteTabProps> = ({
             label: t('b2b_faenas.patent_inscription_tgr'),
             value: certInscriptionVal,
             origin: certOriginLabel,
-            pendingText: pendingCertText,
         },
         {
             key: 'surface',
             label: t('b2b_faenas.patent_surface_claims'),
             value: certSurfaceClaimsVal,
             origin: certOriginLabel,
-            pendingText: pendingCertText,
         },
         {
             key: 'location',
             label: t('b2b_faenas.patent_commune_region'),
             value: tgrLocationValue,
             origin: certOriginLabel,
-            pendingText: pendingCertText,
             mono: false,
         },
         {
@@ -370,7 +410,6 @@ export const FaenaPatenteTab: React.FC<FaenaPatenteTabProps> = ({
             label: t('b2b_faenas.patent_folio'),
             value: folioVal,
             origin: tenure?.tgrReceiptFolio ? receiptOriginLabel : certOriginLabel,
-            pendingText: hasCertDoc ? pendingReceiptText : pendingEitherText,
             copyable: true,
         },
         {
@@ -378,7 +417,6 @@ export const FaenaPatenteTab: React.FC<FaenaPatenteTabProps> = ({
             label: t('b2b_faenas.patent_last_year_amparo'),
             value: amparoAndYearsVal,
             origin: bothOriginLabel,
-            pendingText: pendingEitherText,
             isCriticalException: isOverdue,
         },
         {
@@ -390,14 +428,13 @@ export const FaenaPatenteTab: React.FC<FaenaPatenteTabProps> = ({
                 tenure?.tgrReceiptTotalPaidClp !== undefined
                     ? receiptOriginLabel
                     : certOriginLabel,
-            pendingText: pendingEitherText,
+            isCriticalException: hasLateSurcharge,
         },
         {
             key: 'payer',
             label: t('b2b_faenas.patent_payer_owner_rut'),
             value: payerVal,
             origin: tenure?.tgrPayerName ? certOriginLabel : receiptOriginLabel,
-            pendingText: pendingEitherText,
             copyable: true,
             mono: false,
             isCriticalException: hasReceiptRutMismatch,
@@ -407,24 +444,71 @@ export const FaenaPatenteTab: React.FC<FaenaPatenteTabProps> = ({
             label: t('b2b_faenas.tgr_field_payment_detail'),
             value: paymentDetailVal,
             origin: receiptOriginLabel,
-            pendingText: pendingReceiptText,
             copyable: Boolean(tenure?.tgrReceiptTransactionId),
         },
     ];
 
-    const criticalExceptionLine = isOverdue
-        ? t('b2b_faenas.patent_diff_overdue', { year: patentEval.requiredYear })
-        : hasReceiptRutMismatch
-          ? t('b2b_faenas.patent_receipt_rut_mismatch_warn', {
+    const populatedRows = unifiedRows.filter((row) => Boolean(row.value && row.value.trim()));
+
+    const exceptionLineParts: string[] = [];
+    if (isOverdue) {
+        exceptionLineParts.push(
+            t('b2b_faenas.patent_diff_overdue', { year: patentEval.requiredYear })
+        );
+    }
+    if (hasLateSurcharge) {
+        exceptionLineParts.push(
+            t('b2b_faenas.patent_late_surcharge_banner', {
+                defaultValue: 'Pago con recargo / sanción Art. 149',
+            })
+        );
+    }
+    if (hasReceiptRutMismatch) {
+        exceptionLineParts.push(
+            t('b2b_faenas.patent_receipt_rut_mismatch_warn', {
                 receiptRut: tenure?.tgrReceiptPayerTaxId || '—',
                 certRut: tenure?.tgrPayerTaxId || '—',
             })
-          : cdvMismatch.hasMismatch
-            ? t('b2b_faenas.patent_cdv_mismatch_warn', {
-                  tgrName: tenure?.tgrPatentConcessionName || '—',
-                  cdvName: tenure?.concessionName || '—',
-              })
-            : null;
+        );
+    }
+    if (cdvMismatch.hasMismatch) {
+        exceptionLineParts.push(
+            t('b2b_faenas.patent_cdv_mismatch_warn', {
+                tgrName: tenure?.tgrPatentConcessionName || '—',
+                cdvName: tenure?.concessionName || '—',
+            })
+        );
+    }
+    const criticalExceptionLine =
+        exceptionLineParts.length > 0 ? exceptionLineParts.join(' · ') : null;
+
+    const mergedIssues = [
+        ...findings.map((f) => ({
+            id: f.findingId,
+            title: f.title,
+            severity: f.severity,
+            status: f.status,
+            blocking: f.blockingOperation,
+            sourcePage: f.sourcePage ?? null,
+        })),
+        ...alerts
+            .filter((al) => !findings.some((f) => f.findingId === (al.findingId || al.alertId)))
+            .map((al) => ({
+                id: al.findingId || al.alertId,
+                title: al.title,
+                severity: al.severity,
+                status: al.status,
+                blocking: Boolean(al.blockingOperation ?? al.blocking),
+                sourcePage: al.sourcePage ?? null,
+            })),
+    ];
+
+    const jobPct =
+        pdfJobProgress && pdfJobProgress.pagesTotal > 0
+            ? Math.min(100, Math.round((pdfJobProgress.pagesDigested / pdfJobProgress.pagesTotal) * 100))
+            : 0;
+    const jobHasFailed = Boolean(pdfJobProgress && pdfJobProgress.pagesFailed > 0);
+    const missingCertForm40 = Boolean(tenures.length > 0 && !hasCertDoc);
 
     return (
         <div className="flex flex-col lg:flex-row min-h-full w-full bg-[#FFFFFF] dark:bg-[#000000] text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none">
@@ -447,7 +531,7 @@ export const FaenaPatenteTab: React.FC<FaenaPatenteTabProps> = ({
                 </>
             )}
 
-            {/* 61.8% Área Mayor: Tabla Unificada Plana Dark Cockpit */}
+            {/* 61.8% Área Mayor: Tabla Unificada Plana (solo filas con datos reales) */}
             <section className="w-full lg:w-[61.8%] min-w-0 bg-[#FFFFFF] dark:bg-[#000000] px-fib-13 sm:px-fib-21 py-fib-21 space-y-fib-21">
                 {tenures.length > 1 && (
                     <nav
@@ -484,118 +568,144 @@ export const FaenaPatenteTab: React.FC<FaenaPatenteTabProps> = ({
                     </div>
                 )}
 
-                {!hasTgrRecord ? (
+                {criticalExceptionLine && (
+                    <div
+                        role="alert"
+                        className="pl-fib-13 py-fib-13 border-l-[3px] border-l-[#C68346] border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center gap-fib-8 font-mono text-body-main font-semibold text-[#0F172A] dark:text-[#F3F4F6]"
+                    >
+                        <span
+                            aria-hidden="true"
+                            className="material-symbols-outlined text-[20px] text-[#C68346] shrink-0"
+                        >
+                            warning
+                        </span>
+                        <span>{criticalExceptionLine}</span>
+                    </div>
+                )}
+
+                {!hasTgrRecord || populatedRows.length === 0 ? (
                     <FaenaEmptyPillarState
-                        uploadLabel={t('b2b_faenas.tgr_btn_upload_cert')}
-                        uploading={isBusy}
-                        readOnly={!canUpload}
-                        onUpload={canUpload ? () => certInputRef.current?.click() : undefined}
+                        message={t('core_common.pending_record', '[Pendiente de registro]')}
+                        readOnly
                     />
                 ) : (
-                    <div className="space-y-fib-13">
-                        {criticalExceptionLine && (
-                            <div className="pl-fib-13 py-fib-13 border-l-[3px] border-l-[#C68346] border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center gap-fib-8 font-mono text-body-main text-[#0F172A] dark:text-[#F3F4F6]">
-                                <span
-                                    aria-hidden="true"
-                                    className="material-symbols-outlined text-[20px] text-[#C68346] shrink-0"
-                                >
-                                    warning
-                                </span>
-                                <span>{criticalExceptionLine}</span>
-                            </div>
-                        )}
+                    <div>
+                        <div className="hidden md:grid grid-cols-[minmax(160px,38.2%)_minmax(0,1fr)_auto] gap-fib-13 pb-fib-8 pl-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8]">
+                            <span>{t('b2b_faenas.tgr_table_col_field')}</span>
+                            <span>{t('b2b_faenas.tgr_table_col_value')}</span>
+                            <span className="text-right">
+                                {t('b2b_faenas.tgr_table_col_origin')}
+                            </span>
+                        </div>
 
-                        {/* Tabla Plana sin caja externa ni cabecera rellena */}
-                        <div>
-                            <div className="hidden md:grid grid-cols-[minmax(160px,38.2%)_minmax(0,1fr)_auto] gap-fib-13 pb-fib-8 pl-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8]">
-                                <span>{t('b2b_faenas.tgr_table_col_field')}</span>
-                                <span>{t('b2b_faenas.tgr_table_col_value')}</span>
-                                <span className="text-right">
-                                    {t('b2b_faenas.tgr_table_col_origin')}
-                                </span>
-                            </div>
+                        <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
+                            {populatedRows.map((row) => {
+                                const isException = Boolean(row.isCriticalException);
+                                return (
+                                    <div
+                                        key={row.key}
+                                        className={cn(
+                                            'grid grid-cols-1 md:grid-cols-[minmax(160px,38.2%)_minmax(0,1fr)_auto] gap-fib-8 md:gap-fib-13 pl-fib-13 py-fib-13 items-baseline border-l-[3px]',
+                                            isException
+                                                ? 'border-l-[#C68346]'
+                                                : 'border-l-transparent'
+                                        )}
+                                    >
+                                        <span className="font-mono text-data-dense uppercase tracking-wider text-[#475569] dark:text-[#94A3B8]">
+                                            {row.label}
+                                        </span>
 
-                            <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
-                                {unifiedRows.map((row) => {
-                                    const hasVal = Boolean(row.value && row.value.trim());
-                                    const isException = !hasVal || Boolean(row.isCriticalException);
-                                    return (
-                                        <div
-                                            key={row.key}
-                                            className={cn(
-                                                'grid grid-cols-1 md:grid-cols-[minmax(160px,38.2%)_minmax(0,1fr)_auto] gap-fib-8 md:gap-fib-13 pl-fib-13 py-fib-13 items-baseline border-l-[3px]',
-                                                isException
-                                                    ? 'border-l-[#C68346]'
-                                                    : 'border-l-transparent'
-                                            )}
-                                        >
-                                            <span className="font-mono text-data-dense uppercase tracking-wider text-[#475569] dark:text-[#94A3B8]">
-                                                {row.label}
-                                            </span>
-
-                                            <div className="flex items-center justify-between gap-fib-8 min-w-0">
-                                                <div className="flex items-center gap-fib-8 min-w-0">
-                                                    {row.isCriticalException && (
-                                                        <span
-                                                            aria-hidden="true"
-                                                            className="material-symbols-outlined text-[18px] text-[#C68346] shrink-0"
-                                                        >
-                                                            warning
-                                                        </span>
-                                                    )}
+                                        <div className="flex items-center justify-between gap-fib-8 min-w-0">
+                                            <div className="flex items-center gap-fib-8 min-w-0">
+                                                {isException && (
                                                     <span
-                                                        className={cn(
-                                                            'text-body-main tabular-nums break-words min-w-0',
-                                                            row.mono !== false && 'font-mono',
-                                                            hasVal
-                                                                ? cn(
-                                                                      'text-[#0F172A] dark:text-[#F3F4F6] select-text',
-                                                                      row.isCriticalException &&
-                                                                          'font-semibold'
-                                                                  )
-                                                                : 'text-[#64748B] dark:text-[#5A6072] select-none'
-                                                        )}
+                                                        aria-hidden="true"
+                                                        className="material-symbols-outlined text-[18px] text-[#C68346] shrink-0"
                                                     >
-                                                        {hasVal ? row.value : row.pendingText}
+                                                        warning
                                                     </span>
-                                                </div>
-                                                {row.copyable && hasVal && row.value && (
-                                                    <CopyButton value={row.value} />
                                                 )}
-                                            </div>
-
-                                            <div className="md:text-right shrink-0">
-                                                <span className="font-mono text-data-dense uppercase text-[#475569] dark:text-[#94A3B8]">
-                                                    {row.origin}
+                                                <span
+                                                    className={cn(
+                                                        'text-body-main tabular-nums break-words min-w-0 text-[#0F172A] dark:text-[#F3F4F6] select-text',
+                                                        row.mono !== false && 'font-mono',
+                                                        isException && 'font-semibold'
+                                                    )}
+                                                >
+                                                    {row.value}
                                                 </span>
                                             </div>
+                                            {row.copyable && row.value && (
+                                                <CopyButton value={row.value} />
+                                            )}
                                         </div>
-                                    );
-                                })}
-                            </div>
+
+                                        <div className="md:text-right shrink-0">
+                                            <span className="font-mono text-data-dense uppercase text-[#475569] dark:text-[#94A3B8]">
+                                                {row.origin}
+                                            </span>
+                                        </div>
+                                    </div>
+                                );
+                            })}
                         </div>
                     </div>
                 )}
             </section>
 
-            {/* 38.2% Panel Derecho: Completitud M3LinearProgress + 2 Filas Hairline Limpias */}
+            {/* 38.2% Panel Derecho: Documento Fuente + Telemetría + 2 Slots + Hallazgos */}
             <aside className="w-full lg:w-[38.2%] min-w-0 lg:border-l border-t lg:border-t-0 border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#07090D] px-fib-13 sm:px-fib-21 py-fib-21 space-y-fib-21">
                 <section className="space-y-fib-13">
                     <header className="min-h-[48px] py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
                         <h2 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6] truncate">
-                            {t('b2b_faenas.tgr_dual_title')}
+                            {t('b2b_faenas.sec_instrument_pdf', 'DOCUMENTO FUENTE')}
                         </h2>
-                        <div className="flex items-center gap-fib-8 shrink-0">
-                            <span className="font-mono text-data-dense font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
+                        <div className="flex items-center gap-[4px] shrink-0">
+                            <span className="font-mono text-data-dense font-bold tabular-nums text-[#475569] dark:text-[#94A3B8] mr-[4px]">
                                 {tgrDocsCount}/2
                             </span>
+                            {primaryPdfUrl && (
+                                <button
+                                    type="button"
+                                    onClick={() => void handleOpenPdfUrl(primaryPdfUrl)}
+                                    title={t('b2b_faenas.btn_open_pdf')}
+                                    aria-label={t('b2b_faenas.btn_open_pdf')}
+                                    className={cn(FLAT_ICON_BTN, 'text-[#00AEEF]')}
+                                >
+                                    <span className="material-symbols-outlined text-[22px]">
+                                        picture_as_pdf
+                                    </span>
+                                </button>
+                            )}
+                            {canUpload && (
+                                <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => certInputRef.current?.click()}
+                                    title={
+                                        hasCertDoc
+                                            ? t('b2b_faenas.tgr_btn_replace_cert')
+                                            : t('b2b_faenas.tgr_btn_upload_cert')
+                                    }
+                                    aria-label={
+                                        hasCertDoc
+                                            ? t('b2b_faenas.tgr_btn_replace_cert')
+                                            : t('b2b_faenas.tgr_btn_upload_cert')
+                                    }
+                                    className={cn(FLAT_ICON_BTN, 'text-[#C68346]')}
+                                >
+                                    <span className="material-symbols-outlined text-[22px]">
+                                        upload_file
+                                    </span>
+                                </button>
+                            )}
                             {!readOnly && onReprocess && hasTgrRecord && (
                                 <button
                                     type="button"
                                     disabled={isBusy}
                                     onClick={() => void onReprocess()}
-                                    title={t('b2b_faenas.reprocess_cas_title', 'Re-procesar documento')}
-                                    aria-label={t('b2b_faenas.reprocess_cas_title', 'Re-procesar documento')}
+                                    title={t('b2b_faenas.reprocess_cas_title', 'Reprocesar documentos')}
+                                    aria-label={t('b2b_faenas.reprocess_cas_title', 'Reprocesar documentos')}
                                     className={FLAT_ICON_BTN}
                                 >
                                     <span className="material-symbols-outlined text-[22px]">
@@ -605,6 +715,12 @@ export const FaenaPatenteTab: React.FC<FaenaPatenteTabProps> = ({
                             )}
                         </div>
                     </header>
+
+                    {optimizationLine && (
+                        <div className="font-mono text-data-dense tabular-nums text-[#475569] dark:text-[#94A3B8]">
+                            {optimizationLine}
+                        </div>
+                    )}
 
                     {isBusy ? (
                         <M3LinearProgress
@@ -618,13 +734,56 @@ export const FaenaPatenteTab: React.FC<FaenaPatenteTabProps> = ({
                         />
                     )}
 
-                    {/* 2 Filas Hairline (Cero Cajas 50/50, Cero Botones con Texto Adosado) */}
+                    {pdfJobProgress && pdfJobProgress.pagesTotal > 0 && (
+                        <div className="space-y-fib-8 pt-fib-8 border-t border-[#E2E8F0] dark:border-[#12151C]">
+                            <div className="flex items-center justify-between gap-fib-8 font-mono text-data-dense tabular-nums">
+                                <span className={jobHasFailed ? 'text-[#C68346] font-semibold' : 'text-[#475569] dark:text-[#94A3B8]'}>
+                                    {t('b2b_faenas.pdf_job_progress_label', {
+                                        digested: pdfJobProgress.pagesDigested,
+                                        total: pdfJobProgress.pagesTotal,
+                                        defaultValue: `${pdfJobProgress.pagesDigested}/${pdfJobProgress.pagesTotal} pág.`,
+                                    })}
+                                </span>
+                                {jobHasFailed && onRetryPdfJob && (
+                                    <button
+                                        type="button"
+                                        onClick={() => onRetryPdfJob(pdfJobProgress.jobId)}
+                                        title={t('b2b_faenas.pdf_job_retry_aria', {
+                                            defaultValue: 'Reintentar páginas pendientes',
+                                        })}
+                                        aria-label={t('b2b_faenas.pdf_job_retry_aria', {
+                                            defaultValue: 'Reintentar páginas pendientes',
+                                        })}
+                                        className={cn(FLAT_ICON_BTN, 'text-[#C68346]')}
+                                    >
+                                        <span className="material-symbols-outlined text-[20px]">
+                                            refresh
+                                        </span>
+                                    </button>
+                                )}
+                            </div>
+                            <M3LinearProgress
+                                value={jobPct}
+                                ariaLabel={t('b2b_faenas.pdf_job_progress_label', {
+                                    digested: pdfJobProgress.pagesDigested,
+                                    total: pdfJobProgress.pagesTotal,
+                                    defaultValue: `${pdfJobProgress.pagesDigested}/${pdfJobProgress.pagesTotal} pág.`,
+                                })}
+                            />
+                        </div>
+                    )}
+
+                    {/* 2 Filas Hairline (#C68346 reservado exclusivamente a falta de Form. 40) */}
                     <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
                         {/* Fila 1: Certificado Form. 40 */}
                         <div
                             className={cn(
                                 'pl-fib-13 py-fib-13 border-l-[3px] flex items-center justify-between gap-fib-8',
-                                hasCertDoc ? 'border-l-transparent' : 'border-l-[#C68346]'
+                                missingCertForm40
+                                    ? 'border-l-[#C68346]'
+                                    : hasCertDoc
+                                      ? 'border-l-[#00AEEF]'
+                                      : 'border-l-transparent'
                             )}
                         >
                             <div className="min-w-0 space-y-[4px]">
@@ -682,11 +841,15 @@ export const FaenaPatenteTab: React.FC<FaenaPatenteTabProps> = ({
                             </div>
                         </div>
 
-                        {/* Fila 2: Comprobante Transacción */}
+                        {/* Fila 2: Comprobante Transacción (neutro si vacío; cobre solo en mismatch RUT) */}
                         <div
                             className={cn(
                                 'pl-fib-13 py-fib-13 border-l-[3px] flex items-center justify-between gap-fib-8',
-                                hasReceiptDoc ? 'border-l-transparent' : 'border-l-[#C68346]'
+                                hasReceiptRutMismatch
+                                    ? 'border-l-[#C68346]'
+                                    : hasReceiptDoc
+                                      ? 'border-l-[#00AEEF]'
+                                      : 'border-l-transparent'
                             )}
                         >
                             <div className="min-w-0 space-y-[4px]">
@@ -745,6 +908,91 @@ export const FaenaPatenteTab: React.FC<FaenaPatenteTabProps> = ({
                         </div>
                     </div>
                 </section>
+
+                {mergedIssues.length > 0 && (
+                    <section className="space-y-fib-8">
+                        <header className="py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
+                            <h3 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8]">
+                                {t('b2b_faenas.sec_pillar_findings', {
+                                    defaultValue: 'HALLAZGOS Y ALERTAS',
+                                })}
+                            </h3>
+                            <span className="font-mono text-data-dense font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
+                                {mergedIssues.length}
+                            </span>
+                        </header>
+                        <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
+                            {mergedIssues.map((issue) => {
+                                const active = isFindingActive(issue.status);
+                                const isFocused = Boolean(
+                                    focusedFindingId && focusedFindingId === issue.id
+                                );
+                                const isCritical =
+                                    active && (issue.blocking || issue.severity === 'CRITICAL');
+                                return (
+                                    <div
+                                        key={issue.id}
+                                        ref={isFocused ? focusedRef : undefined}
+                                        data-finding-id={issue.id}
+                                        className={cn(
+                                            'pl-fib-13 py-fib-13 border-l-[3px] flex items-start justify-between gap-fib-8',
+                                            isCritical
+                                                ? 'border-l-[#C68346]'
+                                                : active
+                                                  ? 'border-l-[#94A3B8]'
+                                                  : 'border-l-[#00AEEF]',
+                                            isFocused && 'outline outline-1 outline-[#C68346]'
+                                        )}
+                                    >
+                                        <div className="min-w-0 flex items-start gap-fib-8">
+                                            <span
+                                                aria-hidden="true"
+                                                className={cn(
+                                                    'material-symbols-outlined text-[18px] shrink-0 mt-[2px]',
+                                                    isCritical
+                                                        ? 'text-[#C68346]'
+                                                        : !active
+                                                          ? 'text-[#00AEEF]'
+                                                          : 'text-[#475569] dark:text-[#94A3B8]'
+                                                )}
+                                            >
+                                                {!active ? 'verified' : isCritical ? 'warning' : 'info'}
+                                            </span>
+                                            <span className="font-mono text-data-dense text-[#0F172A] dark:text-[#F3F4F6] break-words">
+                                                {issue.title}
+                                            </span>
+                                        </div>
+                                        {issue.sourcePage !== null && primaryPdfUrl && (
+                                            <button
+                                                type="button"
+                                                onClick={() =>
+                                                    void handleOpenPdfUrl(
+                                                        primaryPdfUrl,
+                                                        issue.sourcePage || undefined
+                                                    )
+                                                }
+                                                title={t('b2b_faenas.open_pdf_page_aria', {
+                                                    page: issue.sourcePage,
+                                                })}
+                                                aria-label={t('b2b_faenas.open_pdf_page_aria', {
+                                                    page: issue.sourcePage,
+                                                })}
+                                                className={cn(
+                                                    FLAT_ICON_BTN,
+                                                    'px-fib-8 font-mono text-data-dense tabular-nums'
+                                                )}
+                                            >
+                                                {t('b2b_faenas.page_ref_short', {
+                                                    page: issue.sourcePage,
+                                                })}
+                                            </button>
+                                        )}
+                                    </div>
+                                );
+                            })}
+                        </div>
+                    </section>
+                )}
 
                 {clarificationItems.length > 0 && (
                     <section className="space-y-fib-8">

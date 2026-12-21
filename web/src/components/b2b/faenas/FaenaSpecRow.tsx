@@ -32,11 +32,13 @@ export const FaenaSpecRow: React.FC<FaenaSpecRowProps> = ({
     const hasValue = rawStr.length > 0;
 
     const exceptionBorderClass =
-        exception === 'critical' || exception === 'attention'
+        exception === 'critical'
             ? 'border-l-[3px] border-l-[#C68346] pl-fib-13'
-            : exception === 'verified'
-              ? 'border-l-[3px] border-l-[#00AEEF] pl-fib-13'
-              : null;
+            : exception === 'attention'
+              ? 'border-l-[3px] border-l-[#94A3B8] dark:border-l-[#475569] pl-fib-13'
+              : exception === 'verified'
+                ? 'border-l-[3px] border-l-[#00AEEF] pl-fib-13'
+                : null;
 
     return (
         <div
@@ -57,6 +59,14 @@ export const FaenaSpecRow: React.FC<FaenaSpecRowProps> = ({
                             className="material-symbols-outlined text-[18px] text-[#C68346] shrink-0"
                         >
                             warning
+                        </span>
+                    )}
+                    {exception === 'attention' && (
+                        <span
+                            aria-hidden="true"
+                            className="material-symbols-outlined text-[18px] text-[#64748B] dark:text-[#8A93A6] shrink-0"
+                        >
+                            info
                         </span>
                     )}
                     {exception === 'verified' && (

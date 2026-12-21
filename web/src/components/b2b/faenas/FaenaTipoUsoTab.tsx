@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '../../../utils/cn';
 import M3LinearProgress from '../../common/M3LinearProgress';
@@ -8,11 +8,13 @@ import {
     openPrivateCasDocument,
 } from '../../common/SecureCasThumbnail';
 import type {
+    ComplianceAlert,
     DynamicContractDigest,
     DynamicContractFact,
     DynamicExtractedDeadline,
     MiningProjectProfile,
     MiningTenure,
+    PillarFinding,
     ThirdPartyContractType,
 } from '../../../contracts/mining-projects.contracts';
 import type { MiningProjectDetailResponse } from '../../../services/b2bProjectsService';
@@ -20,9 +22,12 @@ import {
     collectClarificationDocsForTab,
     computeDaysUntilIso,
     FAENAS_PRIMARY_BTN,
+    formatCasTelemetry,
     formatIsoToChileanDate,
     isIsoDateExpired,
     isPrivateEconomicFact,
+    type FaenaTab,
+    type PdfJobProgressView,
 } from './faenasFormTypes';
 import { FaenaEmptyPillarState, FaenaSpecRow } from './FaenaSpecRow';
 
@@ -58,6 +63,12 @@ export interface FaenaTipoUsoTabProps {
         targetTenure?: MiningTenure | null
     ) => Promise<void> | void;
     onReprocess?: () => Promise<void> | void;
+    findings?: PillarFinding[];
+    alerts?: ComplianceAlert[];
+    focusedFindingId?: string | null;
+    pdfJobProgress?: PdfJobProgressView | null;
+    onRetryPdfJob?: (jobId: string) => void;
+    onJumpToTab?: (tab: FaenaTab, findingId?: string | null) => void;
 }
 
 const FLAT_ICON_BTN =
@@ -84,6 +95,10 @@ const THIRD_PARTY_CONTRACT_TYPES: ThirdPartyContractType[] = [
     'MANDATE_OR_CESSION',
     'OTHER_NOTARIZED_TITLE',
 ];
+
+function isFindingActive(status?: string | null): boolean {
+    return status !== 'RESOLVED_BY_DOC' && status !== 'RESOLVED_AUTO' && status !== 'RESOLVED';
+}
 
 function buildInitialDraft(tenure: MiningTenure | null): ThirdPartyManualDraft {
     const tp = tenure?.thirdPartyContract;
@@ -122,14 +137,27 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
     onUploadThirdPartyPdf,
     onSaveThirdPartyManual,
     onReprocess,
+    findings = [],
+    alerts = [],
+    focusedFindingId = null,
+    pdfJobProgress = null,
+    onRetryPdfJob,
 }) => {
     const { t } = useTranslation();
     const fileInputRef = useRef<HTMLInputElement>(null);
+    const focusedRef = useRef<HTMLDivElement>(null);
     const [pdfError, setPdfError] = useState<string | null>(null);
     const [editingManual, setEditingManual] = useState(false);
+    const [summaryOpen, setSummaryOpen] = useState(false);
     const [manualDraft, setManualDraft] = useState<ThirdPartyManualDraft>(() =>
         buildInitialDraft(tenures[0] || null)
     );
+
+    useEffect(() => {
+        if (focusedFindingId && focusedRef.current) {
+            focusedRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+    }, [focusedFindingId]);
 
     const primaryTenure = tenures[0] || null;
     const thirdParty = primaryTenure?.thirdPartyContract || null;
@@ -158,6 +186,12 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
         thirdPartyDigest?.originalFilename ||
         thirdPartyLegalDoc?.originalFilename ||
         (contractSha ? `TITULO_${contractSha.slice(0, 8)}.pdf` : null);
+
+    const optimizationLine = formatCasTelemetry(
+        thirdPartyDigest?.originalBytes ?? thirdPartyLegalDoc?.originalBytes,
+        thirdPartyDigest?.optimizedBytes ?? thirdPartyLegalDoc?.optimizedBytes,
+        thirdPartyDigest?.savingsPct ?? thirdPartyLegalDoc?.savingsPct
+    );
 
     const hasThirdPartyRecord = Boolean(
         thirdParty || contractSha || thirdPartyDigest
@@ -197,6 +231,35 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
         [project, legalDocuments]
     );
 
+    const mergedIssues = useMemo(
+        () => [
+            ...findings.map((f) => ({
+                id: f.findingId,
+                title: f.title,
+                severity: f.severity,
+                status: f.status,
+                blocking: f.blockingOperation,
+                sourcePage: f.sourcePage ?? null,
+            })),
+            ...alerts
+                .filter((al) => !findings.some((f) => f.findingId === (al.findingId || al.alertId)))
+                .map((al) => ({
+                    id: al.findingId || al.alertId,
+                    title: al.title,
+                    severity: al.severity,
+                    status: al.status,
+                    blocking: Boolean(al.blockingOperation ?? al.blocking),
+                    sourcePage: al.sourcePage ?? null,
+                })),
+        ],
+        [findings, alerts]
+    );
+
+    const jobPct =
+        pdfJobProgress && pdfJobProgress.pagesTotal > 0
+            ? Math.min(100, Math.round((pdfJobProgress.pagesDigested / pdfJobProgress.pagesTotal) * 100))
+            : 0;
+    const jobHasFailed = Boolean(pdfJobProgress && pdfJobProgress.pagesFailed > 0);
     const isBusy = uploading || reprocessing || savingManual;
     const canEditManual = !readOnly && Boolean(onSaveThirdPartyManual);
 
@@ -225,11 +288,15 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
         }
     };
 
-    const handleOpenPdf = async () => {
+    const handleOpenPdf = async (page?: number) => {
         if (!contractUrl) return;
         setPdfError(null);
         try {
-            await openPrivateCasDocument(contractUrl, accountId || project.tenantId);
+            const target =
+                typeof page === 'number' && Number.isFinite(page) && page >= 1
+                    ? `${contractUrl}#page=${Math.floor(page)}`
+                    : contractUrl;
+            await openPrivateCasDocument(target, accountId || project.tenantId);
         } catch {
             setPdfError(t('b2b_faenas.err_open_pdf'));
         }
@@ -245,6 +312,133 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
         }
         setPdfError(null);
         void onUploadThirdPartyPdf(file, primaryTenure);
+    };
+
+    const renderPdfJobProgress = () => {
+        if (!pdfJobProgress || pdfJobProgress.pagesTotal <= 0) return null;
+        return (
+            <div className="space-y-fib-8 pt-fib-8 border-t border-[#E2E8F0] dark:border-[#12151C]">
+                <div className="flex items-center justify-between gap-fib-8 font-mono text-data-dense tabular-nums">
+                    <span className={jobHasFailed ? 'text-[#C68346] font-semibold' : 'text-[#475569] dark:text-[#94A3B8]'}>
+                        {t('b2b_faenas.pdf_job_progress_label', {
+                            digested: pdfJobProgress.pagesDigested,
+                            total: pdfJobProgress.pagesTotal,
+                            defaultValue: `${pdfJobProgress.pagesDigested}/${pdfJobProgress.pagesTotal} pág.`,
+                        })}
+                    </span>
+                    {jobHasFailed && onRetryPdfJob && (
+                        <button
+                            type="button"
+                            onClick={() => onRetryPdfJob(pdfJobProgress.jobId)}
+                            title={t('b2b_faenas.pdf_job_retry_aria', {
+                                defaultValue: 'Reintentar páginas pendientes',
+                            })}
+                            aria-label={t('b2b_faenas.pdf_job_retry_aria', {
+                                defaultValue: 'Reintentar páginas pendientes',
+                            })}
+                            className={cn(FLAT_ICON_BTN, 'text-[#C68346]')}
+                        >
+                            <span className="material-symbols-outlined text-[20px]">
+                                refresh
+                            </span>
+                        </button>
+                    )}
+                </div>
+                <M3LinearProgress
+                    value={jobPct}
+                    ariaLabel={t('b2b_faenas.pdf_job_progress_label', {
+                        digested: pdfJobProgress.pagesDigested,
+                        total: pdfJobProgress.pagesTotal,
+                        defaultValue: `${pdfJobProgress.pagesDigested}/${pdfJobProgress.pagesTotal} pág.`,
+                    })}
+                />
+            </div>
+        );
+    };
+
+    const renderFindingsAside = () => {
+        if (mergedIssues.length === 0) return null;
+        return (
+            <section className="space-y-fib-8">
+                <header className="py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
+                    <h3 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8]">
+                        {t('b2b_faenas.sec_pillar_findings', {
+                            defaultValue: 'HALLAZGOS Y ALERTAS',
+                        })}
+                    </h3>
+                    <span className="font-mono text-data-dense font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
+                        {mergedIssues.length}
+                    </span>
+                </header>
+                <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
+                    {mergedIssues.map((issue) => {
+                        const active = isFindingActive(issue.status);
+                        const isFocused = Boolean(
+                            focusedFindingId && focusedFindingId === issue.id
+                        );
+                        const isCritical =
+                            active && (issue.blocking || issue.severity === 'CRITICAL');
+                        return (
+                            <div
+                                key={issue.id}
+                                ref={isFocused ? focusedRef : undefined}
+                                data-finding-id={issue.id}
+                                className={cn(
+                                    'pl-fib-13 py-fib-13 border-l-[3px] flex items-start justify-between gap-fib-8',
+                                    isCritical
+                                        ? 'border-l-[#C68346]'
+                                        : active
+                                          ? 'border-l-[#94A3B8]'
+                                          : 'border-l-[#00AEEF]',
+                                    isFocused && 'outline outline-1 outline-[#C68346]'
+                                )}
+                            >
+                                <div className="min-w-0 flex items-start gap-fib-8">
+                                    <span
+                                        aria-hidden="true"
+                                        className={cn(
+                                            'material-symbols-outlined text-[18px] shrink-0 mt-[2px]',
+                                            isCritical
+                                                ? 'text-[#C68346]'
+                                                : !active
+                                                  ? 'text-[#00AEEF]'
+                                                  : 'text-[#475569] dark:text-[#94A3B8]'
+                                        )}
+                                    >
+                                        {!active ? 'verified' : isCritical ? 'warning' : 'info'}
+                                    </span>
+                                    <span className="font-mono text-data-dense text-[#0F172A] dark:text-[#F3F4F6] break-words">
+                                        {issue.title}
+                                    </span>
+                                </div>
+                                {issue.sourcePage !== null && contractUrl && (
+                                    <button
+                                        type="button"
+                                        onClick={() =>
+                                            void handleOpenPdf(issue.sourcePage || undefined)
+                                        }
+                                        title={t('b2b_faenas.open_pdf_page_aria', {
+                                            page: issue.sourcePage,
+                                        })}
+                                        aria-label={t('b2b_faenas.open_pdf_page_aria', {
+                                            page: issue.sourcePage,
+                                        })}
+                                        className={cn(
+                                            FLAT_ICON_BTN,
+                                            'px-fib-8 font-mono text-data-dense tabular-nums'
+                                        )}
+                                    >
+                                        {t('b2b_faenas.page_ref_short', {
+                                            page: issue.sourcePage,
+                                        })}
+                                    </button>
+                                )}
+                            </div>
+                        );
+                    })}
+                </div>
+            </section>
+        );
     };
 
     const renderClarificationsAside = () => {
@@ -298,7 +492,7 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
         );
     };
 
-    // ── Modo Propio (61.8% / 38.2%) ──────────────────────────────────────────────
+    // ── Modo Propio (61.8% / 38.2% sin duplicar TITULARIDAD PROPIA en derecha) ────
     if (isOwn) {
         const ownerName =
             primaryTenure?.registeredOwnerName ||
@@ -338,16 +532,20 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
                             value={t('b2b_faenas.title_OWNED')}
                             exception="verified"
                         />
-                        <FaenaSpecRow
-                            label={t('b2b_faenas.tenure_owner_name')}
-                            value={ownerName}
-                            mono={false}
-                        />
-                        <FaenaSpecRow
-                            label={t('b2b_faenas.tenure_owner_rut')}
-                            value={ownerRut}
-                            copyable={Boolean(ownerRut)}
-                        />
+                        {ownerName && (
+                            <FaenaSpecRow
+                                label={t('b2b_faenas.tenure_owner_name')}
+                                value={ownerName}
+                                mono={false}
+                            />
+                        )}
+                        {ownerRut && (
+                            <FaenaSpecRow
+                                label={t('b2b_faenas.tenure_owner_rut')}
+                                value={ownerRut}
+                                copyable
+                            />
+                        )}
                     </div>
                 </section>
 
@@ -355,22 +553,24 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
                     <section className="space-y-fib-13">
                         <header className="min-h-[48px] py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
                             <h2 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6] truncate">
-                                {t('b2b_faenas.third_party_title')}
+                                {t('b2b_faenas.sec_instrument_pdf', 'DOCUMENTO FUENTE')}
                             </h2>
-                            {!readOnly && onUploadThirdPartyPdf && (
-                                <button
-                                    type="button"
-                                    disabled={isBusy}
-                                    onClick={() => fileInputRef.current?.click()}
-                                    title={t('b2b_faenas.btn_switch_third_party')}
-                                    aria-label={t('b2b_faenas.btn_switch_third_party')}
-                                    className={cn(FLAT_ICON_BTN, 'text-[#C68346]')}
-                                >
-                                    <span className="material-symbols-outlined text-[22px]">
-                                        upload_file
-                                    </span>
-                                </button>
-                            )}
+                            <div className="flex items-center gap-[4px] shrink-0">
+                                {!readOnly && onUploadThirdPartyPdf && (
+                                    <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        onClick={() => fileInputRef.current?.click()}
+                                        title={t('b2b_faenas.btn_switch_third_party')}
+                                        aria-label={t('b2b_faenas.btn_switch_third_party')}
+                                        className={cn(FLAT_ICON_BTN, 'text-[#C68346]')}
+                                    >
+                                        <span className="material-symbols-outlined text-[22px]">
+                                            upload_file
+                                        </span>
+                                    </button>
+                                )}
+                            </div>
                         </header>
 
                         {isBusy && (
@@ -380,11 +580,10 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
                             />
                         )}
 
-                        <div className="font-mono text-body-main text-[#475569] dark:text-[#94A3B8]">
-                            {t('b2b_faenas.owned_verified_title')}
-                        </div>
+                        {renderPdfJobProgress()}
                     </section>
 
+                    {renderFindingsAside()}
                     {renderClarificationsAside()}
                 </aside>
             </div>
@@ -420,10 +619,9 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
         .filter(Boolean)
         .join(' · ');
 
-    const operatorName =
-        (thirdParty as { operatorName?: string | null } | null)?.operatorName?.trim() ||
-        accountName ||
-        null;
+    // Exponer operatorName / operatorTaxId reales desde P8 (sin fallback ciego a accountName)
+    const operatorName = thirdParty?.operatorName?.trim() || null;
+    const operatorTaxId = thirdParty?.operatorTaxId?.trim() || null;
 
     const enamiFacultyDisplay =
         thirdParty?.hasCommercialFacultyEnami === true
@@ -441,7 +639,27 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
         thirdParty &&
         thirdParty.hipotecasInscribed !== true;
 
+    const exceptionLineParts: string[] = [];
+    if (contractExpired) {
+        exceptionLineParts.push(
+            `${t('b2b_faenas.field_contract_validity')}: ${endCl || '—'}`
+        );
+    }
+    if (art169MissingInscription) {
+        exceptionLineParts.push(`${t('b2b_faenas.field_hipotecas')} (Art. 169)`);
+    }
+    const singleExceptionLine =
+        exceptionLineParts.length > 0 ? exceptionLineParts.join(' · ') : null;
+
     const executiveSummaryText = thirdParty?.executiveSummary?.trim() || null;
+
+    const completenessPct = !contractSha
+        ? 0
+        : contractExpired
+          ? 0
+          : thirdParty?.endDate || thirdParty?.isIndefinite
+            ? 100
+            : 50;
 
     const editLabel = editingManual
         ? t('core_common.report_close_edit', {
@@ -465,8 +683,8 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
                 />
             )}
 
-            {/* 61.8% Área Mayor: Ficha Contrato Tercero + Edición Quirúrgica + Síntesis + Hechos */}
-            <section className="w-full lg:w-[61.8%] min-w-0 bg-[#FFFFFF] dark:bg-[#000000] px-fib-13 sm:px-fib-21 py-fib-21 space-y-fib-34">
+            {/* 61.8% Área Mayor: Ficha Contrato Tercero (solo datos reales) + Síntesis colapsable */}
+            <section className="w-full lg:w-[61.8%] min-w-0 bg-[#FFFFFF] dark:bg-[#000000] px-fib-13 sm:px-fib-21 py-fib-21 space-y-fib-21">
                 {pdfError && (
                     <div className="pl-fib-13 py-fib-13 border-l-[3px] border-l-[#C68346] flex items-center gap-fib-8 font-mono text-body-main text-[#0F172A] dark:text-[#F3F4F6]">
                         <span
@@ -479,16 +697,25 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
                     </div>
                 )}
 
+                {singleExceptionLine && (
+                    <div
+                        role="alert"
+                        className="pl-fib-13 py-fib-13 border-l-[3px] border-l-[#C68346] border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center gap-fib-8 font-mono text-body-main font-semibold text-[#0F172A] dark:text-[#F3F4F6]"
+                    >
+                        <span
+                            aria-hidden="true"
+                            className="material-symbols-outlined text-[20px] text-[#C68346] shrink-0"
+                        >
+                            warning
+                        </span>
+                        <span>{singleExceptionLine}</span>
+                    </div>
+                )}
+
                 {!hasThirdPartyRecord && !editingManual ? (
                     <FaenaEmptyPillarState
-                        uploadLabel={t('b2b_faenas.btn_upload_third_party')}
-                        uploading={isBusy}
-                        readOnly={readOnly}
-                        onUpload={
-                            !readOnly && onUploadThirdPartyPdf
-                                ? () => fileInputRef.current?.click()
-                                : undefined
-                        }
+                        message={t('core_common.pending_record', '[Pendiente de registro]')}
+                        readOnly
                         extraAction={
                             canEditManual ? (
                                 <button
@@ -749,50 +976,73 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
                                 </form>
                             ) : (
                                 <div>
-                                    <FaenaSpecRow
-                                        label={t('b2b_faenas.field_title_type')}
-                                        value={titleLabel}
-                                    />
-                                    <FaenaSpecRow
-                                        label={t('b2b_faenas.field_grantor')}
-                                        value={thirdParty?.grantorName || null}
-                                        mono={false}
-                                    />
-                                    <FaenaSpecRow
-                                        label={t('b2b_faenas.field_grantor_rut')}
-                                        value={thirdParty?.grantorTaxId || null}
-                                        copyable={Boolean(thirdParty?.grantorTaxId)}
-                                    />
-                                    <FaenaSpecRow
-                                        label={t('b2b_faenas.field_operator_tenant')}
-                                        value={operatorName}
-                                        mono={false}
-                                    />
-                                    <FaenaSpecRow
-                                        label={t('b2b_faenas.field_notary_ref')}
-                                        value={notaryDisplay || null}
-                                        mono={false}
-                                    />
-                                    <FaenaSpecRow
-                                        label={t('b2b_faenas.field_contract_validity')}
-                                        value={validityDisplay}
-                                        exception={contractExpired ? 'critical' : null}
-                                    />
-                                    <FaenaSpecRow
-                                        label={t('b2b_faenas.field_hipotecas')}
-                                        value={
-                                            thirdParty
-                                                ? thirdParty.hipotecasInscribed
+                                    {titleLabel && (
+                                        <FaenaSpecRow
+                                            label={t('b2b_faenas.field_title_type')}
+                                            value={titleLabel}
+                                        />
+                                    )}
+                                    {thirdParty?.grantorName?.trim() && (
+                                        <FaenaSpecRow
+                                            label={t('b2b_faenas.field_grantor')}
+                                            value={thirdParty.grantorName}
+                                            mono={false}
+                                        />
+                                    )}
+                                    {thirdParty?.grantorTaxId?.trim() && (
+                                        <FaenaSpecRow
+                                            label={t('b2b_faenas.field_grantor_rut')}
+                                            value={thirdParty.grantorTaxId}
+                                            copyable
+                                        />
+                                    )}
+                                    {operatorName && (
+                                        <FaenaSpecRow
+                                            label={t('b2b_faenas.field_operator_tenant')}
+                                            value={operatorName}
+                                            mono={false}
+                                        />
+                                    )}
+                                    {operatorTaxId && (
+                                        <FaenaSpecRow
+                                            label={t('b2b_faenas.field_operator_rut', {
+                                                defaultValue: 'RUT Operador',
+                                            })}
+                                            value={operatorTaxId}
+                                            copyable
+                                        />
+                                    )}
+                                    {notaryDisplay && (
+                                        <FaenaSpecRow
+                                            label={t('b2b_faenas.field_notary_ref')}
+                                            value={notaryDisplay}
+                                            mono={false}
+                                        />
+                                    )}
+                                    {validityDisplay && (
+                                        <FaenaSpecRow
+                                            label={t('b2b_faenas.field_contract_validity')}
+                                            value={validityDisplay}
+                                            exception={contractExpired ? 'critical' : null}
+                                        />
+                                    )}
+                                    {thirdParty && (
+                                        <FaenaSpecRow
+                                            label={t('b2b_faenas.field_hipotecas')}
+                                            value={
+                                                thirdParty.hipotecasInscribed
                                                     ? t('b2b_faenas.yes_label')
                                                     : t('b2b_faenas.no_label')
-                                                : null
-                                        }
-                                        exception={art169MissingInscription ? 'critical' : null}
-                                    />
-                                    <FaenaSpecRow
-                                        label={t('b2b_faenas.field_enami_faculty')}
-                                        value={enamiFacultyDisplay}
-                                    />
+                                            }
+                                            exception={art169MissingInscription ? 'critical' : null}
+                                        />
+                                    )}
+                                    {enamiFacultyDisplay && (
+                                        <FaenaSpecRow
+                                            label={t('b2b_faenas.field_enami_faculty')}
+                                            value={enamiFacultyDisplay}
+                                        />
+                                    )}
                                     {patentPayerDisplay && (
                                         <FaenaSpecRow
                                             label={t('b2b_faenas.field_patent_payer_party')}
@@ -803,19 +1053,36 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
                             )}
                         </section>
 
-                        {/* Bloque dedicado para Síntesis Operativa (executiveSummary) */}
+                        {/* Síntesis Operativa colapsada bajo toggle */}
                         {executiveSummaryText && !editingManual && (
-                            <section className="space-y-fib-8">
-                                <h3 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8] py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C]">
-                                    {t('b2b_faenas.field_executive_summary')}
-                                </h3>
-                                <p className="py-fib-8 text-body-main font-sans leading-relaxed text-[#0F172A] dark:text-[#F3F4F6] border-b border-[#E2E8F0] dark:border-[#12151C] select-text">
-                                    {executiveSummaryText}
-                                </p>
+                            <section className="border-b border-[#E2E8F0] dark:border-[#12151C]">
+                                <button
+                                    type="button"
+                                    aria-expanded={summaryOpen}
+                                    aria-label={t('b2b_faenas.toggle_summary_aria', {
+                                        defaultValue: 'Mostrar u ocultar síntesis operativa',
+                                    })}
+                                    onClick={() => setSummaryOpen((prev) => !prev)}
+                                    className="w-full min-h-[48px] py-fib-8 bg-transparent border-0 outline-none flex items-center justify-between gap-fib-8 cursor-pointer rounded-none shadow-none text-left"
+                                >
+                                    <span className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8]">
+                                        {t('b2b_faenas.field_executive_summary')}
+                                    </span>
+                                    <span
+                                        aria-hidden="true"
+                                        className="material-symbols-outlined text-[20px] text-[#475569] dark:text-[#94A3B8] shrink-0"
+                                    >
+                                        {summaryOpen ? 'expand_less' : 'expand_more'}
+                                    </span>
+                                </button>
+                                {summaryOpen && (
+                                    <p className="pb-fib-13 text-body-main font-sans leading-relaxed text-[#0F172A] dark:text-[#F3F4F6] select-text">
+                                        {executiveSummaryText}
+                                    </p>
+                                )}
                             </section>
                         )}
 
-                        {/* Nota discreta con icono lock si existen cláusulas económicas segregadas */}
                         {hidePrivateEconomicTerms && hiddenEconomicCount > 0 && (
                             <div className="py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center gap-fib-8 font-mono text-data-dense text-[#475569] dark:text-[#94A3B8]">
                                 <span
@@ -828,7 +1095,6 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
                             </div>
                         )}
 
-                        {/* Cláusulas y Hechos Extraídos */}
                         {visibleFacts.length > 0 && (
                             <section>
                                 <h3 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8] py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C]">
@@ -861,7 +1127,7 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
                 )}
             </section>
 
-            {/* 38.2% Panel Derecho: PDF Contrato + Cronograma de Hitos + Aclaraciones */}
+            {/* 38.2% Panel Derecho: Documento Fuente + Telemetría + Progreso + Hallazgos + Hitos */}
             <aside className="w-full lg:w-[38.2%] min-w-0 lg:border-l border-t lg:border-t-0 border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#07090D] px-fib-13 sm:px-fib-21 py-fib-21 space-y-fib-21">
                 <section className="space-y-fib-13">
                     <header className="min-h-[48px] py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
@@ -901,8 +1167,8 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
                                     type="button"
                                     disabled={isBusy}
                                     onClick={() => void onReprocess()}
-                                    title={t('b2b_faenas.reprocess_cas_title', 'Re-procesar documento')}
-                                    aria-label={t('b2b_faenas.reprocess_cas_title', 'Re-procesar documento')}
+                                    title={t('b2b_faenas.reprocess_cas_title', 'Reprocesar documentos')}
+                                    aria-label={t('b2b_faenas.reprocess_cas_title', 'Reprocesar documentos')}
                                     className={FLAT_ICON_BTN}
                                 >
                                     <span className="material-symbols-outlined text-[22px]">
@@ -913,23 +1179,38 @@ export const FaenaTipoUsoTab: React.FC<FaenaTipoUsoTabProps> = ({
                         </div>
                     </header>
 
-                    {isBusy && (
+                    {isBusy ? (
                         <M3LinearProgress
                             indeterminate
                             ariaLabel={t('b2b_faenas.tab_tipo_uso')}
                         />
+                    ) : (
+                        <M3LinearProgress
+                            value={completenessPct}
+                            ariaLabel={t('b2b_faenas.third_party_title')}
+                        />
                     )}
 
-                    <div className="font-mono text-body-main tabular-nums text-[#0F172A] dark:text-[#F3F4F6] break-words">
-                        {contractFileName || (
-                            <span className="text-[#64748B] dark:text-[#5A6072]">
-                                {t('core_common.pending_record', '[Pendiente de registro]')}
-                            </span>
+                    <div className="space-y-[4px]">
+                        <div className="font-mono text-body-main tabular-nums text-[#0F172A] dark:text-[#F3F4F6] break-words">
+                            {contractFileName || (
+                                <span className="text-[#64748B] dark:text-[#5A6072]">
+                                    {t('core_common.pending_record', '[Pendiente de registro]')}
+                                </span>
+                            )}
+                        </div>
+                        {optimizationLine && (
+                            <div className="font-mono text-data-dense tabular-nums text-[#475569] dark:text-[#94A3B8]">
+                                {optimizationLine}
+                            </div>
                         )}
                     </div>
+
+                    {renderPdfJobProgress()}
                 </section>
 
-                {/* Cronograma de Hitos y Vencimientos */}
+                {renderFindingsAside()}
+
                 {deadlines.length > 0 && (
                     <section className="space-y-fib-8">
                         <h3 className="font-mono text-data-dense font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8] py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C]">

@@ -10,10 +10,9 @@ import type {
     OperationalEligibility,
 } from '../../../contracts/mining-projects.contracts';
 import {
-    deriveInstrumentExpiryLocal,
     formatIsoToChileanDate,
-    isIsoDateExpired,
     resolveInstrumentCategory,
+    resolveProjectRealEligibility,
     type FaenaListFilter,
 } from './faenasFormTypes';
 
@@ -48,83 +47,16 @@ function resolveProjectAlerts(
     const projAlerts = allAlerts.filter(
         (a) => a.projectId === proj.projectId && a.status !== 'RESOLVED'
     );
-    const summaryTopAlerts = Array.isArray(summary?.topAlerts) ? summary.topAlerts : [];
-
     const criticalFromList = projAlerts.filter((a) => a.severity === 'CRITICAL').length;
     const attentionFromList = projAlerts.filter((a) => a.severity === 'ATTENTION').length;
 
-    const derivedInstrumentExpiry = deriveInstrumentExpiryLocal({
-        explicitExpiryDate:
-            proj.instrumentSummary?.expiryDate ||
-            proj.instrumentDigest?.expiryDate ||
-            proj.sernageomin?.expiryDate ||
-            null,
-        resolutionDate:
-            proj.instrumentDigest?.resolutionDate ||
-            proj.sernageomin?.resolutionDate ||
-            null,
-        notificationDate:
-            proj.instrumentDigest?.art21NoticeDate ||
-            proj.sernageomin?.art21NoticeDate ||
-            null,
-        usefulLifeYears: proj.instrumentDigest?.usefulLifeYears ?? null,
-    }).expiryDate;
-
-    const isClosurePlanExpired =
-        isIsoDateExpired(proj.instrumentDigest?.closurePlanExpiryDate) ||
-        isIsoDateExpired(proj.sernageomin?.closurePlanExpiryDate);
-
-    const isInstrumentExpired =
-        Boolean(proj.instrumentSummary?.isExpired) ||
-        isIsoDateExpired(proj.instrumentSummary?.expiryDate) ||
-        isIsoDateExpired(proj.instrumentDigest?.expiryDate) ||
-        isIsoDateExpired(proj.sernageomin?.expiryDate) ||
-        isIsoDateExpired(derivedInstrumentExpiry) ||
-        isClosurePlanExpired;
-
-    const isLegalExpired = isIsoDateExpired(
-        proj.effectiveLegalExpiryDate || derivedInstrumentExpiry
-    );
-
-    const hasBlockingRuleAlert =
-        projAlerts.some(
-            (a) =>
-                a.blocking === true ||
-                a.ruleCode === 'INSTRUMENT_EXPIRED' ||
-                a.ruleCode === 'INSTRUMENT_EXPIRY_UNVERIFIED' ||
-                a.ruleCode === 'CLOSURE_PLAN_EXPIRED'
-        ) ||
-        summaryTopAlerts.some(
-            (a) =>
-                a.blocking === true ||
-                a.ruleCode === 'INSTRUMENT_EXPIRED' ||
-                a.ruleCode === 'INSTRUMENT_EXPIRY_UNVERIFIED' ||
-                a.ruleCode === 'CLOSURE_PLAN_EXPIRED'
-        );
-
-    const explicitEligibility =
-        proj.operationalEligibility || summary?.operationalEligibility;
-    const hasBlockingFlag =
-        !isDraft &&
-        (isLegalExpired ||
-            isInstrumentExpired ||
-            hasBlockingRuleAlert ||
-            (summary?.blockingCount ?? 0) > 0 ||
-            proj.operationalStatus === 'TITLE_EXPIRED' ||
-            explicitEligibility === 'BLOCKED_LEGAL');
-
-    const eligibility: OperationalEligibility = hasBlockingFlag
-        ? 'BLOCKED_LEGAL'
-        : proj.regulatoryStage === 'DESIGN_NO_EXPLOITATION' ||
-            explicitEligibility === 'DESIGN_ONLY'
-          ? 'DESIGN_ONLY'
-          : 'ELIGIBLE';
+    const eligibility: OperationalEligibility = resolveProjectRealEligibility(proj, projAlerts);
     const isBlockedLegal = eligibility === 'BLOCKED_LEGAL';
 
     const criticalCount = Math.max(
         summary?.criticalCount ?? 0,
         criticalFromList,
-        hasBlockingFlag ? 1 : 0
+        isBlockedLegal ? 1 : 0
     );
     const attentionCount = Math.max(summary?.attentionCount ?? 0, attentionFromList);
     const openCount = Math.max(
@@ -362,7 +294,7 @@ export const FaenasListPanel: React.FC<FaenasListPanelProps> = ({
                                   'b2b_faenas.search_no_results',
                                   'Sin faenas coincidentes con el filtro actual.'
                               )
-                            : t('b2b_faenas.sites_empty')}
+                            : t('b2b_faenas.list_empty')}
                     </div>
                 ) : (
                     <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
@@ -371,6 +303,7 @@ export const FaenasListPanel: React.FC<FaenasListPanelProps> = ({
                                 const hasExceptionBar =
                                     alertMeta.isDraft ||
                                     alertMeta.isBlockedLegal ||
+                                    alertMeta.eligibility === 'ELIGIBLE_WITH_GAPS' ||
                                     alertMeta.criticalCount > 0 ||
                                     alertMeta.cdvObsolete;
 
@@ -396,27 +329,44 @@ export const FaenasListPanel: React.FC<FaenasListPanelProps> = ({
                                 const rightIndicator = alertMeta.isDraft
                                     ? {
                                           icon: 'edit_note',
+                                          color: 'text-[#C68346]',
                                           label: t('b2b_faenas.draft_badge', 'BORRADOR'),
                                       }
                                     : alertMeta.isBlockedLegal
                                       ? {
                                             icon: 'warning',
+                                            color: 'text-[#C68346]',
                                             label: t(
                                                 'b2b_faenas.eligibility_blocked_short',
                                                 'BLOQUEADA'
                                             ),
                                         }
-                                      : alertMeta.criticalCount > 0 || alertMeta.cdvObsolete
+                                      : alertMeta.eligibility === 'ELIGIBLE_WITH_GAPS'
                                         ? {
                                               icon: 'warning',
+                                              color: 'text-[#C68346]',
                                               label:
                                                   alertMeta.criticalCount > 0
-                                                      ? t('b2b_faenas.alerts_critical_short', {
-                                                            count: alertMeta.criticalCount,
-                                                        })
-                                                      : t('b2b_faenas.cdv_obsolete_short'),
+                                                      ? `${t('b2b_faenas.eligibility_with_gaps_short')} (${alertMeta.criticalCount})`
+                                                      : t('b2b_faenas.eligibility_with_gaps_short'),
                                           }
-                                        : null;
+                                        : alertMeta.cdvObsolete
+                                          ? {
+                                                icon: 'warning',
+                                                color: 'text-[#C68346]',
+                                                label: t('b2b_faenas.cdv_obsolete_short'),
+                                            }
+                                          : alertMeta.eligibility === 'DESIGN_ONLY'
+                                            ? {
+                                                  icon: 'architecture',
+                                                  color: 'text-[#64748B] dark:text-[#8A93A6]',
+                                                  label: t('b2b_faenas.eligibility_design_short'),
+                                              }
+                                            : {
+                                                  icon: 'verified',
+                                                  color: 'text-[#00AEEF]',
+                                                  label: t('b2b_faenas.eligibility_eligible_short'),
+                                              };
 
                                 return (
                                     <div
@@ -463,24 +413,23 @@ export const FaenasListPanel: React.FC<FaenasListPanelProps> = ({
                                             </div>
                                         </button>
 
-                                        {/* Controles hermanos fuera del botón de fila (sin botones anidados) */}
+                                        {/* Controles hermanos fuera del botón de fila (sin botones anidados ni onClick duplicado) */}
                                         <div className="flex items-center gap-fib-8 pr-fib-13 sm:pr-fib-21 shrink-0">
                                             {rolOrCode && <CopyButton value={rolOrCode} />}
 
                                             {rightIndicator && (
-                                                <button
-                                                    type="button"
-                                                    onClick={() => onSelectProject(proj.projectId)}
-                                                    className="min-h-[48px] bg-transparent border-0 outline-none inline-flex items-center gap-[6px] font-mono text-data-dense font-bold tabular-nums uppercase text-[#0F172A] dark:text-[#F3F4F6] cursor-pointer rounded-none shadow-none"
-                                                >
+                                                <span className="min-h-[48px] inline-flex items-center gap-[6px] font-mono text-data-dense font-bold tabular-nums uppercase text-[#0F172A] dark:text-[#F3F4F6] pointer-events-none">
                                                     <span
                                                         aria-hidden="true"
-                                                        className="material-symbols-outlined text-[18px] text-[#C68346]"
+                                                        className={cn(
+                                                            'material-symbols-outlined text-[18px]',
+                                                            rightIndicator.color
+                                                        )}
                                                     >
                                                         {rightIndicator.icon}
                                                     </span>
                                                     <span>{rightIndicator.label}</span>
-                                                </button>
+                                                </span>
                                             )}
                                         </div>
                                     </div>

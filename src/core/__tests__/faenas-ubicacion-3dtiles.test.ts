@@ -3210,10 +3210,10 @@ async function testGlobalOnboardingAuditAndClarificationRetention(): Promise<voi
         false,
         'AdminStepUpOtpModal.tsx no debe incluir cajas tintadas bg-[#C68346]/10.'
     );
-    const rootFrameMatch = stepUpClean.match(/role="dialog"[\s\S]{0,400}isGranular\s*\?\s*'max-w-xl'\s*:\s*'max-w-sm'[\s\S]{0,60}/);
+    const rootFrameMatch = stepUpClean.match(/role="dialog"[\s\S]{0,400}isGranular\s*\?\s*'max-w-2xl'\s*:\s*'max-w-lg'[\s\S]{0,60}/);
     assert.ok(
         rootFrameMatch,
-        'AdminStepUpOtpModal.tsx debe definir el marco raíz del modal con max-w-sm / max-w-xl.'
+        'AdminStepUpOtpModal.tsx debe definir el marco raíz del modal con max-w-lg / max-w-2xl (legibilidad Senior 70+).'
     );
     assert.equal(
         rootFrameMatch[0].includes('border-[#C68346]'),
@@ -3225,8 +3225,8 @@ async function testGlobalOnboardingAuditAndClarificationRetention(): Promise<voi
         'AdminStepUpOtpModal.tsx debe usar z-[200] en el overlay.'
     );
     assert.ok(
-        stepUpClean.includes('max-w-sm'),
-        'AdminStepUpOtpModal.tsx debe usar max-w-sm en modo compacto.'
+        stepUpClean.includes('max-w-lg'),
+        'AdminStepUpOtpModal.tsx debe usar max-w-lg en modo compacto (Senior 70+).'
     );
     assert.ok(
         stepUpClean.includes('animate-mr-shake-deny'),

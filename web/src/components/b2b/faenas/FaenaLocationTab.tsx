@@ -1,11 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type {
+    ComplianceAlert,
     CriticalPoiCategory,
     CriticalPoiItem,
     CreateSiteGisFeaturePayload,
     GeoRouteResponse,
+    KmzGeometrySummary,
     OperationalGateEvaluation,
+    PillarFinding,
     ProjectLocationPrecision,
     SiteEnvironmentalOperationsSnapshot,
     SiteGeoIntelligence,
@@ -56,6 +59,7 @@ import {
     type LocationPanelSubView,
 } from './FaenaEnvironmentalPanel';
 import { FaenaFuelPricesPanel } from './FaenaFuelPricesPanel';
+import { formatCasTelemetry } from './faenasFormTypes';
 
 /**
  * MINREPORT — SECCIÓN UBICACIÓN DE FAENA (Minimalismo Operativo Absoluto · GEMINI.md §3)
@@ -81,6 +85,9 @@ export interface FaenaLocationTabProps {
     hasDocuments?: boolean;
     readOnly?: boolean;
     canEditOperationalGis?: boolean;
+    findings?: PillarFinding[];
+    alerts?: ComplianceAlert[];
+    focusedFindingId?: string | null;
     onRequestRefreshProject?: () => Promise<void> | void;
     onReprocessCas?: () => Promise<void> | void;
 }
@@ -428,9 +435,13 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
     hasDocuments = false,
     readOnly = false,
     canEditOperationalGis,
+    findings = [],
+    alerts = [],
+    focusedFindingId = null,
     onRequestRefreshProject,
     onReprocessCas,
 }) => {
+    const [lastUploadedKmz, setLastUploadedKmz] = useState<KmzGeometrySummary | null>(null);
     const { t } = useTranslation();
     const effectiveCanEditOperationalGis =
         typeof canEditOperationalGis === 'boolean' ? canEditOperationalGis : !readOnly;
@@ -1435,7 +1446,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
 
         return (
             <div className="px-fib-13 py-1 border-t border-[#E2E8F0] dark:border-[#12151C] bg-[#F8FAFC] dark:bg-[#07090D] flex items-center gap-fib-13">
-                <div className="flex flex-col text-[11px] font-mono tabular-nums text-[#475569] dark:text-[#8A93A6] shrink-0 leading-tight">
+                <div className="flex flex-col text-data-dense font-mono tabular-nums text-[#475569] dark:text-[#8A93A6] shrink-0 leading-tight">
                     <span>{Math.round(maxAlt)} m</span>
                     <span>{Math.round(minAlt)} m</span>
                 </div>
@@ -1749,6 +1760,9 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
             const res = await b2bProjectsService.uploadProjectKmz(projectId, file, {
                 accountId,
             });
+            if (res.kmzAsset) {
+                setLastUploadedKmz(res.kmzAsset);
+            }
             if (res.intelligence) {
                 setIntelligence(res.intelligence);
                 setIsFromOfflineCache(false);
@@ -1881,6 +1895,101 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
         [envSnapshot?.operationalGates, hasExactCoordinates]
     );
     const communeDisplay = (commune || intelligence?.commune || '').trim();
+    const activeKmzAsset = intelligence?.kmzAsset ?? lastUploadedKmz;
+    const kmzSizeTelemetry = useMemo(() => {
+        if (!activeKmzAsset) return null;
+        return formatCasTelemetry(
+            activeKmzAsset.originalBytes,
+            activeKmzAsset.optimizedBytes,
+            activeKmzAsset.savingsPct
+        );
+    }, [activeKmzAsset]);
+    const locationExceptions = useMemo(() => {
+        const openFindings = (findings || []).filter(
+            (f) => f.status !== 'RESOLVED_BY_DOC' && f.status !== 'RESOLVED_AUTO'
+        );
+        if (openFindings.length > 0) {
+            return openFindings.map((f) => ({
+                id: f.findingId,
+                title: f.title,
+                isCritical: f.severity === 'CRITICAL' || f.blockingOperation,
+                isNominal: f.severity === 'NOMINAL',
+                sourcePage: f.sourcePage ?? null,
+            }));
+        }
+        return (alerts || [])
+            .filter((a) => a.status === 'OPEN' || a.status === 'CLARIFIED_PENDING_REVIEW')
+            .map((a) => ({
+                id: a.alertId,
+                title: a.title,
+                isCritical: a.severity === 'CRITICAL' || Boolean(a.blockingOperation),
+                isNominal: false,
+                sourcePage: null as number | null,
+            }));
+    }, [alerts, findings]);
+    const renderKmzTelemetryLine = () => {
+        if (!activeKmzAsset || !kmzSizeTelemetry) return null;
+        return (
+            <div
+                aria-label={`${activeKmzAsset.fileName} ${kmzSizeTelemetry}`}
+                className="px-fib-13 py-fib-8 border-t border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000] flex items-center gap-fib-8 text-data-dense font-mono tabular-nums text-[#475569] dark:text-[#8A93A6] min-w-0"
+            >
+                <span className="material-symbols-outlined text-[16px] shrink-0">
+                    upload_file
+                </span>
+                <span className="truncate">{activeKmzAsset.fileName}</span>
+                <span className="shrink-0">·</span>
+                <span className="shrink-0 text-[#0F172A] dark:text-[#F3F4F6] select-text">
+                    {kmzSizeTelemetry}
+                </span>
+            </div>
+        );
+    };
+    const renderFindingsStrip = () => {
+        if (locationExceptions.length === 0) return null;
+        return (
+            <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
+                {locationExceptions.map((item) => {
+                    const isFocused = Boolean(focusedFindingId && focusedFindingId === item.id);
+                    const borderClass = item.isNominal
+                        ? 'border-l-[#00AEEF]'
+                        : item.isCritical
+                          ? 'border-l-[#C68346]'
+                          : 'border-l-[#475569] dark:border-l-[#8A93A6]';
+                    return (
+                        <div
+                            key={item.id}
+                            className={`px-fib-13 py-fib-13 border-l-[3px] ${borderClass} ${
+                                isFocused
+                                    ? 'bg-[#F8FAFC] dark:bg-[#07090D]'
+                                    : 'bg-[#FFFFFF] dark:bg-[#000000]'
+                            } flex items-center gap-fib-8 text-data-dense font-mono text-[#0F172A] dark:text-[#F3F4F6]`}
+                        >
+                            <span
+                                className={`material-symbols-outlined text-[18px] shrink-0 ${
+                                    item.isNominal
+                                        ? 'text-[#00AEEF]'
+                                        : item.isCritical
+                                          ? 'text-[#C68346]'
+                                          : 'text-[#475569] dark:text-[#8A93A6]'
+                                }`}
+                            >
+                                {item.isNominal ? 'verified' : 'warning'}
+                            </span>
+                            <span className="min-w-0 flex-1 truncate font-semibold">
+                                {item.title}
+                            </span>
+                            {typeof item.sourcePage === 'number' && (
+                                <span className="shrink-0 tabular-nums text-[#475569] dark:text-[#8A93A6]">
+                                    P.{item.sourcePage}
+                                </span>
+                            )}
+                        </div>
+                    );
+                })}
+            </div>
+        );
+    };
     const isBusy =
         loading || uploadingKmz || exportingKmz || exportingPdf || savingLocation || reprocessingCas;
 
@@ -1891,13 +2000,13 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                 aria-label="SAMU 131"
                 className="min-h-[56px] px-fib-8 py-fib-8 flex flex-col items-center justify-center hover:bg-[#FFFFFF] dark:hover:bg-[#000000] transition-colors rounded-none shadow-none"
             >
-                <span className="inline-flex items-center gap-1 text-[16px] font-mono font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
+                <span className="inline-flex items-center gap-1 text-h2-section font-mono font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
                     <span className="material-symbols-outlined text-[18px] text-[#C68346]">
                         call
                     </span>
                     131
                 </span>
-                <span className="text-[13px] font-mono uppercase text-[#475569] dark:text-[#8A93A6]">
+                <span className="text-data-dense font-mono uppercase text-[#475569] dark:text-[#8A93A6]">
                     SAMU
                 </span>
             </a>
@@ -1906,13 +2015,13 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                 aria-label="BOMBEROS 132"
                 className="min-h-[56px] px-fib-8 py-fib-8 flex flex-col items-center justify-center hover:bg-[#FFFFFF] dark:hover:bg-[#000000] transition-colors rounded-none shadow-none"
             >
-                <span className="inline-flex items-center gap-1 text-[16px] font-mono font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
+                <span className="inline-flex items-center gap-1 text-h2-section font-mono font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
                     <span className="material-symbols-outlined text-[18px] text-[#C68346]">
                         call
                     </span>
                     132
                 </span>
-                <span className="text-[13px] font-mono uppercase text-[#475569] dark:text-[#8A93A6]">
+                <span className="text-data-dense font-mono uppercase text-[#475569] dark:text-[#8A93A6]">
                     BOMBEROS
                 </span>
             </a>
@@ -1921,13 +2030,13 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                 aria-label="CARABINEROS 133"
                 className="min-h-[56px] px-fib-8 py-fib-8 flex flex-col items-center justify-center hover:bg-[#FFFFFF] dark:hover:bg-[#000000] transition-colors rounded-none shadow-none"
             >
-                <span className="inline-flex items-center gap-1 text-[16px] font-mono font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
+                <span className="inline-flex items-center gap-1 text-h2-section font-mono font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6]">
                     <span className="material-symbols-outlined text-[18px] text-[#475569] dark:text-[#8A93A6]">
                         call
                     </span>
                     133
                 </span>
-                <span className="text-[13px] font-mono uppercase text-[#475569] dark:text-[#8A93A6]">
+                <span className="text-data-dense font-mono uppercase text-[#475569] dark:text-[#8A93A6]">
                     CARABINEROS
                 </span>
             </a>
@@ -1958,7 +2067,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                         handleSelectPoi(poi.id);
                     }
                 }}
-                className={`border-l-[3px] ${leftBorderClass} px-fib-13 py-fib-13 cursor-pointer transition-colors ${
+                className={`min-h-[48px] border-l-[3px] ${leftBorderClass} px-fib-13 py-fib-13 cursor-pointer transition-colors ${
                     isSelected
                         ? 'bg-[#FFFFFF] dark:bg-[#000000]'
                         : 'bg-[#F8FAFC] dark:bg-[#07090D] hover:bg-[#FFFFFF] dark:hover:bg-[#000000]'
@@ -1979,16 +2088,16 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                         </span>
                         <div className="min-w-0 flex-1 space-y-1">
                             <div className="flex items-center gap-fib-8 flex-wrap">
-                                <span className="text-[13px] font-mono font-bold uppercase tracking-wider text-[#475569] dark:text-[#8A93A6]">
+                                <span className="text-data-dense font-mono font-bold uppercase tracking-wider text-[#475569] dark:text-[#8A93A6]">
                                     {t(catKey, catFallback)}
                                 </span>
                                 {poi.open24h && (
-                                    <span className="text-[13px] font-mono font-bold uppercase text-[#0F172A] dark:text-[#F3F4F6]">
+                                    <span className="text-data-dense font-mono font-bold uppercase text-[#0F172A] dark:text-[#F3F4F6]">
                                         {t('b2b_location.open_24h', '24H')}
                                     </span>
                                 )}
                                 {exception.isAlert && exception.reasonKey && (
-                                    <span className="inline-flex items-center gap-1 text-[13px] font-mono font-bold uppercase text-[#0F172A] dark:text-[#F3F4F6]">
+                                    <span className="inline-flex items-center gap-1 text-data-dense font-mono font-bold uppercase text-[#0F172A] dark:text-[#F3F4F6]">
                                         <span className="material-symbols-outlined text-[16px] text-[#C68346]">
                                             warning
                                         </span>
@@ -1997,17 +2106,17 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                 )}
                             </div>
 
-                            <div className="text-[15px] font-semibold text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                            <div className="text-body-main font-semibold text-[#0F172A] dark:text-[#F3F4F6] truncate">
                                 {poi.name}
                             </div>
 
-                            <div className="flex items-center gap-fib-13 flex-wrap text-[14px] font-mono tabular-nums">
+                            <div className="flex items-center gap-fib-13 flex-wrap text-body-main font-mono tabular-nums">
                                 <span className="font-bold text-[#0F172A] dark:text-[#F3F4F6]">
                                     {formatDistanceMin(poi.distanceKm, poi.durationMin)}
                                 </span>
                                 {typeof poi.heavyVehicleDurationMin === 'number' &&
                                     Number.isFinite(poi.heavyVehicleDurationMin) && (
-                                        <span className="text-[13px] text-[#475569] dark:text-[#8A93A6]">
+                                        <span className="text-data-dense text-[#475569] dark:text-[#8A93A6]">
                                             {t(
                                                 'b2b_location.heavy_vehicle_clear',
                                                 'CAMIÓN PESADO'
@@ -2016,13 +2125,13 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                         </span>
                                     )}
                                 {poi.distanceSource === 'HAVERSINE_ESTIMATE' && (
-                                    <span className="text-[13px] uppercase text-[#475569] dark:text-[#8A93A6]">
+                                    <span className="text-data-dense uppercase text-[#475569] dark:text-[#8A93A6]">
                                         {t('b2b_location.estimate_linear_clear', 'ESTIMADA')}
                                     </span>
                                 )}
                                 {typeof poi.dieselPriceClp === 'number' &&
                                     Number.isFinite(poi.dieselPriceClp) && (
-                                        <span className="text-[14px] font-bold text-[#0F172A] dark:text-[#F3F4F6]">
+                                        <span className="text-body-main font-bold text-[#0F172A] dark:text-[#F3F4F6]">
                                             ${Math.round(poi.dieselPriceClp).toLocaleString('es-CL')}
                                             /L
                                         </span>
@@ -2030,7 +2139,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                             </div>
 
                             {poi.address && (
-                                <div className="text-[13px] text-[#475569] dark:text-[#8A93A6] truncate">
+                                <div className="text-data-dense text-[#475569] dark:text-[#8A93A6] truncate">
                                     {poi.address}
                                 </div>
                             )}
@@ -2047,7 +2156,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                             'b2b_location.call_aria',
                                             'Llamar por teléfono'
                                         )}
-                                        className="min-h-[48px] inline-flex items-center gap-fib-8 text-[16px] font-mono font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6] hover:underline rounded-none shadow-none select-text"
+                                        className="min-h-[48px] inline-flex items-center gap-fib-8 text-h2-section font-mono font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6] hover:underline rounded-none shadow-none select-text"
                                     >
                                         <span className="material-symbols-outlined text-[20px] text-[#00AEEF]">
                                             call
@@ -2150,13 +2259,15 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                         )}
 
                         {errorMessage && (
-                            <div className="px-fib-21 py-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] border-l-[3px] border-l-[#C68346] bg-[#FFFFFF] dark:bg-[#000000] text-[14px] font-mono font-semibold text-[#0F172A] dark:text-[#F3F4F6] flex items-center gap-fib-8">
+                            <div className="px-fib-21 py-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] border-l-[3px] border-l-[#C68346] bg-[#FFFFFF] dark:bg-[#000000] text-body-main font-mono font-semibold text-[#0F172A] dark:text-[#F3F4F6] flex items-center gap-fib-8">
                                 <span className="material-symbols-outlined text-[20px] text-[#C68346] shrink-0">
                                     warning
                                 </span>
                                 <span className="truncate">{errorMessage}</span>
                             </div>
                         )}
+
+                        {renderFindingsStrip()}
 
                         <div className="px-fib-21 py-fib-34 space-y-fib-21">
                             {/* Encabezado de excepción 1 línea con barra 3px cobre */}
@@ -2165,7 +2276,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                     <span className="material-symbols-outlined text-[22px] text-[#C68346] shrink-0">
                                         warning
                                     </span>
-                                    <h2 className="text-[15px] font-mono font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                                    <h2 className="text-body-main font-mono font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6] truncate">
                                         {t(
                                             'b2b_location.exact_pending_header',
                                             'UBICACIÓN EXACTA PENDIENTE'
@@ -2204,7 +2315,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                         type="button"
                                         onClick={openCoordinateModal}
                                         disabled={savingLocation}
-                                        className="min-h-[56px] px-fib-21 border border-[#E2E8F0] dark:border-[#12151C] border-l-[3px] border-l-[#C68346] bg-[#FFFFFF] dark:bg-[#000000] hover:bg-[#F8FAFC] dark:hover:bg-[#07090D] text-[15px] font-mono font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6] inline-flex items-center justify-center gap-fib-13 transition-colors cursor-pointer rounded-none shadow-none disabled:opacity-40"
+                                        className="min-h-[56px] px-fib-21 border border-[#E2E8F0] dark:border-[#12151C] border-l-[3px] border-l-[#C68346] bg-[#FFFFFF] dark:bg-[#000000] hover:bg-[#F8FAFC] dark:hover:bg-[#07090D] text-body-main font-mono font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6] inline-flex items-center justify-center gap-fib-13 transition-colors cursor-pointer rounded-none shadow-none disabled:opacity-40"
                                     >
                                         <span className="material-symbols-outlined text-[22px] text-[#C68346]">
                                             edit_location_alt
@@ -2221,7 +2332,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                         type="button"
                                         onClick={() => kmzInputRef.current?.click()}
                                         disabled={uploadingKmz}
-                                        className="min-h-[56px] px-fib-21 border border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000] hover:bg-[#F8FAFC] dark:hover:bg-[#07090D] text-[15px] font-mono font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6] inline-flex items-center justify-center gap-fib-13 transition-colors cursor-pointer rounded-none shadow-none disabled:opacity-40"
+                                        className="min-h-[56px] px-fib-21 border border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000] hover:bg-[#F8FAFC] dark:hover:bg-[#07090D] text-body-main font-mono font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6] inline-flex items-center justify-center gap-fib-13 transition-colors cursor-pointer rounded-none shadow-none disabled:opacity-40"
                                     >
                                         <span className="material-symbols-outlined text-[22px] text-[#475569] dark:text-[#8A93A6]">
                                             upload_file
@@ -2235,13 +2346,14 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                     </button>
                                 </div>
                             ) : (
-                                <div className="text-[15px] font-mono text-[#475569] dark:text-[#8A93A6]">
+                                <div className="text-body-main font-mono text-[#475569] dark:text-[#8A93A6]">
                                     {t(
                                         'b2b_location.pending_registration',
                                         '[Pendiente de registro]'
                                     )}
                                 </div>
                             )}
+                            {renderKmzTelemetryLine()}
                         </div>
                     </div>
 
@@ -2251,13 +2363,13 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
 
                         <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C]">
                             <div className="px-fib-13 py-fib-13 flex items-center justify-between gap-fib-13">
-                                <span className="inline-flex items-center gap-fib-8 text-[15px] font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
+                                <span className="inline-flex items-center gap-fib-8 text-body-main font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
                                     <span className="material-symbols-outlined text-[20px] text-[#475569] dark:text-[#8A93A6]">
                                         local_hospital
                                     </span>
                                     {t('b2b_location.cap_rescue_ds132', 'Rescate DS 132')}
                                 </span>
-                                <span className="text-[13px] font-mono text-[#475569] dark:text-[#8A93A6]">
+                                <span className="text-data-dense font-mono text-[#475569] dark:text-[#8A93A6]">
                                     {t(
                                         'b2b_location.pending_registration',
                                         '[Pendiente de registro]'
@@ -2266,13 +2378,13 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                             </div>
 
                             <div className="px-fib-13 py-fib-13 flex items-center justify-between gap-fib-13">
-                                <span className="inline-flex items-center gap-fib-8 text-[15px] font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
+                                <span className="inline-flex items-center gap-fib-8 text-body-main font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
                                     <span className="material-symbols-outlined text-[20px] text-[#475569] dark:text-[#8A93A6]">
                                         air
                                     </span>
                                     {t('b2b_location.cap_climate_crane', 'Clima e Izaje')}
                                 </span>
-                                <span className="text-[13px] font-mono text-[#475569] dark:text-[#8A93A6]">
+                                <span className="text-data-dense font-mono text-[#475569] dark:text-[#8A93A6]">
                                     {t(
                                         'b2b_location.pending_registration',
                                         '[Pendiente de registro]'
@@ -2281,13 +2393,13 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                             </div>
 
                             <div className="px-fib-13 py-fib-13 flex items-center justify-between gap-fib-13">
-                                <span className="inline-flex items-center gap-fib-8 text-[15px] font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
+                                <span className="inline-flex items-center gap-fib-8 text-body-main font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
                                     <span className="material-symbols-outlined text-[20px] text-[#475569] dark:text-[#8A93A6]">
                                         sensors
                                     </span>
                                     {t('b2b_location.cap_seismic_diesel', 'Sismos y Diésel')}
                                 </span>
-                                <span className="text-[13px] font-mono text-[#475569] dark:text-[#8A93A6]">
+                                <span className="text-data-dense font-mono text-[#475569] dark:text-[#8A93A6]">
                                     {t(
                                         'b2b_location.pending_registration',
                                         '[Pendiente de registro]'
@@ -2315,7 +2427,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                     aria-pressed={viewMode === '2D'}
                                     className={`min-w-[48px] min-h-[48px] h-14 bg-transparent border-0 border-b-2 outline-none inline-flex items-center justify-center transition-colors cursor-pointer rounded-none shadow-none ${
                                         viewMode === '2D'
-                                            ? 'border-[#C68346] text-[#C68346]'
+                                            ? 'border-[#0F172A] dark:border-[#F3F4F6] text-[#0F172A] dark:text-[#F3F4F6]'
                                             : 'border-transparent text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
                                     }`}
                                 >
@@ -2331,7 +2443,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                     aria-pressed={viewMode === '3D'}
                                     className={`min-w-[48px] min-h-[48px] h-14 bg-transparent border-0 border-b-2 outline-none inline-flex items-center justify-center transition-colors cursor-pointer rounded-none shadow-none ${
                                         viewMode === '3D'
-                                            ? 'border-[#C68346] text-[#C68346]'
+                                            ? 'border-[#0F172A] dark:border-[#F3F4F6] text-[#0F172A] dark:text-[#F3F4F6]'
                                             : 'border-transparent text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
                                     }`}
                                 >
@@ -2475,13 +2587,15 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                         )}
 
                         {errorMessage && (
-                            <div className="px-fib-13 py-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] border-l-[3px] border-l-[#C68346] bg-[#FFFFFF] dark:bg-[#000000] text-[14px] font-mono font-semibold text-[#0F172A] dark:text-[#F3F4F6] flex items-center gap-fib-8">
+                            <div className="px-fib-13 py-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] border-l-[3px] border-l-[#C68346] bg-[#FFFFFF] dark:bg-[#000000] text-body-main font-mono font-semibold text-[#0F172A] dark:text-[#F3F4F6] flex items-center gap-fib-8">
                                 <span className="material-symbols-outlined text-[20px] text-[#C68346] shrink-0">
                                     warning
                                 </span>
                                 <span className="truncate">{errorMessage}</span>
                             </div>
                         )}
+
+                        {renderFindingsStrip()}
 
                         {/* Visor Principal (500px o fullscreen, riel vertical plano Icon-First en borde izquierdo) */}
                         <div
@@ -2513,8 +2627,8 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                     aria-pressed={activeTool === 'MEASURE'}
                                     className={`min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none transition-colors ${
                                         activeTool === 'MEASURE'
-                                            ? 'border-l-[3px] border-l-[#C68346] text-[#C68346]'
-                                            : 'text-[#0F172A] dark:text-[#F3F4F6] hover:text-[#C68346]'
+                                            ? 'border-l-[3px] border-l-[#0F172A] dark:border-l-[#F3F4F6] text-[#0F172A] dark:text-[#F3F4F6]'
+                                            : 'text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
                                     }`}
                                 >
                                     <span className="material-symbols-outlined text-[22px]">
@@ -2536,8 +2650,8 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                     aria-pressed={activeTool === 'AREA'}
                                     className={`min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none transition-colors ${
                                         activeTool === 'AREA'
-                                            ? 'border-l-[3px] border-l-[#C68346] text-[#C68346]'
-                                            : 'text-[#0F172A] dark:text-[#F3F4F6] hover:text-[#C68346]'
+                                            ? 'border-l-[3px] border-l-[#0F172A] dark:border-l-[#F3F4F6] text-[#0F172A] dark:text-[#F3F4F6]'
+                                            : 'text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
                                     }`}
                                 >
                                     <span className="material-symbols-outlined text-[22px]">
@@ -2560,7 +2674,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                     className={`min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none transition-colors ${
                                         activeTool === 'BLAST_RADIUS'
                                             ? 'border-l-[3px] border-l-[#C68346] text-[#C68346]'
-                                            : 'text-[#0F172A] dark:text-[#F3F4F6] hover:text-[#C68346]'
+                                            : 'text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
                                     }`}
                                 >
                                     <span className="material-symbols-outlined text-[22px]">
@@ -2586,8 +2700,8 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                         className={`min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none transition-colors ${
                                             activeTool === 'FREE_TRACK' ||
                                             activeTool === 'ROAD_ROUTE'
-                                                ? 'border-l-[3px] border-l-[#C68346] text-[#C68346]'
-                                                : 'text-[#0F172A] dark:text-[#F3F4F6] hover:text-[#C68346]'
+                                                ? 'border-l-[3px] border-l-[#0F172A] dark:border-l-[#F3F4F6] text-[#0F172A] dark:text-[#F3F4F6]'
+                                                : 'text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
                                         }`}
                                     >
                                         <span className="material-symbols-outlined text-[22px]">
@@ -2609,8 +2723,8 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                                 )}
                                                 className={`min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none ${
                                                     activeTool === 'FREE_TRACK'
-                                                        ? 'text-[#C68346]'
-                                                        : 'text-[#0F172A] dark:text-[#F3F4F6] hover:text-[#C68346]'
+                                                        ? 'text-[#0F172A] dark:text-[#F3F4F6]'
+                                                        : 'text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
                                                 }`}
                                             >
                                                 <span className="material-symbols-outlined text-[22px]">
@@ -2630,8 +2744,8 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                                 )}
                                                 className={`min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none ${
                                                     activeTool === 'ROAD_ROUTE'
-                                                        ? 'text-[#C68346]'
-                                                        : 'text-[#0F172A] dark:text-[#F3F4F6] hover:text-[#C68346]'
+                                                        ? 'text-[#0F172A] dark:text-[#F3F4F6]'
+                                                        : 'text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
                                                 }`}
                                             >
                                                 <span className="material-symbols-outlined text-[22px]">
@@ -2657,8 +2771,8 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                         aria-pressed={activeTool === 'WAYPOINT'}
                                         className={`min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none transition-colors ${
                                             activeTool === 'WAYPOINT'
-                                                ? 'border-l-[3px] border-l-[#C68346] text-[#C68346]'
-                                                : 'text-[#0F172A] dark:text-[#F3F4F6] hover:text-[#C68346]'
+                                                ? 'border-l-[3px] border-l-[#0F172A] dark:border-l-[#F3F4F6] text-[#0F172A] dark:text-[#F3F4F6]'
+                                                : 'text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
                                         }`}
                                     >
                                         <span className="material-symbols-outlined text-[22px]">
@@ -2796,7 +2910,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                                   'Pantalla completa'
                                               )
                                     }
-                                    className="min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none text-[#0F172A] dark:text-[#F3F4F6] hover:text-[#00AEEF] transition-colors"
+                                    className="min-w-[48px] min-h-[48px] bg-transparent border-0 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] transition-colors"
                                 >
                                     {isFullscreen ? (
                                         <span className="material-symbols-outlined text-[22px]">
@@ -2892,14 +3006,14 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                     />
                                 )}
                                 <div className="min-h-[48px] px-fib-13 flex items-center justify-between gap-fib-8 flex-wrap">
-                                    <div className="flex items-center gap-fib-13 flex-wrap min-w-0 font-mono tabular-nums text-[15px] font-bold text-[#0F172A] dark:text-[#F3F4F6]">
+                                    <div className="flex items-center gap-fib-13 flex-wrap min-w-0 font-mono tabular-nums text-body-main font-bold text-[#0F172A] dark:text-[#F3F4F6]">
                                         {hudHasAlert && (
                                             <span className="material-symbols-outlined text-[20px] text-[#C68346] shrink-0">
                                                 warning
                                             </span>
                                         )}
                                         {selectedGisFeature && (
-                                            <span className="text-[13px] uppercase text-[#475569] dark:text-[#8A93A6] truncate max-w-[180px]">
+                                            <span className="text-data-dense uppercase text-[#475569] dark:text-[#8A93A6] truncate max-w-[180px]">
                                                 {selectedGisFeature.name}
                                             </span>
                                         )}
@@ -2913,9 +3027,9 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                                         key={r}
                                                         type="button"
                                                         onClick={() => setDraftBlastRadiusM(r)}
-                                                        className={`min-h-[48px] px-fib-13 font-mono text-[13px] font-bold cursor-pointer rounded-none shadow-none border-0 ${
+                                                        className={`min-w-[48px] min-h-[48px] px-fib-13 font-mono text-data-dense font-bold cursor-pointer rounded-none shadow-none border-0 ${
                                                             draftBlastRadiusM === r
-                                                                ? 'bg-[#C68346] text-[#000000]'
+                                                                ? 'bg-[#0F172A] dark:bg-[#F3F4F6] text-[#FFFFFF] dark:text-[#000000]'
                                                                 : 'bg-transparent text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
                                                         }`}
                                                     >
@@ -2929,7 +3043,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                         {((activeTool === 'BLAST_RADIUS' &&
                                             (activeDraftMetrics.collisions || []).length > 0) ||
                                             selectedFeatureCollisions.length > 0) && (
-                                            <span className="text-[13px] uppercase text-[#C68346]">
+                                            <span className="text-data-dense uppercase text-[#C68346]">
                                                 {t(
                                                     'b2b_location.tool_blast_collision_alert',
                                                     'COLISIÓN DS 132'
@@ -2951,7 +3065,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                                     'b2b_location.tool_waypoint_aria',
                                                     'Categoría'
                                                 )}
-                                                className="min-h-[48px] px-fib-8 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] font-mono text-[13px] font-bold uppercase text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none outline-none"
+                                                className="min-h-[48px] px-fib-8 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] font-mono text-data-dense font-bold uppercase text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none outline-none"
                                             >
                                                 {WAYPOINT_CATEGORIES.map((cat) => (
                                                     <option key={cat} value={cat}>
@@ -2963,7 +3077,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
 
                                         {selectedGisFeature?.kind === 'WAYPOINT' &&
                                             selectedGisFeature.category && (
-                                                <span className="text-[13px] uppercase text-[#475569] dark:text-[#8A93A6]">
+                                                <span className="text-data-dense uppercase text-[#475569] dark:text-[#8A93A6]">
                                                     {t(
                                                         `b2b_location.wp_cat_${selectedGisFeature.category}`,
                                                         selectedGisFeature.category
@@ -3044,7 +3158,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                                 )}
                                                 className={FLAT_ICON_BTN_CLASS}
                                             >
-                                                <span className="material-symbols-outlined text-[22px] text-[#C68346]">
+                                                <span className="material-symbols-outlined text-[22px] text-[#0F172A] dark:text-[#F3F4F6]">
                                                     save
                                                 </span>
                                             </button>
@@ -3105,7 +3219,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                             )}
                                             autoComplete="off"
                                             spellCheck={false}
-                                            className="flex-1 min-w-0 min-h-[48px] px-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] font-mono text-[14px] text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none outline-none focus:border-[#00AEEF] select-text"
+                                            className="flex-1 min-w-0 min-h-[48px] px-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] font-mono text-body-main text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none outline-none focus:border-[#00AEEF] select-text"
                                         />
                                         <button
                                             type="submit"
@@ -3114,7 +3228,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                                 'b2b_location.tool_save_aria',
                                                 'Guardar capa'
                                             )}
-                                            className="min-w-[48px] min-h-[48px] px-fib-13 bg-[#0F172A] dark:bg-[#F3F4F6] text-[#FFFFFF] dark:text-[#000000] border-0 font-mono text-[13px] font-bold uppercase cursor-pointer rounded-none shadow-none disabled:opacity-40 inline-flex items-center justify-center"
+                                            className="min-w-[48px] min-h-[48px] px-fib-13 bg-[#0F172A] dark:bg-[#F3F4F6] text-[#FFFFFF] dark:text-[#000000] border-0 font-mono text-data-dense font-bold uppercase cursor-pointer rounded-none shadow-none disabled:opacity-40 inline-flex items-center justify-center"
                                         >
                                             <span className="material-symbols-outlined text-[20px]">
                                                 save
@@ -3130,9 +3244,9 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                         {/* 1 SOLA cinta inferior unificada (Fila 1: UTM · WGS84 · Altitud | Fila 2: Clima vivo · Luz día · Excepciones ISA-101) */}
                         <div className="border-t border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000] divide-y divide-[#E2E8F0] dark:divide-[#12151C] font-mono tabular-nums">
                             {/* Fila 1: UTM · WGS84 · Altitud */}
-                            <div className="px-fib-13 py-fib-13 flex items-center gap-fib-21 flex-wrap text-[15px]">
+                            <div className="px-fib-13 py-fib-13 flex items-center gap-fib-21 flex-wrap text-body-main">
                                 <div className="inline-flex items-center gap-fib-8 min-w-0">
-                                    <span className="text-[13px] font-bold uppercase text-[#475569] dark:text-[#8A93A6]">
+                                    <span className="text-data-dense font-bold uppercase text-[#475569] dark:text-[#8A93A6]">
                                         UTM
                                     </span>
                                     <span className="font-semibold text-[#0F172A] dark:text-[#F3F4F6] select-text">
@@ -3147,7 +3261,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                 </div>
 
                                 <div className="inline-flex items-center gap-fib-8 min-w-0">
-                                    <span className="text-[13px] font-bold uppercase text-[#475569] dark:text-[#8A93A6]">
+                                    <span className="text-data-dense font-bold uppercase text-[#475569] dark:text-[#8A93A6]">
                                         WGS84
                                     </span>
                                     <span className="font-semibold text-[#0F172A] dark:text-[#F3F4F6] select-text">
@@ -3184,7 +3298,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                             : '-- m.s.n.m.'}
                                     </span>
                                     {hipobariaActive && (
-                                        <span className="text-[13px] font-bold uppercase text-[#0F172A] dark:text-[#F3F4F6]">
+                                        <span className="text-data-dense font-bold uppercase text-[#0F172A] dark:text-[#F3F4F6]">
                                             {t('b2b_location.hipobaria_alert', 'DS 594 HIPOBARIA')}
                                         </span>
                                     )}
@@ -3200,7 +3314,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                     (ev) => ev.postSeismicChecklistRequired
                                 ) ||
                                 isFromOfflineCache) && (
-                                <div className="px-fib-13 py-fib-13 flex items-center justify-between gap-fib-13 flex-wrap text-[14px]">
+                                <div className="px-fib-13 py-fib-13 flex items-center justify-between gap-fib-13 flex-wrap text-body-main">
                                     <div className="flex items-center gap-fib-21 flex-wrap min-w-0">
                                         {liveWeather &&
                                             typeof liveWeather.temperatureC === 'number' &&
@@ -3274,7 +3388,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                             return (
                                                 <span
                                                     key={gate.code}
-                                                    className="border-l-[3px] border-l-[#C68346] pl-fib-8 inline-flex items-center gap-1.5 font-bold uppercase text-[13px] text-[#0F172A] dark:text-[#F3F4F6]"
+                                                    className="border-l-[3px] border-l-[#C68346] pl-fib-8 inline-flex items-center gap-1.5 font-bold uppercase text-data-dense text-[#0F172A] dark:text-[#F3F4F6]"
                                                 >
                                                     <span className="material-symbols-outlined text-[18px] text-[#C68346]">
                                                         warning
@@ -3290,7 +3404,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                         {envSnapshot?.seismicEvents?.some(
                                             (ev) => ev.postSeismicChecklistRequired
                                         ) && (
-                                            <span className="border-l-[3px] border-l-[#C68346] pl-fib-8 inline-flex items-center gap-1.5 font-bold uppercase text-[13px] text-[#0F172A] dark:text-[#F3F4F6]">
+                                            <span className="border-l-[3px] border-l-[#C68346] pl-fib-8 inline-flex items-center gap-1.5 font-bold uppercase text-data-dense text-[#0F172A] dark:text-[#F3F4F6]">
                                                 <span className="material-symbols-outlined text-[18px] text-[#C68346]">
                                                     sensors
                                                 </span>
@@ -3302,7 +3416,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                         )}
 
                                         {isFromOfflineCache && (
-                                            <span className="inline-flex items-center gap-1.5 font-semibold uppercase text-[13px] text-[#475569] dark:text-[#8A93A6]">
+                                            <span className="inline-flex items-center gap-1.5 font-semibold uppercase text-data-dense text-[#475569] dark:text-[#8A93A6]">
                                                 <span className="material-symbols-outlined text-[18px] text-[#C68346]">
                                                     cloud_off
                                                 </span>
@@ -3315,11 +3429,12 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                     </div>
                                 </div>
                             )}
+                            {renderKmzTelemetryLine()}
                         </div>
                         {/* Lista compacta de capas operacionales guardadas */}
                         {gisFeatures.length > 0 && (
                             <div className="border-t border-[#E2E8F0] dark:border-[#12151C] bg-[#FFFFFF] dark:bg-[#000000] divide-y divide-[#E2E8F0] dark:divide-[#12151C]">
-                                <div className="px-fib-13 h-10 flex items-center justify-between text-[12px] font-mono font-bold uppercase tracking-wider text-[#475569] dark:text-[#8A93A6]">
+                                <div className="px-fib-13 min-h-[48px] flex items-center justify-between text-data-dense font-mono font-bold uppercase tracking-wider text-[#475569] dark:text-[#8A93A6]">
                                     <span>
                                         {t(
                                             'b2b_location.tool_saved_layers_header',
@@ -3358,11 +3473,11 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                                               : 'text-[#475569] dark:text-[#8A93A6]'
                                                     }`
                                                 )}
-                                                <span className="text-[14px] font-semibold text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                                                <span className="text-body-main font-semibold text-[#0F172A] dark:text-[#F3F4F6] truncate">
                                                     {feat.name}
                                                 </span>
                                             </span>
-                                            <span className="text-[13px] font-mono tabular-nums text-[#475569] dark:text-[#8A93A6] shrink-0">
+                                            <span className="text-data-dense font-mono tabular-nums text-[#475569] dark:text-[#8A93A6] shrink-0">
                                                 {formatFeatureShortMetric(feat)}
                                             </span>
                                         </button>
@@ -3390,7 +3505,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                 aria-pressed={panelSubView === 'POIS'}
                                 className={`h-12 min-w-[48px] bg-transparent border-0 border-b-2 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none transition-colors ${
                                     panelSubView === 'POIS'
-                                        ? 'border-[#C68346] text-[#C68346]'
+                                        ? 'border-[#0F172A] dark:border-[#F3F4F6] text-[#0F172A] dark:text-[#F3F4F6]'
                                         : 'border-transparent text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
                                 }`}
                             >
@@ -3410,7 +3525,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                 aria-pressed={panelSubView === 'CLIMATE'}
                                 className={`h-12 min-w-[48px] bg-transparent border-0 border-b-2 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none transition-colors ${
                                     panelSubView === 'CLIMATE'
-                                        ? 'border-[#C68346] text-[#C68346]'
+                                        ? 'border-[#0F172A] dark:border-[#F3F4F6] text-[#0F172A] dark:text-[#F3F4F6]'
                                         : 'border-transparent text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
                                 }`}
                             >
@@ -3428,7 +3543,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                 aria-pressed={panelSubView === 'SEISMIC'}
                                 className={`h-12 min-w-[48px] bg-transparent border-0 border-b-2 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none transition-colors ${
                                     panelSubView === 'SEISMIC'
-                                        ? 'border-[#C68346] text-[#C68346]'
+                                        ? 'border-[#0F172A] dark:border-[#F3F4F6] text-[#0F172A] dark:text-[#F3F4F6]'
                                         : 'border-transparent text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
                                 }`}
                             >
@@ -3445,7 +3560,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                 aria-pressed={panelSubView === 'FUEL'}
                                 className={`h-12 min-w-[48px] bg-transparent border-0 border-b-2 outline-none inline-flex items-center justify-center cursor-pointer rounded-none shadow-none transition-colors ${
                                     panelSubView === 'FUEL'
-                                        ? 'border-[#C68346] text-[#C68346]'
+                                        ? 'border-[#0F172A] dark:border-[#F3F4F6] text-[#0F172A] dark:text-[#F3F4F6]'
                                         : 'border-transparent text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
                                 }`}
                             >
@@ -3479,13 +3594,13 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                             <>
                                 {/* Encabezado completo de la subvista activa */}
                                 <div className="px-fib-13 h-12 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">
-                                    <span className="text-[13px] font-mono font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
+                                    <span className="text-data-dense font-mono font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
                                         {t(
                                             'b2b_location.subview_emergencies',
                                             'EMERGENCIAS Y RESCATE'
                                         )}
                                     </span>
-                                    <span className="text-[13px] font-mono font-bold tabular-nums text-[#475569] dark:text-[#8A93A6]">
+                                    <span className="text-data-dense font-mono font-bold tabular-nums text-[#475569] dark:text-[#8A93A6]">
                                         {allPoisOrdered.length}
                                     </span>
                                 </div>
@@ -3498,7 +3613,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                     {allPoisOrdered.length > 0 ? (
                                         allPoisOrdered.map(renderPoiRow)
                                     ) : (
-                                        <div className="px-fib-13 py-fib-21 text-[15px] font-mono text-[#475569] dark:text-[#8A93A6]">
+                                        <div className="px-fib-13 py-fib-21 text-body-main font-mono text-[#475569] dark:text-[#8A93A6]">
                                             {t(
                                                 'b2b_location.no_pois',
                                                 '[Pendiente de registro]'
@@ -3525,7 +3640,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                 >
                     <div className="w-full max-w-lg bg-[#FFFFFF] dark:bg-[#07090D] border border-[#E2E8F0] dark:border-[#12151C] rounded-none shadow-none my-auto">
                         <header className="flex items-center justify-between px-fib-21 min-h-[55px] bg-[#FFFFFF] dark:bg-[#000000] border-b border-[#E2E8F0] dark:border-[#12151C] gap-fib-8">
-                            <h3 className="font-mono text-[15px] font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
+                            <h3 className="font-mono text-body-main font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F3F4F6]">
                                 {t(
                                     'b2b_location.coord_modal_title',
                                     'COORDENADAS EXACTAS DE FAENA'
@@ -3558,9 +3673,9 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                         setCoordMode('UTM');
                                         setCoordFormError(null);
                                     }}
-                                    className={`min-h-[48px] bg-transparent border-0 border-b-2 font-mono text-[14px] font-bold uppercase cursor-pointer rounded-none shadow-none ${
+                                    className={`min-h-[48px] bg-transparent border-0 border-b-2 font-mono text-body-main font-bold uppercase cursor-pointer rounded-none shadow-none ${
                                         coordMode === 'UTM'
-                                            ? 'border-[#C68346] text-[#0F172A] dark:text-[#F3F4F6]'
+                                            ? 'border-[#0F172A] dark:border-[#F3F4F6] text-[#0F172A] dark:text-[#F3F4F6]'
                                             : 'border-transparent text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
                                     }`}
                                 >
@@ -3572,9 +3687,9 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                         setCoordMode('WGS84');
                                         setCoordFormError(null);
                                     }}
-                                    className={`min-h-[48px] bg-transparent border-0 border-b-2 font-mono text-[14px] font-bold uppercase cursor-pointer rounded-none shadow-none ${
+                                    className={`min-h-[48px] bg-transparent border-0 border-b-2 font-mono text-body-main font-bold uppercase cursor-pointer rounded-none shadow-none ${
                                         coordMode === 'WGS84'
-                                            ? 'border-[#C68346] text-[#0F172A] dark:text-[#F3F4F6]'
+                                            ? 'border-[#0F172A] dark:border-[#F3F4F6] text-[#0F172A] dark:text-[#F3F4F6]'
                                             : 'border-transparent text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
                                     }`}
                                 >
@@ -3587,7 +3702,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                     <div>
                                         <label
                                             htmlFor="faena-utm-paste"
-                                            className="block text-[13px] font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6] mb-1"
+                                            className="block text-data-dense font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6] mb-1"
                                         >
                                             {t(
                                                 'b2b_location.utm_paste_label',
@@ -3602,7 +3717,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                             placeholder="7.416.719 N - 375.931 E PSAD56"
                                             autoComplete="off"
                                             spellCheck={false}
-                                            className="w-full min-h-[48px] px-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] text-[15px] font-mono text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none outline-none focus:border-[#00AEEF] select-text"
+                                            className="w-full min-h-[48px] px-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] text-body-main font-mono text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none outline-none focus:border-[#00AEEF] select-text"
                                         />
                                     </div>
 
@@ -3610,7 +3725,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                         <div>
                                             <label
                                                 htmlFor="faena-utm-easting"
-                                                className="block text-[13px] font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6] mb-1"
+                                                className="block text-data-dense font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6] mb-1"
                                             >
                                                 {t('b2b_location.utm_easting_label', 'ESTE (mE)')}
                                             </label>
@@ -3623,14 +3738,14 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                                 placeholder="375931"
                                                 autoComplete="off"
                                                 spellCheck={false}
-                                                className="w-full min-h-[48px] px-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] text-[16px] font-mono tabular-nums text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none outline-none focus:border-[#00AEEF] select-text"
+                                                className="w-full min-h-[48px] px-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] text-h2-section font-mono tabular-nums text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none outline-none focus:border-[#00AEEF] select-text"
                                             />
                                         </div>
 
                                         <div>
                                             <label
                                                 htmlFor="faena-utm-northing"
-                                                className="block text-[13px] font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6] mb-1"
+                                                className="block text-data-dense font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6] mb-1"
                                             >
                                                 {t('b2b_location.utm_northing_label', 'NORTE (mN)')}
                                             </label>
@@ -3643,14 +3758,14 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                                 placeholder="7416719"
                                                 autoComplete="off"
                                                 spellCheck={false}
-                                                className="w-full min-h-[48px] px-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] text-[16px] font-mono tabular-nums text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none outline-none focus:border-[#00AEEF] select-text"
+                                                className="w-full min-h-[48px] px-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] text-h2-section font-mono tabular-nums text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none outline-none focus:border-[#00AEEF] select-text"
                                             />
                                         </div>
                                     </div>
 
                                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-fib-13">
                                         <div>
-                                            <span className="block text-[13px] font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6] mb-1">
+                                            <span className="block text-data-dense font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6] mb-1">
                                                 {t('b2b_location.utm_zone_label', 'HUSO UTM')}
                                             </span>
                                             <div className="grid grid-cols-2 border border-[#E2E8F0] dark:border-[#12151C] divide-x divide-[#E2E8F0] dark:divide-[#12151C]">
@@ -3666,9 +3781,9 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                                                 setZoneInput(z);
                                                                 setHemisphereInput('S');
                                                             }}
-                                                            className={`min-h-[48px] font-mono text-[15px] font-bold border-0 border-b-2 cursor-pointer rounded-none shadow-none ${
+                                                            className={`min-w-[48px] min-h-[48px] font-mono text-body-main font-bold border-0 border-b-2 cursor-pointer rounded-none shadow-none ${
                                                                 active
-                                                                    ? 'border-b-[#C68346] bg-[#F8FAFC] dark:bg-[#000000] text-[#0F172A] dark:text-[#F3F4F6]'
+                                                                    ? 'border-b-[#0F172A] dark:border-b-[#F3F4F6] bg-[#F8FAFC] dark:bg-[#000000] text-[#0F172A] dark:text-[#F3F4F6]'
                                                                     : 'border-b-transparent bg-[#FFFFFF] dark:bg-[#07090D] text-[#475569] dark:text-[#8A93A6]'
                                                             }`}
                                                         >
@@ -3682,7 +3797,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                         <div>
                                             <label
                                                 htmlFor="faena-utm-datum"
-                                                className="block text-[13px] font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6] mb-1"
+                                                className="block text-data-dense font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6] mb-1"
                                             >
                                                 {t('b2b_location.utm_datum_label', 'DATUM GEODÉSICO')}
                                             </label>
@@ -3695,7 +3810,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                                         e.target.value as ChileanGeodeticDatum
                                                     )
                                                 }
-                                                className="w-full min-h-[48px] px-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] text-[15px] font-mono font-semibold text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none outline-none focus:border-[#00AEEF]"
+                                                className="w-full min-h-[48px] px-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] text-body-main font-mono font-semibold text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none outline-none focus:border-[#00AEEF]"
                                             >
                                                 <option value="SIRGAS_CHILE">SIRGAS-CHILE</option>
                                                 <option value="WGS84">WGS84</option>
@@ -3710,7 +3825,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                     <div>
                                         <label
                                             htmlFor="faena-wgs-lat"
-                                            className="block text-[13px] font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6] mb-1"
+                                            className="block text-data-dense font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6] mb-1"
                                         >
                                             {t('b2b_location.wgs_lat_label', 'LATITUD')}
                                         </label>
@@ -3723,13 +3838,13 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                             placeholder="-23.356000"
                                             autoComplete="off"
                                             spellCheck={false}
-                                            className="w-full min-h-[48px] px-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] text-[16px] font-mono tabular-nums text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none outline-none focus:border-[#00AEEF] select-text"
+                                            className="w-full min-h-[48px] px-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] text-h2-section font-mono tabular-nums text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none outline-none focus:border-[#00AEEF] select-text"
                                         />
                                     </div>
                                     <div>
                                         <label
                                             htmlFor="faena-wgs-lng"
-                                            className="block text-[13px] font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6] mb-1"
+                                            className="block text-data-dense font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6] mb-1"
                                         >
                                             {t('b2b_location.wgs_lng_label', 'LONGITUD')}
                                         </label>
@@ -3742,14 +3857,14 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                             placeholder="-70.214000"
                                             autoComplete="off"
                                             spellCheck={false}
-                                            className="w-full min-h-[48px] px-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] text-[16px] font-mono tabular-nums text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none outline-none focus:border-[#00AEEF] select-text"
+                                            className="w-full min-h-[48px] px-fib-13 bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] text-h2-section font-mono tabular-nums text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none outline-none focus:border-[#00AEEF] select-text"
                                         />
                                     </div>
                                 </div>
                             )}
 
                             {liveCoordPreview && (
-                                <div className="px-fib-13 py-fib-13 border-l-[3px] border-l-[#00AEEF] bg-[#F8FAFC] dark:bg-[#000000] text-[14px] font-mono tabular-nums space-y-1">
+                                <div className="px-fib-13 py-fib-13 border-l-[3px] border-l-[#00AEEF] bg-[#F8FAFC] dark:bg-[#000000] text-body-main font-mono tabular-nums space-y-1">
                                     <div className="text-[#0F172A] dark:text-[#F3F4F6] font-bold">
                                         {liveCoordPreview.utmText}
                                     </div>
@@ -3762,7 +3877,7 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                             {coordFormError && (
                                 <div
                                     role="alert"
-                                    className="px-fib-13 py-fib-8 border-l-[3px] border-l-[#C68346] text-[14px] font-mono font-semibold text-[#0F172A] dark:text-[#F3F4F6]"
+                                    className="px-fib-13 py-fib-8 border-l-[3px] border-l-[#C68346] text-body-main font-mono font-semibold text-[#0F172A] dark:text-[#F3F4F6]"
                                 >
                                     {coordFormError}
                                 </div>
@@ -3773,14 +3888,14 @@ export const FaenaLocationTab: React.FC<FaenaLocationTabProps> = ({
                                     type="button"
                                     onClick={() => setCoordModalOpen(false)}
                                     disabled={savingLocation}
-                                    className="min-h-[48px] px-fib-13 bg-transparent border-0 text-[14px] font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] cursor-pointer rounded-none shadow-none disabled:opacity-40"
+                                    className="min-h-[48px] px-fib-13 bg-transparent border-0 text-body-main font-mono font-bold uppercase text-[#475569] dark:text-[#8A93A6] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] cursor-pointer rounded-none shadow-none disabled:opacity-40"
                                 >
                                     {t('b2b_location.btn_cancel', 'CANCELAR')}
                                 </button>
                                 <button
                                     type="submit"
                                     disabled={savingLocation}
-                                    className="min-h-[48px] px-fib-21 bg-[#0F172A] dark:bg-[#F3F4F6] border-0 text-[#FFFFFF] dark:text-[#000000] font-mono text-[14px] font-bold uppercase cursor-pointer rounded-none shadow-none hover:opacity-90 disabled:opacity-40"
+                                    className="min-h-[48px] px-fib-21 bg-[#0F172A] dark:bg-[#F3F4F6] border-0 text-[#FFFFFF] dark:text-[#000000] font-mono text-body-main font-bold uppercase cursor-pointer rounded-none shadow-none hover:opacity-90 disabled:opacity-40"
                                 >
                                     {t(
                                         'b2b_location.btn_confirm_coords',
