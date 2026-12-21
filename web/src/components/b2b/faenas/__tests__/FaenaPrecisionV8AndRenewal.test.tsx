@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { I18nextProvider } from 'react-i18next';
 import i18n from '../../../../i18n';
 import type {
@@ -546,7 +546,11 @@ describe('Certificación UI Olas R1–R4: Precisión v8, Renovación RENOVAR y E
         });
         fireEvent.change(otpInput, { target: { value: '778899' } });
         fireEvent.change(kwInput, { target: { value: 'RENOVAR' } });
-        fireEvent.click(screen.getByRole('button', { name: /verificar código|confirmar/i }));
+        fireEvent.click(
+            within(screen.getByRole('dialog')).getByRole('button', {
+                name: /verificar código|confirmar/i,
+            })
+        );
 
         await waitFor(() => {
             expect(onConfirmedWithKeywordSpy).toHaveBeenCalledTimes(1);

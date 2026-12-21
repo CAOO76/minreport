@@ -62,6 +62,8 @@ jobs:
           npx ts-node src/core/__tests__/faenas-p2-gcs-windows.test.ts
           npx ts-node src/core/__tests__/faenas-p3-temporal-golden.test.ts
           npx ts-node src/core/__tests__/faenas-p4-media-nextgen.test.ts
+          npx ts-node src/core/__tests__/faenas-pec-vs-dm-classification.test.ts
+          npx ts-node src/core/__tests__/faenas-v8-precision-certification.test.ts
           node scripts/compliance/verify-prod-parity.mjs --offline
           npm run build
 
