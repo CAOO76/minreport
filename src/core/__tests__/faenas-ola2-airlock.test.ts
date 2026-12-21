@@ -45,17 +45,19 @@ function testRutModulo11AndContext(): void {
     assert.ok(lines[6].includes('Folio 9876, RUT <<RUT_1>> válido.'), 'RUT válido tras coma de Folio debe reutilizar <<RUT_1>>');
     assert.ok(tok.categories.includes('RUT'));
 
-    // Folios/resoluciones/números inválidos o sin contexto RUT deben quedar intactos
+    // Folios/resoluciones/números inválidos o con contexto NON_RUT deben quedar intactos
     assert.ok(lines[2].includes('Folio 1234567-8'), 'Folio con DV inválido NO debe tokenizarse');
     assert.ok(lines[2].includes('Resolución 1234567-8'), 'Resolución con DV inválido NO debe tokenizarse');
     assert.ok(
         lines[3].includes('Resolución Exenta 1234567-4'),
         'Resolución Exenta con DV coincidente NO debe tokenizarse'
     );
+    // Regla P0 v8 Ley N° 21.719: RUT sin puntos con DV Módulo-11 válido SÍ se tokeniza salvo contexto NON_RUT
     assert.ok(
-        lines[4].includes('Número interno sin puntos ni contexto 1234567-4'),
-        'Número sin puntos ni contexto RUT NO debe tokenizarse'
+        lines[4].includes('<<RUT_4>>'),
+        'RUT sin puntos con DV Módulo-11 válido (sin contexto NON_RUT) SÍ debe tokenizarse'
     );
+    assert.equal(lines[4].includes('1234567-4'), false);
     assert.ok(
         lines[5].includes('Res. Ex. 76.000.000-0'),
         'Prefijo no-RUT explícito Res. Ex. NO debe tokenizarse'
@@ -66,30 +68,47 @@ function testRutModulo11AndContext(): void {
         a: '<<RUT_1>>',
         b: '<<RUT_2>>',
         c: '<<RUT_3>>',
+        d: '<<RUT_4>>',
     });
     assert.equal(rehydrated.a, '76.000.000-0');
     assert.equal(rehydrated.b, '12.345.678-5');
     assert.equal(rehydrated.c, '76543210-3');
+    assert.equal(rehydrated.d, '1234567-4');
     tokenizer.destroy();
 
-    // Scrubber determinista debe aplicar la misma regla Módulo-11 + contexto
+    // Scrubber determinista debe aplicar la misma regla Módulo-11 + contexto (P0 v8 Ley N° 21.719)
     const scrub = ConfidentialityAirlockService.scrubDeterministicPii(
         'Folio 1234567-8, Resolución Exenta 1234567-4, número 1234567-4, RUT 12.345.678-5, RUT 76543210-3',
         'CL'
     );
     assert.ok(scrub.scrubbed.includes('Folio 1234567-8'));
     assert.ok(scrub.scrubbed.includes('Resolución Exenta 1234567-4'));
-    assert.ok(scrub.scrubbed.includes('número 1234567-4'));
+    assert.equal(
+        scrub.scrubbed.includes('número 1234567-4'),
+        false,
+        'RUT sin puntos con DV Módulo-11 válido sin contexto NON_RUT debe redactarse'
+    );
     assert.equal(scrub.scrubbed.includes('12.345.678-5'), false);
     assert.equal(scrub.scrubbed.includes('76543210-3'), false);
     assert.ok(scrub.redactedCategories.includes('RUT_IDENTIFICADOR'));
 
-    // Si solo hay folios inválidos, no debe reportar categoría RUT_IDENTIFICADOR
+    // Si solo hay folios inválidos o contexto NON_RUT (ROL/UTM/Folio), no debe reportar categoría RUT_IDENTIFICADOR
     const onlyInvalid = ConfidentialityAirlockService.scrubDeterministicPii(
-        'Folio 1234567-8 / Resolución 1234567-8 / 1234567-4',
+        'Folio 1234567-8 / Resolución 1234567-8 / ROL 1234567-4',
         'CL'
     );
     assert.equal(onlyInvalid.redactedCategories.includes('RUT_IDENTIFICADOR'), false);
+    assert.ok(onlyInvalid.scrubbed.includes('ROL 1234567-4'));
+
+    // Un candidato sin puntos con DV Módulo-11 válido en tabla (sin prefijo NON_RUT) SÍ se redacta
+    const tableUnpunctuatedRut = ConfidentialityAirlockService.scrubDeterministicPii(
+        'Folio 1234567-8 / Resolución 1234567-8 / 1234567-4',
+        'CL'
+    );
+    assert.ok(tableUnpunctuatedRut.redactedCategories.includes('RUT_IDENTIFICADOR'));
+    assert.equal(tableUnpunctuatedRut.scrubbed.includes('1234567-4'), false);
+    assert.ok(tableUnpunctuatedRut.scrubbed.includes('Folio 1234567-8'));
+    assert.ok(tableUnpunctuatedRut.scrubbed.includes('Resolución 1234567-8'));
 
     // Fail-closed Ley N° 21.719: prefijo explícito `rut ` con DV mal tipeado debe redactarse sin tocar folios/resoluciones
     const mistypedWithPrefix = ConfidentialityAirlockService.scrubDeterministicPii(

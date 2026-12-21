@@ -356,12 +356,19 @@ async function run() {
     assert.equal(consLegacy.projectPatch.instrumentSummary.instrumentCategory, 'PEC');
     console.log('PASS [7b]: P8 sin nueva extracción P4 repara ficha histórica mal clasificada');
 
-    // 8. Bump de versión P4_SERNAGEOMIN a 5.1.0 invalida caché anterior
-    assert.equal(PILLAR_AGENT_REGISTRY.P4_SERNAGEOMIN.version, '5.1.0');
-    const oldCacheId = buildPillarExtractionCacheDocId({
+    // 8. Bump de versión P4_SERNAGEOMIN a 5.2.0 invalida caché anterior (5.0.0 y 5.1.0)
+    assert.equal(PILLAR_AGENT_REGISTRY.P4_SERNAGEOMIN.version, '5.2.0');
+    const oldCacheId50 = buildPillarExtractionCacheDocId({
         casSha256: SHA_A,
         agentId: 'P4_SERNAGEOMIN',
         agentVersion: '5.0.0',
+        documentCategory: 'RES_SERNAGEOMIN_DM',
+        slotHint: 'P4_INSTRUMENT',
+    });
+    const oldCacheId51 = buildPillarExtractionCacheDocId({
+        casSha256: SHA_A,
+        agentId: 'P4_SERNAGEOMIN',
+        agentVersion: '5.1.0',
         documentCategory: 'RES_SERNAGEOMIN_DM',
         slotHint: 'P4_INSTRUMENT',
     });
@@ -372,8 +379,9 @@ async function run() {
         documentCategory: 'RES_SERNAGEOMIN_DM',
         slotHint: 'P4_INSTRUMENT',
     });
-    assert.notEqual(oldCacheId, newCacheId, 'El bump a 5.1.0 debe invalidar el caché envenenado.');
-    console.log('PASS [8]: P4_SERNAGEOMIN v5.1.0 invalida entradas antiguas en caché');
+    assert.notEqual(oldCacheId50, newCacheId, 'El bump a 5.2.0 debe invalidar el caché 5.0.0.');
+    assert.notEqual(oldCacheId51, newCacheId, 'El bump a 5.2.0 debe invalidar el caché 5.1.0.');
+    console.log('PASS [8]: P4_SERNAGEOMIN v5.2.0 invalida entradas antiguas en caché (5.0.0 y 5.1.0)');
 
     console.log('\nALL PEC vs DM CLASSIFICATION TESTS PASSED (8/8).');
 }
