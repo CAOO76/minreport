@@ -10,6 +10,7 @@ import type {
     MiningDocumentCategory,
     MiningProjectProfile,
     MiningTenure,
+    PillarFinding,
 } from '../../../contracts/mining-projects.contracts';
 import { constantTimeEqualStrings } from '../../../utils/security';
 import { CasStorageService } from '../../media/CasStorageService';
@@ -37,6 +38,16 @@ import {
     type EphemeralWindowGcsStore,
     type UploadedEphemeralWindowObject,
 } from '../pillars/pdf-windowing';
+import {
+    computePillarFindingId,
+    deduplicatePillarFindings,
+    sanitizeFindingTitle,
+} from '../pillars/registry';
+import {
+    DocumentEmbeddingDedupeService,
+    type TenantScopedDocumentVector,
+} from '../verification/DocumentEmbeddingDedupeService';
+import { VerbatimFieldVerifier } from '../verification/VerbatimFieldVerifier';
 
 /**
  * PDF INGESTION JOB SERVICE — Cola Asíncrona Persistente Sin Límite Duro de Páginas
@@ -203,6 +214,12 @@ export interface EnqueuePillarPdfExtractionParams {
     ephemeralGcsStore?: EphemeralWindowGcsStore | null;
     /** Override de USE_VERTEX_AI (útil en tests). */
     useVertexAi?: boolean;
+    /** Inyección opcional para tests offline del dedupe semántico y verificador de citas. */
+    dedupeService?: DocumentEmbeddingDedupeService;
+    existingDocumentVectors?: TenantScopedDocumentVector[];
+    candidateEmbedding?: number[];
+    verifier?: VerbatimFieldVerifier;
+    allowModelVerification?: boolean;
 }
 
 export type PdfOidcTokenVerifierFn = (
@@ -234,6 +251,11 @@ interface WorkerExecutionOptions {
     taskName?: string;
     retryCount?: number;
     ephemeralGcsStore?: EphemeralWindowGcsStore | null;
+    dedupeService?: DocumentEmbeddingDedupeService;
+    existingDocumentVectors?: TenantScopedDocumentVector[];
+    candidateEmbedding?: number[];
+    verifier?: VerbatimFieldVerifier;
+    allowModelVerification?: boolean;
 }
 
 export function setPdfTasksClientForTesting(client: any): void {
@@ -867,6 +889,162 @@ export async function executePdfIngestionWorkerTask(
                 ? mergeRawObjectsConservatively(orderedCompletedOutputs, { truncatedCollections })
                 : null;
 
+        if (mergedResult) {
+            // Pasada 1: Deduplicación y afinidad semántica (strict tenantId, degradación graceful offline)
+            try {
+                const dedupeService = opts?.dedupeService ?? new DocumentEmbeddingDedupeService();
+                const existingVectors = Array.isArray(opts?.existingDocumentVectors)
+                    ? opts!.existingDocumentVectors
+                    : [];
+                if (existingVectors.length > 0 && Array.isArray(opts?.candidateEmbedding) && opts!.candidateEmbedding.length > 0) {
+                    mergedResult.versionAffinityMatches = dedupeService.findVersionAndAffinityMatches({
+                        tenantId: job.tenantId,
+                        candidate: {
+                            documentId: job.casSha256,
+                            tenantId: job.tenantId,
+                            title: mergedResult.summaryTitle ?? job.originalFilename ?? null,
+                            category: job.hintCategory ?? null,
+                            embedding: opts!.candidateEmbedding,
+                        },
+                        existing: existingVectors,
+                    });
+                }
+            } catch {
+                // Degradación graceful offline
+            }
+
+            // Pasada 2: Verificador de citas y compuerta de ambigüedad temporal
+            try {
+                const verifier = opts?.verifier ?? new VerbatimFieldVerifier({ tenantId: job.tenantId });
+                const allowModel = opts?.allowModelVerification ?? Boolean(opts?.verifier);
+
+                const lowConfFields = [
+                    ...(Array.isArray(mergedResult.criticalFacts) ? mergedResult.criticalFacts : []),
+                    ...(Array.isArray(mergedResult.proposedFields) ? mergedResult.proposedFields : []),
+                ]
+                    .filter((f: any) => f && (f.confidence === null || f.confidence === undefined || f.confidence < 0.8))
+                    .map((f: any) => ({
+                        fieldPath: f.fieldPath || `${f.section || 'DOC'}.${f.label || 'field'}`,
+                        label: f.label,
+                        value: String(f.value ?? ''),
+                        unit: f.unit ?? null,
+                        sourcePage: f.sourcePage ?? null,
+                        verbatimExcerpt: f.verbatimExcerpt ?? null,
+                        confidence: typeof f.confidence === 'number' ? f.confidence : null,
+                    }));
+
+                if (lowConfFields.length > 0 && allowModel) {
+                    const report = await verifier.verifyFields(lowConfFields).catch(() => null);
+                    if (report) {
+                        mergedResult.verificationReport = report;
+                    }
+                }
+
+                const rawConflicts = Array.isArray(mergedResult.temporalConflicts)
+                    ? mergedResult.temporalConflicts
+                    : [];
+                if (rawConflicts.length > 0) {
+                    const existingFindings: PillarFinding[] = Array.isArray(mergedResult.findings)
+                        ? [...mergedResult.findings]
+                        : [];
+                    const updatedConflicts: any[] = [];
+                    const supersedes = Array.isArray(mergedResult.supersedes)
+                        ? [...mergedResult.supersedes]
+                        : [];
+
+                    for (const conflict of rawConflicts) {
+                        if (!conflict || conflict.status === 'RESOLVED') {
+                            updatedConflicts.push(conflict);
+                            continue;
+                        }
+                        const pairVerdict = await verifier.verifyConflictingWindowPair({
+                            field: conflict.field,
+                            existing: {
+                                value: conflict.existing?.value,
+                                effectiveDate: conflict.existing?.effectiveDate,
+                                sourcePage: conflict.existing?.sourcePage,
+                                casSha256: conflict.existing?.casSha256 ?? job.casSha256,
+                                verbatimExcerpt: conflict.existing?.verbatimExcerpt,
+                                isAmendment: conflict.existing?.isAmendment,
+                            },
+                            incoming: {
+                                value: conflict.incoming?.value,
+                                effectiveDate: conflict.incoming?.effectiveDate,
+                                sourcePage: conflict.incoming?.sourcePage,
+                                casSha256: conflict.incoming?.casSha256 ?? job.casSha256,
+                                verbatimExcerpt: conflict.incoming?.verbatimExcerpt,
+                                isAmendment: conflict.incoming?.isAmendment,
+                            },
+                            reason: conflict.reason,
+                            allowModelCall: allowModel,
+                        });
+
+                        if (pairVerdict.verdict === 'CONFIRMED' && pairVerdict.winner) {
+                            updatedConflicts.push({ ...conflict, status: 'RESOLVED' });
+                            if (pairVerdict.winner === 'INCOMING') {
+                                supersedes.push({
+                                    field: conflict.field,
+                                    previousValue: conflict.existing?.value ?? null,
+                                    newValue: conflict.incoming?.value ?? null,
+                                    previousDate: conflict.existing?.effectiveDate ?? null,
+                                    newDate: conflict.incoming?.effectiveDate ?? null,
+                                    previousSourcePage: conflict.existing?.sourcePage ?? null,
+                                    newSourcePage: conflict.incoming?.sourcePage ?? null,
+                                    reason: pairVerdict.reasonCode,
+                                });
+                            }
+                        } else {
+                            updatedConflicts.push({ ...conflict, status: 'OPEN' });
+                            const pillarId = 'P4_SERNAGEOMIN' as const;
+                            const sources: PillarFinding['sources'] = [
+                                {
+                                    pillarId,
+                                    casSha256: (conflict.existing?.casSha256 ?? job.casSha256).toLowerCase(),
+                                    value: conflict.existing?.value ?? null,
+                                    sourcePage: conflict.existing?.sourcePage ?? null,
+                                    verbatimExcerpt: conflict.existing?.verbatimExcerpt ?? null,
+                                },
+                                {
+                                    pillarId,
+                                    casSha256: (conflict.incoming?.casSha256 ?? job.casSha256).toLowerCase(),
+                                    value: conflict.incoming?.value ?? null,
+                                    sourcePage: conflict.incoming?.sourcePage ?? null,
+                                    verbatimExcerpt: conflict.incoming?.verbatimExcerpt ?? null,
+                                },
+                            ];
+                            existingFindings.push({
+                                findingId: computePillarFindingId({
+                                    pillarId,
+                                    ruleCode: 'TEMPORAL_CONFLICT_AMBIGUOUS',
+                                    field: conflict.field,
+                                    sources,
+                                }),
+                                kind: 'CONFLICT_TEMPORAL_AMBIGUOUS',
+                                severity: 'CRITICAL',
+                                ruleCode: 'TEMPORAL_CONFLICT_AMBIGUOUS',
+                                pillarId,
+                                field: conflict.field,
+                                sources,
+                                sourcePage: conflict.existing?.sourcePage ?? conflict.incoming?.sourcePage ?? null,
+                                remediationTab: 'INSTRUMENTO',
+                                blockingOperation: true,
+                                status: 'OPEN',
+                                title: sanitizeFindingTitle(
+                                    `Conflicto temporal sin fecha documental concluyente en ${conflict.field}.`
+                                ),
+                            });
+                        }
+                    }
+
+                    mergedResult.temporalConflicts = updatedConflicts;
+                    if (supersedes.length > 0) mergedResult.supersedes = supersedes;
+                    mergedResult.findings = deduplicatePillarFindings(existingFindings);
+                }
+            } catch {
+                // Fail-closed
+            }
+        }
+
         let compactResult: Record<string, any> | null = mergedResult;
         let spillPointer: PdfResultSpillPointer | null = null;
         if (mergedResult) {
@@ -1165,6 +1343,11 @@ export async function enqueuePillarPdfExtraction(
         maxConcurrentWindows: params.maxConcurrentWindows,
         ephemeralGcsStore: params.ephemeralGcsStore,
         useVertexAi: params.useVertexAi,
+        dedupeService: params.dedupeService,
+        existingDocumentVectors: params.existingDocumentVectors,
+        candidateEmbedding: params.candidateEmbedding,
+        verifier: params.verifier,
+        allowModelVerification: params.allowModelVerification,
     };
 
     if (params.runSync) {

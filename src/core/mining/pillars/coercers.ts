@@ -10,8 +10,10 @@ import {
     addMonthsPreservingEnd,
     addYearsPreservingLeap,
     daysInMonth,
+    extractRelativeDurationFromText,
     parseChileanDateToIso,
     parseChileanDecimalNumber,
+    type TemporalAnchorKind,
 } from '../ChileanLegalDateParser';
 
 export type MiningExtractionSanitizeMode =
@@ -208,20 +210,53 @@ export function computeLeapAwareYearEndFebDate(year: number): string {
     return `${String(year).padStart(4, '0')}-02-${String(febDays).padStart(2, '0')}`;
 }
 
+export function parseRelativeTermRuleMetadata(
+    relativeTermRule: string | null | undefined
+): {
+    amount: number;
+    unit: 'years' | 'months';
+    renewable: boolean;
+    anchorKind: TemporalAnchorKind | null;
+} | null {
+    if (!relativeTermRule) return null;
+    const match = extractRelativeDurationFromText(relativeTermRule);
+    if (!match) return null;
+    return {
+        amount: match.amount,
+        unit: match.unit,
+        renewable: match.renewable,
+        anchorKind: match.anchorKind,
+    };
+}
+
 export function deriveEndDateFromRelativeRule(
     startDateIso: string | null | undefined,
-    relativeTermRule: string | null | undefined
-): string | null {
-    if (!startDateIso || !relativeTermRule) return null;
-    const norm = stripAccentsUpper(relativeTermRule);
-    const match = norm.match(/(\d+(?:[.,]\d+)?)\s*(ANOS?|MES(?:ES)?)/);
-    if (!match) return null;
-    const amount = parseChileanDecimalNumber(match[1]);
-    if (amount === null || amount <= 0 || amount > 200) return null;
-    if (match[2].startsWith('MES')) {
-        return addMonthsPreservingEnd(startDateIso, Math.round(amount));
+    relativeTermRule: string | null | undefined,
+    opts?: {
+        notificationDate?: string | null;
+        inscriptionDate?: string | null;
     }
-    return addYearsPreservingLeap(startDateIso, amount);
+): string | null {
+    if (!relativeTermRule) return null;
+    const match = extractRelativeDurationFromText(relativeTermRule);
+    if (!match) return null;
+
+    let anchorIso: string | null = null;
+    if (match.anchorKind === 'NOTIFICATION' || match.fromNotification) {
+        anchorIso = parseChileanDateToIso(opts?.notificationDate) ?? null;
+        if (!anchorIso) return null; // fail-closed: nunca caer a startDateIso/resolutionDate
+    } else if (match.anchorKind === 'INSCRIPTION') {
+        anchorIso = parseChileanDateToIso(opts?.inscriptionDate) ?? null;
+        if (!anchorIso) return null; // fail-closed
+    } else {
+        anchorIso = parseChileanDateToIso(startDateIso) ?? null;
+        if (!anchorIso) return null;
+    }
+
+    if (match.unit === 'months') {
+        return addMonthsPreservingEnd(anchorIso, Math.round(match.amount));
+    }
+    return addYearsPreservingLeap(anchorIso, match.amount);
 }
 
 export function clampPageNumber(val: unknown): number {
@@ -641,9 +676,17 @@ export function sanitizeConcessionsCoveredArray(
     concessionName: string;
     rolNacionalMinero?: string;
     surfaceHa?: number | null;
+    expiryDate?: string | null;
+    sourcePage?: number | null;
 }> {
     if (!Array.isArray(raw)) return [];
-    const out: Array<{ concessionName: string; rolNacionalMinero?: string; surfaceHa?: number | null }> = [];
+    const out: Array<{
+        concessionName: string;
+        rolNacionalMinero?: string;
+        surfaceHa?: number | null;
+        expiryDate?: string | null;
+        sourcePage?: number | null;
+    }> = [];
     for (const item of raw) {
         if (typeof item === 'string') {
             const name = coerceOptionalString(item, 180);
@@ -665,10 +708,14 @@ export function sanitizeConcessionsCoveredArray(
         }
         const rolNacionalMinero = coerceOptionalString(item.rolNacionalMinero ?? item.rol, 64);
         const surfaceHa = coerceNumberValue(item.surfaceHa, { nonnegative: true, max: 1_000_000 });
+        const expiryDate = normalizeIsoDateString(item.expiryDate);
+        const sourcePage = coerceNumberValue(item.sourcePage, { integer: true, min: 1 });
         out.push({
             concessionName,
             ...(rolNacionalMinero ? { rolNacionalMinero } : {}),
             ...(surfaceHa !== undefined ? { surfaceHa } : {}),
+            ...(expiryDate !== undefined ? { expiryDate } : {}),
+            ...(sourcePage !== undefined ? { sourcePage } : {}),
         });
     }
     return out;

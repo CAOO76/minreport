@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '../../../utils/cn';
 import type {
@@ -9,6 +9,7 @@ import type {
     OperationalEligibility,
     PillarFinding,
     PillarFindingsBucketKey,
+    PillarFindingSource,
     ProjectOperationalStatus,
 } from '../../../contracts/mining-projects.contracts';
 import type { MiningProjectDetailResponse } from '../../../services/b2bProjectsService';
@@ -20,6 +21,7 @@ import {
     extractUtmFromProject,
     FAENAS_PRIMARY_BTN,
     formatIsoToChileanDate,
+    isConflictFindingKind,
     isIsoDateExpired,
     isPrivateCommercialFact,
     resolveAlertTargetTab,
@@ -46,6 +48,11 @@ export interface FaenaOverviewTabProps {
     onToggleEdit?: () => void;
     onNavigateTab?: (tab: FaenaTab) => void;
     onJumpToTab?: (tab: FaenaTab, findingId?: string | null) => void;
+    onResolveTemporalConflict?: (
+        finding: PillarFinding,
+        candidate: PillarFindingSource,
+        confirmationKeyword: 'ACTUALIZAR'
+    ) => void | Promise<void>;
     form?: GeneralFormState;
     setForm?: React.Dispatch<React.SetStateAction<GeneralFormState>>;
     onSubmit?: (e: React.FormEvent) => void;
@@ -59,6 +66,14 @@ const EDIT_LABEL_CLS =
 
 const EDIT_INPUT_CLS =
     'w-full min-h-[48px] bg-[#FFFFFF] dark:bg-[#000000] border border-[#E2E8F0] dark:border-[#12151C] px-fib-13 py-fib-8 text-body-main font-mono text-[#0F172A] dark:text-[#F3F4F6] focus:outline-none focus:border-[#C68346] rounded-none shadow-none transition-colors disabled:opacity-50 select-text';
+
+function truncateExcerpt(raw?: string | null, maxLen = 140): string | null {
+    if (typeof raw !== 'string') return null;
+    const clean = raw.replace(/\s+/g, ' ').trim();
+    if (!clean) return null;
+    if (clean.length <= maxLen) return clean;
+    return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+}
 
 const MATRIX_ROWS_CONFIG: Array<{
     bucket: PillarFindingsBucketKey;
@@ -192,11 +207,20 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
     onToggleEdit,
     onNavigateTab,
     onJumpToTab,
+    onResolveTemporalConflict,
     form,
     setForm,
     onSubmit,
 }) => {
     const { t } = useTranslation();
+    const [selectedConflict, setSelectedConflict] = useState<{
+        findingId: string;
+        candidateIndex: number;
+    } | null>(null);
+    const [conflictKeyword, setConflictKeyword] = useState('');
+    const [resolvingConflictId, setResolvingConflictId] = useState<string | null>(null);
+    const [resolvedConflictIds, setResolvedConflictIds] = useState<string[]>([]);
+    const [conflictNoticeId, setConflictNoticeId] = useState<string | null>(null);
     const jumpTo = (tab: FaenaTab, findingId?: string | null) => {
         if (onJumpToTab) {
             onJumpToTab(tab, findingId ?? null);
@@ -802,9 +826,10 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
             const bucketAlerts = activeAlerts.filter(
                 (al) => resolveAlertTargetTab(al) === cfg.defaultTab
             );
-            const conflicts =
-                bucket?.conflicts ??
-                bucketFindings.filter((f) => f.kind === 'CONFLICT_CROSS_PILLAR').length;
+            const findingConflictsCount = bucketFindings.filter((f) =>
+                isConflictFindingKind(f.kind)
+            ).length;
+            const conflicts = Math.max(bucket?.conflicts ?? 0, findingConflictsCount);
             const criticalMissing =
                 bucket?.criticalMissing ??
                 bucketFindings.filter((f) => f.kind === 'MISSING_CRITICAL').length;
@@ -854,6 +879,54 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
             };
         });
     }, [activeAlerts, findings, project.findingsSummary, showEnamiBlock, showOfftakeBlock, t]);
+
+    const openTemporalConflicts = useMemo(
+        () =>
+            findings.filter(
+                (f) =>
+                    f.kind === 'CONFLICT_TEMPORAL_AMBIGUOUS' &&
+                    f.status !== 'RESOLVED_BY_DOC' &&
+                    f.status !== 'RESOLVED_AUTO' &&
+                    !resolvedConflictIds.includes(f.findingId)
+            ),
+        [findings, resolvedConflictIds]
+    );
+
+    const handleSelectConflictCandidate = (findingId: string, candidateIndex: number) => {
+        if (readOnly) return;
+        if (
+            selectedConflict?.findingId === findingId &&
+            selectedConflict.candidateIndex === candidateIndex
+        ) {
+            setSelectedConflict(null);
+            setConflictKeyword('');
+            return;
+        }
+        setSelectedConflict({ findingId, candidateIndex });
+        setConflictKeyword('');
+        setConflictNoticeId(null);
+    };
+
+    const handleConfirmConflictResolution = async (
+        e: React.FormEvent,
+        finding: PillarFinding,
+        candidate: PillarFindingSource
+    ) => {
+        e.preventDefault();
+        if (readOnly || conflictKeyword.trim().toUpperCase() !== 'ACTUALIZAR') return;
+        setResolvingConflictId(finding.findingId);
+        try {
+            await onResolveTemporalConflict?.(finding, candidate, 'ACTUALIZAR');
+            setResolvedConflictIds((prev) =>
+                prev.includes(finding.findingId) ? prev : [...prev, finding.findingId]
+            );
+            setConflictNoticeId(finding.findingId);
+            setSelectedConflict(null);
+            setConflictKeyword('');
+        } finally {
+            setResolvingConflictId(null);
+        }
+    };
 
     return (
         <div className="flex flex-col lg:flex-row min-h-full w-full bg-[#FFFFFF] dark:bg-[#000000] text-[#0F172A] dark:text-[#F3F4F6] rounded-none shadow-none">
@@ -1004,6 +1077,241 @@ export const FaenaOverviewTab: React.FC<FaenaOverviewTabProps> = ({
                         </div>
                     </div>
                 </section>
+
+                {/* Conflictos Temporales Ambiguos — Resolución 1-clic con compuerta ACTUALIZAR */}
+                {(openTemporalConflicts.length > 0 || conflictNoticeId !== null) && (
+                    <section
+                        aria-label={t('b2b_faenas.sec_temporal_conflicts')}
+                        data-testid="temporal-conflicts-section"
+                        className="space-y-fib-8"
+                    >
+                        <header className="min-h-[48px] py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] border-l-[3px] border-l-[#C68346] pl-fib-13 flex items-center justify-between gap-fib-8">
+                            <h2 className="text-body-main font-semibold uppercase tracking-wide text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                                {t('b2b_faenas.sec_temporal_conflicts')}
+                            </h2>
+                            <span className="inline-flex items-center gap-[6px] font-mono text-data-dense font-bold tabular-nums text-[#0F172A] dark:text-[#F3F4F6] shrink-0">
+                                {openTemporalConflicts.length > 0 ? (
+                                    <span
+                                        aria-hidden="true"
+                                        className="material-symbols-outlined text-[18px] text-[#C68346]"
+                                    >
+                                        warning
+                                    </span>
+                                ) : (
+                                    <span
+                                        aria-hidden="true"
+                                        className="material-symbols-outlined text-[18px] text-[#00AEEF]"
+                                    >
+                                        verified
+                                    </span>
+                                )}
+                                <span>{openTemporalConflicts.length}</span>
+                            </span>
+                        </header>
+
+                        {conflictNoticeId !== null && (
+                            <div
+                                data-testid="temporal-conflict-resolved-notice"
+                                className="min-h-[48px] py-fib-8 pl-fib-13 border-b border-[#E2E8F0] dark:border-[#12151C] border-l-[3px] border-l-[#00AEEF] flex items-center gap-fib-8 font-mono text-data-dense text-[#0F172A] dark:text-[#F3F4F6]"
+                            >
+                                <span
+                                    aria-hidden="true"
+                                    className="material-symbols-outlined text-[18px] text-[#00AEEF] shrink-0"
+                                >
+                                    verified
+                                </span>
+                                <span>{t('b2b_faenas.temporal_conflict_resolved_ok')}</span>
+                            </div>
+                        )}
+
+                        {openTemporalConflicts.length > 0 && (
+                            <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C] border-b border-[#E2E8F0] dark:border-[#12151C]">
+                                {openTemporalConflicts.map((finding) => {
+                                    const sources = finding.sources || [];
+                                    const isGateOpen =
+                                        !readOnly && selectedConflict?.findingId === finding.findingId;
+                                    const selectedCandidate =
+                                        isGateOpen && selectedConflict
+                                            ? sources[selectedConflict.candidateIndex] || null
+                                            : null;
+                                    const isKeywordValid =
+                                        conflictKeyword.trim().toUpperCase() === 'ACTUALIZAR';
+                                    const isBusy = resolvingConflictId === finding.findingId;
+
+                                    return (
+                                        <div
+                                            key={finding.findingId}
+                                            data-testid={`temporal-conflict-${finding.findingId}`}
+                                            className="pl-fib-13 py-fib-13 border-l-[3px] border-l-[#C68346] space-y-fib-13"
+                                        >
+                                            <div className="flex items-baseline justify-between gap-fib-13">
+                                                <span className="text-body-main font-sans font-semibold text-[#0F172A] dark:text-[#F3F4F6] break-words">
+                                                    {finding.title}
+                                                </span>
+                                                <span className="font-mono text-data-dense text-[#475569] dark:text-[#8A93A6] shrink-0 select-text">
+                                                    {finding.field}
+                                                </span>
+                                            </div>
+
+                                            <div className="divide-y divide-[#E2E8F0] dark:divide-[#12151C]">
+                                                {sources.map((src, idx) => {
+                                                    const valueText =
+                                                        src.value?.trim() ||
+                                                        t('b2b_faenas.temporal_conflict_empty_value');
+                                                    const pageLabel =
+                                                        typeof src.sourcePage === 'number' &&
+                                                        src.sourcePage > 0
+                                                            ? t('b2b_faenas.temporal_conflict_page_short', {
+                                                                  page: src.sourcePage,
+                                                              })
+                                                            : null;
+                                                    const excerpt = truncateExcerpt(src.verbatimExcerpt);
+                                                    const isSelected =
+                                                        isGateOpen &&
+                                                        selectedConflict?.candidateIndex === idx;
+                                                    const selectLabel = t(
+                                                        'b2b_faenas.temporal_conflict_select_aria',
+                                                        {
+                                                            value: valueText,
+                                                            page: pageLabel || '—',
+                                                        }
+                                                    );
+
+                                                    return (
+                                                        <div
+                                                            key={`${finding.findingId}-src-${idx}`}
+                                                            className={cn(
+                                                                'min-h-[48px] py-fib-8 pl-fib-13 border-l-[3px] flex items-start justify-between gap-fib-13',
+                                                                isSelected
+                                                                    ? 'border-l-[#C68346] bg-[#F8FAFC] dark:bg-[#07090D]'
+                                                                    : 'border-l-transparent'
+                                                            )}
+                                                        >
+                                                            <div className="min-w-0 space-y-[4px]">
+                                                                <div className="flex flex-wrap items-baseline gap-fib-8">
+                                                                    <span className="font-mono text-body-main font-semibold tabular-nums text-[#0F172A] dark:text-[#F3F4F6] select-text">
+                                                                        {valueText}
+                                                                    </span>
+                                                                    {pageLabel && (
+                                                                        <span className="font-mono text-data-dense font-bold tabular-nums text-[#C68346] shrink-0">
+                                                                            {pageLabel}
+                                                                        </span>
+                                                                    )}
+                                                                </div>
+                                                                {excerpt && (
+                                                                    <p className="font-sans text-data-dense text-[#475569] dark:text-[#8A93A6] break-words">
+                                                                        {excerpt}
+                                                                    </p>
+                                                                )}
+                                                            </div>
+
+                                                            {!readOnly && (
+                                                                <button
+                                                                    type="button"
+                                                                    data-testid={`temporal-conflict-select-${finding.findingId}-${idx}`}
+                                                                    onClick={() =>
+                                                                        handleSelectConflictCandidate(
+                                                                            finding.findingId,
+                                                                            idx
+                                                                        )
+                                                                    }
+                                                                    title={selectLabel}
+                                                                    aria-label={selectLabel}
+                                                                    aria-pressed={isSelected}
+                                                                    className={cn(
+                                                                        FLAT_ICON_BTN,
+                                                                        'text-[#C68346] hover:opacity-80'
+                                                                    )}
+                                                                >
+                                                                    <span className="material-symbols-outlined text-[20px]">
+                                                                        check_circle
+                                                                    </span>
+                                                                </button>
+                                                            )}
+                                                        </div>
+                                                    );
+                                                })}
+                                            </div>
+
+                                            {isGateOpen && selectedCandidate && (
+                                                <form
+                                                    onSubmit={(e) =>
+                                                        void handleConfirmConflictResolution(
+                                                            e,
+                                                            finding,
+                                                            selectedCandidate
+                                                        )
+                                                    }
+                                                    autoComplete="off"
+                                                    spellCheck={false}
+                                                    data-testid={`temporal-conflict-gate-${finding.findingId}`}
+                                                    className="pl-fib-13 pt-fib-8 pb-fib-8 border-t border-l-[3px] border-t-[#E2E8F0] dark:border-t-[#12151C] border-l-[#C68346] bg-[#F8FAFC] dark:bg-[#07090D] flex flex-col sm:flex-row sm:items-end gap-fib-8"
+                                                >
+                                                    <div className="flex-1 min-w-0">
+                                                        <label
+                                                            htmlFor={`conflict-kw-${finding.findingId}`}
+                                                            className={EDIT_LABEL_CLS}
+                                                        >
+                                                            {t('b2b_faenas.temporal_conflict_keyword_label')}
+                                                        </label>
+                                                        <input
+                                                            id={`conflict-kw-${finding.findingId}`}
+                                                            data-testid={`temporal-conflict-keyword-input-${finding.findingId}`}
+                                                            type="text"
+                                                            value={conflictKeyword}
+                                                            onChange={(e) =>
+                                                                setConflictKeyword(e.target.value)
+                                                            }
+                                                            placeholder="ACTUALIZAR"
+                                                            autoComplete="off"
+                                                            spellCheck={false}
+                                                            disabled={isBusy}
+                                                            className={EDIT_INPUT_CLS}
+                                                        />
+                                                    </div>
+
+                                                    <div className="flex items-center gap-fib-8 shrink-0">
+                                                        <button
+                                                            type="submit"
+                                                            data-testid={`temporal-conflict-confirm-btn-${finding.findingId}`}
+                                                            disabled={!isKeywordValid || isBusy}
+                                                            aria-label={t(
+                                                                'b2b_faenas.temporal_conflict_confirm_aria'
+                                                            )}
+                                                            className={FAENAS_PRIMARY_BTN}
+                                                        >
+                                                            <span>ACTUALIZAR</span>
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            disabled={isBusy}
+                                                            onClick={() => {
+                                                                setSelectedConflict(null);
+                                                                setConflictKeyword('');
+                                                            }}
+                                                            title={t(
+                                                                'b2b_faenas.temporal_conflict_cancel_aria'
+                                                            )}
+                                                            aria-label={t(
+                                                                'b2b_faenas.temporal_conflict_cancel_aria'
+                                                            )}
+                                                            className={FLAT_ICON_BTN}
+                                                        >
+                                                            <span className="material-symbols-outlined text-[20px]">
+                                                                close
+                                                            </span>
+                                                        </button>
+                                                    </div>
+                                                </form>
+                                            )}
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        )}
+                    </section>
+                )}
+
                 {/* Datos Maestros Operativos + Edición Quirúrgica por Lápiz */}
                 <section className="space-y-fib-8">
                     <header className="min-h-[48px] py-fib-8 border-b border-[#E2E8F0] dark:border-[#12151C] flex items-center justify-between gap-fib-8">

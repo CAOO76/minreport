@@ -63,6 +63,27 @@ const CLASS_AFFINITY_PATTERNS: Record<string, RegExp> = {
 };
 
 /**
+ * Elimina referencias normativas históricas (ej. D.S. 132/2004, D.S. N° 1/2024, Ley 20.551,
+ * Ley 18.248, D.S. 40) para evitar que sus fechas contaminen la vigencia propia del instrumento.
+ */
+export function stripHistoricalStatutoryCitations(rawText: string): string {
+    if (!rawText) return '';
+    return String(rawText)
+        .replace(
+            /\b(?:D\.?\s*S\.?|Decreto\s+Supremo)\s*(?:N[°º]?\s*)?(?:132|1|40|594|148)\s*(?:\/\s*\d{2,4}|\s+de(?:l)?\s+\d{4})?(?:\s+del?\s+Ministerio\s+de\s+Miner[ií]a)?/gi,
+            '[NORMA_CITADA]'
+        )
+        .replace(
+            /\bLey\s*(?:N[°º]?\s*)?(?:20\.?551|18\.?248|19\.?300|20\.?659|21\.?719|19\.?628)(?:\s*(?:\/\s*\d{2,4}|\s+de(?:l)?\s+\d{4}))?/gi,
+            '[LEY_CITADA]'
+        )
+        .replace(
+            /\bC[oó]digo\s+de\s+Miner[ií]a(?:\s+de\s+\d{4})?/gi,
+            '[CODIGO_CITADO]'
+        );
+}
+
+/**
  * Vincula medios visuales a hechos por afinidad semántica (`factKeywords`, `caption`, `mediaClass`)
  * usando `sourcePage` solo como desempate cuando existe afinidad real (prohibido join ciego por página).
  */
@@ -235,31 +256,39 @@ export async function runP4InstrumentExtractor(params: {
     const cleanClosureResDate = normalizeIsoDateOrNull(hydrated.closurePlanResolutionDate);
 
     // Derivación determinista de expiración vía `ChileanLegalDateParser.deriveInstrumentExpiryDate`
-    // Ej: resolutionDate = "2023-02-07" + usefulLifeYears = 3 -> "2026-02-07" (COMPUTED_FROM_USEFUL_LIFE)
-    const derivedExpiry = deriveInstrumentExpiryDate({
-        explicitExpiryDate: hydrated.expiryDate,
-        resolutionDate: cleanResDate,
-        notificationDate: cleanNotificationDate,
-        usefulLifeYears: hydrated.usefulLifeYears,
-        rawText: [
+    // Aísla citas históricas (D.S. 132/2004, Ley 20.551, etc.) de la vigencia propia del instrumento.
+    const sanitizedValidityRawText = stripHistoricalStatutoryCitations(
+        [
             hydrated.rawExpiryText,
             hydrated.executiveSummary,
             rawNativeCombined,
             ...(hydrated.criticalFacts || []).map((f) => `${f.label}: ${f.value} ${f.verbatimExcerpt}`),
         ]
             .filter(Boolean)
-            .join('\n'),
+            .join('\n')
+    );
+    const derivedExpiry = deriveInstrumentExpiryDate({
+        explicitExpiryDate: hydrated.expiryDate,
+        resolutionDate: cleanResDate,
+        notificationDate: cleanNotificationDate,
+        usefulLifeYears: hydrated.usefulLifeYears,
+        rawText: sanitizedValidityRawText,
     });
 
     const cleanExpDate = derivedExpiry.expiryDate;
     const expiryBasis = hydrated.expiryBasis || derivedExpiry.expiryBasis;
+    const resolvedRenewable =
+        typeof hydrated.renewable === 'boolean' ? hydrated.renewable : derivedExpiry.renewable;
+    const resolvedAnchorKind = hydrated.anchorKind ?? derivedExpiry.anchorKind ?? undefined;
 
     // Derivación determinista de expiración del Plan de Cierre Ley 20.551
-    // Ej: Res. Ex. 063/2023 (`2023-02-07`) + `closurePlanUsefulLifeYears: 2` -> `2025-02-07`
-    const closureFactsText = (hydrated.criticalFacts || [])
-        .filter((f) => /cierre|20\.?551|063/i.test(`${f.section} ${f.label} ${f.value}`))
-        .map((f) => `${f.label}: ${f.value} ${f.verbatimExcerpt}`)
-        .join('\n');
+    // REGLA P3: NO heredar silenciosamente `cleanResDate` del instrumento principal si falta `closurePlanResolutionDate`.
+    const closureFactsText = stripHistoricalStatutoryCitations(
+        (hydrated.criticalFacts || [])
+            .filter((f) => /cierre|063/i.test(`${f.section} ${f.label} ${f.value}`))
+            .map((f) => `${f.label}: ${f.value} ${f.verbatimExcerpt}`)
+            .join('\n')
+    );
     const derivedClosureExpiry =
         hydrated.closurePlanResolution ||
         hydrated.closurePlanExpiryDate ||
@@ -267,7 +296,7 @@ export async function runP4InstrumentExtractor(params: {
         typeof hydrated.closurePlanUsefulLifeYears === 'number'
             ? deriveInstrumentExpiryDate({
                   explicitExpiryDate: hydrated.closurePlanExpiryDate,
-                  resolutionDate: cleanClosureResDate ?? cleanResDate,
+                  resolutionDate: cleanClosureResDate,
                   usefulLifeYears: hydrated.closurePlanUsefulLifeYears,
                   rawText: closureFactsText || null,
               })
@@ -393,6 +422,8 @@ export async function runP4InstrumentExtractor(params: {
         resolutionDate: cleanResDate,
         expiryDate: cleanExpDate,
         expiryBasis,
+        ...(typeof resolvedRenewable === 'boolean' ? { renewable: resolvedRenewable } : {}),
+        ...(resolvedAnchorKind ? { anchorKind: resolvedAnchorKind } : {}),
         authorizedMonthlyTpm:
             typeof hydrated.authorizedMonthlyTpm === 'number' ? hydrated.authorizedMonthlyTpm : null,
         usefulLifeYears:
@@ -400,6 +431,9 @@ export async function runP4InstrumentExtractor(params: {
         rolNacionalMinero: resolvedRol,
         surfaceHa: resolvedSurfaceHa,
         concessionsCovered: hydrated.concessionsCovered || [],
+        ...(Array.isArray(hydrated.expiryByConcession) && hydrated.expiryByConcession.length > 0
+            ? { expiryByConcession: hydrated.expiryByConcession }
+            : {}),
         mineralTargets: hydrated.mineralTargets || [],
         projectCode: hydrated.projectCode || null,
         closurePlanResolution: hydrated.closurePlanResolution || null,
@@ -412,6 +446,12 @@ export async function runP4InstrumentExtractor(params: {
             : {}),
         ...(Array.isArray(hydrated.extensions) && hydrated.extensions.length > 0
             ? { extensions: hydrated.extensions }
+            : {}),
+        ...(Array.isArray(hydrated.supersedes) && hydrated.supersedes.length > 0
+            ? { supersedes: hydrated.supersedes }
+            : {}),
+        ...(Array.isArray(hydrated.temporalConflicts) && hydrated.temporalConflicts.length > 0
+            ? { temporalConflicts: hydrated.temporalConflicts }
             : {}),
         rcaNumber: hydrated.rcaNumber || null,
         art21NoticeDate: cleanArt21Date,
@@ -673,6 +713,17 @@ export async function runP4InstrumentExtractor(params: {
         extractedDeadlines,
         crossCheckFlags,
         findings,
+        ...(Array.isArray(hydrated.supersedes) && hydrated.supersedes.length > 0
+            ? { supersedes: hydrated.supersedes }
+            : {}),
+        ...(Array.isArray(hydrated.temporalConflicts) && hydrated.temporalConflicts.length > 0
+            ? { temporalConflicts: hydrated.temporalConflicts }
+            : {}),
+        ...(Array.isArray(hydrated.expiryByConcession) && hydrated.expiryByConcession.length > 0
+            ? { expiryByConcession: hydrated.expiryByConcession }
+            : {}),
+        ...(typeof resolvedRenewable === 'boolean' ? { renewable: resolvedRenewable } : {}),
+        ...(resolvedAnchorKind ? { anchorKind: resolvedAnchorKind } : {}),
         casMetadata,
         pageStats,
     } as MiningDocumentExtractionResult;

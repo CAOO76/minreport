@@ -766,6 +766,10 @@ export function deriveInstrumentExpiryLocal(input: {
     return { expiryDate: null, expiryBasis: 'UNVERIFIED' };
 }
 
+export function isConflictFindingKind(kind?: string | null): boolean {
+    return kind === 'CONFLICT_CROSS_PILLAR' || kind === 'CONFLICT_TEMPORAL_AMBIGUOUS';
+}
+
 /**
  * Evaluación honesta de habilitación operacional compartida entre `RESUMEN` y `FaenasListPanel`.
  * Nunca devuelve `ELIGIBLE` si existen hallazgos críticos, conflictos o alertas críticas abiertas.
@@ -858,7 +862,7 @@ export function resolveProjectRealEligibility(
             (f) =>
                 f.severity === 'CRITICAL' ||
                 f.kind === 'MISSING_CRITICAL' ||
-                f.kind === 'CONFLICT_CROSS_PILLAR'
+                isConflictFindingKind(f.kind)
         );
 
     if (hasGaps) {
@@ -917,6 +921,10 @@ const ALERT_CLARIFICATION_RULE_MAP: Record<
     EFFECTIVE_VALIDITY_TRUNCATED: {
         remediationTab: 'TIPO_USO',
         suggestionKey: 'b2b_faenas.clarify_doc_validity_truncated',
+    },
+    TEMPORAL_CONFLICT_AMBIGUOUS: {
+        remediationTab: 'OVERVIEW',
+        suggestionKey: 'b2b_faenas.clarify_doc_default',
     },
     TGR_CDV_CONCESSION_MISMATCH: {
         remediationTab: 'PATENTE',

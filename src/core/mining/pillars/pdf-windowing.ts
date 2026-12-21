@@ -760,14 +760,68 @@ const MUTABLE_CHRONOLOGICAL_FIELDS = new Set<string>([
 ]);
 
 const AMENDMENT_SIGNAL_REGEX =
-    /PRORROGA|ADENDA|ADDENDUM|MODIFIC|RENOVACION|AMPLIACION|EXTIENDE|EXTIENDESE|ANEXO/i;
+    /\b(?:PRORROGA\s+(?:DE|AL|DEL)\b|ADENDA\s+(?:N[°º]?\s*\d+|MODIFICATORIA|AL\s+CONTRATO)\b|ADDENDUM\b|MODIFICACION\s+(?:DE|AL|DEL)\s+(?:CONTRATO|RESOLUCION|PERMISO|ARRIENDO|CONCESION)\b|EXTIENDESE\s+(?:EL\s+PLAZO|LA\s+VIGENCIA)\b|ANEXO\s+MODIFICATORIO\b|AMPLIACION\s+DE\s+(?:PLAZO|CUPO)\b|RES(?:OLUCION)?\.?\s*EX(?:ENTA)?\.?\s*[^.;]{0,40}\bMODIFICA\b)/i;
+
+const AMENDMENT_SUMMARY_REGEX =
+    /(?:^|\.\s*)(?:la\s+presente\s+(?:adenda|prorroga|modificacion|ampliacion)|mediante\s+(?:el\s+presente\s+addendum|la\s+presente\s+adenda)|resolucion\s+que\s+(?:modifica|prorroga|extiende))\b/i;
+
+const TEMPORAL_CONFLICT_SENSITIVE_FIELDS = new Set<string>([
+    'expiryDate',
+    'contractEndDate',
+    'endDate',
+    'enamiExpiryDate',
+    'effectiveTo',
+    'closurePlanExpiryDate',
+    'isIndefinite',
+    'resolutionDate',
+]);
+
+interface ChronologicalSignal {
+    /** Fecha efectiva del documento (emisión/adenda/notaría). NUNCA incluye fechas futuras de vencimiento. */
+    effectiveDocDateMs: number | null;
+    effectiveDocDateIso: string | null;
+    /** Fecha objetivo de vencimiento (newExpiryDate/extendedUntilDate/expiryDate). Separada estrictamente. */
+    targetExpiryDateMs: number | null;
+    targetExpiryDateIso: string | null;
+    dateMs: number | null;
+    dateIso: string | null;
+    isAmendment: boolean;
+    orderIndex: number;
+    sourcePage: number | null;
+    verbatimExcerpt: string | null;
+}
+
+function extractFieldExcerpt(obj: Record<string, any>, fieldKey: string): string | null {
+    const raw =
+        obj.rawExpiryText ||
+        obj.executiveSummary ||
+        obj.summaryTitle ||
+        obj.originalDocumentTitle ||
+        null;
+    if (Array.isArray(obj.criticalFacts)) {
+        const hit = obj.criticalFacts.find(
+            (f: any) =>
+                isPlainObjectRecord(f) &&
+                typeof f.verbatimExcerpt === 'string' &&
+                f.verbatimExcerpt.trim() &&
+                stripAccentsUpper(`${f.label || ''} ${f.value || ''}`).includes(
+                    stripAccentsUpper(fieldKey === 'endDate' || fieldKey === 'contractEndDate' ? 'VIGENCIA' : fieldKey)
+                )
+        );
+        if (hit?.verbatimExcerpt) return String(hit.verbatimExcerpt).trim().slice(0, 800);
+    }
+    if (typeof raw === 'string' && raw.trim()) {
+        return raw.trim().slice(0, 800);
+    }
+    return null;
+}
 
 function extractChronologicalSignal(
     obj: Record<string, any>,
     windowOrderIndex: number
-): { dateMs: number | null; dateIso: string | null; isAmendment: boolean; orderIndex: number; sourcePage: number | null } {
-    const dateCandidates: string[] = [];
-    const directDateKeys = [
+): ChronologicalSignal {
+    const effectiveCandidates: string[] = [];
+    const effectiveDateKeys = [
         'amendmentDate',
         'resolutionDate',
         'notarizationDate',
@@ -779,9 +833,25 @@ function extractChronologicalSignal(
         'startsAt',
         'notificationDate',
     ];
-    for (const k of directDateKeys) {
+    for (const k of effectiveDateKeys) {
         const iso = normalizeIsoDateOrNull(obj[k]);
-        if (iso) dateCandidates.push(iso);
+        if (iso) effectiveCandidates.push(iso);
+    }
+
+    const expiryCandidates: string[] = [];
+    const expiryDateKeys = [
+        'newExpiryDate',
+        'extendedUntilDate',
+        'expiryDate',
+        'contractEndDate',
+        'endDate',
+        'enamiExpiryDate',
+        'effectiveTo',
+        'closurePlanExpiryDate',
+    ];
+    for (const k of expiryDateKeys) {
+        const iso = normalizeIsoDateOrNull(obj[k]);
+        if (iso) expiryCandidates.push(iso);
     }
 
     let hasAmendmentList = false;
@@ -790,8 +860,12 @@ function extractChronologicalSignal(
         hasAmendmentList = true;
         for (const a of obj.amendments) {
             if (!isPlainObjectRecord(a)) continue;
-            const iso = normalizeIsoDateOrNull(a.resolutionDate ?? a.amendmentDate ?? a.newExpiryDate);
-            if (iso) dateCandidates.push(iso);
+            // SOLO fecha de resolución/adenda entra en effectiveDocDate
+            const effIso = normalizeIsoDateOrNull(a.resolutionDate ?? a.amendmentDate);
+            if (effIso) effectiveCandidates.push(effIso);
+            // newExpiryDate entra EXCLUSIVAMENTE en targetExpiryDate
+            const expIso = normalizeIsoDateOrNull(a.newExpiryDate);
+            if (expIso) expiryCandidates.push(expIso);
             if (typeof a.sourcePage === 'number' && (maxAmendmentPage === null || a.sourcePage > maxAmendmentPage)) {
                 maxAmendmentPage = a.sourcePage;
             }
@@ -801,80 +875,149 @@ function extractChronologicalSignal(
         hasAmendmentList = true;
         for (const e of obj.extensions) {
             if (!isPlainObjectRecord(e)) continue;
-            const iso = normalizeIsoDateOrNull(e.resolutionDate ?? e.extendedUntilDate);
-            if (iso) dateCandidates.push(iso);
+            const effIso = normalizeIsoDateOrNull(e.resolutionDate ?? e.amendmentDate);
+            if (effIso) effectiveCandidates.push(effIso);
+            const expIso = normalizeIsoDateOrNull(e.extendedUntilDate);
+            if (expIso) expiryCandidates.push(expIso);
             if (typeof e.sourcePage === 'number' && (maxAmendmentPage === null || e.sourcePage > maxAmendmentPage)) {
                 maxAmendmentPage = e.sourcePage;
             }
         }
     }
 
-    let bestIso: string | null = null;
-    let bestMs: number | null = null;
-    for (const iso of dateCandidates) {
+    let bestEffIso: string | null = null;
+    let bestEffMs: number | null = null;
+    for (const iso of effectiveCandidates) {
         const ms = parseDateMs(iso);
-        if (ms !== null && (bestMs === null || ms > bestMs)) {
-            bestMs = ms;
-            bestIso = iso;
+        if (ms !== null && (bestEffMs === null || ms > bestEffMs)) {
+            bestEffMs = ms;
+            bestEffIso = iso;
+        }
+    }
+
+    let bestExpIso: string | null = null;
+    let bestExpMs: number | null = null;
+    for (const iso of expiryCandidates) {
+        const ms = parseDateMs(iso);
+        if (ms !== null && (bestExpMs === null || ms > bestExpMs)) {
+            bestExpMs = ms;
+            bestExpIso = iso;
         }
     }
 
     const titleText = stripAccentsUpper(
-        `${obj.summaryTitle || ''} ${obj.originalDocumentTitle || ''} ${obj.executiveSummary || ''} ${obj.rawExpiryText || ''}`
+        `${obj.summaryTitle || ''} ${obj.originalDocumentTitle || ''} ${obj.rawExpiryText || ''}`
     );
+    const summaryText = stripAccentsUpper(obj.executiveSummary || '');
     const isAmendment =
         obj.isAmendmentWindow === true ||
         hasAmendmentList ||
-        AMENDMENT_SIGNAL_REGEX.test(titleText);
+        AMENDMENT_SIGNAL_REGEX.test(titleText) ||
+        AMENDMENT_SUMMARY_REGEX.test(summaryText);
 
     const directPage = coerceNumberValue(obj._windowStartPage ?? obj.sourcePage, { integer: true, min: 1 });
+    const rawExcerpt =
+        typeof obj.verbatimExcerpt === 'string' && obj.verbatimExcerpt.trim()
+            ? obj.verbatimExcerpt.trim().slice(0, 800)
+            : typeof obj.rawExpiryText === 'string' && obj.rawExpiryText.trim()
+            ? obj.rawExpiryText.trim().slice(0, 800)
+            : null;
+
     return {
-        dateMs: bestMs,
-        dateIso: bestIso,
+        effectiveDocDateMs: bestEffMs,
+        effectiveDocDateIso: bestEffIso,
+        targetExpiryDateMs: bestExpMs,
+        targetExpiryDateIso: bestExpIso,
+        dateMs: bestEffMs,
+        dateIso: bestEffIso,
         isAmendment,
         orderIndex: windowOrderIndex,
         sourcePage: maxAmendmentPage ?? directPage ?? null,
+        verbatimExcerpt: rawExcerpt,
     };
 }
 
+type SupersedeDecision =
+    | { action: 'SUPERSEDE' }
+    | { action: 'KEEP_EXISTING' }
+    | { action: 'AMBIGUOUS_CONFLICT'; reason: 'UNDATED_AMENDMENT' | 'DATE_TIE' };
+
 function shouldIncomingSupersede(
-    existingMeta: ReturnType<typeof extractChronologicalSignal>,
-    incomingMeta: ReturnType<typeof extractChronologicalSignal>,
+    existingMeta: ChronologicalSignal,
+    incomingMeta: ChronologicalSignal,
     fieldKey: string,
     isBoolean: boolean
-): boolean {
+): SupersedeDecision {
     const isMutable = MUTABLE_CHRONOLOGICAL_FIELDS.has(fieldKey) || isBoolean;
     if (!isMutable) {
-        // Para campos no mutables, si la ventana entrante trae una fecha estrictamente más nueva o es adenda, prevalece
-        if (incomingMeta.dateMs !== null && existingMeta.dateMs !== null && incomingMeta.dateMs > existingMeta.dateMs) {
-            return true;
+        if (
+            incomingMeta.effectiveDocDateMs !== null &&
+            existingMeta.effectiveDocDateMs !== null &&
+            incomingMeta.effectiveDocDateMs > existingMeta.effectiveDocDateMs
+        ) {
+            return { action: 'SUPERSEDE' };
         }
-        return false;
+        return { action: 'KEEP_EXISTING' };
     }
 
-    // 1. Precedencia por fecha documental / resolución / adenda más reciente
-    if (incomingMeta.dateMs !== null && existingMeta.dateMs !== null) {
-        if (incomingMeta.dateMs !== existingMeta.dateMs) {
-            return incomingMeta.dateMs > existingMeta.dateMs;
+    const isTemporalSensitive = TEMPORAL_CONFLICT_SENSITIVE_FIELDS.has(fieldKey);
+
+    // 1. Precedencia ESTRICTA por effectiveDocDate (NUNCA por fecha futura de vencimiento)
+    if (incomingMeta.effectiveDocDateMs !== null && existingMeta.effectiveDocDateMs !== null) {
+        if (incomingMeta.effectiveDocDateMs !== existingMeta.effectiveDocDateMs) {
+            return incomingMeta.effectiveDocDateMs > existingMeta.effectiveDocDateMs
+                ? { action: 'SUPERSEDE' }
+                : { action: 'KEEP_EXISTING' };
         }
-    } else if (incomingMeta.dateMs !== null && incomingMeta.isAmendment && !existingMeta.isAmendment) {
-        return true;
+        // Empate exacto de fecha documental: NUNCA adivinar por orderIndex en campos temporales
+        if (isTemporalSensitive) {
+            return { action: 'AMBIGUOUS_CONFLICT', reason: 'DATE_TIE' };
+        }
+        if (incomingMeta.isAmendment !== existingMeta.isAmendment) {
+            return incomingMeta.isAmendment ? { action: 'SUPERSEDE' } : { action: 'KEEP_EXISTING' };
+        }
+        return incomingMeta.orderIndex >= existingMeta.orderIndex
+            ? { action: 'SUPERSEDE' }
+            : { action: 'KEEP_EXISTING' };
     }
 
-    // 2. Señal explícita de prórroga/adenda posterior
+    // 2. Adenda SIN fecha contra documento CON fecha explícita: NUNCA pisar -> registrar temporalConflict
+    if (incomingMeta.effectiveDocDateMs === null && existingMeta.effectiveDocDateMs !== null) {
+        if (isTemporalSensitive) {
+            return { action: 'AMBIGUOUS_CONFLICT', reason: 'UNDATED_AMENDMENT' };
+        }
+        return { action: 'KEEP_EXISTING' };
+    }
+
+    // 3. Incoming CON fecha explícita contra existente SIN fecha
+    if (incomingMeta.effectiveDocDateMs !== null && existingMeta.effectiveDocDateMs === null) {
+        if (existingMeta.isAmendment && !incomingMeta.isAmendment && isTemporalSensitive) {
+            return { action: 'AMBIGUOUS_CONFLICT', reason: 'UNDATED_AMENDMENT' };
+        }
+        return { action: 'SUPERSEDE' };
+    }
+
+    // 4. Ninguno tiene effectiveDocDateMs
+    if (incomingMeta.isAmendment && !existingMeta.isAmendment && isTemporalSensitive) {
+        return { action: 'AMBIGUOUS_CONFLICT', reason: 'UNDATED_AMENDMENT' };
+    }
+    if (isTemporalSensitive) {
+        return { action: 'AMBIGUOUS_CONFLICT', reason: 'DATE_TIE' };
+    }
     if (incomingMeta.isAmendment !== existingMeta.isAmendment) {
-        return incomingMeta.isAmendment;
+        return incomingMeta.isAmendment ? { action: 'SUPERSEDE' } : { action: 'KEEP_EXISTING' };
     }
-
-    // 3. Ventana posterior en el documento gana en campos mutables (ej. cláusula/prórroga final)
-    return incomingMeta.orderIndex >= existingMeta.orderIndex;
+    return incomingMeta.orderIndex >= existingMeta.orderIndex
+        ? { action: 'SUPERSEDE' }
+        : { action: 'KEEP_EXISTING' };
 }
 
 /**
  * Fusiona objetos extraídos de múltiples ventanas con solape aplicando:
- * - Precedencia cronológica (`resolutionDate`/`amendmentDate`/fecha más reciente o adenda/prórroga posterior)
- *   para campos mutables y booleanos (sin sticky-`true` ciego).
- * - Conservación de historial en `supersedes[]` y `amendments[]`.
+ * - Precedencia cronológica estricta por `effectiveDocDate` (separada de `targetExpiryDate`).
+ * - Una adenda SIN fecha nunca pisa un documento fechado; registra `temporalConflicts[]`.
+ * - En empate de fecha no se adivina por `orderIndex`; registra `temporalConflicts[]`.
+ * - Conservación de historial en `supersedes[]`, `temporalConflicts[]`, `amendments[]` y `expiryByConcession[]`.
  * - Deduplicación semántica en solape para todas las colecciones.
  */
 export function mergeRawObjectsConservatively(
@@ -882,16 +1025,18 @@ export function mergeRawObjectsConservatively(
     opts?: { truncatedCollections?: string[] }
 ): Record<string, any> {
     const merged: Record<string, any> = {};
-    const fieldMeta = new Map<string, ReturnType<typeof extractChronologicalSignal>>();
+    const fieldMeta = new Map<string, ChronologicalSignal>();
     const supersedes: Array<Record<string, any>> = [];
     const seenSupersedes = new Set<string>();
+    const temporalConflicts: Array<Record<string, any>> = [];
+    const seenConflicts = new Set<string>();
 
     const recordSupersede = (
         field: string,
         prevVal: any,
         nextVal: any,
-        prevMeta: ReturnType<typeof extractChronologicalSignal> | undefined,
-        nextMeta: ReturnType<typeof extractChronologicalSignal>
+        prevMeta: ChronologicalSignal | undefined,
+        nextMeta: ChronologicalSignal
     ) => {
         if (JSON.stringify(prevVal) === JSON.stringify(nextVal)) return;
         const sig = `${field}|${JSON.stringify(prevVal)}|${JSON.stringify(nextVal)}`;
@@ -901,17 +1046,51 @@ export function mergeRawObjectsConservatively(
             field,
             previousValue: prevVal,
             newValue: nextVal,
-            ...(prevMeta?.dateIso ? { previousDate: prevMeta.dateIso } : {}),
-            ...(nextMeta.dateIso ? { newDate: nextMeta.dateIso } : {}),
+            ...(prevMeta?.effectiveDocDateIso ? { previousDate: prevMeta.effectiveDocDateIso } : {}),
+            ...(nextMeta.effectiveDocDateIso ? { newDate: nextMeta.effectiveDocDateIso } : {}),
             ...(prevMeta?.sourcePage ? { previousSourcePage: prevMeta.sourcePage } : {}),
             ...(nextMeta.sourcePage ? { newSourcePage: nextMeta.sourcePage } : {}),
+            ...(prevMeta?.verbatimExcerpt ? { previousExcerpt: prevMeta.verbatimExcerpt } : {}),
+            ...(nextMeta.verbatimExcerpt ? { newExcerpt: nextMeta.verbatimExcerpt } : {}),
+        });
+    };
+
+    const recordTemporalConflict = (
+        field: string,
+        reason: 'UNDATED_AMENDMENT' | 'DATE_TIE',
+        prevVal: any,
+        nextVal: any,
+        prevMeta: ChronologicalSignal | undefined,
+        nextMeta: ChronologicalSignal
+    ) => {
+        const sig = `${field}|${reason}|${String(prevVal ?? '')}|${String(nextVal ?? '')}|${prevMeta?.sourcePage ?? ''}|${nextMeta.sourcePage ?? ''}`;
+        if (seenConflicts.has(sig)) return;
+        seenConflicts.add(sig);
+        temporalConflicts.push({
+            field,
+            reason,
+            existing: {
+                value: prevVal === null || prevVal === undefined ? null : String(prevVal),
+                effectiveDate: prevMeta?.effectiveDocDateIso ?? null,
+                sourcePage: prevMeta?.sourcePage ?? null,
+                verbatimExcerpt: prevMeta?.verbatimExcerpt ?? null,
+                isAmendment: Boolean(prevMeta?.isAmendment),
+            },
+            incoming: {
+                value: nextVal === null || nextVal === undefined ? null : String(nextVal),
+                effectiveDate: nextMeta.effectiveDocDateIso ?? null,
+                sourcePage: nextMeta.sourcePage ?? null,
+                verbatimExcerpt: nextMeta.verbatimExcerpt ?? null,
+                isAmendment: Boolean(nextMeta.isAmendment),
+            },
+            status: 'OPEN',
         });
     };
 
     for (let idx = 0; idx < objects.length; idx++) {
         const obj = objects[idx];
         if (!isPlainObjectRecord(obj)) continue;
-        const incomingMeta = extractChronologicalSignal(obj, idx);
+        const incomingBaseMeta = extractChronologicalSignal(obj, idx);
 
         for (const [key, val] of Object.entries(obj)) {
             if (val === undefined || key === '_windowStartPage' || key === '_windowEndPage') continue;
@@ -929,6 +1108,18 @@ export function mergeRawObjectsConservatively(
                 continue;
             }
 
+            if (key === 'temporalConflicts' && Array.isArray(val)) {
+                for (const tc of val) {
+                    if (!isPlainObjectRecord(tc)) continue;
+                    const sig = `${tc.field}|${tc.reason}|${String(tc.existing?.value ?? '')}|${String(tc.incoming?.value ?? '')}|${tc.existing?.sourcePage ?? ''}|${tc.incoming?.sourcePage ?? ''}`;
+                    if (!seenConflicts.has(sig)) {
+                        seenConflicts.add(sig);
+                        temporalConflicts.push(tc);
+                    }
+                }
+                continue;
+            }
+
             if (Array.isArray(val)) {
                 if (Array.isArray(existing)) {
                     merged[key] = [...existing, ...val];
@@ -940,11 +1131,21 @@ export function mergeRawObjectsConservatively(
 
             if (isPlainObjectRecord(val)) {
                 if (isPlainObjectRecord(existing)) {
-                    const prevMeta = fieldMeta.get(key) ?? incomingMeta;
+                    const prevMeta = fieldMeta.get(key) ?? incomingBaseMeta;
                     const childMerged = mergeRawObjectsConservatively(
                         [
-                            { ...existing, ...(prevMeta.dateIso ? { resolutionDate: existing.resolutionDate ?? prevMeta.dateIso } : {}) },
-                            { ...val, ...(incomingMeta.dateIso ? { resolutionDate: val.resolutionDate ?? incomingMeta.dateIso } : {}) },
+                            {
+                                ...existing,
+                                ...(prevMeta.effectiveDocDateIso
+                                    ? { resolutionDate: existing.resolutionDate ?? prevMeta.effectiveDocDateIso }
+                                    : {}),
+                            },
+                            {
+                                ...val,
+                                ...(incomingBaseMeta.effectiveDocDateIso
+                                    ? { resolutionDate: val.resolutionDate ?? incomingBaseMeta.effectiveDocDateIso }
+                                    : {}),
+                            },
                         ],
                         opts
                     );
@@ -953,33 +1154,45 @@ export function mergeRawObjectsConservatively(
                     }
                     merged[key] = childMerged;
                     if (
-                        (incomingMeta.dateMs ?? -Infinity) >= (prevMeta.dateMs ?? -Infinity) ||
-                        incomingMeta.isAmendment
+                        (incomingBaseMeta.effectiveDocDateMs ?? -Infinity) >
+                            (prevMeta.effectiveDocDateMs ?? -Infinity) ||
+                        (incomingBaseMeta.isAmendment &&
+                            incomingBaseMeta.effectiveDocDateMs !== null)
                     ) {
-                        fieldMeta.set(key, incomingMeta);
+                        fieldMeta.set(key, incomingBaseMeta);
                     }
                 } else if (!(key in merged) || isEmptyRawScalar(existing)) {
                     merged[key] = mergeRawObjectsConservatively([val], opts);
-                    fieldMeta.set(key, incomingMeta);
+                    fieldMeta.set(key, incomingBaseMeta);
                 }
                 continue;
             }
 
+            const incomingFieldMeta: ChronologicalSignal = {
+                ...incomingBaseMeta,
+                verbatimExcerpt: incomingBaseMeta.verbatimExcerpt ?? extractFieldExcerpt(obj, key),
+            };
+
             if (!(key in merged) || (isEmptyRawScalar(existing) && !isEmptyRawScalar(val))) {
                 merged[key] = val;
-                fieldMeta.set(key, incomingMeta);
+                fieldMeta.set(key, incomingFieldMeta);
                 continue;
             }
 
             if (!isEmptyRawScalar(val)) {
                 const existingMeta = fieldMeta.get(key) ?? extractChronologicalSignal({}, 0);
                 const isBool = typeof val === 'boolean' && typeof existing === 'boolean';
-                if (shouldIncomingSupersede(existingMeta, incomingMeta, key, isBool)) {
-                    if (existing !== val) {
-                        recordSupersede(key, existing, val, existingMeta, incomingMeta);
-                    }
+                if (existing === val) {
+                    continue;
+                }
+                const decision = shouldIncomingSupersede(existingMeta, incomingFieldMeta, key, isBool);
+                if (decision.action === 'SUPERSEDE') {
+                    recordSupersede(key, existing, val, existingMeta, incomingFieldMeta);
                     merged[key] = val;
-                    fieldMeta.set(key, incomingMeta);
+                    fieldMeta.set(key, incomingFieldMeta);
+                } else if (decision.action === 'AMBIGUOUS_CONFLICT') {
+                    recordTemporalConflict(key, decision.reason, existing, val, existingMeta, incomingFieldMeta);
+                    // NUNCA sobrescribir el valor existente con una adenda sin fecha ni en empate
                 }
             }
         }
@@ -987,6 +1200,9 @@ export function mergeRawObjectsConservatively(
 
     if (supersedes.length > 0) {
         merged.supersedes = supersedes;
+    }
+    if (temporalConflicts.length > 0) {
+        merged.temporalConflicts = temporalConflicts;
     }
 
     // Deduplicación semántica de colecciones tras combinar todas las ventanas con solape
@@ -1119,9 +1335,69 @@ export function mergeRawObjectsConservatively(
         );
     }
     if (Array.isArray(merged.concessionsCovered)) {
-        merged.concessionsCovered = deduplicateObjectsBySignature(
-            merged.concessionsCovered,
-            (c) => `${normSig(c?.concessionName)}|${normSig(c?.rolNacionalMinero)}`
+        // Merge por clave (concessionName|rolNacionalMinero) preservando superficie y vencimiento de todas las pertenencias
+        const mergedConcessions: Array<Record<string, any>> = [];
+        const byKey = new Map<string, Record<string, any>>();
+        for (const rawC of merged.concessionsCovered) {
+            if (!isPlainObjectRecord(rawC)) continue;
+            const k = `${normSig(rawC.concessionName)}|${normSig(rawC.rolNacionalMinero)}`;
+            const existingC = byKey.get(k);
+            if (!existingC) {
+                const clone = { ...rawC };
+                byKey.set(k, clone);
+                mergedConcessions.push(clone);
+            } else {
+                if ((existingC.surfaceHa === undefined || existingC.surfaceHa === null) && rawC.surfaceHa !== undefined && rawC.surfaceHa !== null) {
+                    existingC.surfaceHa = rawC.surfaceHa;
+                }
+                if (!existingC.expiryDate && rawC.expiryDate) {
+                    existingC.expiryDate = rawC.expiryDate;
+                } else if (existingC.expiryDate && rawC.expiryDate && existingC.expiryDate !== rawC.expiryDate) {
+                    // Distintos vencimientos para la misma pertenencia -> conservar ambos en expiryByConcession
+                    if (!Array.isArray(merged.expiryByConcession)) merged.expiryByConcession = [];
+                    merged.expiryByConcession.push({
+                        concessionName: existingC.concessionName,
+                        ...(existingC.rolNacionalMinero ? { rolNacionalMinero: existingC.rolNacionalMinero } : {}),
+                        ...(existingC.surfaceHa !== undefined ? { surfaceHa: existingC.surfaceHa } : {}),
+                        expiryDate: existingC.expiryDate,
+                        ...(existingC.sourcePage ? { sourcePage: existingC.sourcePage } : {}),
+                    });
+                    merged.expiryByConcession.push({
+                        concessionName: rawC.concessionName,
+                        ...(rawC.rolNacionalMinero ? { rolNacionalMinero: rawC.rolNacionalMinero } : {}),
+                        ...(rawC.surfaceHa !== undefined ? { surfaceHa: rawC.surfaceHa } : {}),
+                        expiryDate: rawC.expiryDate,
+                        ...(rawC.sourcePage ? { sourcePage: rawC.sourcePage } : {}),
+                    });
+                }
+                if (!existingC.sourcePage && rawC.sourcePage) {
+                    existingC.sourcePage = rawC.sourcePage;
+                }
+            }
+        }
+        merged.concessionsCovered = mergedConcessions;
+
+        // Propagar expiryByConcession[] desde todas las concesiones cubiertas con vencimiento
+        const derivedEntries = mergedConcessions
+            .filter((c) => Boolean(c.concessionName) && Boolean(c.expiryDate))
+            .map((c) => ({
+                concessionName: c.concessionName,
+                ...(c.rolNacionalMinero ? { rolNacionalMinero: c.rolNacionalMinero } : {}),
+                ...(c.surfaceHa !== undefined ? { surfaceHa: c.surfaceHa } : {}),
+                expiryDate: c.expiryDate,
+                ...(c.sourcePage ? { sourcePage: c.sourcePage } : {}),
+            }));
+        if (derivedEntries.length > 0) {
+            merged.expiryByConcession = [
+                ...(Array.isArray(merged.expiryByConcession) ? merged.expiryByConcession : []),
+                ...derivedEntries,
+            ];
+        }
+    }
+    if (Array.isArray(merged.expiryByConcession)) {
+        merged.expiryByConcession = deduplicateObjectsBySignature(
+            merged.expiryByConcession,
+            (c) => `${normSig(c?.concessionName)}|${normSig(c?.rolNacionalMinero)}|${normSig(c?.expiryDate)}`
         );
     }
     if (Array.isArray(merged.concessionVerticesUtm)) {

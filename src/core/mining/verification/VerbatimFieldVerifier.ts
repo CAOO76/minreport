@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
     parseChileanDateToIso,
     parseChileanDecimalNumber,
+    sanitizeOcrDateText,
 } from '../ChileanLegalDateParser';
 import {
     createEphemeralLegalTokenizer,
@@ -34,7 +35,8 @@ export type CriticalFieldKind =
     | 'authorizedMonthlyTpm'
     | 'ownerTaxId'
     | 'rolNacionalMinero'
-    | 'monetaryAmount';
+    | 'monetaryAmount'
+    | 'usefulLifeYears';
 
 export type VerificationSkipReason =
     | 'NOT_CRITICAL'
@@ -139,9 +141,15 @@ const CLP_MARKER_REGEX = /\bCLP\b|PESOS?\s+CHILENOS?|\$(?!\s*(?:US|USD))/i;
 const USD_MARKER_REGEX = /\bUSD\b|\bUS\s*\$|\bU\.S\.\s*\$|D[OÓ]LAR(?:ES)?/i;
 
 const SPANISH_DATE_PHRASE_REGEX =
-    /\b(\d{1,2})\s+de\s+(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre|ene|feb|mar|abr|may|jun|jul|ago|sep|sept|oct|nov|dic)\s+(?:de|del)\s+(\d{4})\b/gi;
+    /\b(\d{1,2})\s+de\s+(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre|ene|feb|mar|abr|may|jun|jul|ago|sep|sept|oct|nov|dic)\.?\s+(?:de|del)(?:\s+a[nñ]o)?\s+(\d{2,4})\b/gi;
 
-const NUMERIC_DATE_REGEX = /\b(\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[\/.-]\d{1,2}[\/.-]\d{2,4})\b/g;
+const SPANISH_WORD_DATE_PHRASE_REGEX =
+    /\b((?:un|uno|primero|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce|trece|catorce|quince|diecis[eé]is|diecisiete|dieciocho|diecinueve|veinte|veinti(?:uno|un|d[oó]s|tr[eé]s|cuatro|cinco|s[eé]is|siete|ocho|nueve)|treinta(?:\s+y\s+uno)?))\s+(?:d[ií]as\s+del\s+mes\s+de|de)\s+(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre)\s+(?:de|del)(?:\s+a[nñ]o)?\s+((?:dos\s*mil|mil\s+novecientos)(?:\s+[a-záéíóúñ]+){0,4}|\d{4})\b/gi;
+
+const NOTARIAL_STAMP_DATE_REGEX =
+    /\b([0-9OlI]{1,2})\.?\s+(ene|feb|mar|abr|may|jun|jul|ago|sep|sept|set|oct|nov|dic)\.?\s+([0-9OlI]{2,4})\b/gi;
+
+const NUMERIC_DATE_REGEX = /\b([0-9OlI]{4}-[0-9OlI]{1,2}-[0-9OlI]{1,2}|[0-9OlI]{1,2}[\/.-][0-9OlI]{1,2}[\/.-][0-9OlI]{2,4})\b/g;
 
 const RUT_CANDIDATE_REGEX = /\b(\d{1,2}\.?\d{3}\.?\d{3}-[\dkK])\b/g;
 
@@ -197,9 +205,28 @@ export function classifyCriticalFieldKind(
         leafLower === 'contractenddate' ||
         leafLower === 'periodenddate' ||
         leafLower === 'duedate' ||
-        pathLower.endsWith('.expirydate')
+        leafLower === 'closureplanexpirydate' ||
+        leafLower === 'enddate' ||
+        leafLower === 'enamiexpirydate' ||
+        leafLower === 'resolutiondate' ||
+        leafLower === 'notificationdate' ||
+        pathLower.endsWith('.expirydate') ||
+        pathLower.endsWith('.enddate') ||
+        pathLower.endsWith('.closureplanexpirydate') ||
+        pathLower.endsWith('.enamiexpirydate') ||
+        pathLower.endsWith('.resolutiondate') ||
+        pathLower.endsWith('.notificationdate')
     ) {
         return 'expiryDate';
+    }
+
+    if (
+        leafLower === 'usefullifeyears' ||
+        leafLower === 'closureplanusefullifeyears' ||
+        pathLower.endsWith('.usefullifeyears') ||
+        pathLower.endsWith('.closureplanusefullifeyears')
+    ) {
+        return 'usefulLifeYears';
     }
 
     if (
@@ -248,6 +275,7 @@ export function classifyCriticalFieldKind(
 function extractIsoDatesFromExcerpt(excerpt: string): Array<{ raw: string; iso: string }> {
     const results: Array<{ raw: string; iso: string }> = [];
     const seen = new Set<string>();
+    const sanitized = sanitizeOcrDateText(excerpt);
 
     const push = (raw: string) => {
         const iso = parseChileanDateToIso(raw);
@@ -257,10 +285,16 @@ function extractIsoDatesFromExcerpt(excerpt: string): Array<{ raw: string; iso: 
         }
     };
 
-    for (const m of excerpt.matchAll(SPANISH_DATE_PHRASE_REGEX)) {
+    for (const m of sanitized.matchAll(SPANISH_WORD_DATE_PHRASE_REGEX)) {
         push(m[0]);
     }
-    for (const m of excerpt.matchAll(NUMERIC_DATE_REGEX)) {
+    for (const m of sanitized.matchAll(SPANISH_DATE_PHRASE_REGEX)) {
+        push(m[0]);
+    }
+    for (const m of sanitized.matchAll(NOTARIAL_STAMP_DATE_REGEX)) {
+        push(m[0]);
+    }
+    for (const m of sanitized.matchAll(NUMERIC_DATE_REGEX)) {
         push(m[0]);
     }
     return results;
@@ -445,8 +479,10 @@ export function runDeterministicExcerptCheck(
         };
     }
 
-    // authorizedMonthlyTpm y monetaryAmount
-    const cleanedNumStr = rawValue.replace(/\b(?:CLP|USD|US\$|TPM|TMS|T\/MES)\b|\$/gi, '').trim();
+    // authorizedMonthlyTpm, usefulLifeYears y monetaryAmount
+    const cleanedNumStr = rawValue
+        .replace(/\b(?:CLP|USD|US\$|TPM|TMS|T\/MES|A[ÑN]OS?|MESES?)\b|\$/gi, '')
+        .trim();
     const targetNum = parseChileanDecimalNumber(cleanedNumStr);
     if (targetNum === null || !Number.isFinite(targetNum) || targetNum < 0) {
         return {
@@ -455,6 +491,8 @@ export function runDeterministicExcerptCheck(
             reasonCode:
                 kind === 'authorizedMonthlyTpm'
                     ? 'INVALID_TPM_NUMBER'
+                    : kind === 'usefulLifeYears'
+                    ? 'INVALID_USEFUL_LIFE_NUMBER'
                     : 'INVALID_MONETARY_AMOUNT',
             normalizedValue: null,
             matchedExcerptToken: null,
@@ -741,5 +779,202 @@ export class VerbatimFieldVerifier {
             modelCallsExecuted: results.filter((r) => r.modelCalled).length,
             discrepancies: results.filter((r) => r.verdict === 'DISCREPANCY'),
         };
+    }
+
+    /**
+     * Adjudica un par de ventanas en conflicto usando evidencia `verbatimExcerpt` y fechas efectivas.
+     * Devuelve `CONFIRMED` únicamente cuando existe certeza determinista o de modelo verificada;
+     * ante cualquier ambigüedad o ausencia de credencial devuelve `AMBIGUOUS` (fail-closed).
+     */
+    public async verifyConflictingWindowPair(params: {
+        field: string;
+        existing: {
+            value: string | null | undefined;
+            effectiveDate?: string | null;
+            sourcePage?: number | null;
+            casSha256?: string | null;
+            verbatimExcerpt?: string | null;
+            isAmendment?: boolean;
+        };
+        incoming: {
+            value: string | null | undefined;
+            effectiveDate?: string | null;
+            sourcePage?: number | null;
+            casSha256?: string | null;
+            verbatimExcerpt?: string | null;
+            isAmendment?: boolean;
+        };
+        reason?: string;
+        allowModelCall?: boolean;
+    }): Promise<{
+        verdict: 'CONFIRMED' | 'AMBIGUOUS';
+        winner: 'EXISTING' | 'INCOMING' | null;
+        reasonCode: string;
+        rationale: string;
+        modelCalled: boolean;
+    }> {
+        const exVal = String(params.existing.value ?? '').trim();
+        const inVal = String(params.incoming.value ?? '').trim();
+
+        if (exVal && inVal && exVal === inVal) {
+            return {
+                verdict: 'CONFIRMED',
+                winner: 'EXISTING',
+                reasonCode: 'VALUES_EQUAL',
+                rationale: 'Ambos candidatos reportan el mismo valor normalizado.',
+                modelCalled: false,
+            };
+        }
+
+        const exEffIso = parseChileanDateToIso(params.existing.effectiveDate);
+        const inEffIso = parseChileanDateToIso(params.incoming.effectiveDate);
+        if (exEffIso && inEffIso && exEffIso !== inEffIso) {
+            const exMs = Date.parse(`${exEffIso}T00:00:00.000Z`);
+            const inMs = Date.parse(`${inEffIso}T00:00:00.000Z`);
+            if (Number.isFinite(exMs) && Number.isFinite(inMs) && exMs !== inMs) {
+                return {
+                    verdict: 'CONFIRMED',
+                    winner: inMs > exMs ? 'INCOMING' : 'EXISTING',
+                    reasonCode: 'STRICT_EFFECTIVE_DATE_ORDER',
+                    rationale: `Prevalece el documento con fecha efectiva más reciente (${inMs > exMs ? inEffIso : exEffIso}).`,
+                    modelCalled: false,
+                };
+            }
+        }
+
+        const exExcerpt = String(params.existing.verbatimExcerpt || '').trim();
+        const inExcerpt = String(params.incoming.verbatimExcerpt || '').trim();
+
+        // Verificar soporte determinista SOLO si no es un conflicto estructural indefinido vs fecha
+        // ni un empate entre dos citas textuales reales.
+        const isIndefiniteConflict =
+            params.reason === 'INDEFINITE_VS_END_DATE' ||
+            /indefinid/i.test(exVal) ||
+            /indefinid/i.test(inVal);
+        if (!isIndefiniteConflict && (exExcerpt || inExcerpt)) {
+            const exDates = exExcerpt ? extractIsoDatesFromExcerpt(exExcerpt).map((d) => d.iso) : [];
+            const inDates = inExcerpt ? extractIsoDatesFromExcerpt(inExcerpt).map((d) => d.iso) : [];
+            const exTargetIso = parseChileanDateToIso(exVal);
+            const inTargetIso = parseChileanDateToIso(inVal);
+            const exMatchesOwn = Boolean(exTargetIso && exDates.includes(exTargetIso));
+            const inMatchesOwn = Boolean(inTargetIso && inDates.includes(inTargetIso));
+
+            if (exMatchesOwn && !inMatchesOwn && !inExcerpt && !params.incoming.isAmendment) {
+                return {
+                    verdict: 'CONFIRMED',
+                    winner: 'EXISTING',
+                    reasonCode: 'DETERMINISTIC_EXCERPT_ONLY_EXISTING',
+                    rationale: 'Solo el valor existente cuenta con respaldo textual literal verificable.',
+                    modelCalled: false,
+                };
+            }
+            if (inMatchesOwn && !exMatchesOwn && !exExcerpt && !params.existing.isAmendment) {
+                return {
+                    verdict: 'CONFIRMED',
+                    winner: 'INCOMING',
+                    reasonCode: 'DETERMINISTIC_EXCERPT_ONLY_INCOMING',
+                    rationale: 'Solo el valor entrante cuenta con respaldo textual literal verificable.',
+                    modelCalled: false,
+                };
+            }
+        }
+
+        if (params.allowModelCall === false || (!exExcerpt && !inExcerpt)) {
+            return {
+                verdict: 'AMBIGUOUS',
+                winner: null,
+                reasonCode: params.reason || 'MISSING_CONFLICT_CERTAINTY',
+                rationale: 'Evidencia temporal insuficiente para adjudicar automáticamente entre ambos candidatos.',
+                modelCalled: false,
+            };
+        }
+
+        const tokenizer = createEphemeralLegalTokenizer();
+        try {
+            const safeExVal = tokenizer.tokenize(exVal || 'N/A').tokenizedText;
+            const safeInVal = tokenizer.tokenize(inVal || 'N/A').tokenizedText;
+            const safeExExc = tokenizer.tokenize(exExcerpt.slice(0, 600)).tokenizedText;
+            const safeInExc = tokenizer.tokenize(inExcerpt.slice(0, 600)).tokenizedText;
+
+            const prompt = [
+                'Adjudica un conflicto temporal entre dos citas de documentos mineros.',
+                `Campo en conflicto: ${params.field}`,
+                `Motivo detectado: ${params.reason || 'TEMPORAL_CONFLICT'}`,
+                `Candidato A (EXISTING): valor="${safeExVal}", fecha_efectiva="${exEffIso || 'SIN_FECHA'}", pag=${params.existing.sourcePage ?? 'N/A'}, cita="${safeExExc}"`,
+                `Candidato B (INCOMING): valor="${safeInVal}", fecha_efectiva="${inEffIso || 'SIN_FECHA'}", pag=${params.incoming.sourcePage ?? 'N/A'}, cita="${safeInExc}"`,
+                'Regla estricta: solo responde CONFIRMED si una cita reemplaza explícitamente a la otra con fecha inequívoca y coloca el valor ganador en suggestedValue. Ante cualquier duda o falta de fecha, responde INSUFFICIENT_EVIDENCE.',
+            ].join('\n');
+
+            const request: AIInferenceRequest = {
+                prompt,
+                systemInstruction:
+                    'Eres un verificador estricto de vigencia documental minera. Jamás adivines entre dos fechas ambiguas o empatadas.',
+                module: 'core',
+                tenantId: this.tenantId,
+                isEduSandbox: this.isEduSandbox,
+                countryCode: this.countryCode,
+                preferredTier: 'SECONDARY',
+                thinkingLevel: 'low',
+                useGoogleSearch: false,
+                useUrlContext: false,
+                dataClassification: 'TENANT_PRIVATE',
+                bypassCache: true,
+                temperature: 0,
+                maxOutputTokens: 512,
+                responseMimeType: 'application/json',
+                responseSchema: VERBATIM_RESPONSE_SCHEMA,
+            };
+            ResilientAIClient.markRequestPreSanitized(request);
+
+            const rawVerdict = await this.modelInvoker({
+                request,
+                schema: VerbatimModelVerdictSchema,
+                fieldKind: classifyCriticalFieldKind({
+                    fieldPath: params.field,
+                    value: exVal || inVal,
+                }) ?? 'expiryDate',
+                fieldPath: params.field,
+            });
+
+            if (rawVerdict.verdict === 'CONFIRMED' && rawVerdict.excerptSupportsValue && rawVerdict.suggestedValue) {
+                const suggested = tokenizer.rehydrateString(rawVerdict.suggestedValue.trim());
+                if (suggested === inVal) {
+                    return {
+                        verdict: 'CONFIRMED',
+                        winner: 'INCOMING',
+                        reasonCode: 'MODEL_CONFIRMED_INCOMING',
+                        rationale: tokenizer.rehydrateString(rawVerdict.rationale.trim()),
+                        modelCalled: true,
+                    };
+                }
+                if (suggested === exVal) {
+                    return {
+                        verdict: 'CONFIRMED',
+                        winner: 'EXISTING',
+                        reasonCode: 'MODEL_CONFIRMED_EXISTING',
+                        rationale: tokenizer.rehydrateString(rawVerdict.rationale.trim()),
+                        modelCalled: true,
+                    };
+                }
+            }
+
+            return {
+                verdict: 'AMBIGUOUS',
+                winner: null,
+                reasonCode: 'VERIFIER_AMBIGUOUS',
+                rationale: tokenizer.rehydrateString(rawVerdict.rationale.trim()),
+                modelCalled: true,
+            };
+        } catch {
+            return {
+                verdict: 'AMBIGUOUS',
+                winner: null,
+                reasonCode: 'VERIFIER_UNAVAILABLE_FAIL_CLOSED',
+                rationale: 'No fue posible confirmar el conflicto de forma concluyente; requiere revisión manual.',
+                modelCalled: false,
+            };
+        } finally {
+            tokenizer.destroy();
+        }
     }
 }

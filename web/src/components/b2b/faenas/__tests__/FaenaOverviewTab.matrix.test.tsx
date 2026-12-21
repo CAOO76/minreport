@@ -13,9 +13,11 @@ import {
     deriveInstrumentExpiryLocal,
     evaluateCdvFreshness,
     evaluateTgrPatentClientStatus,
+    isConflictFindingKind,
     resolveAlertTargetTab,
     resolveProjectRealEligibility,
 } from '../faenasFormTypes';
+import { computeTabIndicatorStatus } from '../shell/shellTypes';
 
 function buildMinimalProject(
     overrides: Partial<MiningProjectProfile> = {}
@@ -223,5 +225,132 @@ describe('FaenaOverviewTab — Matriz de Completitud y Conflictos + Helpers alin
         const d80 = new Date(Date.now() - 80 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
         expect(evaluateCdvFreshness(d65).level).toBe('AGING_61_75');
         expect(evaluateCdvFreshness(d80).level).toBe('AGING_76_90');
+    });
+
+    it('CONFLICT_TEMPORAL_AMBIGUOUS incrementa conflictos en su fila, muestra ambos candidatos con P.X, exige ACTUALIZAR y no filtra tokens prohibidos', async () => {
+        const onResolveTemporalConflict = vi.fn().mockResolvedValue(undefined);
+        const longExcerpt =
+            'Según adenda sin fecha se modifica la vigencia del proyecto minero a un plazo distinto del señalado en la resolución exenta original de la autoridad sectorial competente.';
+
+        const temporalFinding: PillarFinding = {
+            findingId: 'pf_temporal_ambiguous_001',
+            kind: 'CONFLICT_TEMPORAL_AMBIGUOUS',
+            severity: 'CRITICAL',
+            ruleCode: 'TEMPORAL_CONFLICT_AMBIGUOUS',
+            pillarId: 'P4_SERNAGEOMIN',
+            field: 'expiryDate',
+            sources: [
+                {
+                    pillarId: 'P4_SERNAGEOMIN',
+                    value: '2029-12-31',
+                    sourcePage: 4,
+                    verbatimExcerpt: 'Vigencia aprobada hasta el 31 de diciembre de 2029.',
+                },
+                {
+                    pillarId: 'P4_SERNAGEOMIN',
+                    value: '2031-06-30',
+                    sourcePage: 11,
+                    verbatimExcerpt: longExcerpt,
+                },
+            ],
+            sourcePage: 4,
+            remediationTab: 'INSTRUMENTO',
+            blockingOperation: true,
+            status: 'OPEN',
+            title: 'Conflicto temporal sin fecha documental concluyente.',
+        };
+
+        const project = buildMinimalProject({
+            findingsSummary: {
+                byPillar: {
+                    P1_CDV: { criticalPresent: 5, criticalTotal: 5, criticalMissing: 0, conflicts: 0, blockingCount: 0, clarificationsPending: 0, remediationTab: 'DOMINIO', applicable: true },
+                    P2_TGR: { criticalPresent: 4, criticalTotal: 4, criticalMissing: 0, conflicts: 0, blockingCount: 0, clarificationsPending: 0, remediationTab: 'PATENTE', applicable: true },
+                    P3_THIRD_PARTY: { criticalPresent: 0, criticalTotal: 0, criticalMissing: 0, conflicts: 0, blockingCount: 0, clarificationsPending: 0, remediationTab: 'TIPO_USO', applicable: false },
+                    P4_SERNAGEOMIN: { criticalPresent: 6, criticalTotal: 6, criticalMissing: 0, conflicts: 0, blockingCount: 0, clarificationsPending: 0, remediationTab: 'INSTRUMENTO', applicable: true },
+                    P5_KYC: { criticalPresent: 3, criticalTotal: 3, criticalMissing: 0, conflicts: 0, blockingCount: 0, clarificationsPending: 0, remediationTab: 'OVERVIEW', applicable: true },
+                    P6_ENAMI: { criticalPresent: 0, criticalTotal: 0, criticalMissing: 0, conflicts: 0, blockingCount: 0, clarificationsPending: 0, remediationTab: 'ENAMI', applicable: false },
+                    P7_COMPRADORES: { criticalPresent: 0, criticalTotal: 0, criticalMissing: 0, conflicts: 0, blockingCount: 0, clarificationsPending: 0, remediationTab: 'PODERES_COMPRA', applicable: false },
+                    UBICACION: { criticalPresent: 2, criticalTotal: 2, criticalMissing: 0, conflicts: 0, blockingCount: 0, clarificationsPending: 0, remediationTab: 'UBICACION', applicable: true },
+                },
+                totalCriticalPresent: 20,
+                totalCriticalRequired: 20,
+                totalCriticalMissing: 0,
+                totalConflicts: 0,
+                totalBlocking: 0,
+                totalClarificationsPending: 0,
+                evaluatedAtMs: Date.now(),
+            },
+        });
+
+        expect(isConflictFindingKind('CONFLICT_TEMPORAL_AMBIGUOUS')).toBe(true);
+        expect(resolveProjectRealEligibility(project, [], [temporalFinding])).toBe(
+            'BLOCKED_LEGAL'
+        );
+        expect(
+            computeTabIndicatorStatus({
+                tabId: 'INSTRUMENTO',
+                project,
+                eligibility: 'BLOCKED_LEGAL',
+                isDraft: false,
+                projectFindings: [temporalFinding],
+                projectAlerts: [],
+            })
+        ).toBe('exception');
+
+        const { container } = render(
+            <I18nextProvider i18n={i18n}>
+                <FaenaOverviewTab
+                    project={project}
+                    tenures={[]}
+                    alerts={[]}
+                    findings={[temporalFinding]}
+                    onResolveTemporalConflict={onResolveTemporalConflict}
+                />
+            </I18nextProvider>
+        );
+
+        // Fila P4_SERNAGEOMIN incrementa contador de conflictos a 1 (aunque summary viniera en 0)
+        const p4Row = screen.getByTestId('matrix-row-P4_SERNAGEOMIN');
+        const p4Spans = Array.from(p4Row.querySelectorAll('span')).map((el) =>
+            (el.textContent || '').trim()
+        );
+        expect(p4Spans).toContain('1');
+
+        // Muestra ambos candidatos con P.4 y P.11 + extracto truncado limpio
+        const conflictBlock = screen.getByTestId('temporal-conflict-pf_temporal_ambiguous_001');
+        expect(conflictBlock.textContent).toContain('2029-12-31');
+        expect(conflictBlock.textContent).toContain('P.4');
+        expect(conflictBlock.textContent).toContain('2031-06-30');
+        expect(conflictBlock.textContent).toContain('P.11');
+        expect(conflictBlock.textContent).toContain('…');
+
+        // Cero tokens prohibidos antes de abrir la compuerta
+        expect(container.textContent || '').not.toMatch(/\b(IA|AI|Gemini|CAS|HITL)\b/);
+
+        // 1-clic sobre segundo candidato abre compuerta ACTUALIZAR
+        fireEvent.click(screen.getByTestId('temporal-conflict-select-pf_temporal_ambiguous_001-1'));
+        const confirmBtn = screen.getByTestId(
+            'temporal-conflict-confirm-btn-pf_temporal_ambiguous_001'
+        ) as HTMLButtonElement;
+        expect(confirmBtn.disabled).toBe(true);
+
+        // Cero tokens prohibidos con compuerta abierta
+        expect(container.textContent || '').not.toMatch(/\b(IA|AI|Gemini|CAS|HITL)\b/);
+
+        // Escribir ACTUALIZAR habilita confirmación y ejecuta resolución
+        const kwInput = screen.getByTestId(
+            'temporal-conflict-keyword-input-pf_temporal_ambiguous_001'
+        );
+        fireEvent.change(kwInput, { target: { value: 'ACTUALIZAR' } });
+        expect(confirmBtn.disabled).toBe(false);
+        fireEvent.click(confirmBtn);
+
+        await screen.findByTestId('temporal-conflict-resolved-notice');
+        expect(onResolveTemporalConflict).toHaveBeenCalledTimes(1);
+        expect(onResolveTemporalConflict).toHaveBeenCalledWith(
+            temporalFinding,
+            temporalFinding.sources[1],
+            'ACTUALIZAR'
+        );
     });
 });

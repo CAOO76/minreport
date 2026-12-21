@@ -889,10 +889,67 @@ export type DynamicExtractedDeadline = z.infer<typeof DynamicExtractedDeadlineSc
 export const DynamicContractDeadlineSchema = DynamicExtractedDeadlineSchema;
 export type DynamicContractDeadline = DynamicExtractedDeadline;
 
+export const TemporalAnchorKindSchema = z.enum([
+    'NOTIFICATION',
+    'RESOLUTION',
+    'INSCRIPTION',
+    'SIGNING',
+]);
+export type TemporalAnchorKind = z.infer<typeof TemporalAnchorKindSchema>;
+
+export const SupersedeRecordSchema = z.object({
+    field: z.string().trim().min(1).max(120),
+    previousValue: z.unknown(),
+    newValue: z.unknown(),
+    previousDate: IsoDateStringSchema.nullable().optional(),
+    newDate: IsoDateStringSchema.nullable().optional(),
+    previousSourcePage: z.number().int().min(1).nullable().optional(),
+    newSourcePage: z.number().int().min(1).nullable().optional(),
+    previousExcerpt: z.string().trim().max(800).nullable().optional(),
+    newExcerpt: z.string().trim().max(800).nullable().optional(),
+    reason: z.string().trim().max(240).optional(),
+});
+export type SupersedeRecord = z.infer<typeof SupersedeRecordSchema>;
+
+export const TemporalConflictCandidateSchema = z.object({
+    value: z.string().nullable().optional(),
+    effectiveDate: IsoDateStringSchema.nullable().optional(),
+    sourcePage: z.number().int().min(1).nullable().optional(),
+    casSha256: z.string().optional(),
+    verbatimExcerpt: z.string().trim().max(800).nullable().optional(),
+    isAmendment: z.boolean().optional(),
+});
+export type TemporalConflictCandidate = z.infer<typeof TemporalConflictCandidateSchema>;
+
+export const TemporalConflictSchema = z.object({
+    field: z.string().trim().min(1).max(120),
+    reason: z.enum([
+        'UNDATED_AMENDMENT',
+        'DATE_TIE',
+        'INDEFINITE_VS_END_DATE',
+        'VERIFIER_AMBIGUOUS',
+    ]),
+    existing: TemporalConflictCandidateSchema,
+    incoming: TemporalConflictCandidateSchema,
+    status: z.enum(['OPEN', 'RESOLVED']).optional().default('OPEN'),
+});
+export type TemporalConflict = z.infer<typeof TemporalConflictSchema>;
+
+export const ConcessionExpiryEntrySchema = z.object({
+    concessionName: z.string().trim().min(1).max(180),
+    rolNacionalMinero: z.string().trim().max(64).optional(),
+    surfaceHa: z.number().nonnegative().nullable().optional(),
+    expiryDate: IsoDateStringSchema.nullable().optional(),
+    sourcePage: z.number().int().min(1).nullable().optional(),
+});
+export type ConcessionExpiryEntry = z.infer<typeof ConcessionExpiryEntrySchema>;
+
 export const InstrumentConcessionCoveredSchema = z.object({
     concessionName: z.string().trim().max(180),
     rolNacionalMinero: z.string().trim().max(64).optional(),
     surfaceHa: z.number().nonnegative().nullable().optional(),
+    expiryDate: IsoDateStringSchema.nullable().optional(),
+    sourcePage: z.number().int().min(1).nullable().optional(),
 });
 export type InstrumentConcessionCovered = z.infer<typeof InstrumentConcessionCoveredSchema>;
 
@@ -904,11 +961,14 @@ export const InstrumentDigestSchema = z.object({
     resolutionDate: IsoDateStringSchema.nullable().optional(),
     expiryDate: IsoDateStringSchema.nullable().optional(),
     expiryBasis: ExpiryBasisSchema.optional(),
+    renewable: z.boolean().optional(),
+    anchorKind: TemporalAnchorKindSchema.optional(),
     authorizedMonthlyTpm: z.number().nonnegative().max(10_000_000).nullable().optional(),
     usefulLifeYears: z.number().nonnegative().max(200).nullable().optional(),
     rolNacionalMinero: z.string().trim().max(64).nullable().optional(),
     surfaceHa: z.number().nonnegative().max(1_000_000).nullable().optional(),
     concessionsCovered: z.array(InstrumentConcessionCoveredSchema).default([]),
+    expiryByConcession: z.array(ConcessionExpiryEntrySchema).max(60).optional(),
     mineralTargets: z.array(z.string().trim().min(1).max(40)).max(12).optional(),
     projectCode: z.string().trim().max(40).nullable().optional(),
     closurePlanResolution: z.string().trim().max(80).nullable().optional(),
@@ -920,6 +980,8 @@ export const InstrumentDigestSchema = z.object({
     closurePlanAuditDueDate: IsoDateStringSchema.nullable().optional(),
     amendments: z.array(InstrumentAmendmentSchema).max(60).optional(),
     extensions: z.array(InstrumentExtensionSchema).max(60).optional(),
+    supersedes: z.array(SupersedeRecordSchema).max(120).optional(),
+    temporalConflicts: z.array(TemporalConflictSchema).max(60).optional(),
     concessionVerticesUtm: z.array(GeoCandidateSchema).max(200).optional(),
     elevationM: z.number().finite().min(-1000).max(12000).nullable().optional(),
     siteCommuneDeclared: z.string().trim().max(120).nullable().optional(),
@@ -963,6 +1025,7 @@ export type RemediationTab = z.infer<typeof RemediationTabSchema>;
 export const PillarFindingKindSchema = z.enum([
     'MISSING_CRITICAL',
     'CONFLICT_CROSS_PILLAR',
+    'CONFLICT_TEMPORAL_AMBIGUOUS',
     'EXPIRY',
     'REGULATORY_LIMIT',
     'INVALID_FORMAT',
@@ -999,6 +1062,7 @@ export const PillarFindingSourceSchema = z.object({
     casSha256: z.string().optional(),
     value: z.string().nullable().optional(),
     sourcePage: z.number().int().min(1).nullable().optional(),
+    verbatimExcerpt: z.string().trim().max(800).nullable().optional(),
 });
 export type PillarFindingSource = z.infer<typeof PillarFindingSourceSchema>;
 
@@ -1361,6 +1425,9 @@ export const ThirdPartyMiningContractSchema = z.object({
     startDate: IsoDateStringSchema.nullable().optional(),
     endDate: IsoDateStringSchema.nullable().optional(),
     isIndefinite: z.boolean().optional(),
+    relativeTermRule: z.string().trim().max(240).optional(),
+    renewable: z.boolean().optional(),
+    anchorKind: TemporalAnchorKindSchema.optional(),
     notaryOrRegistryRef: z.string().trim().max(160).optional().default(''),
     repertorioNumber: z.string().trim().max(80).nullable().optional(),
     notarizationDate: IsoDateStringSchema.nullable().optional(),
@@ -1369,6 +1436,9 @@ export const ThirdPartyMiningContractSchema = z.object({
     patentPayerParty: z.enum(['GRANTOR', 'OPERATOR', 'SHARED', 'UNSPECIFIED']).nullable().optional(),
     executiveSummary: z.string().trim().max(4000).nullable().optional(),
     dynamicFactsRefId: z.string().trim().max(128).nullable().optional(),
+    expiryByConcession: z.array(ConcessionExpiryEntrySchema).max(60).optional(),
+    supersedes: z.array(SupersedeRecordSchema).max(120).optional(),
+    temporalConflicts: z.array(TemporalConflictSchema).max(60).optional(),
     criticalFacts: z.array(DynamicContractFactSchema).max(200).optional(),
     extractedDeadlines: z.array(DynamicExtractedDeadlineSchema).max(100).optional(),
     contractCasSha256: Sha256HexSchema.nullable().optional(),
@@ -1981,6 +2051,11 @@ export const DynamicContractDigestSchema = z.object({
     criticalFacts: z.array(DynamicContractFactSchema).max(200),
     extractedDeadlines: z.array(DynamicExtractedDeadlineSchema).max(100).default([]),
     crossCheckFlags: z.array(DynamicCrossCheckFlagSchema).max(100).default([]),
+    supersedes: z.array(SupersedeRecordSchema).max(120).optional(),
+    temporalConflicts: z.array(TemporalConflictSchema).max(60).optional(),
+    expiryByConcession: z.array(ConcessionExpiryEntrySchema).max(60).optional(),
+    renewable: z.boolean().optional(),
+    anchorKind: TemporalAnchorKindSchema.optional(),
     casSha256: Sha256HexSchema,
     originalFilename: z.string().trim().max(240).optional(),
     originalBytes: z.number().int().nonnegative(),
@@ -2066,6 +2141,7 @@ export const KnownComplianceAlertRuleCodeSchema = z.enum([
     'INVALID_CHILEAN_RUT_MOD11',
     'CONCESSION_EXPLORATION_ONLY',
     'EFFECTIVE_VALIDITY_TRUNCATED',
+    'TEMPORAL_CONFLICT_AMBIGUOUS',
     'TGR_PATENT_OVERDUE',
     'COMERCIAL_QUOTA_EXCEEDS_TPM',
     'CROSS_PILLAR_COMMUNE_CONFLICT',

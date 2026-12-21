@@ -29,6 +29,9 @@ export function inferAlertKindFromRuleCode(ruleCode: string): PillarFindingKind 
     ) {
         return 'MISSING_CRITICAL';
     }
+    if (code === 'TEMPORAL_CONFLICT_AMBIGUOUS' || code === 'CONFLICT_TEMPORAL_AMBIGUOUS') {
+        return 'CONFLICT_TEMPORAL_AMBIGUOUS';
+    }
     if (
         code.includes('CONFLICT') ||
         code.includes('MISMATCH') ||
@@ -330,7 +333,7 @@ export function buildFindingsSummaryAndRealEligibility(params: {
         const b = byPillar[bucketKey];
         const kind = a.kind || inferAlertKindFromRuleCode(a.ruleCode);
         b.openFindingsCount = (b.openFindingsCount || 0) + 1;
-        if (kind === 'CONFLICT_CROSS_PILLAR') b.conflicts += 1;
+        if (kind === 'CONFLICT_CROSS_PILLAR' || kind === 'CONFLICT_TEMPORAL_AMBIGUOUS') b.conflicts += 1;
         if (a.blocking || a.blockingOperation) {
             b.blockingCount += 1;
             blockingAlertsCount += 1;
@@ -403,7 +406,8 @@ export function buildAlertsSummaryFromList(
         else if (
             a.severity === 'CRITICAL' ||
             (a.kind || inferAlertKindFromRuleCode(a.ruleCode)) === 'MISSING_CRITICAL' ||
-            (a.kind || inferAlertKindFromRuleCode(a.ruleCode)) === 'CONFLICT_CROSS_PILLAR'
+            (a.kind || inferAlertKindFromRuleCode(a.ruleCode)) === 'CONFLICT_CROSS_PILLAR' ||
+            (a.kind || inferAlertKindFromRuleCode(a.ruleCode)) === 'CONFLICT_TEMPORAL_AMBIGUOUS'
         ) {
             openGapsCount += 1;
         }

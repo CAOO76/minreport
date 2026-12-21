@@ -4,11 +4,14 @@ import {
     type DynamicCrossCheckFlag,
     type DynamicExtractedDeadline,
     type ExtractedProjectMedia,
+    type PillarFinding,
+    type TemporalConflict,
 } from '../../../contracts/mining-projects.contracts';
 import { validateTaxId } from '../../../utils/taxIdValidator';
 import { type ExtractedPdfPageText } from '../../media/PdfPageExtractor';
 import { type EphemeralLegalTokenizer } from '../../privacy/ConfidentialityAirlockService';
 import { type InlineMediaPart } from '../../resilient-ai-client';
+import { parseRelativeTermRuleMetadata } from './coercers';
 import { isPrivateEconomicFact } from './privacy';
 import {
     HybridThirdPartyAiSchema,
@@ -20,7 +23,9 @@ import {
 import {
     buildFindingFromCrossCheckFlag,
     buildMissingCriticalFinding,
+    computePillarFindingId,
     deduplicatePillarFindings,
+    sanitizeFindingTitle,
 } from './registry';
 import {
     deriveEndDateFromRelativeRule,
@@ -176,13 +181,49 @@ export async function runP3ThirdPartyExtractor(params: {
 
     const cleanStartDate = normalizeIsoDateOrNull(hydrated.startDate);
     const cleanNotarizationDate = normalizeIsoDateOrNull(hydrated.notarizationDate);
-    let cleanEndDate = hydrated.isIndefinite
-        ? null
-        : normalizeIsoDateOrNull(hydrated.endDate) ??
-          deriveEndDateFromRelativeRule(cleanStartDate || cleanNotarizationDate, hydrated.relativeTermRule);
+    const explicitEndDateIso = normalizeIsoDateOrNull(hydrated.endDate);
+    const relativeRuleMeta = parseRelativeTermRuleMetadata(hydrated.relativeTermRule);
+    const hasIndefiniteVsEndDateConflict = Boolean(hydrated.isIndefinite && explicitEndDateIso);
 
-    if (hydrated.isIndefinite) {
-        cleanEndDate = null;
+    // NUNCA borrar silenciosamente un endDate explícito cuando isIndefinite === true
+    let cleanEndDate: string | null =
+        explicitEndDateIso ??
+        (hydrated.isIndefinite
+            ? null
+            : deriveEndDateFromRelativeRule(
+                  cleanStartDate || cleanNotarizationDate,
+                  hydrated.relativeTermRule
+              ));
+
+    const temporalConflicts: TemporalConflict[] = Array.isArray(hydrated.temporalConflicts)
+        ? [...hydrated.temporalConflicts]
+        : [];
+    if (hasIndefiniteVsEndDateConflict && explicitEndDateIso) {
+        const endDateFact = criticalFacts.find((f) =>
+            /vigencia|t[eé]rmino|plazo|vencim/i.test(`${f.label} ${f.value}`) && f.value.includes(explicitEndDateIso.slice(0, 4))
+        );
+        const indefFact = criticalFacts.find((f) =>
+            /indefinid/i.test(`${f.label} ${f.value} ${f.verbatimExcerpt}`)
+        );
+        temporalConflicts.push({
+            field: 'thirdPartyContract.endDate',
+            reason: 'INDEFINITE_VS_END_DATE',
+            existing: {
+                value: explicitEndDateIso,
+                effectiveDate: cleanStartDate ?? cleanNotarizationDate ?? null,
+                sourcePage: endDateFact?.sourcePage ?? 1,
+                casSha256: casMetadata.casSha256,
+                verbatimExcerpt: endDateFact?.verbatimExcerpt ?? `Fecha de término explícita: ${explicitEndDateIso}`,
+            },
+            incoming: {
+                value: 'Indefinido',
+                effectiveDate: cleanStartDate ?? cleanNotarizationDate ?? null,
+                sourcePage: indefFact?.sourcePage ?? null,
+                casSha256: casMetadata.casSha256,
+                verbatimExcerpt: indefFact?.verbatimExcerpt ?? 'Cláusula declara plazo indefinido.',
+            },
+            status: 'OPEN',
+        });
     }
 
     // P3 aislado: no cruzar anticipadamente contra `ctx.project.sernageomin.expiryDate` (vive en P8).
@@ -266,6 +307,23 @@ export async function runP3ThirdPartyExtractor(params: {
         endDate: cleanEndDate,
         isIndefinite: Boolean(hydrated.isIndefinite),
         ...(hydrated.relativeTermRule ? { relativeTermRule: hydrated.relativeTermRule } : {}),
+        ...(typeof hydrated.renewable === 'boolean'
+            ? { renewable: hydrated.renewable }
+            : relativeRuleMeta
+            ? { renewable: relativeRuleMeta.renewable }
+            : {}),
+        ...(hydrated.anchorKind
+            ? { anchorKind: hydrated.anchorKind }
+            : relativeRuleMeta?.anchorKind
+            ? { anchorKind: relativeRuleMeta.anchorKind }
+            : {}),
+        ...(Array.isArray(hydrated.expiryByConcession) && hydrated.expiryByConcession.length > 0
+            ? { expiryByConcession: hydrated.expiryByConcession }
+            : {}),
+        ...(Array.isArray(hydrated.supersedes) && hydrated.supersedes.length > 0
+            ? { supersedes: hydrated.supersedes }
+            : {}),
+        ...(temporalConflicts.length > 0 ? { temporalConflicts } : {}),
         ...(hydrated.notaryOrRegistryRef ? { notaryOrRegistryRef: hydrated.notaryOrRegistryRef } : {}),
         ...(hydrated.repertorioNumber ? { repertorioNumber: hydrated.repertorioNumber } : {}),
         notarizationDate: cleanNotarizationDate,
@@ -344,6 +402,49 @@ export async function runP3ThirdPartyExtractor(params: {
             })
         );
     }
+    if (hasIndefiniteVsEndDateConflict && explicitEndDateIso) {
+        const conflictSources: PillarFinding['sources'] = [
+            {
+                pillarId: 'P3_THIRD_PARTY',
+                casSha256: casMetadata.casSha256,
+                value: explicitEndDateIso,
+                sourcePage: temporalConflicts[temporalConflicts.length - 1]?.existing.sourcePage ?? 1,
+                verbatimExcerpt:
+                    temporalConflicts[temporalConflicts.length - 1]?.existing.verbatimExcerpt ??
+                    `Fecha de término explícita: ${explicitEndDateIso}`,
+            },
+            {
+                pillarId: 'P3_THIRD_PARTY',
+                casSha256: casMetadata.casSha256,
+                value: 'Indefinido',
+                sourcePage: temporalConflicts[temporalConflicts.length - 1]?.incoming.sourcePage ?? null,
+                verbatimExcerpt:
+                    temporalConflicts[temporalConflicts.length - 1]?.incoming.verbatimExcerpt ??
+                    'Cláusula declara plazo indefinido.',
+            },
+        ];
+        rawFindings.push({
+            findingId: computePillarFindingId({
+                pillarId: 'P3_THIRD_PARTY',
+                ruleCode: 'TEMPORAL_CONFLICT_AMBIGUOUS',
+                field: 'thirdPartyContract.endDate',
+                sources: conflictSources,
+            }),
+            kind: 'CONFLICT_TEMPORAL_AMBIGUOUS',
+            severity: 'CRITICAL',
+            ruleCode: 'TEMPORAL_CONFLICT_AMBIGUOUS',
+            pillarId: 'P3_THIRD_PARTY',
+            field: 'thirdPartyContract.endDate',
+            sources: conflictSources,
+            sourcePage: conflictSources[0].sourcePage ?? null,
+            remediationTab: 'TIPO_USO',
+            blockingOperation: true,
+            status: 'OPEN',
+            title: sanitizeFindingTitle(
+                'Conflicto temporal: contrato declara plazo indefinido y fecha de término explícita.'
+            ),
+        });
+    }
     const findings = deduplicatePillarFindings(rawFindings);
 
     return {
@@ -373,6 +474,20 @@ export async function runP3ThirdPartyExtractor(params: {
         extractedDeadlines,
         crossCheckFlags,
         findings,
+        ...(Array.isArray(hydrated.supersedes) && hydrated.supersedes.length > 0
+            ? { supersedes: hydrated.supersedes }
+            : {}),
+        ...(temporalConflicts.length > 0 ? { temporalConflicts } : {}),
+        ...(typeof hydrated.renewable === 'boolean'
+            ? { renewable: hydrated.renewable }
+            : relativeRuleMeta
+            ? { renewable: relativeRuleMeta.renewable }
+            : {}),
+        ...(hydrated.anchorKind
+            ? { anchorKind: hydrated.anchorKind }
+            : relativeRuleMeta?.anchorKind
+            ? { anchorKind: relativeRuleMeta.anchorKind }
+            : {}),
         casMetadata,
         pageStats,
     } as MiningDocumentExtractionResult;

@@ -288,6 +288,20 @@ export function consolidateCorePillars(
             ...(tp.startDate !== undefined ? { startDate: tp.startDate } : {}),
             ...(tp.endDate !== undefined ? { endDate: tp.endDate } : {}),
             ...(typeof tp.isIndefinite === 'boolean' ? { isIndefinite: tp.isIndefinite } : {}),
+            ...(cleanString(tp.relativeTermRule)
+                ? { relativeTermRule: cleanString(tp.relativeTermRule) }
+                : {}),
+            ...(typeof tp.renewable === 'boolean' ? { renewable: tp.renewable } : {}),
+            ...(tp.anchorKind ? { anchorKind: tp.anchorKind } : {}),
+            ...(Array.isArray(tp.expiryByConcession) && tp.expiryByConcession.length > 0
+                ? { expiryByConcession: tp.expiryByConcession }
+                : {}),
+            ...(Array.isArray(tp.supersedes) && tp.supersedes.length > 0
+                ? { supersedes: tp.supersedes }
+                : {}),
+            ...(Array.isArray(tp.temporalConflicts) && tp.temporalConflicts.length > 0
+                ? { temporalConflicts: tp.temporalConflicts }
+                : {}),
             ...(cleanString(tp.notaryOrRegistryRef)
                 ? { notaryOrRegistryRef: cleanString(tp.notaryOrRegistryRef) }
                 : {}),
@@ -372,7 +386,7 @@ export function consolidateCorePillars(
             closureRes || explicitClosureExp || closureResDate || closureUsefulLife !== null
                 ? deriveInstrumentExpiryDate({
                       explicitExpiryDate: explicitClosureExp,
-                      resolutionDate: closureResDate || resDate,
+                      resolutionDate: closureResDate,
                       usefulLifeYears: closureUsefulLife,
                   })
                 : { expiryDate: null, expiryBasis: 'UNVERIFIED' as const };
@@ -414,12 +428,65 @@ export function consolidateCorePillars(
             }
         }
         if (Array.isArray(p4Digest?.amendments) && p4Digest!.amendments.length > 0) {
-            nextSern.amendments = p4Digest!.amendments;
-            nextDigest.amendments = p4Digest!.amendments;
+            const seenAmend = new Set<string>();
+            const mergedAmendments: any[] = [];
+            for (const a of [
+                ...(Array.isArray(existingSern.amendments) ? existingSern.amendments : []),
+                ...(Array.isArray(existingDigest.amendments) ? existingDigest.amendments : []),
+                ...p4Digest!.amendments,
+            ]) {
+                if (!a || typeof a !== 'object') continue;
+                const sig = `${stripAccentsUpper(a.resolutionNumber)}|${stripAccentsUpper(a.resolutionDate)}|${stripAccentsUpper(a.summary)}`;
+                if (seenAmend.has(sig)) continue;
+                seenAmend.add(sig);
+                mergedAmendments.push(a);
+            }
+            nextSern.amendments = mergedAmendments;
+            nextDigest.amendments = mergedAmendments;
         }
         if (Array.isArray(p4Digest?.extensions) && p4Digest!.extensions.length > 0) {
-            nextSern.extensions = p4Digest!.extensions;
-            nextDigest.extensions = p4Digest!.extensions;
+            const seenExt = new Set<string>();
+            const mergedExtensions: any[] = [];
+            for (const e of [
+                ...(Array.isArray(existingSern.extensions) ? existingSern.extensions : []),
+                ...(Array.isArray(existingDigest.extensions) ? existingDigest.extensions : []),
+                ...p4Digest!.extensions,
+            ]) {
+                if (!e || typeof e !== 'object') continue;
+                const sig = `${stripAccentsUpper(e.label)}|${stripAccentsUpper(e.extendedUntilDate)}|${stripAccentsUpper(e.resolutionNumber)}`;
+                if (seenExt.has(sig)) continue;
+                seenExt.add(sig);
+                mergedExtensions.push(e);
+            }
+            nextSern.extensions = mergedExtensions;
+            nextDigest.extensions = mergedExtensions;
+        }
+        if (Array.isArray(p4Digest?.expiryByConcession) && p4Digest!.expiryByConcession.length > 0) {
+            const seenExpC = new Set<string>();
+            const mergedExpC: any[] = [];
+            for (const entry of [
+                ...(Array.isArray(existingDigest.expiryByConcession) ? existingDigest.expiryByConcession : []),
+                ...p4Digest!.expiryByConcession,
+            ]) {
+                if (!entry || typeof entry !== 'object') continue;
+                const sig = `${stripAccentsUpper(entry.concessionName)}|${stripAccentsUpper(entry.rolNacionalMinero)}|${stripAccentsUpper(entry.expiryDate)}`;
+                if (seenExpC.has(sig)) continue;
+                seenExpC.add(sig);
+                mergedExpC.push(entry);
+            }
+            nextDigest.expiryByConcession = mergedExpC;
+        }
+        if (typeof p4Digest?.renewable === 'boolean') {
+            nextDigest.renewable = p4Digest.renewable;
+        }
+        if (p4Digest?.anchorKind) {
+            nextDigest.anchorKind = p4Digest.anchorKind;
+        }
+        if (Array.isArray(p4Digest?.supersedes) && p4Digest!.supersedes.length > 0) {
+            nextDigest.supersedes = p4Digest.supersedes;
+        }
+        if (Array.isArray(p4Digest?.temporalConflicts) && p4Digest!.temporalConflicts.length > 0) {
+            nextDigest.temporalConflicts = p4Digest.temporalConflicts;
         }
         const monthlyTpm = cleanPositiveNumber(
             p4Digest?.authorizedMonthlyTpm ?? p4Sern?.authorizedMonthlyTpm
@@ -546,9 +613,7 @@ export function consolidateCorePillars(
             explicitExpiryDate: existingSern.closurePlanExpiryDate ?? existingDigest.closurePlanExpiryDate,
             resolutionDate:
                 existingSern.closurePlanResolutionDate ??
-                existingDigest.closurePlanResolutionDate ??
-                existingSern.resolutionDate ??
-                existingDigest.resolutionDate,
+                existingDigest.closurePlanResolutionDate,
             usefulLifeYears:
                 existingSern.closurePlanUsefulLifeYears ?? existingDigest.closurePlanUsefulLifeYears,
         });
@@ -896,25 +961,40 @@ export function consolidateCorePillars(
                   explicitExpiryDate: null,
                   resolutionDate:
                       mergedSern.closurePlanResolutionDate ??
-                      mergedDigest.closurePlanResolutionDate ??
-                      mergedSern.resolutionDate ??
-                      mergedDigest.resolutionDate,
+                      mergedDigest.closurePlanResolutionDate,
                   usefulLifeYears:
                       mergedSern.closurePlanUsefulLifeYears ?? mergedDigest.closurePlanUsefulLifeYears,
               }).expiryDate
             : null);
 
+    // También considerar el mínimo entre vencimientos por pertenencia (`expiryByConcession[]`)
+    let earliestConcessionExpiry: string | null = null;
+    if (Array.isArray(mergedDigest.expiryByConcession)) {
+        for (const c of mergedDigest.expiryByConcession) {
+            if (c?.expiryDate) {
+                earliestConcessionExpiry = computeEffectiveLegalExpiryDate(
+                    earliestConcessionExpiry,
+                    String(c.expiryDate)
+                );
+            }
+        }
+    }
+
     const thirdPartyContractFinal =
         mergedTenure.thirdPartyContract && typeof mergedTenure.thirdPartyContract === 'object'
             ? (mergedTenure.thirdPartyContract as Record<string, any>)
             : null;
+    // Conservador: si existe endDate explícito, no ocultarlo silenciosamente aunque isIndefinite === true
     const contractEndIso =
-        thirdPartyContractFinal && thirdPartyContractFinal.isIndefinite !== true
+        thirdPartyContractFinal
             ? cleanString(thirdPartyContractFinal.endDate) || null
             : null;
 
     const effectiveLegalExpiryDate = computeEffectiveLegalExpiryDate(
-        computeEffectiveLegalExpiryDate(instExpiryIso, closureExpiryIso),
+        computeEffectiveLegalExpiryDate(
+            computeEffectiveLegalExpiryDate(instExpiryIso, earliestConcessionExpiry),
+            closureExpiryIso
+        ),
         contractEndIso
     );
 

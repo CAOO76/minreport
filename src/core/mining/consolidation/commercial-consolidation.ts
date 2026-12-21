@@ -187,6 +187,7 @@ export function consolidateCommercialAndOfftake(
     };
 
     const extractDigestExpiryIsoSafe = (d: Record<string, any>): string | null => {
+        const candidates: string[] = [];
         for (const cand of [
             d.effectiveTo,
             d.contractEndDate,
@@ -196,18 +197,30 @@ export function consolidateCommercialAndOfftake(
             d.effectiveDates?.endsAt,
         ]) {
             const iso = parseChileanDateToIso(cand);
-            if (iso) return iso;
+            if (iso) candidates.push(iso);
+        }
+        if (Array.isArray(d.expiryByConcession)) {
+            for (const entry of d.expiryByConcession) {
+                const iso = parseChileanDateToIso(entry?.expiryDate);
+                if (iso) candidates.push(iso);
+            }
         }
         if (Array.isArray(d.extractedDeadlines)) {
             for (const dl of d.extractedDeadlines) {
                 const text = stripAccentsUpper(`${dl?.label || ''} ${dl?.consequence || ''}`);
                 if (/(VENCIM|EXPIR|TERMIN|FIN\s+DE\s+CONTRATO)/.test(text)) {
                     const iso = parseChileanDateToIso(dl?.dueDate);
-                    if (iso) return iso;
+                    if (iso) candidates.push(iso);
                 }
             }
         }
-        return null;
+        if (candidates.length === 0) return null;
+        // Tomar el mínimo (más restrictivo) entre todas las fechas de vencimiento detectadas
+        let earliest = candidates[0];
+        for (let i = 1; i < candidates.length; i++) {
+            if (candidates[i] < earliest) earliest = candidates[i];
+        }
+        return earliest;
     };
 
     const todayIsoUtc = new Date(nowMs).toISOString().slice(0, 10);

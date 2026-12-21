@@ -4,7 +4,7 @@ import type {
     PillarFinding,
     PillarFindingsBucketKey,
 } from '../../../../contracts/mining-projects.contracts';
-import { resolveAlertTargetTab, type FaenaTab } from '../faenasFormTypes';
+import { isConflictFindingKind, resolveAlertTargetTab, type FaenaTab } from '../faenasFormTypes';
 
 export type ShellTab =
     | 'OVERVIEW'
@@ -126,7 +126,7 @@ export function computeTabIndicatorStatus(params: {
                 f.blockingOperation ||
                 f.severity === 'CRITICAL' ||
                 f.kind === 'MISSING_CRITICAL' ||
-                f.kind === 'CONFLICT_CROSS_PILLAR'
+                isConflictFindingKind(f.kind)
         ) ||
         tabAlerts.some((a) => a.blocking === true || a.severity === 'CRITICAL');
     if (hasException) return 'exception';

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { MediaAccessTier } from '../../../contracts/media.contracts';
 import {
+    ConcessionExpiryEntrySchema,
     ContractEffectiveDatesSchema,
     ContractObligationPartySchema,
     DynamicContractDeliverableSchema,
@@ -17,7 +18,11 @@ import {
     ExpiryBasisSchema,
     InstrumentAmendmentSchema,
     InstrumentExtensionSchema,
+    SupersedeRecordSchema,
+    TemporalAnchorKindSchema,
+    TemporalConflictSchema,
     type CdvFreshnessStatus,
+    type ConcessionExpiryEntry,
     type DynamicContractDigest,
     type DynamicContractFact,
     type DynamicCrossCheckFlag,
@@ -31,6 +36,9 @@ import {
     type MiningTenure,
     type MiningTenureEvaluationFlag,
     type PillarFinding,
+    type SupersedeRecord,
+    type TemporalAnchorKind,
+    type TemporalConflict,
 } from '../../../contracts/mining-projects.contracts';
 import { isPrivateEconomicSection, isPrivateEconomicText } from './privacy';
 import {
@@ -417,6 +425,17 @@ function sanitizeThirdPartyContractBlock(
     );
     assignIfDefined(out, 'isIndefinite', isIndefinite);
     assignIfDefined(out, 'relativeTermRule', coerceOptionalString(raw.relativeTermRule, 240));
+    assignIfDefined(out, 'renewable', coerceBooleanValue(raw.renewable));
+    assignIfDefined(out, 'anchorKind', normalizeTemporalAnchorKindEnum(raw.anchorKind));
+    if (Array.isArray(raw.expiryByConcession)) {
+        out.expiryByConcession = sanitizeExpiryByConcessionArray(raw.expiryByConcession, truncatedCollections);
+    }
+    if (Array.isArray(raw.supersedes)) {
+        out.supersedes = sanitizeSupersedesArray(raw.supersedes);
+    }
+    if (Array.isArray(raw.temporalConflicts)) {
+        out.temporalConflicts = sanitizeTemporalConflictsArray(raw.temporalConflicts);
+    }
     assignIfDefined(out, 'notaryOrRegistryRef', coerceOptionalString(raw.notaryOrRegistryRef, 160));
     assignIfDefined(out, 'repertorioNumber', coerceOptionalString(raw.repertorioNumber, 80));
     assignIfDefined(out, 'notarizationDate', sanitizeOptionalDateField(raw.notarizationDate));
@@ -500,6 +519,135 @@ function normalizeExpiryBasisEnum(val: unknown): ExpiryBasis | undefined {
             return norm;
         default:
             return undefined;
+    }
+}
+
+function normalizeTemporalAnchorKindEnum(val: unknown): TemporalAnchorKind | undefined {
+    const norm = stripAccentsUpper(val);
+    if (!norm) return undefined;
+    if (norm === 'NOTIFICATION' || norm === 'RESOLUTION' || norm === 'INSCRIPTION' || norm === 'SIGNING') {
+        return norm;
+    }
+    return undefined;
+}
+
+function sanitizeExpiryByConcessionArray(
+    raw: unknown,
+    truncatedCollections?: string[]
+): Array<Record<string, any>> {
+    if (!Array.isArray(raw)) return [];
+    const out: Array<Record<string, any>> = [];
+    for (const item of raw) {
+        if (!isPlainObjectRecord(item)) continue;
+        const concessionName = coerceOptionalString(item.concessionName ?? item.name, 180);
+        if (!concessionName) continue;
+        if (out.length >= 60) {
+            recordTruncatedCollection(truncatedCollections, 'expiryByConcession');
+            break;
+        }
+        const clean: Record<string, any> = { concessionName };
+        assignIfDefined(clean, 'rolNacionalMinero', coerceOptionalString(item.rolNacionalMinero, 64));
+        assignIfDefined(clean, 'surfaceHa', coerceNumberValue(item.surfaceHa, { nonnegative: true, max: 1_000_000 }));
+        assignIfDefined(clean, 'expiryDate', sanitizeOptionalDateField(item.expiryDate));
+        const sp = coerceNumberValue(item.sourcePage, { integer: true, min: 1 });
+        if (sp !== undefined) clean.sourcePage = sp;
+        out.push(clean);
+    }
+    return out;
+}
+
+function sanitizeSupersedesArray(raw: unknown): Array<Record<string, any>> {
+    if (!Array.isArray(raw)) return [];
+    const out: Array<Record<string, any>> = [];
+    for (const item of raw) {
+        if (!isPlainObjectRecord(item)) continue;
+        const field = coerceOptionalString(item.field, 120);
+        if (!field) continue;
+        if (out.length >= 120) break;
+        const clean: Record<string, any> = {
+            field,
+            previousValue: item.previousValue,
+            newValue: item.newValue,
+        };
+        assignIfDefined(clean, 'previousDate', sanitizeOptionalDateField(item.previousDate));
+        assignIfDefined(clean, 'newDate', sanitizeOptionalDateField(item.newDate));
+        const prevSp = coerceNumberValue(item.previousSourcePage, { integer: true, min: 1 });
+        if (prevSp !== undefined) clean.previousSourcePage = prevSp;
+        const newSp = coerceNumberValue(item.newSourcePage, { integer: true, min: 1 });
+        if (newSp !== undefined) clean.newSourcePage = newSp;
+        assignIfDefined(clean, 'previousExcerpt', coerceOptionalString(item.previousExcerpt, 800));
+        assignIfDefined(clean, 'newExcerpt', coerceOptionalString(item.newExcerpt, 800));
+        assignIfDefined(clean, 'reason', coerceOptionalString(item.reason, 240));
+        out.push(clean);
+    }
+    return out;
+}
+
+function sanitizeTemporalConflictCandidate(raw: unknown): Record<string, any> | null {
+    if (!isPlainObjectRecord(raw)) return null;
+    const out: Record<string, any> = {};
+    out.value =
+        raw.value === null || raw.value === undefined
+            ? null
+            : coerceOptionalString(raw.value, 500) ?? String(raw.value).slice(0, 500);
+    const eff = normalizeIsoDateString(raw.effectiveDate);
+    out.effectiveDate = eff ?? null;
+    const sp = coerceNumberValue(raw.sourcePage, { integer: true, min: 1 });
+    out.sourcePage = sp ?? null;
+    const sha = coerceOptionalString(raw.casSha256, 128);
+    if (sha) out.casSha256 = sha;
+    const excerpt = coerceOptionalString(raw.verbatimExcerpt, 800);
+    out.verbatimExcerpt = excerpt ?? null;
+    const isAmend = coerceBooleanValue(raw.isAmendment);
+    if (isAmend !== undefined) out.isAmendment = isAmend;
+    return out;
+}
+
+function sanitizeTemporalConflictsArray(raw: unknown): Array<Record<string, any>> {
+    if (!Array.isArray(raw)) return [];
+    const out: Array<Record<string, any>> = [];
+    for (const item of raw) {
+        if (!isPlainObjectRecord(item)) continue;
+        const field = coerceOptionalString(item.field, 120);
+        const reasonRaw = stripAccentsUpper(item.reason);
+        const reason =
+            reasonRaw === 'UNDATED_AMENDMENT' ||
+            reasonRaw === 'DATE_TIE' ||
+            reasonRaw === 'INDEFINITE_VS_END_DATE' ||
+            reasonRaw === 'VERIFIER_AMBIGUOUS'
+                ? reasonRaw
+                : 'VERIFIER_AMBIGUOUS';
+        const existing = sanitizeTemporalConflictCandidate(item.existing);
+        const incoming = sanitizeTemporalConflictCandidate(item.incoming);
+        if (!field || !existing || !incoming) continue;
+        if (out.length >= 60) break;
+        const statusRaw = stripAccentsUpper(item.status);
+        out.push({
+            field,
+            reason,
+            existing,
+            incoming,
+            status: statusRaw === 'RESOLVED' ? 'RESOLVED' : 'OPEN',
+        });
+    }
+    return out;
+}
+
+function attachTemporalGraphFields(
+    src: Record<string, any>,
+    out: Record<string, any>,
+    collector?: string[]
+): void {
+    assignIfDefined(out, 'renewable', coerceBooleanValue(src.renewable));
+    assignIfDefined(out, 'anchorKind', normalizeTemporalAnchorKindEnum(src.anchorKind));
+    if (Array.isArray(src.expiryByConcession) && src.expiryByConcession.length > 0) {
+        out.expiryByConcession = sanitizeExpiryByConcessionArray(src.expiryByConcession, collector);
+    }
+    if (Array.isArray(src.supersedes) && src.supersedes.length > 0) {
+        out.supersedes = sanitizeSupersedesArray(src.supersedes);
+    }
+    if (Array.isArray(src.temporalConflicts) && src.temporalConflicts.length > 0) {
+        out.temporalConflicts = sanitizeTemporalConflictsArray(src.temporalConflicts);
     }
 }
 
@@ -1167,6 +1315,7 @@ export function sanitizeMiningExtractionRawPayload(
         out.extractedDeadlines = sanitizeExtractedDeadlinesArray(src.extractedDeadlines, 50, collector, 'extractedDeadlines');
         assignIfDefined(out, 'locationHints', sanitizeLocationHintsRecord(src.locationHints, collector));
         out.structuredProposal = sanitizeStructuredProposalRecord(src.structuredProposal, collector);
+        attachTemporalGraphFields(src, out, collector);
         if (collector.length > 0) out.truncatedCollections = Array.from(new Set(collector));
         return out;
     }
@@ -1200,6 +1349,7 @@ export function sanitizeMiningExtractionRawPayload(
         out.privateEconomicFacts = sanitizeDynamicFactsArray(src.privateEconomicFacts, 100, collector, 'privateEconomicFacts');
         out.extractedDeadlines = sanitizeExtractedDeadlinesArray(src.extractedDeadlines, 80, collector, 'extractedDeadlines');
         assignIfDefined(out, 'locationHints', sanitizeLocationHintsRecord(src.locationHints, collector));
+        attachTemporalGraphFields(src, out, collector);
         if (collector.length > 0) out.truncatedCollections = Array.from(new Set(collector));
         return out;
     }
@@ -1278,6 +1428,7 @@ export function sanitizeMiningExtractionRawPayload(
         out.criticalFacts = sanitizeDynamicFactsArray(src.criticalFacts, 180, collector, 'criticalFacts');
         out.extractedDeadlines = sanitizeExtractedDeadlinesArray(src.extractedDeadlines, 100, collector, 'extractedDeadlines');
         assignIfDefined(out, 'locationHints', sanitizeLocationHintsRecord(src.locationHints, collector));
+        attachTemporalGraphFields(src, out, collector);
         if (collector.length > 0) out.truncatedCollections = Array.from(new Set(collector));
         return out;
     }
@@ -1366,6 +1517,7 @@ export function sanitizeMiningExtractionRawPayload(
     out.extractedDeadlines = sanitizeExtractedDeadlinesArray(src.extractedDeadlines, 100, collector, 'extractedDeadlines');
     out.aiCrossCheckFlags = sanitizeCrossCheckFlagsArray(src.aiCrossCheckFlags, 40, collector, 'aiCrossCheckFlags');
     assignIfDefined(out, 'locationHints', sanitizeLocationHintsRecord(src.locationHints, collector));
+    attachTemporalGraphFields(src, out, collector);
     if (collector.length > 0) out.truncatedCollections = Array.from(new Set(collector));
     return out;
 }
@@ -1437,6 +1589,11 @@ const LegalStructuredExtractionAiBaseSchema = z.object({
     additionalFacts: z.array(DynamicContractFactSchema).max(120).default([]),
     extractedDeadlines: z.array(DynamicExtractedDeadlineSchema).max(50).default([]),
     locationHints: ExtractedLocationHintsSchema.optional(),
+    renewable: z.boolean().optional(),
+    anchorKind: TemporalAnchorKindSchema.optional(),
+    expiryByConcession: z.array(ConcessionExpiryEntrySchema).max(60).optional(),
+    supersedes: z.array(SupersedeRecordSchema).max(120).optional(),
+    temporalConflicts: z.array(TemporalConflictSchema).max(60).optional(),
     truncatedCollections: z.array(z.string()).optional(),
     structuredProposal: z
         .object({
@@ -1512,6 +1669,11 @@ const P1CdvOnlyAiBaseSchema = z.object({
     additionalFacts: z.array(DynamicContractFactSchema).max(120).default([]),
     extractedDeadlines: z.array(DynamicExtractedDeadlineSchema).max(50).default([]),
     locationHints: ExtractedLocationHintsSchema.optional(),
+    renewable: z.boolean().optional(),
+    anchorKind: TemporalAnchorKindSchema.optional(),
+    expiryByConcession: z.array(ConcessionExpiryEntrySchema).max(60).optional(),
+    supersedes: z.array(SupersedeRecordSchema).max(120).optional(),
+    temporalConflicts: z.array(TemporalConflictSchema).max(60).optional(),
     truncatedCollections: z.array(z.string()).optional(),
     structuredProposal: P1CdvOnlyStructuredProposalSchema.optional().default({}),
 });
@@ -1543,6 +1705,11 @@ const P2TgrOnlyAiBaseSchema = z.object({
     additionalFacts: z.array(DynamicContractFactSchema).max(120).default([]),
     extractedDeadlines: z.array(DynamicExtractedDeadlineSchema).max(50).default([]),
     locationHints: ExtractedLocationHintsSchema.optional(),
+    renewable: z.boolean().optional(),
+    anchorKind: TemporalAnchorKindSchema.optional(),
+    expiryByConcession: z.array(ConcessionExpiryEntrySchema).max(60).optional(),
+    supersedes: z.array(SupersedeRecordSchema).max(120).optional(),
+    temporalConflicts: z.array(TemporalConflictSchema).max(60).optional(),
     truncatedCollections: z.array(z.string()).optional(),
     structuredProposal: P2TgrOnlyStructuredProposalSchema.optional().default({}),
 });
@@ -1574,6 +1741,11 @@ const HybridThirdPartyAiBaseSchema = z.object({
     endDate: z.string().trim().nullable().optional(),
     isIndefinite: z.boolean().optional().default(false),
     relativeTermRule: z.string().trim().max(240).optional(),
+    renewable: z.boolean().optional(),
+    anchorKind: TemporalAnchorKindSchema.optional(),
+    expiryByConcession: z.array(ConcessionExpiryEntrySchema).max(60).optional(),
+    supersedes: z.array(SupersedeRecordSchema).max(120).optional(),
+    temporalConflicts: z.array(TemporalConflictSchema).max(60).optional(),
     notaryOrRegistryRef: z.string().trim().max(160).optional(),
     repertorioNumber: z.string().trim().max(80).optional(),
     notarizationDate: z.string().trim().nullable().optional(),
@@ -1624,6 +1796,11 @@ const HybridInstrumentAiBaseSchema = z.object({
     expiryBasis: ExpiryBasisSchema.optional(),
     amendments: z.array(InstrumentAmendmentSchema).max(60).optional(),
     extensions: z.array(InstrumentExtensionSchema).max(60).optional(),
+    renewable: z.boolean().optional(),
+    anchorKind: TemporalAnchorKindSchema.optional(),
+    expiryByConcession: z.array(ConcessionExpiryEntrySchema).max(60).optional(),
+    supersedes: z.array(SupersedeRecordSchema).max(120).optional(),
+    temporalConflicts: z.array(TemporalConflictSchema).max(60).optional(),
     elevationM: z.number().finite().min(-1000).max(12000).nullable().optional(),
     siteCommuneDeclared: z.string().trim().max(100).nullable().optional(),
     concessionVerticesUtm: z.array(UtmVertexHintSchema).max(120).optional().default([]),
@@ -1671,6 +1848,11 @@ const EnamiDocumentAiBaseSchema = z.object({
     privateEconomicFacts: z.array(DynamicContractFactSchema).max(120).optional().default([]),
     extractedDeadlines: z.array(DynamicExtractedDeadlineSchema).max(100).default([]),
     aiCrossCheckFlags: z.array(DynamicCrossCheckFlagSchema).max(40).optional().default([]),
+    renewable: z.boolean().optional(),
+    anchorKind: TemporalAnchorKindSchema.optional(),
+    expiryByConcession: z.array(ConcessionExpiryEntrySchema).max(60).optional(),
+    supersedes: z.array(SupersedeRecordSchema).max(120).optional(),
+    temporalConflicts: z.array(TemporalConflictSchema).max(60).optional(),
     documentSummary: z.string().trim().max(4000).optional(),
     locationHints: ExtractedLocationHintsSchema.optional(),
     truncatedCollections: z.array(z.string()).optional(),
@@ -1716,6 +1898,7 @@ function sanitizeBuyerContractAdaptiveRawPayload(
     out.privateEconomicFacts = sanitizeDynamicFactsArray(src.privateEconomicFacts, 120, collector, 'privateEconomicFacts');
     out.aiCrossCheckFlags = sanitizeCrossCheckFlagsArray(src.aiCrossCheckFlags, 40, collector, 'aiCrossCheckFlags');
     assignIfDefined(out, 'locationHints', sanitizeLocationHintsRecord(src.locationHints, collector));
+    attachTemporalGraphFields(src, out, collector);
     if (collector.length > 0) out.truncatedCollections = Array.from(new Set(collector));
     return out;
 }
@@ -1742,6 +1925,11 @@ const BuyerContractAdaptiveAiBaseSchema = z.object({
     criticalFacts: z.array(DynamicContractFactSchema).max(200).default([]),
     privateEconomicFacts: z.array(DynamicContractFactSchema).max(120).optional().default([]),
     aiCrossCheckFlags: z.array(DynamicCrossCheckFlagSchema).max(40).optional().default([]),
+    renewable: z.boolean().optional(),
+    anchorKind: TemporalAnchorKindSchema.optional(),
+    expiryByConcession: z.array(ConcessionExpiryEntrySchema).max(60).optional(),
+    supersedes: z.array(SupersedeRecordSchema).max(120).optional(),
+    temporalConflicts: z.array(TemporalConflictSchema).max(60).optional(),
     locationHints: ExtractedLocationHintsSchema.optional(),
     truncatedCollections: z.array(z.string()).optional(),
 });
@@ -1765,6 +1953,11 @@ const ClarificationDocumentAiBaseSchema = z.object({
     surfaceHa: z.number().nonnegative().max(1_000_000).nullable().optional(),
     proposedFields: z.array(LegalProposedFieldSchema).max(160).default([]),
     extractedDeadlines: z.array(DynamicExtractedDeadlineSchema).max(40).default([]),
+    renewable: z.boolean().optional(),
+    anchorKind: TemporalAnchorKindSchema.optional(),
+    expiryByConcession: z.array(ConcessionExpiryEntrySchema).max(60).optional(),
+    supersedes: z.array(SupersedeRecordSchema).max(120).optional(),
+    temporalConflicts: z.array(TemporalConflictSchema).max(60).optional(),
     truncatedCollections: z.array(z.string()).optional(),
 });
 
@@ -1845,6 +2038,11 @@ export interface MiningDocumentExtractionResult {
     extractedDeadlines: DynamicExtractedDeadline[];
     crossCheckFlags: DynamicCrossCheckFlag[];
     findings?: PillarFinding[];
+    supersedes?: SupersedeRecord[];
+    temporalConflicts?: TemporalConflict[];
+    expiryByConcession?: ConcessionExpiryEntry[];
+    renewable?: boolean;
+    anchorKind?: TemporalAnchorKind;
     truncatedCollections?: string[];
     windowStats?: WindowExecutionStats;
     casMetadata: {

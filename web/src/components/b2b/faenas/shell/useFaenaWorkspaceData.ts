@@ -14,7 +14,11 @@ import type {
     PillarFinding,
     UpdateMiningProjectPayload,
 } from '../../../../contracts/mining-projects.contracts';
-import type { GeneralFormState, PendingStepUpAction } from '../faenasFormTypes';
+import {
+    isConflictFindingKind,
+    type GeneralFormState,
+    type PendingStepUpAction,
+} from '../faenasFormTypes';
 import { FaenaConsolidationSummary } from './FaenaConsolidationSummary';
 import type { ShellTab } from './shellTypes';
 
@@ -284,7 +288,7 @@ export function useFaenaWorkspaceData(params: UseFaenaWorkspaceDataParams) {
                 (f) =>
                     !f.blockingOperation &&
                     (f.kind === 'MISSING_CRITICAL' ||
-                        f.kind === 'CONFLICT_CROSS_PILLAR' ||
+                        isConflictFindingKind(f.kind) ||
                         f.severity === 'CRITICAL')
             );
 
