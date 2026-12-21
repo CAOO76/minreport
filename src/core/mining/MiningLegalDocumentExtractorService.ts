@@ -29,7 +29,6 @@ import {
 import {
     BuyerContractAdaptiveAiSchema,
     ClarificationDocumentAiSchema,
-    DynamicOfftakeAiSchema,
     EnamiDocumentAiSchema,
     HybridInstrumentAiSchema,
     HybridThirdPartyAiSchema,
@@ -64,7 +63,6 @@ import * as wgs84ProjectionModule from '../geo/wgs84UtmProjection';
 export {
     BuyerContractAdaptiveAiSchema,
     ClarificationDocumentAiSchema,
-    DynamicOfftakeAiSchema,
     EnamiDocumentAiSchema,
     HybridInstrumentAiSchema,
     HybridThirdPartyAiSchema,

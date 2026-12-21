@@ -8,7 +8,7 @@
  * - Normalización determinista de decimales chilenos vs separadores de miles.
  */
 
-export type ChileanExpiryBasis =
+type ChileanExpiryBasis =
     | 'EXPLICIT_DATE'
     | 'COMPUTED_FROM_USEFUL_LIFE'
     | 'RELATIVE_FROM_NOTIFICATION'
@@ -119,7 +119,7 @@ function stripAccentsLower(input: string): string {
         .toLowerCase();
 }
 
-export function isLeapYear(year: number): boolean {
+function isLeapYear(year: number): boolean {
     return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
 }
 

@@ -27,7 +27,7 @@ import {
     stripCurrencySymbolsForNumeric,
 } from './shared';
 
-export type TgrDocSubtype = 'CERTIFICADO_PAGO' | 'COMPROBANTE_TRANSACCION';
+type TgrDocSubtype = 'CERTIFICADO_PAGO' | 'COMPROBANTE_TRANSACCION';
 
 /**
  * Detecta determinísticamente si un texto TGR corresponde a:
@@ -711,7 +711,7 @@ function enrichCertificadoPago(
  *   absoluta, `93` Sanción Art. 149, `94` Total pagado, `Nro. certificado`, `Fecha pago`, `Ident. transacción`).
  * - Aplica años bisiestos reales (29 de febrero) vía `daysInMonth`.
  */
-export function normalizeTgrSlotHint(raw?: string | null): TgrDocSubtype | undefined {
+function normalizeTgrSlotHint(raw?: string | null): TgrDocSubtype | undefined {
     const up = stripAccentsUpper(raw);
     if (!up) return undefined;
     if (up === 'CERTIFICADO_PAGO' || up === 'P2_TGR_CERT' || up.includes('CERTIFICADO')) {

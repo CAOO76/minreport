@@ -20,7 +20,7 @@ export type PillarId =
     | 'P7_COMPRADORES'
     | 'P8_CONSOLIDATION';
 
-export const PILLAR_ID_ALIASES: Record<string, PillarId> = {
+const PILLAR_ID_ALIASES: Record<string, PillarId> = {
     P1: 'P1_CDV',
     P1_CDV: 'P1_CDV',
     P2: 'P2_TGR',

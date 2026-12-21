@@ -5,14 +5,12 @@ import { getApiUrl } from '../utils/network';
 import { mediaDigestorClient } from '../core/media/MediaDigestorClient';
 import type { DigestedMediaDescriptor, MediaAccessTier } from '../contracts/media.contracts';
 import {
-    AssignProjectManagerSchema,
     type ClarificationDocument,
     type ClarificationResolutionStatus,
     CommitHitlDocumentPayloadSchema,
     ComplianceAlertSchema,
     CorporateKycLevel1Schema,
     CreateDraftProjectPayloadSchema,
-    CreateMiningProjectPayloadSchema,
     CreateSiteGisFeaturePayloadSchema,
     DeleteSiteGisFeaturePayloadSchema,
     DynamicContractDigestSchema,
@@ -28,11 +26,9 @@ import {
     KmzGeometrySummarySchema,
     MiningProjectProfileSchema,
     MiningTenureSchema,
-    OnboardingAuditPayloadSchema,
     OperationalTopologySchema,
     OwnershipMatchResultSchema,
     PillarExtractionRecordSchema,
-    ProjectOnboardingCommitPayloadSchema,
     ReprocessCasResponseSchema,
     SiteDailyAuditRecordSchema,
     SiteEnvironmentalOperationsSnapshotSchema,
@@ -46,16 +42,13 @@ import {
     UpdateB2BAccountProfilePayloadSchema,
     UpdateCorporateKycPayloadSchema,
     UpdateMiningProjectPayloadSchema,
-    UpdateSiteGisFeaturePayloadSchema,
     UpgradeTopologySchema,
     UpsertMiningTenurePayloadSchema,
-    type AssignProjectManagerPayload,
     type CdvFreshnessStatus,
     type CommitHitlDocumentPayload,
     type ComplianceAlert,
     type CorporateKycLevel1,
     type CreateDraftProjectPayload,
-    type CreateMiningProjectPayload,
     type CreateSiteGisFeaturePayload,
     type DeleteSiteGisFeaturePayload,
     type DocumentSlotHint,
@@ -79,14 +72,11 @@ import {
     type MiningProjectProfile,
     type MiningTenure,
     type OfftakeSummary,
-    type OnboardingAuditPayload,
     type OperationalEligibility,
     type OperationalTopology,
     type OwnershipMatchResult,
     type PillarExtractionRecord,
     type ProjectAlertsSummary,
-    type ProjectOnboardingCommitPayload,
-    type RemediationTab,
     type ReprocessCasDocumentOutcome,
     type ReprocessCasResponse,
     type SiteDailyAuditRecord,
@@ -103,7 +93,6 @@ import {
     type UpdateB2BAccountProfilePayload,
     type UpdateCorporateKycPayload,
     type UpdateMiningProjectPayload,
-    type UpdateSiteGisFeaturePayload,
     type UpgradeTopologyPayload,
     type UpsertMiningTenurePayload,
 } from '../contracts/mining-projects.contracts';
@@ -113,7 +102,6 @@ export type {
     ClarificationResolutionStatus,
     CreateDraftProjectPayload,
     DocumentSlotHint,
-    OnboardingAuditPayload,
     PillarExtractionRecord,
     ReprocessCasDocumentOutcome,
     ReprocessCasResponse,
@@ -431,16 +419,6 @@ export interface ReprocessProjectCasResult extends ReprocessCasResponse {
     fieldProvenance?: Record<string, FieldProvenanceEntry>;
 }
 
-export interface DeleteProjectDocumentResponse {
-    success: boolean;
-    deletedDocumentId: string;
-    project: MiningProjectProfile;
-    tenures: MiningTenure[];
-    legalDocuments?: MiningProjectDetailResponse['legalDocuments'];
-    complianceAlerts: ComplianceAlert[];
-    pillarExtractions?: PillarExtractionRecord[];
-}
-
 export interface TgrPatentStructuredProposal {
     documentSubtype?: TgrDocumentSubtype;
     certificateNumber?: string;
@@ -599,52 +577,6 @@ export interface DocumentExtractionPreviewResponse {
     preliminaryAlerts: PreliminaryComplianceAlert[];
     preliminaryAlertsSummary?: ProjectAlertsSummary | null;
     clarificationProposal?: ClarificationExtractionProposal | null;
-}
-
-export interface OnboardingAuditAlertItem {
-    alertId: string;
-    tenantId?: string;
-    projectId?: string;
-    category: string;
-    ruleCode: string;
-    alertCode?: string;
-    severity: 'NOMINAL' | 'ATTENTION' | 'CRITICAL';
-    blocking?: boolean;
-    remediationTab?: RemediationTab;
-    title: string;
-    summary?: string;
-    dueDate?: string | null;
-    daysRemaining?: number | null;
-    status?: string;
-    sourceRef?: string;
-    sourceEntityId?: string;
-    suggestedClarificationDoc?: string;
-    metadata?: Record<string, unknown>;
-}
-
-export interface OnboardingAuditResponse {
-    success: boolean;
-    alerts: OnboardingAuditAlertItem[];
-    globalGaps: OnboardingAuditAlertItem[];
-    crossDocumentConflicts: OnboardingAuditAlertItem[];
-    resolvedByClarification: string[];
-    alertsSummary?: ProjectAlertsSummary | null;
-    operationalEligibility?: OperationalEligibility;
-}
-
-export interface ProjectOnboardingCommitResponse {
-    success: boolean;
-    project: MiningProjectProfile;
-    tenure?: MiningTenure | null;
-    alertsSummary?: ProjectAlertsSummary | null;
-    geoIntelligence?: SiteGeoIntelligence | null;
-    stepUpChallengeId?: string;
-}
-
-export interface Google3DTilesStatusResponse {
-    configured: boolean;
-    provider: 'GOOGLE_PHOTOREALISTIC_3D_TILES';
-    fallbackMode: 'SOVEREIGN_TERRAIN_3D';
 }
 
 export interface LegalPdfCasUploadResult {
@@ -1185,62 +1117,6 @@ export const b2bProjectsService = {
         };
     },
 
-    async deleteProjectDocument(
-        projectId: string,
-        documentId: string,
-        accountId?: string
-    ): Promise<DeleteProjectDocumentResponse> {
-        const raw = await requestJson<any>(
-            `/api/b2b/projects/${encodeURIComponent(projectId)}/documents/${encodeURIComponent(documentId)}`,
-            {
-                method: 'DELETE',
-                accountId,
-            }
-        );
-        if (!raw?.project) {
-            throw createCodedError('b2b_errors.invalid_response', 'INVALID_RESPONSE');
-        }
-        const parsedProject = MiningProjectProfileSchema.safeParse(raw.project);
-        return {
-            success: Boolean(raw.success ?? true),
-            deletedDocumentId: String(raw.deletedDocumentId || documentId),
-            project: parsedProject.success ? parsedProject.data : raw.project,
-            tenures: parseArrayItemsWithSchema(raw.tenures, MiningTenureSchema),
-            legalDocuments: Array.isArray(raw.legalDocuments) ? raw.legalDocuments : [],
-            complianceAlerts: parseArrayItemsWithSchema(
-                raw.complianceAlerts ?? raw.alerts ?? [],
-                ComplianceAlertSchema
-            ),
-            pillarExtractions: parseArrayItemsWithSchema(
-                raw.pillarExtractions,
-                PillarExtractionRecordSchema
-            ),
-        };
-    },
-
-    async createProject(
-        payload: CreateMiningProjectPayload,
-        accountId?: string
-    ): Promise<{ success: boolean; project: MiningProjectProfile }> {
-        const validated = validateStepUpOutboundPayload(CreateMiningProjectPayloadSchema, payload);
-        const res = await requestJson<{ success: boolean; project: MiningProjectProfile }>(
-            '/api/b2b/projects',
-            {
-                method: 'POST',
-                accountId,
-                body: validated,
-            }
-        );
-        if (!res?.project) {
-            throw createCodedError('b2b_errors.invalid_response', 'INVALID_RESPONSE');
-        }
-        const parsedProject = MiningProjectProfileSchema.safeParse(res.project);
-        return {
-            ...res,
-            project: parsedProject.success ? parsedProject.data : res.project,
-        };
-    },
-
     async getProjectDetail(
         projectId: string,
         accountId?: string
@@ -1412,71 +1288,6 @@ export const b2bProjectsService = {
         };
     },
 
-    async auditProjectOnboarding(
-        payload: OnboardingAuditPayload,
-        accountId?: string
-    ): Promise<OnboardingAuditResponse> {
-        const validated = parseOutboundPayload(OnboardingAuditPayloadSchema, payload);
-        const res = await requestJson<Partial<OnboardingAuditResponse>>(
-            '/api/b2b/projects/onboarding-audit',
-            {
-                method: 'POST',
-                accountId,
-                body: validated,
-            }
-        );
-        if (!res || typeof res !== 'object') {
-            throw createCodedError('b2b_errors.invalid_response', 'INVALID_RESPONSE');
-        }
-        return {
-            success: Boolean(res.success ?? true),
-            alerts: Array.isArray(res.alerts) ? res.alerts : [],
-            globalGaps: Array.isArray(res.globalGaps) ? res.globalGaps : [],
-            crossDocumentConflicts: Array.isArray(res.crossDocumentConflicts)
-                ? res.crossDocumentConflicts
-                : [],
-            resolvedByClarification: Array.isArray(res.resolvedByClarification)
-                ? res.resolvedByClarification
-                : [],
-            alertsSummary: res.alertsSummary ?? null,
-            operationalEligibility:
-                res.operationalEligibility ?? res.alertsSummary?.operationalEligibility,
-        };
-    },
-
-    async commitProjectOnboarding(
-        payload: ProjectOnboardingCommitPayload,
-        accountId?: string
-    ): Promise<ProjectOnboardingCommitResponse> {
-        const validated = validateStepUpOutboundPayload(ProjectOnboardingCommitPayloadSchema, payload);
-        const res = await requestJson<ProjectOnboardingCommitResponse>(
-            '/api/b2b/projects/onboarding-commit',
-            {
-                method: 'POST',
-                accountId,
-                body: validated,
-            }
-        );
-        if (!res?.project) {
-            throw createCodedError('b2b_errors.invalid_response', 'INVALID_RESPONSE');
-        }
-        const parsedProject = MiningProjectProfileSchema.safeParse(res.project);
-        const parsedTenure = res.tenure ? MiningTenureSchema.safeParse(res.tenure) : null;
-        const parsedIntel = res.geoIntelligence
-            ? SiteGeoIntelligenceSchema.safeParse(res.geoIntelligence)
-            : null;
-        return {
-            ...res,
-            project: parsedProject.success ? parsedProject.data : res.project,
-            tenure: parsedTenure ? (parsedTenure.success ? parsedTenure.data : res.tenure) : null,
-            geoIntelligence: parsedIntel
-                ? parsedIntel.success
-                    ? parsedIntel.data
-                    : res.geoIntelligence
-                : null,
-        };
-    },
-
     async uploadEnamiPdf(
         projectId: string,
         file: File,
@@ -1579,22 +1390,6 @@ export const b2bProjectsService = {
                 ? { tenure: parsedTenure.success ? parsedTenure.data : res.tenure }
                 : {}),
         };
-    },
-
-    async commitDocumentHitl(
-        projectId: string,
-        payload: CommitHitlDocumentExtendedPayload,
-        accountId?: string
-    ): Promise<CommitHitlDocumentResponse> {
-        return this.commitHitlDocument(projectId, payload, accountId);
-    },
-
-    async commitHitl(
-        projectId: string,
-        payload: CommitHitlDocumentExtendedPayload,
-        accountId?: string
-    ): Promise<CommitHitlDocumentResponse> {
-        return this.commitHitlDocument(projectId, payload, accountId);
     },
 
     async updateProjectLocation(
@@ -1703,19 +1498,18 @@ export const b2bProjectsService = {
         };
     },
 
-    exportProjectKmzUrl(projectId: string): string {
-        return getApiUrl(`/api/b2b/projects/${encodeURIComponent(projectId)}/location/kmz/export`);
-    },
-
     async downloadProjectKmz(
         projectId: string,
         options: { accountId?: string } = {}
     ): Promise<{ blob: Blob; filename: string }> {
         const headers = await getAuthHeaders(options.accountId, false);
-        const res = await fetch(this.exportProjectKmzUrl(projectId), {
-            method: 'GET',
-            headers,
-        });
+        const res = await fetch(
+            getApiUrl(`/api/b2b/projects/${encodeURIComponent(projectId)}/location/kmz/export`),
+            {
+                method: 'GET',
+                headers,
+            }
+        );
         if (!res.ok) {
             const errJson = await res.json().catch(() => ({}));
             const err = new Error(
@@ -1730,47 +1524,6 @@ export const b2bProjectsService = {
         const match = disposition.match(/filename\*?=(?:UTF-8'')?["']?([^"';\n]+)["']?/i);
         const filename = match?.[1] ? decodeURIComponent(match[1]) : `minreport_${projectId}.kmz`;
         return { blob, filename };
-    },
-
-    async get3DTilesStatus(accountId?: string): Promise<Google3DTilesStatusResponse> {
-        const res = await requestJson<Google3DTilesStatusResponse>('/api/geo/3dtiles/status', {
-            method: 'GET',
-            accountId,
-        });
-        return {
-            configured: Boolean(res?.configured),
-            provider: 'GOOGLE_PHOTOREALISTIC_3D_TILES',
-            fallbackMode: 'SOVEREIGN_TERRAIN_3D',
-        };
-    },
-
-    async assignProjectManager(
-        projectId: string,
-        payload: AssignProjectManagerPayload,
-        accountId?: string
-    ): Promise<{
-        success: boolean;
-        project?: MiningProjectProfile;
-        effectiveManagerUid?: string | null;
-    }> {
-        const validated = validateStepUpOutboundPayload(AssignProjectManagerSchema, payload);
-        const res = await requestJson<{
-            success: boolean;
-            project?: MiningProjectProfile;
-            effectiveManagerUid?: string | null;
-        }>(`/api/b2b/projects/${encodeURIComponent(projectId)}/assign-manager`, {
-            method: 'POST',
-            accountId,
-            body: validated,
-        });
-        if (res?.project) {
-            const parsedProject = MiningProjectProfileSchema.safeParse(res.project);
-            return {
-                ...res,
-                project: parsedProject.success ? parsedProject.data : res.project,
-            };
-        }
-        return res;
     },
 
     async getEnamiReadiness(
@@ -1826,28 +1579,6 @@ export const b2bProjectsService = {
         if (!res?.snapshot) return null;
         const parsed = SiteEnvironmentalOperationsSnapshotSchema.safeParse(res.snapshot);
         return parsed.success ? parsed.data : res.snapshot;
-    },
-
-    async getLocationHistory(
-        projectId: string,
-        options: { accountId?: string; from?: string; to?: string; limit?: number } = {}
-    ): Promise<{ records: SiteDailyAuditRecord[]; seismicEvents: SiteSeismicEvent[] }> {
-        const params = new URLSearchParams();
-        if (options.from) params.set('from', options.from);
-        if (options.to) params.set('to', options.to);
-        if (options.limit) params.set('limit', String(options.limit));
-        const qs = params.toString() ? `?${params.toString()}` : '';
-        const res = await requestJson<{
-            records?: SiteDailyAuditRecord[];
-            seismicEvents?: SiteSeismicEvent[];
-        }>(`/api/b2b/projects/${encodeURIComponent(projectId)}/location/history${qs}`, {
-            method: 'GET',
-            accountId: options.accountId,
-        });
-        return {
-            records: parseArrayItemsWithSchema(res?.records, SiteDailyAuditRecordSchema),
-            seismicEvents: parseArrayItemsWithSchema(res?.seismicEvents, SiteSeismicEventSchema),
-        };
     },
 
     async getLocationAuditByDate(
@@ -2029,30 +1760,6 @@ export const b2bProjectsService = {
             `/api/b2b/projects/${encodeURIComponent(projectId)}/location/gis-features`,
             {
                 method: 'POST',
-                accountId,
-                body: validated,
-                stepUpPayloadHash,
-            }
-        );
-        if (!res?.feature) {
-            throw createCodedError('b2b_errors.invalid_response', 'INVALID_RESPONSE');
-        }
-        const parsed = SiteGisFeatureSchema.safeParse(res.feature);
-        return parsed.success ? parsed.data : res.feature;
-    },
-
-    async updateProjectGisFeature(
-        projectId: string,
-        featureId: string,
-        payload: UpdateSiteGisFeaturePayload,
-        stepUpPayloadHash?: string,
-        accountId?: string
-    ): Promise<SiteGisFeature> {
-        const validated = parseOutboundPayload(UpdateSiteGisFeaturePayloadSchema, payload);
-        const res = await requestJson<{ ok?: boolean; feature?: SiteGisFeature }>(
-            `/api/b2b/projects/${encodeURIComponent(projectId)}/location/gis-features/${encodeURIComponent(featureId)}`,
-            {
-                method: 'PATCH',
                 accountId,
                 body: validated,
                 stepUpPayloadHash,

@@ -13,11 +13,7 @@ import {
     type DynamicExtractedDeadline,
     type EnamiPadronModality,
     type EvidenceRef,
-    type MiningDocumentCategory,
-    type MiningProjectProfile,
-    type MiningTenure,
 } from '../../../contracts/mining-projects.contracts';
-import type { MediaAccessTier } from '../../../contracts/media.contracts';
 import * as wgs84ProjectionModule from '../../geo/wgs84UtmProjection';
 import { parseChileanUtmString } from '../../geo/wgs84UtmProjection';
 import { type ExtractedPdfPageText } from '../../media/PdfPageExtractor';
@@ -36,11 +32,11 @@ import { z } from 'zod';
  * Constantes de segmentación por ventanas (`pdf-lib`, 10–14 páginas por sub-PDF).
  * Eliminan los truncamientos duros de 40 páginas / 90k caracteres / 8 páginas escaneadas.
  */
-export const SEGMENTED_PDF_WINDOW_PAGES = 12;
+const SEGMENTED_PDF_WINDOW_PAGES = 12;
 export const MAX_INSPECTABLE_PDF_PAGES = 500;
-export const SINGLE_PASS_MAX_PAGES = 12;
+const SINGLE_PASS_MAX_PAGES = 12;
 export const SINGLE_PASS_MAX_SCANNED_PAGES = 8;
-export const SINGLE_PASS_MAX_NATIVE_CHARS = 90_000;
+const SINGLE_PASS_MAX_NATIVE_CHARS = 90_000;
 
 export type MiningExtractionSanitizeMode =
     | 'LEGAL_REGULATORY_KYC'
@@ -52,7 +48,7 @@ export type MiningExtractionSanitizeMode =
 export type PdfPageTextLike = Omit<ExtractedPdfPageText, 'effectiveBodyChars' | 'isVisualFirst'> &
     Partial<Pick<ExtractedPdfPageText, 'effectiveBodyChars' | 'isVisualFirst'>>;
 
-export interface PdfExtractionWindow {
+interface PdfExtractionWindow {
     windowIndex: number;
     totalWindows: number;
     startPage: number; // 1-based inclusive
@@ -64,46 +60,11 @@ export interface PdfExtractionWindow {
     pngFallbackMedia?: InlineMediaPart[];
 }
 
-export interface PillarBaseContext {
-    tenantId: string;
-    projectId?: string;
-    actorUid?: string;
-    accountTaxId?: string | null;
-    project?: Partial<MiningProjectProfile> | null;
-    existingTenures?: Array<Partial<MiningTenure>>;
-    casSha256: string;
-    downloadUrl?: string;
-    originalFilename?: string;
-    originalBytes: number;
-    optimizedBytes: number;
-    savingsPct: number;
-    accessTier?: MediaAccessTier;
-    hintCategory?: MiningDocumentCategory | 'ACLARACION_DOCUMENTAL';
-    harvestVisuals?: boolean;
-}
-
-export interface PillarCasMetadata {
-    casSha256: string;
-    downloadUrl?: string;
-    originalFilename?: string;
-    originalBytes: number;
-    optimizedBytes: number;
-    savingsPct: number;
-    accessTier: MediaAccessTier;
-}
-
-export interface PillarPageStats {
-    totalPages: number;
-    nativeTextPages: number;
-    scannedPagesRendered: number;
-    tokenizedPiiCount: number;
-}
-
 export function isPlainObjectRecord(val: unknown): val is Record<string, any> {
     return typeof val === 'object' && val !== null && !Array.isArray(val);
 }
 
-export function isEmptyRawScalar(val: unknown): boolean {
+function isEmptyRawScalar(val: unknown): boolean {
     return val === undefined || val === null || (typeof val === 'string' && val.trim() === '');
 }
 
@@ -275,16 +236,6 @@ export function computeLeapAwareYearEndFebDate(year: number): string {
     return `${String(year).padStart(4, '0')}-02-${String(febDays).padStart(2, '0')}`;
 }
 
-export function computeAnnualPeriodEndFromStart(periodStartIso: string): string | null {
-    const nextYear = addYearsPreservingLeap(periodStartIso, 1);
-    if (!nextYear) return null;
-    const y = Number(nextYear.slice(0, 4));
-    if (periodStartIso.endsWith('-03-01') && Number.isInteger(y)) {
-        return computeLeapAwareYearEndFebDate(y);
-    }
-    return nextYear;
-}
-
 export function deriveEndDateFromRelativeRule(
     startDateIso: string | null | undefined,
     relativeTermRule: string | null | undefined
@@ -307,19 +258,19 @@ export function clampPageNumber(val: unknown): number {
     return Math.min(2000, n);
 }
 
-export function clampConfidenceValue(val: unknown): number {
+function clampConfidenceValue(val: unknown): number {
     const n = coerceNumberValue(val, { allowThousandsDot: false });
     if (n === undefined) return 0.85;
     return Math.min(1, Math.max(0, n));
 }
 
-export function clampLeadAlertDays(val: unknown): number {
+function clampLeadAlertDays(val: unknown): number {
     const n = coerceNumberValue(val, { integer: true });
     if (n === undefined || n < 1) return 30;
     return Math.min(365, n);
 }
 
-export function normalizeSeverityEnum(val: unknown): 'NOMINAL' | 'ATTENTION' | 'CRITICAL' {
+function normalizeSeverityEnum(val: unknown): 'NOMINAL' | 'ATTENTION' | 'CRITICAL' {
     const norm = stripAccentsUpper(val);
     if (norm.includes('CRITIC') || norm === 'ALTA' || norm === 'HIGH') return 'CRITICAL';
     if (norm.includes('ATENC') || norm.includes('ATTENT') || norm.includes('WARN') || norm.includes('MED')) {
@@ -519,17 +470,6 @@ export function buildEvidenceRef(raw: unknown, fallbackPage: number, fallbackExc
     const sourcePage = clampPageNumber(src.sourcePage ?? fallbackPage);
     const verbatimExcerpt =
         coerceOptionalString(src.verbatimExcerpt ?? fallbackExcerpt, 400) || undefined;
-    return {
-        sourcePage,
-        ...(verbatimExcerpt ? { verbatimExcerpt } : {}),
-    };
-}
-
-export function sanitizeEvidenceRefOnly(raw: unknown, fallbackPage: number = 1, fallbackExcerpt?: string): EvidenceRef | undefined {
-    const src = isPlainObjectRecord(raw) ? raw : {};
-    const sourcePage = clampPageNumber(src.sourcePage ?? fallbackPage);
-    const verbatimExcerpt = coerceOptionalString(src.verbatimExcerpt ?? fallbackExcerpt, 400);
-    if (!verbatimExcerpt && src.sourcePage === undefined) return undefined;
     return {
         sourcePage,
         ...(verbatimExcerpt ? { verbatimExcerpt } : {}),
@@ -1331,7 +1271,7 @@ export function shouldUseSegmentedPdfWindows(
  * Cuando una ventana es `isVisualFirst` (p.ej. trampa de pies de página institucionales
  * SERNAGEOMIN), omite inyectar el texto contaminado para forzar lectura visual pura del PDF.
  */
-export async function buildSegmentedPdfWindows(params: {
+async function buildSegmentedPdfWindows(params: {
     pdfBuffer: Buffer;
     pages: PdfPageTextLike[];
     tokenizer: EphemeralLegalTokenizer;
@@ -1441,7 +1381,7 @@ function mapWindowLocalPageToGlobal(
     return startPage;
 }
 
-export function remapExtractionWindowPages(
+function remapExtractionWindowPages(
     rawObj: Record<string, any>,
     startPage: number,
     endPage: number
@@ -1533,7 +1473,7 @@ function deduplicateObjectsBySignature(arr: any[], keyBuilder: (item: any) => st
     return out;
 }
 
-export function mergeRawObjectsConservatively(objects: Record<string, any>[]): Record<string, any> {
+function mergeRawObjectsConservatively(objects: Record<string, any>[]): Record<string, any> {
     const merged: Record<string, any> = {};
     for (const obj of objects) {
         for (const [key, val] of Object.entries(obj)) {

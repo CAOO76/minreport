@@ -10,7 +10,6 @@ import {
     ResilientAIClient,
 } from '../resilient-ai-client';
 import {
-    DynamicOfftakeAiSchema,
     detectTgrDocumentSubtype,
     enrichTgrPatentFromRawText,
     HybridInstrumentAiSchema,
@@ -18,6 +17,7 @@ import {
     LegalStructuredExtractionAiSchema,
     sanitizeMiningExtractionRawPayload,
 } from '../mining/MiningLegalDocumentExtractorService';
+import * as MiningExtractorServiceExports from '../mining/MiningLegalDocumentExtractorService';
 import {
     MiningComplianceAlertsEngine,
     evaluateProjectComplianceAlerts,
@@ -1924,20 +1924,12 @@ function testPdfExtractionResilienceAndUiCleanAudit(): void {
     assert.equal(parsedInstrument.closurePlanType, 'EXEMPT_DM');
     assert.deepEqual(parsedInstrument.mineralTargets, ['Cu', 'Au']);
 
-    // MODO D: DynamicOfftakeAiSchema
-    const parsedOfftake = DynamicOfftakeAiSchema.parse([
-        {
-            buyerEntityName: 'ENAMI',
-            modality: 'Poder de Compra Directo',
-            monthlyVolumeLimitTms: '2.500',
-            enamiEnabledPlants: ['Planta Matta', null, ''],
-            criticalFacts: [{ label: 'Tope', value: '2.500 TMS', severity: 'crítica' }],
-        },
-    ]);
-    assert.equal(parsedOfftake.buyerEntityName, 'ENAMI');
-    assert.equal(parsedOfftake.monthlyVolumeLimitTms, 2500);
-    assert.deepEqual(parsedOfftake.enamiEnabledPlants, ['Planta Matta']);
-    assert.equal(parsedOfftake.criticalFacts[0].severity, 'CRITICAL');
+    // MODO D: DynamicOfftakeAiSchema eliminado en Fase A (sin callers de producción)
+    assert.equal(
+        'DynamicOfftakeAiSchema' in MiningExtractorServiceExports,
+        false,
+        'DynamicOfftakeAiSchema no debe seguir exportándose desde MiningLegalDocumentExtractorService.'
+    );
 
     // 10.4 Auditoría estática UI/Diccionario de Faenas (0 menciones visibles a IA/AI/CAS/HITL/DIGIRIENDO/EXTRAYENDO/ORIG:)
     const faenasDir = path.join(repoRoot, 'web/src/components/b2b/faenas');
@@ -2878,13 +2870,15 @@ async function testGlobalOnboardingAuditAndClarificationRetention(): Promise<voi
         controllerSrc.includes("'/projects/documents/extract-preview'"),
         'b2b-projects.controller.ts debe exponer POST /api/b2b/projects/documents/extract-preview.'
     );
-    assert.ok(
+    assert.equal(
         controllerSrc.includes("'/projects/onboarding-audit'"),
-        'b2b-projects.controller.ts debe exponer POST /api/b2b/projects/onboarding-audit.'
+        false,
+        'b2b-projects.controller.ts no debe exponer el endpoint legacy /projects/onboarding-audit.'
     );
-    assert.ok(
-        controllerSrc.includes('suggestClarificationDocumentForAlert'),
-        'b2b-projects.controller.ts debe invocar suggestClarificationDocumentForAlert.'
+    assert.equal(
+        controllerSrc.includes("'/projects/onboarding-commit'"),
+        false,
+        'b2b-projects.controller.ts no debe exponer el endpoint legacy /projects/onboarding-commit.'
     );
     assert.ok(
         controllerSrc.includes('filteredPreliminaryAlerts') &&

@@ -115,7 +115,7 @@ export const TgrPatentProposalSchema = z.object({
 });
 export type TgrPatentProposal = z.infer<typeof TgrPatentProposalSchema>;
 
-export const CdvConcessionProposalSchema = z.object({
+const CdvConcessionProposalSchema = z.object({
     concessionName: z.string().trim().max(180),
     concessionType: z.enum(['EXPLOITATION', 'EXPLORATION']).optional(),
     registroTipo: z.enum(['PROPIEDAD', 'DESCUBRIMIENTOS']).optional(),
@@ -137,7 +137,7 @@ export const CdvConcessionProposalSchema = z.object({
     evidenceRef: EvidenceRefSchema.optional(),
 });
 
-export const CdvGravamenProposalSchema = z.object({
+const CdvGravamenProposalSchema = z.object({
     kind: z.string().trim().max(80),
     description: z.string().trim().max(500),
     beneficiary: z.string().trim().max(180).optional(),
@@ -150,7 +150,7 @@ export const CdvGravamenProposalSchema = z.object({
     evidenceRef: EvidenceRefSchema.optional(),
 });
 
-export const CdvUtmVertexProposalSchema = z.object({
+const CdvUtmVertexProposalSchema = z.object({
     label: z.string().trim().max(120),
     rawCoordinate: z.string().trim().max(200).optional(),
     utmZone: z.number().int().min(17).max(20).optional(),
@@ -162,7 +162,7 @@ export const CdvUtmVertexProposalSchema = z.object({
     evidenceRef: EvidenceRefSchema.optional(),
 });
 
-export const CdvStructuredProposalSchema = z.object({
+const CdvStructuredProposalSchema = z.object({
     cdvIssueDate: z.string().trim().optional(),
     conservadorMinas: z.string().trim().max(140).optional(),
     siteSector: z.string().trim().max(160).optional(),
@@ -171,7 +171,7 @@ export const CdvStructuredProposalSchema = z.object({
     utmVertices: z.array(CdvUtmVertexProposalSchema).max(120).default([]),
 });
 
-export const ThirdPartyContractProposalSchema = z.object({
+const ThirdPartyContractProposalSchema = z.object({
     contractType: ExploitationTitleTypeSchema.exclude(['OWNED']),
     customTitleLabel: z.string().trim().max(160).optional(),
     grantorName: z.string().trim().max(180).optional(),
@@ -194,7 +194,7 @@ export const ThirdPartyContractProposalSchema = z.object({
     extractedDeadlines: z.array(DynamicExtractedDeadlineSchema).max(80).default([]),
 });
 
-export const EnamiPadronProposalSchema = z.object({
+const EnamiPadronProposalSchema = z.object({
     enrolled: z.boolean().default(true),
     padronNumber: z.string().trim().max(80).optional(),
     issueDate: z.string().trim().nullable().optional(),
@@ -228,7 +228,7 @@ const LegalProposedFieldSchema = z.object({
     confidence: z.number().min(0).max(1),
 });
 
-export const UtmVertexHintSchema = z.object({
+const UtmVertexHintSchema = z.object({
     label: z.string().trim().max(120).optional(),
     kind: z.string().trim().max(60).optional(),
     eastingM: z.number().positive(),
@@ -238,7 +238,6 @@ export const UtmVertexHintSchema = z.object({
     elevationM: z.number().finite().min(-1000).max(12000).nullable().optional(),
     sourcePage: z.number().int().min(1).max(2000).nullable().optional(),
 });
-export type UtmVertexHint = z.infer<typeof UtmVertexHintSchema>;
 
 const ExtractedLocationHintsSchema = z.object({
     utmCoordinate: z.string().trim().max(160).optional(),
@@ -758,7 +757,7 @@ function sanitizePenaltiesArray(raw: unknown): Array<Record<string, any>> {
     return out;
 }
 
-export function sanitizeEnamiPadronBlock(raw: unknown): Record<string, any> | undefined {
+function sanitizeEnamiPadronBlock(raw: unknown): Record<string, any> | undefined {
     if (!isPlainObjectRecord(raw)) return undefined;
     const out: Record<string, any> = {};
     assignIfDefined(out, 'enrolled', coerceBooleanValue(raw.enrolled));
@@ -1544,36 +1543,6 @@ export const HybridInstrumentAiSchema = z.preprocess(
     HybridInstrumentAiBaseSchema
 );
 
-const DynamicOfftakeAiBaseSchema = z.object({
-    buyerEntityName: z.string().trim().min(1).max(200),
-    modality: z.string().trim().min(1).max(160),
-    enamiModality: EnamiPadronModalitySchema.optional(),
-    summaryTitle: z.string().trim().max(220).optional(),
-    contractEndDate: z.string().trim().optional(),
-    monthlyVolumeLimitTms: z.number().nonnegative().optional(),
-    enamiPadronNumber: z.string().trim().optional(),
-    enamiIssueDate: z.string().trim().optional(),
-    enamiExpiryDate: z.string().trim().optional(),
-    enamiEnabledPlants: z.array(z.string().trim()).optional(),
-    authorizedMinerals: z.array(z.string().trim()).optional(),
-    corporateGoodStandingDate: z.string().trim().optional(),
-    legalRepPowersExpiryDate: z.string().trim().optional(),
-    coordsCertPre1983Attached: z.boolean().optional(),
-    authorizedTransporters: z.array(z.string().trim()).optional(),
-    kairosRef: z.string().trim().optional(),
-    enamiPadron: EnamiPadronProposalSchema.optional(),
-    criticalFacts: z.array(DynamicContractFactSchema).max(200).default([]),
-    privateEconomicFacts: z.array(DynamicContractFactSchema).max(120).optional().default([]),
-    extractedDeadlines: z.array(DynamicExtractedDeadlineSchema).max(100).default([]),
-    aiCrossCheckFlags: z.array(DynamicCrossCheckFlagSchema).max(40).default([]),
-    locationHints: ExtractedLocationHintsSchema.optional(),
-});
-
-export const DynamicOfftakeAiSchema = z.preprocess(
-    (val) => sanitizeMiningExtractionRawPayload(val, 'DYNAMIC_OFFTAKE_DIGEST'),
-    DynamicOfftakeAiBaseSchema
-);
-
 const EnamiDocumentAiBaseSchema = z.object({
     buyerEntityName: z.string().trim().max(200).optional().default('ENAMI'),
     modality: z.string().trim().max(160).optional().default(''),
@@ -1612,7 +1581,7 @@ export const EnamiDocumentAiSchema = z.preprocess(
     EnamiDocumentAiBaseSchema
 );
 
-export function sanitizeBuyerContractAdaptiveRawPayload(raw: unknown): Record<string, any> {
+function sanitizeBuyerContractAdaptiveRawPayload(raw: unknown): Record<string, any> {
     const src = unwrapRawExtractionRoot(raw);
     const out: Record<string, any> = {};
 
