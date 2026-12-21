@@ -3,6 +3,10 @@ import { createHash, randomUUID } from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { OAuth2Client } from 'google-auth-library';
 import { PDFDocument } from 'pdf-lib';
+import {
+    buildPillarExtractionFirestoreDoc,
+    resolveCanonicalPillarForExtraction,
+} from '../../../api/b2b-projects/project-helpers';
 import { env } from '../../../config/env';
 import { db as adminDb, storage as adminStorage } from '../../../config/firebase';
 import type { MediaAccessTier } from '../../../contracts/media.contracts';
@@ -11,6 +15,8 @@ import type {
     MiningProjectProfile,
     MiningTenure,
     PillarFinding,
+    PillarFindingPillarId,
+    RemediationTab,
 } from '../../../contracts/mining-projects.contracts';
 import { constantTimeEqualStrings } from '../../../utils/security';
 import { CasStorageService } from '../../media/CasStorageService';
@@ -20,7 +26,8 @@ import {
     type ExtractedPdfPageText,
 } from '../../media/PdfPageExtractor';
 import { createEphemeralLegalTokenizer } from '../../privacy/ConfidentialityAirlockService';
-import { ResilientAIClient, type FileUriPart, type InlineMediaPart } from '../../resilient-ai-client';
+import type { FileUriPart, InlineMediaPart } from '../../resilient-ai-client';
+import { MiningLegalDocumentExtractorService } from '../MiningLegalDocumentExtractorService';
 import {
     buildSegmentedPdfWindows,
     computePdfWindowRanges,
@@ -68,6 +75,7 @@ export const PDF_INGESTION_JOBS_COLLECTION = 'pdf_ingestion_jobs';
 export const PDF_INGESTION_TASK_DEDUP_COLLECTION = 'pdf_ingestion_task_dedup';
 export const RESULT_DOC_SPILL_THRESHOLD_BYTES = 900_000;
 export const CLOUD_TASKS_DISPATCH_DEADLINE_SECONDS = 900;
+export const CLOUD_TASKS_ONLY_FAILED_WINDOWS_HEADER = 'X-Minreport-Only-Failed-Windows';
 const MAX_CONCURRENT_LOCAL_JOBS = 2;
 const TASK_DEDUP_LEASE_MS = 900_000;
 const RECOVERY_LEASE_MS = 120_000;
@@ -115,6 +123,7 @@ export interface PdfIngestionJobRecord {
     projectId?: string | null;
     actorUid?: string | null;
     casSha256: string;
+    rawInputSha256?: string | null;
     storagePath?: string | null;
     gcsUri?: string | null;
     downloadUrl?: string | null;
@@ -125,6 +134,8 @@ export interface PdfIngestionJobRecord {
     accessTier?: MediaAccessTier;
     hintCategory?: MiningDocumentCategory | 'ACLARACION_DOCUMENTAL' | null;
     slotHint?: string | null;
+    previewDocumentKind?: string | null;
+    previewProjectNameDraft?: string | null;
     harvestVisuals?: boolean;
     forceReextract?: boolean;
     windowSize: number;
@@ -141,6 +152,8 @@ export interface PdfIngestionJobRecord {
     ephemeralWindowObjects?: UploadedEphemeralWindowObject[];
     ephemeralWindowsCleanedAt?: string | null;
     ephemeralWindowsDeletedCount?: number;
+    extractionId?: string | null;
+    pillar?: string | null;
     result?: Record<string, any> | null;
     resultSpilledToSubcollections?: PdfResultSpillPointer | null;
     error?: string | null;
@@ -183,6 +196,7 @@ export interface EnqueuePillarPdfExtractionParams {
     projectId?: string;
     actorUid?: string;
     casSha256: string;
+    rawInputSha256?: string | null;
     storagePath?: string;
     gcsUri?: string;
     downloadUrl?: string;
@@ -196,6 +210,8 @@ export interface EnqueuePillarPdfExtractionParams {
     existingTenures?: Array<Partial<MiningTenure>>;
     hintCategory?: MiningDocumentCategory | 'ACLARACION_DOCUMENTAL';
     slotHint?: string;
+    previewDocumentKind?: string | null;
+    previewProjectNameDraft?: string | null;
     harvestVisuals?: boolean;
     forceReextract?: boolean;
     windowSize?: number; // 10..12 (default 12)
@@ -209,6 +225,8 @@ export interface EnqueuePillarPdfExtractionParams {
     runSync?: boolean;
     /** Runner personalizado de ventana para tests unitarios sin invocar Gemini real. */
     windowRunner?: PdfWindowRunnerFn;
+    /** Override del extractor canónico P1-P7 (útil para tests sin invocar Gemini real). */
+    extractor?: typeof MiningLegalDocumentExtractorService.extractFromPdfBuffer;
     /** Override de páginas pre-extraídas (útil en tests para evitar doble pasada mupdf). */
     pagesOverride?: ExtractedPdfPageText[];
     /** Store GCS efímero opcional (mockeable en tests; en prod usa env.STORAGE_BUCKET). */
@@ -245,6 +263,10 @@ interface WorkerExecutionOptions {
     db?: any;
     pdfBuffer?: Buffer;
     windowRunner?: PdfWindowRunnerFn;
+    extractor?: typeof MiningLegalDocumentExtractorService.extractFromPdfBuffer;
+    accountTaxId?: string | null;
+    project?: Partial<MiningProjectProfile> | null;
+    existingTenures?: Array<Partial<MiningTenure>>;
     pagesOverride?: ExtractedPdfPageText[];
     maxConcurrentWindows?: number;
     useVertexAi?: boolean;
@@ -571,43 +593,293 @@ export async function spillResultIfOversized(
     return { compactResult: compact, spillPointer };
 }
 
-async function defaultWindowInferenceRunner(input: PdfWindowRunnerInput): Promise<Record<string, any>> {
-    const isP4InstrumentJob =
-        input.job.slotHint === 'P4_INSTRUMENT' ||
-        input.job.hintCategory === 'RES_SERNAGEOMIN_PM' ||
-        input.job.hintCategory === 'RES_SERNAGEOMIN_DM';
-    const visualNotice = input.isVisualFirst
-        ? ' MODO VISUAL-FIRST: lee VISUALMENTE tablas, coordenadas UTM, ROL Nacional Minero, resoluciones y firmas.'
-        : '';
-    const p4ClassificationNotice = isP4InstrumentJob
-        ? 'CLASIFICACIÓN INSTRUMENTO: un PEC tradicional (Plan de Explotación y Cierre / Proyecto de Explotación) es "PEC" sin importar si tiene <= 1.000 t/mes; usa "DECLARACION_MINERA" ÚNICAMENTE si el documento dice explícitamente "Declaración Minera" (D.S. N° 1/2024).'
-        : '';
-    const prompt = [
-        `Extrae en formato JSON estructurado el 100% de hechos, plazos, cláusulas, adendas, prórrogas, tablas y referencias de página GLOBALES (${input.windowState.startPage}..${input.windowState.endPage}) presentes en esta ventana segmentada (${input.windowState.windowIndex}/${input.windowState.totalWindows}).`,
-        `Conserva todos los tokens de privacidad intactos. Reporta siempre el número de página GLOBAL en sourcePage y evidenceRef.sourcePage.${visualNotice}`,
-        p4ClassificationNotice,
-        input.tokenizedNativeText ? `\nTEXTO NATIVO:\n"""\n${input.tokenizedNativeText}\n"""` : '',
-    ]
-        .filter(Boolean)
-        .join('\n');
+async function readSpillSubcollectionDocs(subCol: any): Promise<Array<Record<string, any>>> {
+    if (!subCol) return [];
+    if (typeof subCol.orderBy === 'function') {
+        const snap = await subCol.orderBy('orderIndex', 'asc').get().catch(() => null);
+        if (snap && Array.isArray(snap.docs)) {
+            return snap.docs.map((d: any) => d.data?.() || {}).filter(Boolean);
+        }
+    }
+    if (typeof subCol.get === 'function') {
+        const snap = await subCol.get().catch(() => null);
+        if (snap && Array.isArray(snap.docs)) {
+            return snap.docs.map((d: any) => d.data?.() || {}).filter(Boolean);
+        }
+    }
+    if (typeof subCol.listPaths === 'function' && typeof subCol.doc === 'function') {
+        const paths: string[] = subCol.listPaths();
+        const out: Array<Record<string, any>> = [];
+        for (const p of paths) {
+            const docId = p.split('/').pop();
+            if (!docId) continue;
+            const snap = await subCol.doc(docId).get().catch(() => null);
+            if (snap?.exists) out.push(snap.data() || {});
+        }
+        return out;
+    }
+    return [];
+}
 
-    const response = await ResilientAIClient.generate({
-        module: 'core',
-        tenantId: input.job.tenantId,
-        dataClassification: 'TENANT_PRIVATE',
-        countryCode: 'CL',
-        preferredTier: 'PRIMARY',
-        temperature: 0,
-        useGoogleSearch: false,
-        bypassCache: true,
-        requireHITL: true,
-        fileParts: input.fileParts,
-        media: input.fileParts ? undefined : input.media,
-        responseMimeType: 'application/json',
-        prompt,
+/**
+ * Reensambla transparentemente los arreglos volcados a `facts/` y `clauses/`
+ * ordenados por `orderIndex` cuando `job.resultSpilledToSubcollections` está presente.
+ */
+export async function reassembleSpilledJobResult(
+    db: any,
+    job: PdfIngestionJobRecord | null | undefined
+): Promise<Record<string, any> | null> {
+    if (!job || !job.result || typeof job.result !== 'object') {
+        return job?.result ?? null;
+    }
+    const spill = job.resultSpilledToSubcollections;
+    if (!spill || ((spill.factsCount ?? 0) <= 0 && (spill.clausesCount ?? 0) <= 0)) {
+        return job.result;
+    }
+
+    const resolvedDb = resolveDb(db);
+    const jobRef = resolvedDb.collection(PDF_INGESTION_JOBS_COLLECTION).doc(job.jobId);
+    const reconstructed: Record<string, any> = { ...job.result };
+
+    const allowedFactKeys = new Set<string>(FACT_ARRAY_KEYS);
+    const allowedClauseKeys = new Set<string>(CLAUSE_ARRAY_KEYS);
+
+    const hydrateFromSubcollection = async (
+        subColName: 'facts' | 'clauses',
+        allowedKeys: Set<string>
+    ) => {
+        const docs = await readSpillSubcollectionDocs(jobRef.collection(subColName));
+        if (docs.length === 0) return;
+
+        const grouped = new Map<string, Array<{ orderIndex: number; item: any }>>();
+        for (const rec of docs) {
+            const key = typeof rec.arrayKey === 'string' ? rec.arrayKey : '';
+            if (!allowedKeys.has(key)) continue;
+            const orderIndex =
+                typeof rec.orderIndex === 'number' && Number.isFinite(rec.orderIndex)
+                    ? rec.orderIndex
+                    : 0;
+            if (!grouped.has(key)) grouped.set(key, []);
+            grouped.get(key)!.push({ orderIndex, item: rec.item });
+        }
+
+        for (const [key, entries] of grouped.entries()) {
+            entries.sort((a, b) => a.orderIndex - b.orderIndex);
+            reconstructed[key] = entries.map((e) => e.item);
+        }
+    };
+
+    await Promise.all([
+        (spill.factsCount ?? 0) > 0
+            ? hydrateFromSubcollection('facts', allowedFactKeys)
+            : Promise.resolve(),
+        (spill.clausesCount ?? 0) > 0
+            ? hydrateFromSubcollection('clauses', allowedClauseKeys)
+            : Promise.resolve(),
+    ]);
+
+    return reconstructed;
+}
+
+/**
+ * Deriva `pillarId` y `remediationTab` reales para hallazgos `TEMPORAL_CONFLICT_AMBIGUOUS`
+ * a partir de `result.documentCategory`, `job.slotHint` y `job.hintCategory` (cero hardcode P4).
+ */
+export function resolveTemporalConflictPillarContext(params: {
+    documentCategory?: string | null;
+    hintCategory?: string | null;
+    slotHint?: string | null;
+}): { pillarId: PillarFindingPillarId; remediationTab: RemediationTab } {
+    const docCat = String(params.documentCategory || '').trim().toUpperCase();
+    const hintCat = String(params.hintCategory || '').trim().toUpperCase();
+    const slot = String(params.slotHint || '').trim().toUpperCase();
+
+    if (!docCat && !hintCat && !slot) {
+        return { pillarId: 'P8_GLOBAL', remediationTab: 'OVERVIEW' };
+    }
+
+    const effectiveCategory =
+        docCat && docCat !== 'OTRO'
+            ? docCat
+            : hintCat && hintCat !== 'OTRO'
+            ? hintCat
+            : docCat || hintCat || null;
+
+    const canonical = resolveCanonicalPillarForExtraction({
+        documentCategory: effectiveCategory,
+        slotHint: slot || null,
+    }).toUpperCase();
+
+    switch (canonical) {
+        case 'P1_CDV':
+            return { pillarId: 'P1_CDV', remediationTab: 'DOMINIO' };
+        case 'P2_TGR':
+        case 'P2_TGR_CERT':
+        case 'P2_TGR_RECEIPT':
+            return { pillarId: 'P2_TGR', remediationTab: 'PATENTE' };
+        case 'P3_THIRD_PARTY':
+            return { pillarId: 'P3_THIRD_PARTY', remediationTab: 'TIPO_USO' };
+        case 'P4_INSTRUMENT':
+        case 'P4_SERNAGEOMIN':
+            return { pillarId: 'P4_SERNAGEOMIN', remediationTab: 'INSTRUMENTO' };
+        case 'P6_ENAMI':
+            return { pillarId: 'P6_ENAMI', remediationTab: 'ENAMI' };
+        case 'P7_OFFTAKE':
+        case 'P7_COMPRADORES':
+        case 'P7_OTHER_BUYERS':
+            return { pillarId: 'P7_COMPRADORES', remediationTab: 'PODERES_COMPRA' };
+        case 'P5_CLARIFICATION':
+        case 'P5_KYC':
+        case 'P5_KYC_CLARIFICATION':
+        case 'CARPETA_SII':
+        case 'PODERES_RES_CBR':
+        case 'OTRO':
+            return { pillarId: 'P5_KYC', remediationTab: 'OVERVIEW' };
+        default:
+            return { pillarId: 'P8_GLOBAL', remediationTab: 'OVERVIEW' };
+    }
+}
+
+async function loadCanonicalExtractionContextFromFirestore(params: {
+    db: any;
+    tenantId: string;
+    projectId?: string | null;
+    accountTaxId?: string | null;
+    project?: Partial<MiningProjectProfile> | null;
+    existingTenures?: Array<Partial<MiningTenure>>;
+}): Promise<{
+    accountTaxId: string | null;
+    project: Partial<MiningProjectProfile> | null;
+    existingTenures: Array<Partial<MiningTenure>>;
+}> {
+    const { db, tenantId, projectId } = params;
+    let accountTaxId: string | null = params.accountTaxId ?? null;
+    let project: Partial<MiningProjectProfile> | null = params.project ?? null;
+    let existingTenures: Array<Partial<MiningTenure>> = Array.isArray(params.existingTenures)
+        ? params.existingTenures
+        : [];
+
+    if (params.accountTaxId === undefined && db && typeof db.collection === 'function') {
+        const accSnap = await db
+            .collection('accounts')
+            .doc(tenantId)
+            .get()
+            .catch(() => null);
+        if (accSnap?.exists) {
+            const accData = accSnap.data() || {};
+            accountTaxId = accData.taxId || accData.rut || null;
+        }
+    }
+
+    const cleanProjectId = String(projectId || '').trim();
+    if (cleanProjectId && db && typeof db.collection === 'function') {
+        const projectRef = db.collection('project_profiles').doc(cleanProjectId);
+
+        if (params.project === undefined) {
+            const projSnap = await projectRef.get().catch(() => null);
+            if (projSnap?.exists) {
+                project = {
+                    projectId: cleanProjectId,
+                    ...(projSnap.data() || {}),
+                } as Partial<MiningProjectProfile>;
+            }
+        }
+
+        if (params.existingTenures === undefined) {
+            const tenuresCol = projectRef.collection('mining_tenures');
+            const tenuresQuery =
+                typeof tenuresCol?.limit === 'function' ? tenuresCol.limit(100) : tenuresCol;
+            const tenuresSnap =
+                typeof tenuresQuery?.get === 'function'
+                    ? await tenuresQuery.get().catch(() => null)
+                    : null;
+            if (tenuresSnap && Array.isArray(tenuresSnap.docs)) {
+                existingTenures = tenuresSnap.docs.map(
+                    (d: any) => ({ tenureId: d.id, ...(d.data?.() || {}) }) as Partial<MiningTenure>
+                );
+            }
+        }
+    }
+
+    return { accountTaxId, project, existingTenures };
+}
+
+async function persistPillarExtractionIfApplicable(params: {
+    db: any;
+    job: PdfIngestionJobRecord;
+    finalStatus: PdfIngestionJobStatus;
+    fullResult: Record<string, any> | null;
+}): Promise<{ extractionId: string; pillar: string } | null> {
+    const { db, job, finalStatus, fullResult } = params;
+    const projectId = String(job.projectId || '').trim();
+    if (!projectId) return null;
+    if (finalStatus !== 'COMPLETED' && finalStatus !== 'PARTIAL_WITH_ERRORS') return null;
+    if (!fullResult || typeof fullResult !== 'object') return null;
+
+    const hasDocCategory =
+        typeof fullResult.documentCategory === 'string' &&
+        fullResult.documentCategory.trim().length > 0;
+    const hasStructuredProposal =
+        Boolean(fullResult.structuredProposal) &&
+        typeof fullResult.structuredProposal === 'object' &&
+        Object.keys(fullResult.structuredProposal).length > 0;
+    if (!hasDocCategory && !hasStructuredProposal) return null;
+
+    const resolvedPillar = resolveCanonicalPillarForExtraction({
+        documentCategory: fullResult.documentCategory || job.hintCategory || null,
+        slotHint: job.slotHint ?? null,
+        documentSubtype: fullResult.structuredProposal?.tgrPatent?.documentSubtype ?? null,
+        hasRolOrCert: Boolean(
+            fullResult.structuredProposal?.tgrPatent?.rolNacionalMinero ||
+                fullResult.structuredProposal?.tgrPatent?.certificateNumber
+        ),
+    });
+    const extractionId = `pext_${resolvedPillar.toLowerCase()}_${job.casSha256.toLowerCase().slice(0, 16)}`;
+    const extractedAtIso = new Date().toISOString();
+    const pillarExtractionDoc = buildPillarExtractionFirestoreDoc({
+        extractionId,
+        tenantId: job.tenantId,
+        projectId,
+        pillar: resolvedPillar,
+        documentCategory: fullResult.documentCategory || job.hintCategory || 'OTRO',
+        slotHint: job.slotHint ?? null,
+        documentSubtype:
+            resolvedPillar === 'P2_TGR_RECEIPT'
+                ? 'COMPROBANTE_TRANSACCION'
+                : resolvedPillar === 'P2_TGR_CERT'
+                ? 'CERTIFICADO_PAGO'
+                : fullResult.structuredProposal?.tgrPatent?.documentSubtype ?? null,
+        casSha256: job.casSha256,
+        rawInputSha256: job.rawInputSha256 ?? null,
+        originalFilename: job.originalFilename ?? null,
+        extractorVersion: 'v5.0',
+        extractedAtIso,
+        structuredProposal: (fullResult.structuredProposal || {}) as Record<string, any>,
+        instrumentDigest: fullResult.instrumentDigest ?? null,
+        locationHints: (fullResult.locationHints || null) as Record<string, any> | null,
+        deadlines: fullResult.extractedDeadlines || [],
+        criticalFacts:
+            fullResult.criticalFacts ||
+            fullResult.additionalFacts ||
+            fullResult.digest?.criticalFacts ||
+            [],
+        privateEconomicFacts: fullResult.privateEconomicFacts || [],
+        extractedMedia:
+            fullResult.extractedMedia || fullResult.instrumentDigest?.extractedMedia || [],
+        executiveSummary: fullResult.executiveSummary ?? null,
+        findings: Array.isArray(fullResult.findings) ? fullResult.findings : undefined,
+        deterministicValidations:
+            (fullResult.deterministicValidations as Record<string, any> | undefined) ?? null,
     });
 
-    return JSON.parse(ResilientAIClient.extractJsonString(response.text));
+    await db
+        .collection('project_profiles')
+        .doc(projectId)
+        .collection('pillar_extractions')
+        .doc(extractionId)
+        .set(pillarExtractionDoc, { merge: false });
+
+    return { extractionId, pillar: resolvedPillar };
 }
 
 async function loadPdfBufferForJob(
@@ -674,6 +946,152 @@ export async function executePdfIngestionWorkerTask(
                 ? opts.useVertexAi
                 : process.env.USE_VERTEX_AI === 'true';
         const effectiveGcsUri = resolveGcsUri(job.storagePath, job.gcsUri);
+
+        // Ruta canónica de producción P1–P7 (sin runner inyectado de test):
+        // invoca `MiningLegalDocumentExtractorService.extractFromPdfBuffer` para paridad total sync/async.
+        if (!opts?.windowRunner) {
+            const canonicalPdfBuffer = await loadPdfBufferForJob(job, opts?.pdfBuffer);
+            const windowSize = clampWindowSize(job.windowSize);
+            const overlap = clampOverlap(job.overlap, windowSize);
+            const canonicalCtx = await loadCanonicalExtractionContextFromFirestore({
+                db,
+                tenantId: job.tenantId,
+                projectId: job.projectId,
+                accountTaxId: opts?.accountTaxId,
+                project: opts?.project,
+                existingTenures: opts?.existingTenures,
+            });
+
+            const extractFn =
+                opts?.extractor ??
+                MiningLegalDocumentExtractorService.extractFromPdfBuffer.bind(
+                    MiningLegalDocumentExtractorService
+                );
+
+            const extraction = await extractFn(canonicalPdfBuffer, {
+                db,
+                tenantId: job.tenantId,
+                projectId: job.projectId ?? undefined,
+                actorUid: job.actorUid ?? undefined,
+                accountTaxId: canonicalCtx.accountTaxId,
+                project: canonicalCtx.project,
+                existingTenures: canonicalCtx.existingTenures,
+                casSha256: job.casSha256,
+                gcsUri: effectiveGcsUri ?? undefined,
+                downloadUrl: job.downloadUrl ?? undefined,
+                originalFilename: job.originalFilename ?? undefined,
+                originalBytes: job.originalBytes,
+                optimizedBytes: job.optimizedBytes,
+                savingsPct: job.savingsPct,
+                accessTier: job.accessTier,
+                hintCategory: job.hintCategory ?? undefined,
+                slotHint: job.slotHint ?? undefined,
+                harvestVisuals: job.harvestVisuals,
+                forceReextract: Boolean(job.forceReextract || payload.onlyFailedWindows),
+                windowSize,
+                overlap,
+                maxConcurrentWindows: opts?.maxConcurrentWindows,
+            });
+
+            const pagesTotal =
+                extraction.windowStats?.pagesTotal ??
+                extraction.pageStats?.totalPages ??
+                job.pagesTotal ??
+                0;
+            const failedWindowRanges: PdfFailedWindowRange[] = Array.isArray(
+                extraction.windowStats?.failedWindowRanges
+            )
+                ? extraction.windowStats!.failedWindowRanges.map((fw) => ({
+                      windowIndex: fw.windowIndex,
+                      startPage: fw.startPage,
+                      endPage: fw.endPage,
+                      ...(fw.error ? { error: fw.error } : {}),
+                  }))
+                : [];
+            const pagesFailed = extraction.windowStats?.pagesFailed ?? 0;
+            const pagesDigested =
+                extraction.windowStats?.pagesDigested ?? Math.max(0, pagesTotal - pagesFailed);
+
+            const mergedTruncated = Array.from(
+                new Set([
+                    ...truncatedCollections,
+                    ...(Array.isArray(extraction.windowStats?.truncatedCollections)
+                        ? extraction.windowStats!.truncatedCollections
+                        : []),
+                    ...(Array.isArray(extraction.truncatedCollections)
+                        ? extraction.truncatedCollections
+                        : []),
+                ])
+            );
+
+            const failedByIndex = new Map(failedWindowRanges.map((fw) => [fw.windowIndex, fw]));
+            const nowIso = new Date().toISOString();
+            const canonicalRanges = computePdfWindowRanges(pagesTotal, windowSize, overlap);
+            const canonicalWindowsState: PdfWindowState[] = canonicalRanges.map((r) => {
+                const failedEntry = failedByIndex.get(r.windowIndex);
+                return {
+                    windowIndex: r.windowIndex,
+                    totalWindows: r.totalWindows,
+                    startPage: r.startPage,
+                    endPage: r.endPage,
+                    status: failedEntry ? 'FAILED' : 'COMPLETED',
+                    attempts: 1,
+                    transport:
+                        useVertex && effectiveGcsUri ? 'VERTEX_GCS_FILE_URI' : 'INLINE_WINDOW_PDF',
+                    error: failedEntry?.error ?? null,
+                    startedAt: nowIso,
+                    completedAt: nowIso,
+                };
+            });
+
+            const finalStatus: PdfIngestionJobStatus =
+                pagesFailed > 0 || failedWindowRanges.length > 0
+                    ? pagesDigested === 0
+                        ? 'FAILED'
+                        : 'PARTIAL_WITH_ERRORS'
+                    : 'COMPLETED';
+
+            const fullResultRecord = extraction as unknown as Record<string, any>;
+            const spilled = await spillResultIfOversized(jobRef, fullResultRecord);
+            const persistedPillar = await persistPillarExtractionIfApplicable({
+                db,
+                job,
+                finalStatus,
+                fullResult: fullResultRecord,
+            }).catch((pErr: any) => {
+                console.warn('[PdfIngestionJobService] pillar_extractions write warning:', pErr);
+                return null;
+            });
+
+            const completedAt = finalStatus === 'COMPLETED' ? nowIso : job.completedAt ?? null;
+            const finalPatch: Partial<PdfIngestionJobRecord> = {
+                status: finalStatus,
+                pagesTotal,
+                pagesDigested,
+                pagesFailed,
+                failedWindowRanges,
+                truncatedCollections: mergedTruncated,
+                windows: canonicalWindowsState,
+                result: spilled.compactResult,
+                resultSpilledToSubcollections: spilled.spillPointer,
+                ...(persistedPillar
+                    ? {
+                          extractionId: persistedPillar.extractionId,
+                          pillar: persistedPillar.pillar,
+                      }
+                    : {}),
+                completedAt,
+                updatedAt: nowIso,
+                updatedAtMs: Date.now(),
+            };
+
+            await jobRef.set(finalPatch, { merge: true });
+            return {
+                ...job,
+                ...finalPatch,
+            } as PdfIngestionJobRecord;
+        }
+
         const ephemeralGcsStore = resolveEphemeralGcsStore(opts?.ephemeralGcsStore, useVertex);
         const hasVertexGcs = Boolean(useVertex && (ephemeralGcsStore || effectiveGcsUri));
 
@@ -791,7 +1209,7 @@ export async function executePdfIngestionWorkerTask(
             }
 
             const builtByIndex = new Map(builtWindows.map((bw) => [bw.windowIndex, bw]));
-            const runner = opts?.windowRunner ?? defaultWindowInferenceRunner;
+            const runner = opts.windowRunner;
             const concurrency = Math.max(
                 1,
                 Math.min(4, Math.floor(opts?.maxConcurrentWindows ?? DEFAULT_WINDOW_CONCURRENCY))
@@ -834,10 +1252,8 @@ export async function executePdfIngestionWorkerTask(
                         media: mediaPayload,
                     });
 
-                    const remapped = remapExtractionWindowPages(
-                        rawOutput,
-                        wState.startPage,
-                        wState.endPage
+                    const remapped = tokenizer.rehydrateValue(
+                        remapExtractionWindowPages(rawOutput, wState.startPage, wState.endPage)
                     );
                     remapped._windowStartPage = wState.startPage;
                     remapped._windowEndPage = wState.endPage;
@@ -875,12 +1291,21 @@ export async function executePdfIngestionWorkerTask(
             });
         }
 
-        // Recolectar outputs de TODAS las ventanas COMPLETED en orden (reutiliza previas en retry selectivo)
+        // Sincronizar estados desde subcolección `windows/` y recolectar outputs COMPLETED en orden
+        // (reutiliza ventanas previas en retry selectivo y evita pisar estados bajo fan-out concurrente).
         const orderedCompletedOutputs: Record<string, any>[] = [];
+        const ranWindowIndices = new Set(windowsToRun.map((w) => w.windowIndex));
         for (const wState of [...windowsState].sort((a, b) => a.windowIndex - b.windowIndex)) {
-            if (wState.status !== 'COMPLETED') continue;
             const wSnap = await windowsCol.doc(String(wState.windowIndex)).get();
-            const wData = wSnap?.data?.();
+            const wData = wSnap?.exists ? wSnap.data?.() : null;
+            if (wData && !ranWindowIndices.has(wState.windowIndex) && typeof wData.status === 'string') {
+                wState.status = wData.status as PdfWindowStatus;
+                if (typeof wData.attempts === 'number') wState.attempts = wData.attempts;
+                if (wData.completedAt !== undefined) wState.completedAt = wData.completedAt;
+                if (wData.error !== undefined) wState.error = wData.error;
+                if (wData.transport !== undefined) wState.transport = wData.transport;
+            }
+            if (wState.status !== 'COMPLETED') continue;
             if (wData?.output && typeof wData.output === 'object') {
                 orderedCompletedOutputs.push(wData.output);
                 if (Array.isArray(wData.output.truncatedCollections)) {
@@ -893,10 +1318,12 @@ export async function executePdfIngestionWorkerTask(
             }
         }
 
-        const mergedResult =
+        const rawMergedResult =
             orderedCompletedOutputs.length > 0
                 ? mergeRawObjectsConservatively(orderedCompletedOutputs, { truncatedCollections })
                 : null;
+        // Rehidratación PII garantizada antes de validaciones, volcado spill y persistencia en Firestore.
+        const mergedResult = rawMergedResult ? tokenizer.rehydrateValue(rawMergedResult) : null;
 
         if (mergedResult) {
             // Normalización determinista PEC tradicional vs Declaración Minera en jobs P4 multi-ventana
@@ -1106,7 +1533,11 @@ export async function executePdfIngestionWorkerTask(
                             }
                         } else {
                             updatedConflicts.push({ ...conflict, status: 'OPEN' });
-                            const pillarId = 'P4_SERNAGEOMIN' as const;
+                            const { pillarId, remediationTab } = resolveTemporalConflictPillarContext({
+                                documentCategory: mergedResult.documentCategory ?? null,
+                                hintCategory: job.hintCategory ?? null,
+                                slotHint: job.slotHint ?? null,
+                            });
                             const sources: PillarFinding['sources'] = [
                                 {
                                     pillarId,
@@ -1137,7 +1568,7 @@ export async function executePdfIngestionWorkerTask(
                                 field: conflict.field,
                                 sources,
                                 sourcePage: conflict.existing?.sourcePage ?? conflict.incoming?.sourcePage ?? null,
-                                remediationTab: 'INSTRUMENTO',
+                                remediationTab,
                                 blockingOperation: true,
                                 status: 'OPEN',
                                 title: sanitizeFindingTitle(
@@ -1165,6 +1596,16 @@ export async function executePdfIngestionWorkerTask(
         }
 
         const metrics = computePageCoverageMetrics(windowsState, pagesTotal);
+        const persistedPillar = await persistPillarExtractionIfApplicable({
+            db,
+            job,
+            finalStatus: metrics.finalStatus,
+            fullResult: mergedResult,
+        }).catch((pErr: any) => {
+            console.warn('[PdfIngestionJobService] pillar_extractions write warning:', pErr);
+            return null;
+        });
+
         const nowIso = new Date().toISOString();
         const completedAt = metrics.finalStatus === 'COMPLETED' ? nowIso : job.completedAt ?? null;
         let persistedEphemeralObjects = Array.from(trackedEphemeralObjectsMap.values());
@@ -1196,6 +1637,12 @@ export async function executePdfIngestionWorkerTask(
             ephemeralWindowsDeletedCount,
             result: compactResult,
             resultSpilledToSubcollections: spillPointer,
+            ...(persistedPillar
+                ? {
+                      extractionId: persistedPillar.extractionId,
+                      pillar: persistedPillar.pillar,
+                  }
+                : {}),
             completedAt,
             updatedAt: nowIso,
             updatedAtMs: Date.now(),
@@ -1330,6 +1777,11 @@ export async function dispatchCloudTasksOrLocal(
             .slice(0, 16);
         const taskName = `${queuePath}/tasks/${safeJobSlug}-w${zeroPiiPayload.windowIndex}${attemptSuffix}-${nameHash}`;
 
+        const requestHeaders: Record<string, string> = {
+            'Content-Type': 'application/json',
+            ...(payload.onlyFailedWindows ? { [CLOUD_TASKS_ONLY_FAILED_WINDOWS_HEADER]: '1' } : {}),
+        };
+
         try {
             await tasksClient.createTask({
                 parent: queuePath,
@@ -1339,7 +1791,7 @@ export async function dispatchCloudTasksOrLocal(
                     httpRequest: {
                         httpMethod: 'POST',
                         url: targetUrl,
-                        headers: { 'Content-Type': 'application/json' },
+                        headers: requestHeaders,
                         body: Buffer.from(JSON.stringify(zeroPiiPayload)).toString('base64'),
                         oidcToken: {
                             serviceAccountEmail: cfg.workerSaEmail,
@@ -1404,6 +1856,7 @@ export async function enqueuePillarPdfExtraction(
         projectId: params.projectId ?? null,
         actorUid: params.actorUid ?? null,
         casSha256: params.casSha256.toLowerCase(),
+        rawInputSha256: params.rawInputSha256 ?? null,
         storagePath: params.storagePath ?? null,
         gcsUri,
         downloadUrl: params.downloadUrl ?? null,
@@ -1414,6 +1867,8 @@ export async function enqueuePillarPdfExtraction(
         accessTier: params.accessTier ?? 'CONTRACTUAL_PRIVATE',
         hintCategory: params.hintCategory ?? null,
         slotHint: params.slotHint ?? null,
+        previewDocumentKind: params.previewDocumentKind ?? null,
+        previewProjectNameDraft: params.previewProjectNameDraft ?? null,
         harvestVisuals: params.harvestVisuals !== false,
         forceReextract: Boolean(params.forceReextract),
         windowSize,
@@ -1427,6 +1882,8 @@ export async function enqueuePillarPdfExtraction(
         failedWindowRanges: [],
         truncatedCollections: [],
         windows: [],
+        extractionId: null,
+        pillar: null,
         result: null,
         resultSpilledToSubcollections: null,
         error: null,
@@ -1450,6 +1907,10 @@ export async function enqueuePillarPdfExtraction(
         db: params.db,
         pdfBuffer: params.pdfBuffer,
         windowRunner: params.windowRunner,
+        extractor: params.extractor,
+        accountTaxId: params.accountTaxId,
+        project: params.project,
+        existingTenures: params.existingTenures,
         pagesOverride: params.pagesOverride,
         maxConcurrentWindows: params.maxConcurrentWindows,
         ephemeralGcsStore: params.ephemeralGcsStore,
@@ -1484,10 +1945,11 @@ export async function enqueuePillarPdfExtraction(
 
 /**
  * Consulta el estado persistido de un trabajo `pdf_ingestion_jobs/{jobId}` (opcionalmente aislado por `tenantId`).
+ * Por defecto reensambla transparentemente los resultados volcados (`> 900 KB`) desde `facts/` y `clauses/`.
  */
 export async function getPdfIngestionJob(
     jobId: string,
-    opts?: { tenantId?: string; db?: any }
+    opts?: { tenantId?: string; db?: any; includeSpilled?: boolean }
 ): Promise<PdfIngestionJobRecord | null> {
     const db = resolveDb(opts?.db);
     const snap = await db.collection(PDF_INGESTION_JOBS_COLLECTION).doc(jobId).get();
@@ -1495,6 +1957,13 @@ export async function getPdfIngestionJob(
     const data = snap.data() as PdfIngestionJobRecord;
     if (opts?.tenantId && data.tenantId !== opts.tenantId) {
         return null;
+    }
+    if (opts?.includeSpilled !== false && data.result && data.resultSpilledToSubcollections) {
+        const reassembled = await reassembleSpilledJobResult(db, data);
+        return {
+            ...data,
+            result: reassembled,
+        };
     }
     return data;
 }
@@ -1574,7 +2043,26 @@ export async function retryFailedWindows(
 
     const retryAttempt = Math.max(1, ...failedWindows.map((w) => (w.attempts || 0) + 1));
     await persistJobPatch(jobRef, { status: 'PROCESSING' });
-    await dispatchCloudTasksOrLocal(payload, { ...workerOpts, retryAttempt });
+
+    const cfg = resolvePdfCloudTasksConfig();
+    if (cfg.nodeEnv === 'production') {
+        // Fan-out por ventana fallida en Cloud Tasks (Zero-PII body + X-Minreport-Only-Failed-Windows: 1)
+        for (const fw of failedWindows) {
+            const winRetryAttempt = Math.max(1, (fw.attempts || 0) + 1);
+            await dispatchCloudTasksOrLocal(
+                {
+                    jobId,
+                    tenantId: job.tenantId,
+                    casSha256: job.casSha256,
+                    windowIndex: fw.windowIndex,
+                    onlyFailedWindows: true,
+                },
+                { ...workerOpts, retryAttempt: winRetryAttempt }
+            );
+        }
+    } else {
+        await dispatchCloudTasksOrLocal(payload, { ...workerOpts, retryAttempt });
+    }
 
     return {
         jobId,

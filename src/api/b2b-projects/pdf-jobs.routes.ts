@@ -1,9 +1,11 @@
 import type { Request, Response, Router } from 'express';
 import { db } from '../../config/firebase';
 import {
+    CLOUD_TASKS_ONLY_FAILED_WINDOWS_HEADER,
     executePdfIngestionWorkerTask,
     getPdfIngestionJob,
     markPdfIngestionTaskDedupCompleted,
+    reassembleSpilledJobResult,
     releasePdfIngestionTaskDedupOnFailure,
     retryFailedWindows,
     verifyPdfIngestionWorkerOidc,
@@ -58,10 +60,19 @@ export async function handlePdfIngestionWorkerRequest(
                 ? rawWindowIndex
                 : undefined;
 
+        const onlyFailedHeaderRaw =
+            req.headers[CLOUD_TASKS_ONLY_FAILED_WINDOWS_HEADER.toLowerCase()];
+        const onlyFailedFromHeader =
+            typeof onlyFailedHeaderRaw === 'string' &&
+            ['1', 'true', 'yes'].includes(onlyFailedHeaderRaw.trim().toLowerCase());
+        const effectiveOnlyFailedWindows =
+            parsed.data.onlyFailedWindows === true || onlyFailedFromHeader ? true : undefined;
+
         const job = await runTask(
             {
                 ...parsed.data,
                 ...(parsedWindowIndex !== undefined ? { windowIndex: parsedWindowIndex } : {}),
+                ...(effectiveOnlyFailedWindows ? { onlyFailedWindows: true } : {}),
             },
             {
                 db: effectiveDb,
@@ -148,7 +159,11 @@ export function registerPdfJobRoutes(router: Router): void {
                     return res.status(403).json({ error: 'Acceso denegado.' });
                 }
 
-                const job = await getPdfIngestionJob(jobId, { tenantId: resourceTenantId, db });
+                const job = await getPdfIngestionJob(jobId, {
+                    tenantId: resourceTenantId,
+                    db,
+                    includeSpilled: true,
+                });
                 if (!job || (job.projectId && job.projectId !== projectId)) {
                     return res.status(404).json({
                         error: 'Trabajo de procesamiento PDF no encontrado.',
@@ -167,7 +182,9 @@ export function registerPdfJobRoutes(router: Router): void {
                     failedWindowRanges: job.failedWindowRanges || [],
                     truncatedCollections: job.truncatedCollections || [],
                     windows: job.windows || [],
-                    ...(job.result ? { result: job.result } : {}),
+                    ...(job.extractionId ? { extractionId: job.extractionId } : {}),
+                    ...(job.pillar ? { pillar: job.pillar } : {}),
+                    ...(job.result ? { result: job.result, extraction: job.result } : {}),
                     ...(job.resultSpilledToSubcollections
                         ? { resultSpilledToSubcollections: job.resultSpilledToSubcollections }
                         : {}),
@@ -218,6 +235,7 @@ export function registerPdfJobRoutes(router: Router): void {
                 const existingJob = await getPdfIngestionJob(jobId, {
                     tenantId: resourceTenantId,
                     db,
+                    includeSpilled: false,
                 });
                 if (!existingJob || (existingJob.projectId && existingJob.projectId !== projectId)) {
                     return res.status(404).json({
@@ -231,19 +249,31 @@ export function registerPdfJobRoutes(router: Router): void {
                     db,
                     runSync: parsedBody.data.runSync,
                 });
-                const job = retried.job || (await getPdfIngestionJob(jobId, { tenantId: resourceTenantId, db }));
+                const rawJob =
+                    retried.job ||
+                    (await getPdfIngestionJob(jobId, {
+                        tenantId: resourceTenantId,
+                        db,
+                        includeSpilled: true,
+                    }));
+                const resolvedResult =
+                    rawJob?.result && rawJob.resultSpilledToSubcollections
+                        ? await reassembleSpilledJobResult(db, rawJob)
+                        : rawJob?.result ?? null;
 
                 return res.status(202).json({
                     success: true,
                     jobId: retried.jobId,
                     retriedWindowsCount: retried.retriedWindowsCount,
                     status: retried.status,
-                    pagesTotal: job?.pagesTotal ?? existingJob.pagesTotal,
-                    pagesDigested: job?.pagesDigested ?? existingJob.pagesDigested,
-                    pagesFailed: job?.pagesFailed ?? existingJob.pagesFailed,
-                    failedWindowRanges: job?.failedWindowRanges || [],
-                    truncatedCollections: job?.truncatedCollections || [],
-                    ...(job?.result ? { result: job.result } : {}),
+                    pagesTotal: rawJob?.pagesTotal ?? existingJob.pagesTotal,
+                    pagesDigested: rawJob?.pagesDigested ?? existingJob.pagesDigested,
+                    pagesFailed: rawJob?.pagesFailed ?? existingJob.pagesFailed,
+                    failedWindowRanges: rawJob?.failedWindowRanges || [],
+                    truncatedCollections: rawJob?.truncatedCollections || [],
+                    ...(rawJob?.extractionId ? { extractionId: rawJob.extractionId } : {}),
+                    ...(rawJob?.pillar ? { pillar: rawJob.pillar } : {}),
+                    ...(resolvedResult ? { result: resolvedResult, extraction: resolvedResult } : {}),
                 });
             } catch (err: any) {
                 return sendSafePdfExtractionError(res, 'projects/pdf-jobs/retry', err);

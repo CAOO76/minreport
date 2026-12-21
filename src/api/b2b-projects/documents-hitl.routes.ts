@@ -149,6 +149,7 @@ export async function handleExtractProjectDocumentRequest(
                   }
                 : {}),
             casSha256,
+            rawInputSha256: registryEntry.rawInputSha256 ?? null,
             storagePath: registryEntry.storagePath,
             downloadUrl: registryEntry.downloadUrl,
             originalFilename: originalFilename || registryEntry.originalFilename,
@@ -169,12 +170,17 @@ export async function handleExtractProjectDocumentRequest(
         const jobRecord = await effectiveGetJob(enqueued.jobId, {
             tenantId: resourceTenantId,
             db: effectiveDb,
+            includeSpilled: true,
         });
         const extraction = (jobRecord?.result || null) as any;
 
-        let extractionId: string | undefined;
-        let resolvedPillar: string | undefined;
-        if (extraction && jobRecord?.status === 'COMPLETED') {
+        let extractionId: string | undefined = jobRecord?.extractionId || undefined;
+        let resolvedPillar: string | undefined = jobRecord?.pillar || undefined;
+        const hasPersistedPillarFromWorker = Boolean(extractionId && resolvedPillar);
+        const isExtractableStatus =
+            jobRecord?.status === 'COMPLETED' || jobRecord?.status === 'PARTIAL_WITH_ERRORS';
+
+        if (!hasPersistedPillarFromWorker && extraction && isExtractableStatus) {
             resolvedPillar = resolveCanonicalPillarForExtraction({
                 documentCategory: extraction.documentCategory || hintCategory,
                 slotHint: slotHint ?? null,
