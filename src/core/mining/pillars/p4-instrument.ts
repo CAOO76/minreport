@@ -19,6 +19,11 @@ import {
     type MiningDocumentExtractionResult,
 } from './schemas';
 import {
+    buildFindingFromCrossCheckFlag,
+    buildMissingCriticalFinding,
+    deduplicatePillarFindings,
+} from './registry';
+import {
     enrichDeadlinesWithEvidenceRef,
     enrichFactsWithEvidenceRef,
     extractElevationMetersFromText,
@@ -395,6 +400,94 @@ export async function runP4InstrumentExtractor(params: {
     // Aislamiento P4: sin cruce anticipado contra `ctx.project.effectiveLegalExpiryDate` (vive en P8).
     const effectiveLegalExpiryDate = computeEffectiveLegalExpiryDate(cleanExpDate, cleanClosureExpDate);
 
+    const rawFindings = crossCheckFlags.map((flag) =>
+        buildFindingFromCrossCheckFlag({
+            pillarId: 'P4_SERNAGEOMIN',
+            flag,
+            defaultRemediationTab: 'INSTRUMENTO',
+            casSha256: casMetadata.casSha256,
+            dueDate: flag.flagCode === 'INSTRUMENT_EXPIRED' ? cleanExpDate : flag.flagCode === 'CLOSURE_PLAN_EXPIRED' ? cleanClosureExpDate : undefined,
+        })
+    );
+    if (!hydrated.resolutionNumber) {
+        rawFindings.push(
+            buildMissingCriticalFinding({
+                pillarId: 'P4_SERNAGEOMIN',
+                ruleCode: 'INSTRUMENT_RESOLUTION_MISSING',
+                field: 'sernageomin.resolutionNumber',
+                title: `${inferredInstrumentCategory} sin número de resolución SERNAGEOMIN.`,
+                remediationTab: 'INSTRUMENTO',
+                severity: 'CRITICAL',
+                casSha256: casMetadata.casSha256,
+            })
+        );
+    }
+    if (!cleanResDate) {
+        rawFindings.push(
+            buildMissingCriticalFinding({
+                pillarId: 'P4_SERNAGEOMIN',
+                ruleCode: 'INSTRUMENT_RESOLUTION_DATE_MISSING',
+                field: 'sernageomin.resolutionDate',
+                title: `${inferredInstrumentCategory} sin fecha de resolución declarada.`,
+                remediationTab: 'INSTRUMENTO',
+                severity: 'ATTENTION',
+                casSha256: casMetadata.casSha256,
+            })
+        );
+    }
+    if (typeof hydrated.authorizedMonthlyTpm !== 'number' || hydrated.authorizedMonthlyTpm <= 0) {
+        rawFindings.push(
+            buildMissingCriticalFinding({
+                pillarId: 'P4_SERNAGEOMIN',
+                ruleCode: 'INSTRUMENT_TPM_MISSING',
+                field: 'sernageomin.authorizedMonthlyTpm',
+                title: `${inferredInstrumentCategory} sin capacidad mensual autorizada (t/mes).`,
+                remediationTab: 'INSTRUMENTO',
+                severity: 'ATTENTION',
+                casSha256: casMetadata.casSha256,
+            })
+        );
+    }
+    if (!hydrated.closurePlanResolution && hydrated.closurePlanType !== 'EXEMPT_DM') {
+        rawFindings.push(
+            buildMissingCriticalFinding({
+                pillarId: 'P4_SERNAGEOMIN',
+                ruleCode: 'CLOSURE_PLAN_MISSING',
+                field: 'sernageomin.closurePlanResolution',
+                title: 'Instrumento sin resolución de Plan de Cierre Ley 20.551 identificada.',
+                remediationTab: 'INSTRUMENTO',
+                severity: 'ATTENTION',
+                casSha256: casMetadata.casSha256,
+            })
+        );
+    } else if (hydrated.closurePlanResolution && !cleanClosureExpDate) {
+        rawFindings.push(
+            buildMissingCriticalFinding({
+                pillarId: 'P4_SERNAGEOMIN',
+                ruleCode: 'CLOSURE_PLAN_EXPIRY_UNVERIFIED',
+                field: 'sernageomin.closurePlanExpiryDate',
+                title: 'Plan de Cierre Ley 20.551 sin fecha de vencimiento ni vida útil acreditada.',
+                remediationTab: 'INSTRUMENTO',
+                severity: 'ATTENTION',
+                casSha256: casMetadata.casSha256,
+            })
+        );
+    }
+    if (!hydrated.siteCommuneDeclared && !rehydratedLocationHints?.commune) {
+        rawFindings.push(
+            buildMissingCriticalFinding({
+                pillarId: 'P4_SERNAGEOMIN',
+                ruleCode: 'INSTRUMENT_COMMUNE_MISSING',
+                field: 'sernageomin.siteCommuneDeclared',
+                title: 'Instrumento SERNAGEOMIN sin comuna de faena declarada.',
+                remediationTab: 'UBICACION',
+                severity: 'ATTENTION',
+                casSha256: casMetadata.casSha256,
+            })
+        );
+    }
+    const findings = deduplicatePillarFindings(rawFindings);
+
     return {
         mode: 'HYBRID_SERNAGEOMIN_INSTRUMENT',
         documentCategory: effectiveCategory,
@@ -483,7 +576,8 @@ export async function runP4InstrumentExtractor(params: {
         },
         extractedDeadlines,
         crossCheckFlags,
+        findings,
         casMetadata,
         pageStats,
-    };
+    } as MiningDocumentExtractionResult;
 }

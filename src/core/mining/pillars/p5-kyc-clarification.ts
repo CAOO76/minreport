@@ -1,21 +1,22 @@
 import {
-    computeEffectiveLegalExpiryDate,
-    evaluateMiningTenureFlags,
-    type CdvFreshnessStatus,
     type DynamicContractFact,
     type DynamicCrossCheckFlag,
     type DynamicExtractedDeadline,
     type MiningDocumentCategory,
-    type MiningTenureEvaluationFlag,
+    type PillarFinding,
 } from '../../../contracts/mining-projects.contracts';
 import { validateTaxId } from '../../../utils/taxIdValidator';
 import { type ExtractedPdfPageText } from '../../media/PdfPageExtractor';
 import { type EphemeralLegalTokenizer } from '../../privacy/ConfidentialityAirlockService';
 import { type InlineMediaPart } from '../../resilient-ai-client';
-import { evaluateCdvFreshnessStatus } from './p1-cdv';
+import {
+    buildFindingFromCrossCheckFlag,
+    buildMissingCriticalFinding,
+    deduplicatePillarFindings,
+    P5KycOnlyAiSchema,
+} from './registry';
 import {
     ClarificationDocumentAiSchema,
-    LegalStructuredExtractionAiSchema,
     type ClarificationExtractionBlock,
     type ExtractedLocationHints,
     type LegalDeterministicValidationReport,
@@ -30,6 +31,8 @@ import {
     rehydrateAndSanitizeLocationHints,
     runSegmentedOrSingleStructuredExtraction,
 } from './shared';
+
+export { P5KycOnlyAiSchema };
 
 export async function runClarificationDocumentExtractor(params: {
     pdfBuffer: Buffer;
@@ -114,6 +117,22 @@ export async function runClarificationDocumentExtractor(params: {
         'clar_dl'
     );
 
+    const findings: PillarFinding[] = [];
+    if (!cleanVerifiedExpiry && !cleanGrantor && !cleanRol && cleanSurface === null) {
+        findings.push(
+            buildMissingCriticalFinding({
+                pillarId: 'P5_KYC',
+                ruleCode: 'CLARIFICATION_UNVERIFIED_CONTENT',
+                field: 'clarificationDocument',
+                title: 'Documento aclaratorio sin fecha, titular, ROL ni superficie verificables.',
+                remediationTab: 'OVERVIEW',
+                severity: 'ATTENTION',
+                kind: 'WARNING',
+                casSha256: casMetadata.casSha256,
+            })
+        );
+    }
+
     return {
         mode: 'CLARIFICATION_DOCUMENT',
         documentCategory: 'OTRO',
@@ -126,9 +145,10 @@ export async function runClarificationDocumentExtractor(params: {
         structuredProposal: {},
         extractedDeadlines,
         crossCheckFlags: [],
+        findings: deduplicatePillarFindings(findings),
         casMetadata,
         pageStats,
-    };
+    } as MiningDocumentExtractionResult;
 }
 
 export async function runP5KycLegalExtractor(params: {
@@ -163,17 +183,17 @@ export async function runP5KycLegalExtractor(params: {
         tokenizer,
         singlePassMedia,
         singlePassRawNativeText: rawNativeCombined,
-        zodSchema: LegalStructuredExtractionAiSchema,
+        zodSchema: P5KycOnlyAiSchema,
         buildPrompt: ({ windowHeader, tokenizedNativeText, isPdfMultimodal }) =>
             [
-                `Actúa como Especialista Legal-Regulatorio Minero en Chile (SII, RES/CBR, Conservador de Minas, SERNAGEOMIN, TGR). Categoría detectada: ${documentCategory}.`,
-                'REGLAS ESTRICTAS:',
+                `Actúa como Especialista Legal-Corporativo en Chile (SII, RES/CBR, Poderes). Pilar P5 KYC. Categoría detectada: ${documentCategory}.`,
+                'REGLAS ESTRICTAS DE AISLAMIENTO P5:',
                 '1. TOLERANCIA CERO A ALUCINACIONES: extrae únicamente datos verificables presentes en el PDF.',
                 '2. Conserva EXACTAMENTE los marcadores de tokenización (`<<RUT_1>>`, `<<TEL_1>>`, `<<EMAIL_1>>`, `<<UTM_1>>`, `<<GPS_1>>`, `<<CONTRACT_1>>`) tal como figuran en el texto.',
                 '3. Cada dato en `proposedFields[]` y `additionalFacts[]` debe indicar `sourcePage` (1-based), `verbatimExcerpt` y `confidence` (0..1).',
-                '4. Completa `structuredProposal` solo en los sub-bloques aplicables al documento (`kyc`, `tenure`, `sernageomin`, `tgrPatent`), usando fechas ISO `YYYY-MM-DD`.',
+                '4. Completa ÚNICAMENTE `structuredProposal.kyc` (`legalName`, `taxId`, `siiActivityCodes`, `legalAddressStreet`, `legalAddressCommune`, `legalAddressRegion`, `repFullName`, `repTaxId`, `powerRegistryType`, `cveOrFolio`, `powerIssueDate`), usando fechas ISO `YYYY-MM-DD`. PROHIBIDO completar `tenure`, `sernageomin`, `tgrPatent`, `cdv`, `thirdPartyContract` o `enamiPadron`.',
                 '5. Captura en `additionalFacts[]` cualquier anotación relevante, código de verificación digital o cláusula destacada.',
-                '6. Si el documento contiene coordenadas UTM (Norte/Este/Huso) o dirección/sector, repórtalas en `locationHints` y extrae vencimientos temporales en `extractedDeadlines[]`.',
+                '6. Si el documento contiene vencimientos temporales de poderes o vigencia social, extráelos en `extractedDeadlines[]`.',
                 windowHeader,
                 tokenizedNativeText
                     ? `\nTEXTO NATIVO DEL DOCUMENTO:\n"""\n${tokenizedNativeText}\n"""`
@@ -181,11 +201,12 @@ export async function runP5KycLegalExtractor(params: {
                     ? '\nDOCUMENTO PDF ADJUNTO: analiza íntegramente todas las páginas de esta ventana.'
                     : '\nDOCUMENTO ESCANEADO: analiza las imágenes PNG adjuntas página por página.',
                 '\nDevuelve ÚNICAMENTE un único objeto JSON plano raíz {...} (NUNCA envuelto en un array [...], omite claves sin datos en vez de usar null):',
-                '{"summaryTitle":"...","executiveSummary":"","proposedFields":[{"fieldPath":"kyc.legalName","section":"IDENTIDAD LEGAL","label":"Razón Social","value":"...","sourcePage":1,"verbatimExcerpt":"...","confidence":0.95}],"additionalFacts":[],"extractedDeadlines":[],"locationHints":{},"structuredProposal":{}}',
+                '{"summaryTitle":"...","executiveSummary":"","proposedFields":[{"fieldPath":"kyc.legalName","section":"IDENTIDAD LEGAL","label":"Razón Social","value":"...","sourcePage":1,"verbatimExcerpt":"...","confidence":0.95}],"additionalFacts":[],"extractedDeadlines":[],"locationHints":{},"structuredProposal":{"kyc":{}}}',
             ].join('\n'),
     });
 
     const hydrated = tokenizer.rehydrateValue(rawLegalData);
+    const kycProp = hydrated.structuredProposal?.kyc;
 
     const taxIdChecks: LegalDeterministicValidationReport['taxIdChecks'] = [];
     const checkRutField = (field: string, val?: string) => {
@@ -198,62 +219,10 @@ export async function runP5KycLegalExtractor(params: {
             normalized: res.normalized,
         });
     };
-    checkRutField('kyc.taxId', hydrated.structuredProposal?.kyc?.taxId);
-    checkRutField('kyc.repTaxId', hydrated.structuredProposal?.kyc?.repTaxId);
-    checkRutField('tenure.registeredOwnerTaxId', hydrated.structuredProposal?.tenure?.registeredOwnerTaxId);
-    checkRutField(
-        'tenure.thirdPartyGrantorTaxId',
-        hydrated.structuredProposal?.tenure?.thirdPartyGrantorTaxId
-    );
+    checkRutField('kyc.taxId', kycProp?.taxId);
+    checkRutField('kyc.repTaxId', kycProp?.repTaxId);
 
-    const tenureProp = hydrated.structuredProposal?.tenure;
-    const sernageominProp = hydrated.structuredProposal?.sernageomin;
-    const tgrProp = hydrated.structuredProposal?.tgrPatent;
-
-    const cdvFreshnessStatus: CdvFreshnessStatus | undefined = tenureProp?.cdvIssueDate
-        ? evaluateCdvFreshnessStatus(tenureProp.cdvIssueDate)
-        : undefined;
-
-    const tenureFlags: MiningTenureEvaluationFlag[] = tenureProp
-        ? evaluateMiningTenureFlags(
-              {
-                  concessionType: tenureProp.concessionType || 'EXPLOITATION',
-                  registeredOwnerTaxId: tenureProp.registeredOwnerTaxId || '',
-                  exploitationTitleType: tenureProp.exploitationTitleType || 'OWNED',
-                  thirdPartyContract: tenureProp.thirdPartyEndDate
-                      ? {
-                            contractType:
-                                tenureProp.exploitationTitleType &&
-                                tenureProp.exploitationTitleType !== 'OWNED'
-                                    ? tenureProp.exploitationTitleType
-                                    : 'LEASE',
-                            grantorName: tenureProp.thirdPartyGrantorName || 'Tercero',
-                            grantorTaxId: tenureProp.thirdPartyGrantorTaxId || '',
-                            startDate: tenureProp.thirdPartyStartDate || '2000-01-01',
-                            endDate: tenureProp.thirdPartyEndDate,
-                            notaryOrRegistryRef: tenureProp.notaryOrRegistryRef || '',
-                            hipotecasInscribed: Boolean(tenureProp.hipotecasInscribed),
-                        }
-                      : null,
-                  cdvIssueDate: tenureProp.cdvIssueDate || '',
-                  crsDatum: tenureProp.crsDatum || 'SIRGAS-Chile',
-              },
-              ctx.accountTaxId
-          )
-        : [];
-
-    const effectiveLegalExpiryDate = computeEffectiveLegalExpiryDate(
-        sernageominProp?.expiryDate ?? ctx.project?.sernageomin?.expiryDate ?? null,
-        tenureProp?.thirdPartyEndDate ?? null
-    );
-
-    const crossCheckFlags: DynamicCrossCheckFlag[] = tenureFlags.map((f) => ({
-        flagCode: f.code,
-        severity: f.severity,
-        message: f.message,
-        relatedEntity: ctx.projectId,
-    }));
-
+    const crossCheckFlags: DynamicCrossCheckFlag[] = [];
     for (const chk of taxIdChecks) {
         if (!chk.valid) {
             crossCheckFlags.push({
@@ -275,16 +244,73 @@ export async function runP5KycLegalExtractor(params: {
 
     const rehydratedHints = rehydrateAndSanitizeLocationHints(
         hydrated.locationHints,
-        hydrated.structuredProposal?.kyc?.legalAddressRegion || tenureProp?.region
+        kycProp?.legalAddressRegion
     );
-    const locationHints: ExtractedLocationHints | undefined =
-        rehydratedHints ||
-        (tenureProp?.commune || tenureProp?.region || tgrProp?.commune || tgrProp?.region
-            ? {
-                  commune: tenureProp?.commune || tgrProp?.commune,
-                  region: tenureProp?.region || tgrProp?.region,
-              }
-            : undefined);
+    const locationHints: ExtractedLocationHints | undefined = rehydratedHints;
+
+    const rawFindings: PillarFinding[] = crossCheckFlags.map((flag) =>
+        buildFindingFromCrossCheckFlag({
+            pillarId: 'P5_KYC',
+            flag,
+            defaultRemediationTab: 'OVERVIEW',
+            casSha256: casMetadata.casSha256,
+        })
+    );
+    if (documentCategory === 'CARPETA_SII') {
+        if (!kycProp?.taxId) {
+            rawFindings.push(
+                buildMissingCriticalFinding({
+                    pillarId: 'P5_KYC',
+                    ruleCode: 'KYC_TAX_ID_MISSING',
+                    field: 'kyc.taxId',
+                    title: 'Carpeta tributaria sin RUT de empresa identificado.',
+                    remediationTab: 'OVERVIEW',
+                    severity: 'ATTENTION',
+                    casSha256: casMetadata.casSha256,
+                })
+            );
+        }
+        if (!kycProp?.legalName) {
+            rawFindings.push(
+                buildMissingCriticalFinding({
+                    pillarId: 'P5_KYC',
+                    ruleCode: 'KYC_LEGAL_NAME_MISSING',
+                    field: 'kyc.legalName',
+                    title: 'Carpeta tributaria sin razón social identificada.',
+                    remediationTab: 'OVERVIEW',
+                    severity: 'ATTENTION',
+                    casSha256: casMetadata.casSha256,
+                })
+            );
+        }
+    } else if (documentCategory === 'PODERES_RES_CBR') {
+        if (!kycProp?.repFullName) {
+            rawFindings.push(
+                buildMissingCriticalFinding({
+                    pillarId: 'P5_KYC',
+                    ruleCode: 'KYC_REP_NAME_MISSING',
+                    field: 'kyc.repFullName',
+                    title: 'Escritura de poderes sin representante legal identificado.',
+                    remediationTab: 'OVERVIEW',
+                    severity: 'ATTENTION',
+                    casSha256: casMetadata.casSha256,
+                })
+            );
+        }
+        if (!kycProp?.repTaxId) {
+            rawFindings.push(
+                buildMissingCriticalFinding({
+                    pillarId: 'P5_KYC',
+                    ruleCode: 'KYC_REP_TAX_ID_MISSING',
+                    field: 'kyc.repTaxId',
+                    title: 'Escritura de poderes sin RUT de representante legal identificado.',
+                    remediationTab: 'OVERVIEW',
+                    severity: 'ATTENTION',
+                    casSha256: casMetadata.casSha256,
+                })
+            );
+        }
+    }
 
     return {
         mode: 'LEGAL_REGULATORY_KYC',
@@ -297,19 +323,18 @@ export async function runP5KycLegalExtractor(params: {
         executiveSummary: hydrated.executiveSummary || undefined,
         proposedFields: hydrated.proposedFields,
         additionalFacts,
-        cdvFreshnessStatus,
         locationHints,
-        structuredProposal: hydrated.structuredProposal,
+        structuredProposal: kycProp ? { kyc: kycProp } : {},
         deterministicValidations: {
-            tenureFlags,
+            tenureFlags: [],
             crossCheckFlags,
-            effectiveLegalExpiryDate,
+            effectiveLegalExpiryDate: ctx.project?.sernageomin?.expiryDate ?? null,
             taxIdChecks,
-            ...(cdvFreshnessStatus ? { cdvFreshnessStatus } : {}),
         },
         extractedDeadlines,
         crossCheckFlags,
+        findings: deduplicatePillarFindings(rawFindings),
         casMetadata,
         pageStats,
-    };
+    } as MiningDocumentExtractionResult;
 }

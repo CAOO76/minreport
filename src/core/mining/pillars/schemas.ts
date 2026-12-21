@@ -30,6 +30,7 @@ import {
     type MiningProjectProfile,
     type MiningTenure,
     type MiningTenureEvaluationFlag,
+    type PillarFinding,
 } from '../../../contracts/mining-projects.contracts';
 import { isPrivateEconomicSection, isPrivateEconomicText } from './privacy';
 import {
@@ -60,6 +61,7 @@ import {
     normalizePowerRegistryTypeEnum,
     normalizeRegistroTipoEnum,
     normalizeRegulatoryStageEnum,
+    recordTruncatedCollection,
     sanitizeConcessionsCoveredArray,
     sanitizeCrossCheckFlagsArray,
     sanitizeDynamicFactsArray,
@@ -72,6 +74,7 @@ import {
     stripAccentsUpper,
     stripCurrencySymbolsForNumeric,
     TgrDocumentSubtypeSchema,
+    type WindowExecutionStats,
     unwrapRawExtractionRoot,
 } from './shared';
 
@@ -132,7 +135,7 @@ const CdvConcessionProposalSchema = z.object({
     region: z.string().trim().max(100).optional(),
     siteSector: z.string().trim().max(160).optional(),
     crsDatum: z.enum(['SIRGAS-Chile', 'WGS84', 'PSAD56']).optional(),
-    sourcePage: z.number().int().min(1).max(2000),
+    sourcePage: z.number().int().min(1),
     verbatimExcerpt: z.string().trim().max(600).optional(),
     evidenceRef: EvidenceRefSchema.optional(),
 });
@@ -145,7 +148,7 @@ const CdvGravamenProposalSchema = z.object({
     numero: z.string().trim().max(40).optional(),
     anio: z.number().int().min(1900).max(2100).optional(),
     active: z.boolean().optional(),
-    sourcePage: z.number().int().min(1).max(2000),
+    sourcePage: z.number().int().min(1),
     verbatimExcerpt: z.string().trim().max(600).optional(),
     evidenceRef: EvidenceRefSchema.optional(),
 });
@@ -157,7 +160,7 @@ const CdvUtmVertexProposalSchema = z.object({
     eastingM: z.number().positive().optional(),
     northingM: z.number().positive().optional(),
     datum: z.string().trim().max(32).optional(),
-    sourcePage: z.number().int().min(1).max(2000),
+    sourcePage: z.number().int().min(1),
     verbatimExcerpt: z.string().trim().max(600).optional(),
     evidenceRef: EvidenceRefSchema.optional(),
 });
@@ -223,9 +226,9 @@ const LegalProposedFieldSchema = z.object({
     label: z.string().trim().min(1).max(160),
     value: z.string().trim().min(1).max(500),
     unit: z.string().trim().max(40).optional(),
-    sourcePage: z.number().int().min(1).max(2000),
+    sourcePage: z.number().int().min(1),
     verbatimExcerpt: z.string().trim().min(1).max(600),
-    confidence: z.number().min(0).max(1),
+    confidence: z.number().min(0).max(1).nullable().optional(),
 });
 
 const UtmVertexHintSchema = z.object({
@@ -236,7 +239,7 @@ const UtmVertexHintSchema = z.object({
     zone: z.string().trim().max(16).optional(),
     datum: z.string().trim().max(40).optional(),
     elevationM: z.number().finite().min(-1000).max(12000).nullable().optional(),
-    sourcePage: z.number().int().min(1).max(2000).nullable().optional(),
+    sourcePage: z.number().int().min(1).nullable().optional(),
 });
 
 const ExtractedLocationHintsSchema = z.object({
@@ -256,7 +259,10 @@ const ExtractedLocationHintsSchema = z.object({
     siteSector: z.string().trim().max(160).nullable().optional(),
 });
 
-function sanitizeCdvBlock(raw: unknown): Record<string, any> | undefined {
+function sanitizeCdvBlock(
+    raw: unknown,
+    truncatedCollections?: string[]
+): Record<string, any> | undefined {
     if (!isPlainObjectRecord(raw)) return undefined;
     const out: Record<string, any> = {};
     assignIfDefined(out, 'cdvIssueDate', sanitizeOptionalDateField(raw.cdvIssueDate));
@@ -269,6 +275,10 @@ function sanitizeCdvBlock(raw: unknown): Record<string, any> | undefined {
             if (!isPlainObjectRecord(item)) continue;
             const concessionName = coerceOptionalString(item.concessionName ?? item.name, 180);
             if (!concessionName) continue;
+            if (concessions.length >= 60) {
+                recordTruncatedCollection(truncatedCollections, 'cdv.concessions');
+                break;
+            }
             const sourcePage = clampPageNumber(item.sourcePage ?? item.evidenceRef?.sourcePage);
             const verbatimExcerpt = coerceOptionalString(
                 item.verbatimExcerpt ?? item.evidenceRef?.verbatimExcerpt ?? concessionName,
@@ -300,7 +310,6 @@ function sanitizeCdvBlock(raw: unknown): Record<string, any> | undefined {
             assignIfDefined(clean, 'siteSector', coerceOptionalString(item.siteSector, 160));
             assignIfDefined(clean, 'crsDatum', normalizeCrsDatumEnum(item.crsDatum));
             concessions.push(clean);
-            if (concessions.length >= 60) break;
         }
         out.concessions = concessions;
     }
@@ -312,6 +321,10 @@ function sanitizeCdvBlock(raw: unknown): Record<string, any> | undefined {
             const kind = coerceOptionalString(item.kind ?? item.tipo, 80) || 'ANOTACION';
             const description = coerceOptionalString(item.description ?? item.detalle, 500);
             if (!description) continue;
+            if (gravamenes.length >= 60) {
+                recordTruncatedCollection(truncatedCollections, 'cdv.gravamenes');
+                break;
+            }
             const sourcePage = clampPageNumber(item.sourcePage ?? item.evidenceRef?.sourcePage);
             const verbatimExcerpt = coerceOptionalString(
                 item.verbatimExcerpt ?? item.evidenceRef?.verbatimExcerpt ?? description,
@@ -330,7 +343,6 @@ function sanitizeCdvBlock(raw: unknown): Record<string, any> | undefined {
             assignIfDefined(clean, 'anio', coerceNumberValue(item.anio, { integer: true, min: 1900, max: 2100 }));
             assignIfDefined(clean, 'active', coerceBooleanValue(item.active));
             gravamenes.push(clean);
-            if (gravamenes.length >= 60) break;
         }
         out.gravamenes = gravamenes;
     }
@@ -353,6 +365,10 @@ function sanitizeCdvBlock(raw: unknown): Record<string, any> | undefined {
             const eastingM = coerceNumberValue(item.eastingM, { positive: true });
             const northingM = coerceNumberValue(item.northingM, { positive: true });
             if (!rawCoordinate && eastingM === undefined && northingM === undefined) continue;
+            if (utmVertices.length >= 120) {
+                recordTruncatedCollection(truncatedCollections, 'cdv.utmVertices');
+                break;
+            }
             const sourcePage = clampPageNumber(item.sourcePage ?? item.evidenceRef?.sourcePage);
             const verbatimExcerpt = coerceOptionalString(
                 item.verbatimExcerpt ?? item.evidenceRef?.verbatimExcerpt ?? rawCoordinate,
@@ -370,7 +386,6 @@ function sanitizeCdvBlock(raw: unknown): Record<string, any> | undefined {
             if (northingM !== undefined) clean.northingM = northingM;
             assignIfDefined(clean, 'datum', coerceOptionalString(item.datum, 32));
             utmVertices.push(clean);
-            if (utmVertices.length >= 120) break;
         }
         out.utmVertices = utmVertices;
     }
@@ -378,7 +393,10 @@ function sanitizeCdvBlock(raw: unknown): Record<string, any> | undefined {
     return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function sanitizeThirdPartyContractBlock(raw: unknown): Record<string, any> | undefined {
+function sanitizeThirdPartyContractBlock(
+    raw: unknown,
+    truncatedCollections?: string[]
+): Record<string, any> | undefined {
     if (!isPlainObjectRecord(raw)) return undefined;
     const out: Record<string, any> = {};
     const isIndefinite = coerceBooleanValue(raw.isIndefinite);
@@ -407,13 +425,13 @@ function sanitizeThirdPartyContractBlock(raw: unknown): Record<string, any> | un
     assignIfDefined(out, 'patentPayerParty', normalizePatentPayerPartyEnum(raw.patentPayerParty));
     assignIfDefined(out, 'executiveSummary', coerceOptionalString(raw.executiveSummary, 4000));
     if (Array.isArray(raw.criticalFacts)) {
-        out.criticalFacts = sanitizeDynamicFactsArray(raw.criticalFacts, 160);
+        out.criticalFacts = sanitizeDynamicFactsArray(raw.criticalFacts, 160, truncatedCollections, 'thirdPartyContract.criticalFacts');
     }
     if (Array.isArray(raw.privateEconomicFacts)) {
-        out.privateEconomicFacts = sanitizeDynamicFactsArray(raw.privateEconomicFacts, 100);
+        out.privateEconomicFacts = sanitizeDynamicFactsArray(raw.privateEconomicFacts, 100, truncatedCollections, 'thirdPartyContract.privateEconomicFacts');
     }
     if (Array.isArray(raw.extractedDeadlines)) {
-        out.extractedDeadlines = sanitizeExtractedDeadlinesArray(raw.extractedDeadlines, 80);
+        out.extractedDeadlines = sanitizeExtractedDeadlinesArray(raw.extractedDeadlines, 80, truncatedCollections, 'thirdPartyContract.extractedDeadlines');
     }
     return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -439,13 +457,20 @@ function normalizeEnamiAnexoSubtype(val: unknown): EnamiAnexoSubtype | undefined
     return undefined;
 }
 
-function sanitizeEnamiPlantQuotasArray(raw: unknown): Array<Record<string, any>> {
+function sanitizeEnamiPlantQuotasArray(
+    raw: unknown,
+    truncatedCollections?: string[]
+): Array<Record<string, any>> {
     if (!Array.isArray(raw)) return [];
     const out: Array<Record<string, any>> = [];
     for (const item of raw) {
         if (!isPlainObjectRecord(item)) continue;
         const plantName = coerceOptionalString(item.plantName ?? item.plant ?? item.planta, 160);
         if (!plantName) continue;
+        if (out.length >= 60) {
+            recordTruncatedCollection(truncatedCollections, 'plantQuotas');
+            break;
+        }
         const clean: Record<string, any> = { plantName };
         assignIfDefined(clean, 'buyerPower', coerceOptionalString(item.buyerPower ?? item.poderCompra, 160));
         assignIfDefined(
@@ -454,10 +479,9 @@ function sanitizeEnamiPlantQuotasArray(raw: unknown): Array<Record<string, any>>
             coerceNumberValue(item.monthlyTms ?? item.cupoTms, { nonnegative: true, max: 1_000_000 })
         );
         assignIfDefined(clean, 'mineralType', coerceOptionalString(item.mineralType ?? item.mineral, 80));
-        const sp = coerceNumberValue(item.sourcePage, { integer: true, min: 1, max: 2000 });
+        const sp = coerceNumberValue(item.sourcePage, { integer: true, min: 1 });
         if (sp !== undefined) clean.sourcePage = sp;
         out.push(clean);
-        if (out.length >= 60) break;
     }
     return out;
 }
@@ -479,13 +503,20 @@ function normalizeExpiryBasisEnum(val: unknown): ExpiryBasis | undefined {
     }
 }
 
-function sanitizeInstrumentAmendmentsArray(raw: unknown): Array<Record<string, any>> {
+function sanitizeInstrumentAmendmentsArray(
+    raw: unknown,
+    truncatedCollections?: string[]
+): Array<Record<string, any>> {
     if (!Array.isArray(raw)) return [];
     const out: Array<Record<string, any>> = [];
     for (const item of raw) {
         if (!isPlainObjectRecord(item)) continue;
         const summary = coerceOptionalString(item.summary ?? item.detail ?? item.detalle, 1000);
         if (!summary) continue;
+        if (out.length >= 60) {
+            recordTruncatedCollection(truncatedCollections, 'amendments');
+            break;
+        }
         const clean: Record<string, any> = { summary };
         assignIfDefined(
             clean,
@@ -499,21 +530,27 @@ function sanitizeInstrumentAmendmentsArray(raw: unknown): Array<Record<string, a
             'newMonthlyTpm',
             coerceNumberValue(item.newMonthlyTpm, { nonnegative: true, max: 10_000_000 })
         );
-        const sp = coerceNumberValue(item.sourcePage, { integer: true, min: 1, max: 2000 });
+        const sp = coerceNumberValue(item.sourcePage, { integer: true, min: 1 });
         if (sp !== undefined) clean.sourcePage = sp;
         out.push(clean);
-        if (out.length >= 60) break;
     }
     return out;
 }
 
-function sanitizeInstrumentExtensionsArray(raw: unknown): Array<Record<string, any>> {
+function sanitizeInstrumentExtensionsArray(
+    raw: unknown,
+    truncatedCollections?: string[]
+): Array<Record<string, any>> {
     if (!Array.isArray(raw)) return [];
     const out: Array<Record<string, any>> = [];
     for (const item of raw) {
         if (!isPlainObjectRecord(item)) continue;
         const label = coerceOptionalString(item.label ?? item.title ?? item.nombre, 240);
         if (!label) continue;
+        if (out.length >= 60) {
+            recordTruncatedCollection(truncatedCollections, 'extensions');
+            break;
+        }
         const clean: Record<string, any> = { label };
         assignIfDefined(
             clean,
@@ -521,10 +558,9 @@ function sanitizeInstrumentExtensionsArray(raw: unknown): Array<Record<string, a
             sanitizeOptionalDateField(item.extendedUntilDate ?? item.untilDate)
         );
         assignIfDefined(clean, 'resolutionNumber', coerceOptionalString(item.resolutionNumber, 120));
-        const sp = coerceNumberValue(item.sourcePage, { integer: true, min: 1, max: 2000 });
+        const sp = coerceNumberValue(item.sourcePage, { integer: true, min: 1 });
         if (sp !== undefined) clean.sourcePage = sp;
         out.push(clean);
-        if (out.length >= 60) break;
     }
     return out;
 }
@@ -589,7 +625,10 @@ function sanitizeEffectiveDatesBlock(raw: unknown): Record<string, any> | undefi
     return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function sanitizeDynamicSectionsArray(raw: unknown): Array<Record<string, any>> {
+function sanitizeDynamicSectionsArray(
+    raw: unknown,
+    truncatedCollections?: string[]
+): Array<Record<string, any>> {
     if (!Array.isArray(raw)) return [];
     const out: Array<Record<string, any>> = [];
     for (let i = 0; i < raw.length; i++) {
@@ -597,6 +636,10 @@ function sanitizeDynamicSectionsArray(raw: unknown): Array<Record<string, any>> 
         if (!isPlainObjectRecord(item)) continue;
         const heading = coerceOptionalString(item.heading ?? item.title ?? item.titulo, 240);
         if (!heading) continue;
+        if (out.length >= 60) {
+            recordTruncatedCollection(truncatedCollections, 'dynamicSections');
+            break;
+        }
         const sectionId =
             coerceOptionalString(item.sectionId, 120) ||
             `sec_${i + 1}_${stripAccentsUpper(heading).replace(/[^A-Z0-9]+/g, '_').slice(0, 48)}`;
@@ -606,11 +649,11 @@ function sanitizeDynamicSectionsArray(raw: unknown): Array<Record<string, any>> 
             kind,
             isPrivateEconomic: coerceBooleanValue(item.isPrivateEconomic) ?? false,
         });
-        const items = sanitizeDynamicFactsArray(item.items ?? item.facts, 200);
+        const items = sanitizeDynamicFactsArray(item.items ?? item.facts, 200, truncatedCollections, 'dynamicSections.items');
         let evidenceRef: Record<string, any> | undefined;
         if (isPlainObjectRecord(item.evidenceRef)) {
             const ev: Record<string, any> = {};
-            const sp = coerceNumberValue(item.evidenceRef.sourcePage, { integer: true, min: 1, max: 2000 });
+            const sp = coerceNumberValue(item.evidenceRef.sourcePage, { integer: true, min: 1 });
             if (sp !== undefined) ev.sourcePage = sp;
             assignIfDefined(ev, 'verbatimExcerpt', coerceOptionalString(item.evidenceRef.verbatimExcerpt, 800));
             if (Object.keys(ev).length > 0) evidenceRef = ev;
@@ -623,12 +666,14 @@ function sanitizeDynamicSectionsArray(raw: unknown): Array<Record<string, any>> 
             items,
             ...(evidenceRef ? { evidenceRef } : {}),
         });
-        if (out.length >= 60) break;
     }
     return out;
 }
 
-function sanitizeKeyClausesArray(raw: unknown): Array<Record<string, any>> {
+function sanitizeKeyClausesArray(
+    raw: unknown,
+    truncatedCollections?: string[]
+): Array<Record<string, any>> {
     if (!Array.isArray(raw)) return [];
     const out: Array<Record<string, any>> = [];
     for (const item of raw) {
@@ -636,21 +681,27 @@ function sanitizeKeyClausesArray(raw: unknown): Array<Record<string, any>> {
         const title = coerceOptionalString(item.title ?? item.titulo, 240);
         const summary = coerceOptionalString(item.summary ?? item.resumen, 2000);
         if (!title || !summary) continue;
+        if (out.length >= 100) {
+            recordTruncatedCollection(truncatedCollections, 'keyClauses');
+            break;
+        }
         const explicitPriv = coerceBooleanValue(item.isPrivateEconomic) ?? false;
         const isPrivateEconomic = explicitPriv || isPrivateEconomicText(`${title} ${summary}`);
         const clean: Record<string, any> = { title, summary, isPrivateEconomic };
         assignIfDefined(clean, 'clauseNumber', coerceOptionalString(item.clauseNumber, 64));
         assignIfDefined(clean, 'obligationParty', normalizeContractObligationParty(item.obligationParty));
-        const sp = coerceNumberValue(item.sourcePage, { integer: true, min: 1, max: 2000 });
+        const sp = coerceNumberValue(item.sourcePage, { integer: true, min: 1 });
         if (sp !== undefined) clean.sourcePage = sp;
         assignIfDefined(clean, 'verbatimExcerpt', coerceOptionalString(item.verbatimExcerpt, 800));
         out.push(clean);
-        if (out.length >= 100) break;
     }
     return out;
 }
 
-function sanitizeFinancialTermsArray(raw: unknown): Array<Record<string, any>> {
+function sanitizeFinancialTermsArray(
+    raw: unknown,
+    truncatedCollections?: string[]
+): Array<Record<string, any>> {
     if (!Array.isArray(raw)) return [];
     const out: Array<Record<string, any>> = [];
     for (const item of raw) {
@@ -658,50 +709,65 @@ function sanitizeFinancialTermsArray(raw: unknown): Array<Record<string, any>> {
         const label = coerceOptionalString(item.label, 200);
         const value = coerceOptionalString(item.value, 600);
         if (!label || !value) continue;
+        if (out.length >= 100) {
+            recordTruncatedCollection(truncatedCollections, 'financialTerms');
+            break;
+        }
         const clean: Record<string, any> = { label, value };
         assignIfDefined(clean, 'unit', coerceOptionalString(item.unit, 64));
         assignIfDefined(clean, 'notes', coerceOptionalString(item.notes, 1000));
-        const sp = coerceNumberValue(item.sourcePage, { integer: true, min: 1, max: 2000 });
+        const sp = coerceNumberValue(item.sourcePage, { integer: true, min: 1 });
         if (sp !== undefined) clean.sourcePage = sp;
         assignIfDefined(clean, 'verbatimExcerpt', coerceOptionalString(item.verbatimExcerpt, 800));
         out.push(clean);
-        if (out.length >= 100) break;
     }
     return out;
 }
 
-function sanitizeContractTablesArray(raw: unknown): Array<Record<string, any>> {
+function sanitizeContractTablesArray(
+    raw: unknown,
+    truncatedCollections?: string[]
+): Array<Record<string, any>> {
     if (!Array.isArray(raw)) return [];
     const out: Array<Record<string, any>> = [];
     for (const item of raw) {
         if (!isPlainObjectRecord(item)) continue;
         const title = coerceOptionalString(item.title ?? item.titulo, 240);
         if (!title) continue;
-        const headers = sanitizeStringArray(item.headers, 30, 160);
+        if (out.length >= 40) {
+            recordTruncatedCollection(truncatedCollections, 'tables');
+            break;
+        }
+        const headers = sanitizeStringArray(item.headers, 30, 160, truncatedCollections, 'tables.headers');
         const rows: string[][] = [];
         if (Array.isArray(item.rows)) {
             for (const row of item.rows) {
                 if (!Array.isArray(row)) continue;
+                if (rows.length >= 200) {
+                    recordTruncatedCollection(truncatedCollections, 'tables.rows');
+                    break;
+                }
                 const cleanRow = row
                     .slice(0, 30)
                     .map((cell) => coerceOptionalString(cell, 400) ?? '');
                 rows.push(cleanRow);
-                if (rows.length >= 200) break;
             }
         }
         const explicitPriv = coerceBooleanValue(item.isPrivateEconomic) ?? false;
         const isPrivateEconomic =
             explicitPriv || isPrivateEconomicText(`${title} ${headers.join(' ')}`);
         const clean: Record<string, any> = { title, headers, rows, isPrivateEconomic };
-        const sp = coerceNumberValue(item.sourcePage, { integer: true, min: 1, max: 2000 });
+        const sp = coerceNumberValue(item.sourcePage, { integer: true, min: 1 });
         if (sp !== undefined) clean.sourcePage = sp;
         out.push(clean);
-        if (out.length >= 40) break;
     }
     return out;
 }
 
-function sanitizeDeliverablesArray(raw: unknown): Array<Record<string, any>> {
+function sanitizeDeliverablesArray(
+    raw: unknown,
+    truncatedCollections?: string[]
+): Array<Record<string, any>> {
     if (!Array.isArray(raw)) return [];
     const out: Array<Record<string, any>> = [];
     for (const item of raw) {
@@ -709,36 +775,48 @@ function sanitizeDeliverablesArray(raw: unknown): Array<Record<string, any>> {
         const label = coerceOptionalString(item.label, 200);
         const detail = coerceOptionalString(item.detail ?? item.detalle, 1000);
         if (!label || !detail) continue;
+        if (out.length >= 80) {
+            recordTruncatedCollection(truncatedCollections, 'deliverables');
+            break;
+        }
         const clean: Record<string, any> = { label, detail };
         assignIfDefined(clean, 'frequency', coerceOptionalString(item.frequency, 120));
-        const sp = coerceNumberValue(item.sourcePage, { integer: true, min: 1, max: 2000 });
+        const sp = coerceNumberValue(item.sourcePage, { integer: true, min: 1 });
         if (sp !== undefined) clean.sourcePage = sp;
         out.push(clean);
-        if (out.length >= 80) break;
     }
     return out;
 }
 
-function sanitizeObligationsArray(raw: unknown): Array<Record<string, any>> {
+function sanitizeObligationsArray(
+    raw: unknown,
+    truncatedCollections?: string[]
+): Array<Record<string, any>> {
     if (!Array.isArray(raw)) return [];
     const out: Array<Record<string, any>> = [];
     for (const item of raw) {
         if (!isPlainObjectRecord(item)) continue;
         const summary = coerceOptionalString(item.summary ?? item.resumen, 1200);
         if (!summary) continue;
+        if (out.length >= 100) {
+            recordTruncatedCollection(truncatedCollections, 'obligations');
+            break;
+        }
         const clean: Record<string, any> = {
             party: normalizeStrictObligationParty(item.party),
             summary,
         };
-        const sp = coerceNumberValue(item.sourcePage, { integer: true, min: 1, max: 2000 });
+        const sp = coerceNumberValue(item.sourcePage, { integer: true, min: 1 });
         if (sp !== undefined) clean.sourcePage = sp;
         out.push(clean);
-        if (out.length >= 100) break;
     }
     return out;
 }
 
-function sanitizePenaltiesArray(raw: unknown): Array<Record<string, any>> {
+function sanitizePenaltiesArray(
+    raw: unknown,
+    truncatedCollections?: string[]
+): Array<Record<string, any>> {
     if (!Array.isArray(raw)) return [];
     const out: Array<Record<string, any>> = [];
     for (const item of raw) {
@@ -746,18 +824,24 @@ function sanitizePenaltiesArray(raw: unknown): Array<Record<string, any>> {
         const trigger = coerceOptionalString(item.trigger ?? item.causal, 500);
         const consequence = coerceOptionalString(item.consequence ?? item.consecuencia, 1000);
         if (!trigger || !consequence) continue;
+        if (out.length >= 80) {
+            recordTruncatedCollection(truncatedCollections, 'penalties');
+            break;
+        }
         const explicitPriv = coerceBooleanValue(item.isPrivateEconomic) ?? false;
         const isPrivateEconomic = explicitPriv || isPrivateEconomicText(`${trigger} ${consequence}`);
         const clean: Record<string, any> = { trigger, consequence, isPrivateEconomic };
-        const sp = coerceNumberValue(item.sourcePage, { integer: true, min: 1, max: 2000 });
+        const sp = coerceNumberValue(item.sourcePage, { integer: true, min: 1 });
         if (sp !== undefined) clean.sourcePage = sp;
         out.push(clean);
-        if (out.length >= 80) break;
     }
     return out;
 }
 
-function sanitizeEnamiPadronBlock(raw: unknown): Record<string, any> | undefined {
+function sanitizeEnamiPadronBlock(
+    raw: unknown,
+    truncatedCollections?: string[]
+): Record<string, any> | undefined {
     if (!isPlainObjectRecord(raw)) return undefined;
     const out: Record<string, any> = {};
     assignIfDefined(out, 'enrolled', coerceBooleanValue(raw.enrolled));
@@ -770,21 +854,21 @@ function sanitizeEnamiPadronBlock(raw: unknown): Record<string, any> | undefined
         coerceNumberValue(raw.authorizedMonthlyTms, { nonnegative: true, max: 1_000_000 })
     );
     if (Array.isArray(raw.enabledPlants)) {
-        out.enabledPlants = sanitizeStringArray(raw.enabledPlants, 20, 120);
+        out.enabledPlants = sanitizeStringArray(raw.enabledPlants, 20, 120, truncatedCollections, 'enamiPadron.enabledPlants');
     }
     if (Array.isArray(raw.authorizedMinerals)) {
-        out.authorizedMinerals = sanitizeStringArray(raw.authorizedMinerals, 20, 80);
+        out.authorizedMinerals = sanitizeStringArray(raw.authorizedMinerals, 20, 80, truncatedCollections, 'enamiPadron.authorizedMinerals');
     }
     assignIfDefined(out, 'modality', normalizeEnamiModalityEnum(raw.modality));
     assignIfDefined(out, 'corporateGoodStandingDate', sanitizeOptionalDateField(raw.corporateGoodStandingDate));
     assignIfDefined(out, 'legalRepPowersExpiryDate', sanitizeOptionalDateField(raw.legalRepPowersExpiryDate));
     assignIfDefined(out, 'coordsCertPre1983Attached', coerceBooleanValue(raw.coordsCertPre1983Attached));
     if (Array.isArray(raw.authorizedTransporters)) {
-        out.authorizedTransporters = sanitizeStringArray(raw.authorizedTransporters, 50, 160);
+        out.authorizedTransporters = sanitizeStringArray(raw.authorizedTransporters, 50, 160, truncatedCollections, 'enamiPadron.authorizedTransporters');
     }
     assignIfDefined(out, 'kairosRef', coerceOptionalString(raw.kairosRef, 120));
     if (Array.isArray(raw.plantQuotas)) {
-        out.plantQuotas = sanitizeEnamiPlantQuotasArray(raw.plantQuotas);
+        out.plantQuotas = sanitizeEnamiPlantQuotasArray(raw.plantQuotas, truncatedCollections);
     }
     assignIfDefined(out, 'tariffScheduleRef', coerceOptionalString(raw.tariffScheduleRef, 160));
     assignIfDefined(out, 'contractNumber', coerceOptionalString(raw.contractNumber, 120));
@@ -795,7 +879,10 @@ function sanitizeEnamiPadronBlock(raw: unknown): Record<string, any> | undefined
     return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function sanitizeStructuredProposalRecord(raw: unknown): Record<string, any> {
+function sanitizeStructuredProposalRecord(
+    raw: unknown,
+    truncatedCollections?: string[]
+): Record<string, any> {
     if (!isPlainObjectRecord(raw)) return {};
     const out: Record<string, any> = {};
 
@@ -1043,13 +1130,13 @@ function sanitizeStructuredProposalRecord(raw: unknown): Record<string, any> {
         if (Object.keys(cleanPatent).length > 0) out.tgrPatent = cleanPatent;
     }
 
-    const cdvBlock = sanitizeCdvBlock(raw.cdv);
+    const cdvBlock = sanitizeCdvBlock(raw.cdv, truncatedCollections);
     if (cdvBlock) out.cdv = cdvBlock;
 
-    const tpBlock = sanitizeThirdPartyContractBlock(raw.thirdPartyContract);
+    const tpBlock = sanitizeThirdPartyContractBlock(raw.thirdPartyContract, truncatedCollections);
     if (tpBlock) out.thirdPartyContract = tpBlock;
 
-    const enamiBlock = sanitizeEnamiPadronBlock(raw.enamiPadron);
+    const enamiBlock = sanitizeEnamiPadronBlock(raw.enamiPadron, truncatedCollections);
     if (enamiBlock) out.enamiPadron = enamiBlock;
 
     return out;
@@ -1059,25 +1146,28 @@ function sanitizeStructuredProposalRecord(raw: unknown): Record<string, any> {
  * Sanitiza respuestas crudas de Gemini sobre PDFs chilenos antes de validarlas con Zod:
  * desenvuelve wrappers array raíz `[{...}]`, limpia `null`/`""` en opcionales,
  * coerce números chilenos (`"120,5"`, `"1.500"`, `"12.5"`), booleanos en español (`"sí"`, `"vuelta"`),
- * enums tolerantes y sub-ítems incompletos.
+ * enums tolerantes y registra cualquier truncamiento de colección en `truncatedCollections[]`.
  */
 export function sanitizeMiningExtractionRawPayload(
     raw: unknown,
-    mode: MiningExtractionSanitizeMode
+    mode: MiningExtractionSanitizeMode,
+    truncatedCollections?: string[]
 ): Record<string, any> {
     const src = unwrapRawExtractionRoot(raw);
     const out: Record<string, any> = {};
+    const collector = truncatedCollections ?? [];
 
     assignIfDefined(out, 'summaryTitle', coerceOptionalString(src.summaryTitle, 220));
     assignIfDefined(out, 'executiveSummary', coerceOptionalString(src.executiveSummary, 4000));
     assignIfDefined(out, 'ocrTranscript', coerceOptionalString(src.ocrTranscript, 30_000));
 
     if (mode === 'LEGAL_REGULATORY_KYC') {
-        out.proposedFields = sanitizeProposedFieldsArray(src.proposedFields);
-        out.additionalFacts = sanitizeDynamicFactsArray(src.additionalFacts, 120);
-        out.extractedDeadlines = sanitizeExtractedDeadlinesArray(src.extractedDeadlines, 50);
-        assignIfDefined(out, 'locationHints', sanitizeLocationHintsRecord(src.locationHints));
-        out.structuredProposal = sanitizeStructuredProposalRecord(src.structuredProposal);
+        out.proposedFields = sanitizeProposedFieldsArray(src.proposedFields, collector, 'proposedFields');
+        out.additionalFacts = sanitizeDynamicFactsArray(src.additionalFacts, 120, collector, 'additionalFacts');
+        out.extractedDeadlines = sanitizeExtractedDeadlinesArray(src.extractedDeadlines, 50, collector, 'extractedDeadlines');
+        assignIfDefined(out, 'locationHints', sanitizeLocationHintsRecord(src.locationHints, collector));
+        out.structuredProposal = sanitizeStructuredProposalRecord(src.structuredProposal, collector);
+        if (collector.length > 0) out.truncatedCollections = Array.from(new Set(collector));
         return out;
     }
 
@@ -1106,10 +1196,11 @@ export function sanitizeMiningExtractionRawPayload(
         assignIfDefined(out, 'hipotecasInscribed', coerceBooleanValue(src.hipotecasInscribed));
         assignIfDefined(out, 'hasCommercialFacultyEnami', coerceBooleanValue(src.hasCommercialFacultyEnami));
         assignIfDefined(out, 'patentPayerParty', normalizePatentPayerPartyEnum(src.patentPayerParty));
-        out.criticalFacts = sanitizeDynamicFactsArray(src.criticalFacts, 160);
-        out.privateEconomicFacts = sanitizeDynamicFactsArray(src.privateEconomicFacts, 100);
-        out.extractedDeadlines = sanitizeExtractedDeadlinesArray(src.extractedDeadlines, 80);
-        assignIfDefined(out, 'locationHints', sanitizeLocationHintsRecord(src.locationHints));
+        out.criticalFacts = sanitizeDynamicFactsArray(src.criticalFacts, 160, collector, 'criticalFacts');
+        out.privateEconomicFacts = sanitizeDynamicFactsArray(src.privateEconomicFacts, 100, collector, 'privateEconomicFacts');
+        out.extractedDeadlines = sanitizeExtractedDeadlinesArray(src.extractedDeadlines, 80, collector, 'extractedDeadlines');
+        assignIfDefined(out, 'locationHints', sanitizeLocationHintsRecord(src.locationHints, collector));
+        if (collector.length > 0) out.truncatedCollections = Array.from(new Set(collector));
         return out;
     }
 
@@ -1126,7 +1217,7 @@ export function sanitizeMiningExtractionRawPayload(
             'cantidadPertenencias',
             coerceNumberValue(src.cantidadPertenencias, { integer: true, positive: true, max: 10_000 })
         );
-        out.concessionsCovered = sanitizeConcessionsCoveredArray(src.concessionsCovered);
+        out.concessionsCovered = sanitizeConcessionsCoveredArray(src.concessionsCovered, collector, 'concessionsCovered');
         assignIfDefined(out, 'resolutionNumber', coerceOptionalString(src.resolutionNumber, 120));
         assignIfDefined(out, 'resolutionDate', sanitizeOptionalDateField(src.resolutionDate));
         assignIfDefined(out, 'notificationDate', sanitizeOptionalDateField(src.notificationDate));
@@ -1168,10 +1259,10 @@ export function sanitizeMiningExtractionRawPayload(
         );
         assignIfDefined(out, 'expiryBasis', normalizeExpiryBasisEnum(src.expiryBasis));
         if (Array.isArray(src.amendments)) {
-            out.amendments = sanitizeInstrumentAmendmentsArray(src.amendments);
+            out.amendments = sanitizeInstrumentAmendmentsArray(src.amendments, collector);
         }
         if (Array.isArray(src.extensions)) {
-            out.extensions = sanitizeInstrumentExtensionsArray(src.extensions);
+            out.extensions = sanitizeInstrumentExtensionsArray(src.extensions, collector);
         }
         assignIfDefined(
             out,
@@ -1179,14 +1270,15 @@ export function sanitizeMiningExtractionRawPayload(
             coerceNumberValue(src.elevationM, { min: -1000, max: 12000 })
         );
         assignIfDefined(out, 'siteCommuneDeclared', coerceOptionalString(src.siteCommuneDeclared, 100));
-        out.concessionVerticesUtm = sanitizeUtmVerticesArray(src.concessionVerticesUtm);
+        out.concessionVerticesUtm = sanitizeUtmVerticesArray(src.concessionVerticesUtm, collector, 'concessionVerticesUtm');
         assignIfDefined(out, 'contractConditionNote', coerceOptionalString(src.contractConditionNote, 400));
         assignIfDefined(out, 'rcaNumber', coerceOptionalString(src.rcaNumber, 120));
         assignIfDefined(out, 'art21NoticeDate', sanitizeOptionalDateField(src.art21NoticeDate));
-        out.mineralTargets = sanitizeStringArray(src.mineralTargets, 12, 40);
-        out.criticalFacts = sanitizeDynamicFactsArray(src.criticalFacts, 180);
-        out.extractedDeadlines = sanitizeExtractedDeadlinesArray(src.extractedDeadlines, 100);
-        assignIfDefined(out, 'locationHints', sanitizeLocationHintsRecord(src.locationHints));
+        out.mineralTargets = sanitizeStringArray(src.mineralTargets, 12, 40, collector, 'mineralTargets');
+        out.criticalFacts = sanitizeDynamicFactsArray(src.criticalFacts, 180, collector, 'criticalFacts');
+        out.extractedDeadlines = sanitizeExtractedDeadlinesArray(src.extractedDeadlines, 100, collector, 'extractedDeadlines');
+        assignIfDefined(out, 'locationHints', sanitizeLocationHintsRecord(src.locationHints, collector));
+        if (collector.length > 0) out.truncatedCollections = Array.from(new Set(collector));
         return out;
     }
 
@@ -1221,8 +1313,9 @@ export function sanitizeMiningExtractionRawPayload(
         } else if (src.surfaceHa === null) {
             out.surfaceHa = null;
         }
-        out.proposedFields = sanitizeProposedFieldsArray(src.proposedFields);
-        out.extractedDeadlines = sanitizeExtractedDeadlinesArray(src.extractedDeadlines, 40);
+        out.proposedFields = sanitizeProposedFieldsArray(src.proposedFields, collector, 'proposedFields');
+        out.extractedDeadlines = sanitizeExtractedDeadlinesArray(src.extractedDeadlines, 40, collector, 'extractedDeadlines');
+        if (collector.length > 0) out.truncatedCollections = Array.from(new Set(collector));
         return out;
     }
 
@@ -1240,23 +1333,23 @@ export function sanitizeMiningExtractionRawPayload(
     assignIfDefined(out, 'enamiIssueDate', sanitizeOptionalDateField(src.enamiIssueDate));
     assignIfDefined(out, 'enamiExpiryDate', sanitizeOptionalDateField(src.enamiExpiryDate));
     if (Array.isArray(src.enamiEnabledPlants)) {
-        const plants = sanitizeStringArray(src.enamiEnabledPlants, 40, 120);
+        const plants = sanitizeStringArray(src.enamiEnabledPlants, 40, 120, collector, 'enamiEnabledPlants');
         if (plants.length > 0) out.enamiEnabledPlants = plants;
     }
     if (Array.isArray(src.authorizedMinerals)) {
-        const mins = sanitizeStringArray(src.authorizedMinerals, 20, 80);
+        const mins = sanitizeStringArray(src.authorizedMinerals, 20, 80, collector, 'authorizedMinerals');
         if (mins.length > 0) out.authorizedMinerals = mins;
     }
     assignIfDefined(out, 'corporateGoodStandingDate', sanitizeOptionalDateField(src.corporateGoodStandingDate));
     assignIfDefined(out, 'legalRepPowersExpiryDate', sanitizeOptionalDateField(src.legalRepPowersExpiryDate));
     assignIfDefined(out, 'coordsCertPre1983Attached', coerceBooleanValue(src.coordsCertPre1983Attached));
     if (Array.isArray(src.authorizedTransporters)) {
-        const transporters = sanitizeStringArray(src.authorizedTransporters, 50, 160);
+        const transporters = sanitizeStringArray(src.authorizedTransporters, 50, 160, collector, 'authorizedTransporters');
         if (transporters.length > 0) out.authorizedTransporters = transporters;
     }
     assignIfDefined(out, 'kairosRef', coerceOptionalString(src.kairosRef, 120));
     if (Array.isArray(src.plantQuotas)) {
-        out.plantQuotas = sanitizeEnamiPlantQuotasArray(src.plantQuotas);
+        out.plantQuotas = sanitizeEnamiPlantQuotasArray(src.plantQuotas, collector);
     }
     assignIfDefined(out, 'tariffScheduleRef', coerceOptionalString(src.tariffScheduleRef, 160));
     assignIfDefined(out, 'contractNumber', coerceOptionalString(src.contractNumber, 120));
@@ -1265,14 +1358,15 @@ export function sanitizeMiningExtractionRawPayload(
     assignIfDefined(out, 'renewalRule', coerceOptionalString(src.renewalRule, 320));
     assignIfDefined(out, 'anexoSubtype', normalizeEnamiAnexoSubtype(src.anexoSubtype));
     assignIfDefined(out, 'documentSummary', coerceOptionalString(src.documentSummary, 4000));
-    const cleanEnamiPadron = sanitizeEnamiPadronBlock(src.enamiPadron);
+    const cleanEnamiPadron = sanitizeEnamiPadronBlock(src.enamiPadron, collector);
     if (cleanEnamiPadron) out.enamiPadron = cleanEnamiPadron;
 
-    out.criticalFacts = sanitizeDynamicFactsArray(src.criticalFacts, 200);
-    out.privateEconomicFacts = sanitizeDynamicFactsArray(src.privateEconomicFacts, 120);
-    out.extractedDeadlines = sanitizeExtractedDeadlinesArray(src.extractedDeadlines, 100);
-    out.aiCrossCheckFlags = sanitizeCrossCheckFlagsArray(src.aiCrossCheckFlags, 40);
-    assignIfDefined(out, 'locationHints', sanitizeLocationHintsRecord(src.locationHints));
+    out.criticalFacts = sanitizeDynamicFactsArray(src.criticalFacts, 200, collector, 'criticalFacts');
+    out.privateEconomicFacts = sanitizeDynamicFactsArray(src.privateEconomicFacts, 120, collector, 'privateEconomicFacts');
+    out.extractedDeadlines = sanitizeExtractedDeadlinesArray(src.extractedDeadlines, 100, collector, 'extractedDeadlines');
+    out.aiCrossCheckFlags = sanitizeCrossCheckFlagsArray(src.aiCrossCheckFlags, 40, collector, 'aiCrossCheckFlags');
+    assignIfDefined(out, 'locationHints', sanitizeLocationHintsRecord(src.locationHints, collector));
+    if (collector.length > 0) out.truncatedCollections = Array.from(new Set(collector));
     return out;
 }
 
@@ -1343,6 +1437,7 @@ const LegalStructuredExtractionAiBaseSchema = z.object({
     additionalFacts: z.array(DynamicContractFactSchema).max(120).default([]),
     extractedDeadlines: z.array(DynamicExtractedDeadlineSchema).max(50).default([]),
     locationHints: ExtractedLocationHintsSchema.optional(),
+    truncatedCollections: z.array(z.string()).optional(),
     structuredProposal: z
         .object({
             kyc: z
@@ -1417,6 +1512,7 @@ const P1CdvOnlyAiBaseSchema = z.object({
     additionalFacts: z.array(DynamicContractFactSchema).max(120).default([]),
     extractedDeadlines: z.array(DynamicExtractedDeadlineSchema).max(50).default([]),
     locationHints: ExtractedLocationHintsSchema.optional(),
+    truncatedCollections: z.array(z.string()).optional(),
     structuredProposal: P1CdvOnlyStructuredProposalSchema.optional().default({}),
 });
 
@@ -1447,6 +1543,7 @@ const P2TgrOnlyAiBaseSchema = z.object({
     additionalFacts: z.array(DynamicContractFactSchema).max(120).default([]),
     extractedDeadlines: z.array(DynamicExtractedDeadlineSchema).max(50).default([]),
     locationHints: ExtractedLocationHintsSchema.optional(),
+    truncatedCollections: z.array(z.string()).optional(),
     structuredProposal: P2TgrOnlyStructuredProposalSchema.optional().default({}),
 });
 
@@ -1487,6 +1584,7 @@ const HybridThirdPartyAiBaseSchema = z.object({
     privateEconomicFacts: z.array(DynamicContractFactSchema).max(100).default([]),
     extractedDeadlines: z.array(DynamicExtractedDeadlineSchema).max(80).default([]),
     locationHints: ExtractedLocationHintsSchema.optional(),
+    truncatedCollections: z.array(z.string()).optional(),
 });
 
 export const HybridThirdPartyAiSchema = z.preprocess(
@@ -1536,6 +1634,7 @@ const HybridInstrumentAiBaseSchema = z.object({
     criticalFacts: z.array(DynamicContractFactSchema).max(180).default([]),
     extractedDeadlines: z.array(DynamicExtractedDeadlineSchema).max(100).default([]),
     locationHints: ExtractedLocationHintsSchema.optional(),
+    truncatedCollections: z.array(z.string()).optional(),
 });
 
 export const HybridInstrumentAiSchema = z.preprocess(
@@ -1574,6 +1673,7 @@ const EnamiDocumentAiBaseSchema = z.object({
     aiCrossCheckFlags: z.array(DynamicCrossCheckFlagSchema).max(40).optional().default([]),
     documentSummary: z.string().trim().max(4000).optional(),
     locationHints: ExtractedLocationHintsSchema.optional(),
+    truncatedCollections: z.array(z.string()).optional(),
 });
 
 export const EnamiDocumentAiSchema = z.preprocess(
@@ -1581,9 +1681,13 @@ export const EnamiDocumentAiSchema = z.preprocess(
     EnamiDocumentAiBaseSchema
 );
 
-function sanitizeBuyerContractAdaptiveRawPayload(raw: unknown): Record<string, any> {
+function sanitizeBuyerContractAdaptiveRawPayload(
+    raw: unknown,
+    truncatedCollections?: string[]
+): Record<string, any> {
     const src = unwrapRawExtractionRoot(raw);
     const out: Record<string, any> = {};
+    const collector = truncatedCollections ?? [];
 
     assignIfDefined(out, 'buyerEntityName', coerceOptionalString(src.buyerEntityName, 200));
     assignIfDefined(out, 'modality', coerceOptionalString(src.modality, 160));
@@ -1600,18 +1704,19 @@ function sanitizeBuyerContractAdaptiveRawPayload(raw: unknown): Record<string, a
     );
     assignIfDefined(out, 'effectiveDates', sanitizeEffectiveDatesBlock(src.effectiveDates));
 
-    out.dynamicSections = sanitizeDynamicSectionsArray(src.dynamicSections);
-    out.keyClauses = sanitizeKeyClausesArray(src.keyClauses);
-    out.financialTerms = sanitizeFinancialTermsArray(src.financialTerms);
-    out.tables = sanitizeContractTablesArray(src.tables);
-    out.deliverables = sanitizeDeliverablesArray(src.deliverables);
-    out.obligations = sanitizeObligationsArray(src.obligations);
-    out.penalties = sanitizePenaltiesArray(src.penalties);
-    out.extractedDeadlines = sanitizeExtractedDeadlinesArray(src.extractedDeadlines, 100);
-    out.criticalFacts = sanitizeDynamicFactsArray(src.criticalFacts, 200);
-    out.privateEconomicFacts = sanitizeDynamicFactsArray(src.privateEconomicFacts, 120);
-    out.aiCrossCheckFlags = sanitizeCrossCheckFlagsArray(src.aiCrossCheckFlags, 40);
-    assignIfDefined(out, 'locationHints', sanitizeLocationHintsRecord(src.locationHints));
+    out.dynamicSections = sanitizeDynamicSectionsArray(src.dynamicSections, collector);
+    out.keyClauses = sanitizeKeyClausesArray(src.keyClauses, collector);
+    out.financialTerms = sanitizeFinancialTermsArray(src.financialTerms, collector);
+    out.tables = sanitizeContractTablesArray(src.tables, collector);
+    out.deliverables = sanitizeDeliverablesArray(src.deliverables, collector);
+    out.obligations = sanitizeObligationsArray(src.obligations, collector);
+    out.penalties = sanitizePenaltiesArray(src.penalties, collector);
+    out.extractedDeadlines = sanitizeExtractedDeadlinesArray(src.extractedDeadlines, 100, collector, 'extractedDeadlines');
+    out.criticalFacts = sanitizeDynamicFactsArray(src.criticalFacts, 200, collector, 'criticalFacts');
+    out.privateEconomicFacts = sanitizeDynamicFactsArray(src.privateEconomicFacts, 120, collector, 'privateEconomicFacts');
+    out.aiCrossCheckFlags = sanitizeCrossCheckFlagsArray(src.aiCrossCheckFlags, 40, collector, 'aiCrossCheckFlags');
+    assignIfDefined(out, 'locationHints', sanitizeLocationHintsRecord(src.locationHints, collector));
+    if (collector.length > 0) out.truncatedCollections = Array.from(new Set(collector));
     return out;
 }
 
@@ -1638,6 +1743,7 @@ const BuyerContractAdaptiveAiBaseSchema = z.object({
     privateEconomicFacts: z.array(DynamicContractFactSchema).max(120).optional().default([]),
     aiCrossCheckFlags: z.array(DynamicCrossCheckFlagSchema).max(40).optional().default([]),
     locationHints: ExtractedLocationHintsSchema.optional(),
+    truncatedCollections: z.array(z.string()).optional(),
 });
 
 export const BuyerContractAdaptiveAiSchema = z.preprocess(
@@ -1659,6 +1765,7 @@ const ClarificationDocumentAiBaseSchema = z.object({
     surfaceHa: z.number().nonnegative().max(1_000_000).nullable().optional(),
     proposedFields: z.array(LegalProposedFieldSchema).max(160).default([]),
     extractedDeadlines: z.array(DynamicExtractedDeadlineSchema).max(40).default([]),
+    truncatedCollections: z.array(z.string()).optional(),
 });
 
 export const ClarificationDocumentAiSchema = z.preprocess(
@@ -1704,6 +1811,11 @@ export interface MiningDocumentExtractionContext {
     slotHint?: 'CERTIFICADO_PAGO' | 'COMPROBANTE_TRANSACCION' | string;
     maxPages?: number;
     harvestVisuals?: boolean;
+    gcsUri?: string;
+    windowSize?: number;
+    overlap?: number;
+    maxConcurrentWindows?: number;
+    truncatedCollections?: string[];
 }
 
 export interface MiningDocumentExtractionResult {
@@ -1732,6 +1844,9 @@ export interface MiningDocumentExtractionResult {
     digest?: DynamicContractDigest;
     extractedDeadlines: DynamicExtractedDeadline[];
     crossCheckFlags: DynamicCrossCheckFlag[];
+    findings?: PillarFinding[];
+    truncatedCollections?: string[];
+    windowStats?: WindowExecutionStats;
     casMetadata: {
         casSha256: string;
         downloadUrl?: string;

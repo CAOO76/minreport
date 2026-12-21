@@ -874,6 +874,7 @@ export class SegmentedDocumentProcessorService {
 
             const completedAt = new Date().toISOString();
             const fileStatus = remainingDeferredPages > 0 ? 'PARTIAL_DEFERRED' : 'COMPLETED';
+            const jobStatus = remainingDeferredPages > 0 ? 'PARTIAL_WITH_ERRORS' : 'COMPLETED';
 
             await vaultFilesCol.doc(descriptor.sha256).set(
                 {
@@ -909,11 +910,12 @@ export class SegmentedDocumentProcessorService {
 
             await jobsCol.doc(jobId).set(
                 {
-                    status: 'COMPLETED',
+                    status: jobStatus,
                     totalPages,
                     skippedUnchangedPages,
                     processedPages,
                     remainingDeferredPages,
+                    deferredStatus: remainingDeferredPages > 0 ? 'PARTIAL_DEFERRED' : null,
                     extractedChaptersCount,
                     extractedFiguresCount,
                     vectorizedSymbolsCount,
@@ -1304,6 +1306,7 @@ Responde ESTRICTAMENTE en JSON puro:
         savingsRatio: number;
         totalPages: number;
         processedPages: number;
+        remainingDeferredPages: number;
         skippedUnchangedPages: number;
         skippedSemanticDuplicates: number;
         netNewItemsCount: number;
@@ -1368,6 +1371,7 @@ Responde ESTRICTAMENTE en JSON puro:
                 savingsRatio: descriptor.savingsRatio,
                 totalPages: Number(prev.totalPages || descriptor.pageCount || 1),
                 processedPages: 0,
+                remainingDeferredPages: 0,
                 skippedUnchangedPages: Number(prev.totalPages || descriptor.pageCount || 1),
                 skippedSemanticDuplicates: 0,
                 netNewItemsCount: 0,
@@ -1391,6 +1395,7 @@ Responde ESTRICTAMENTE en JSON puro:
                 savingsRatio: descriptor.savingsRatio,
                 totalPages: Number(prevData?.dedup_metrics?.totalPages || descriptor.pageCount || 1),
                 processedPages: 0,
+                remainingDeferredPages: Number(prevData?.dedup_metrics?.remainingDeferredPages || 0),
                 skippedUnchangedPages: Number(prevData?.dedup_metrics?.totalPages || descriptor.pageCount || 1),
                 skippedSemanticDuplicates: 0,
                 netNewItemsCount: 0,
@@ -1447,6 +1452,7 @@ Responde ESTRICTAMENTE en JSON puro:
                 savingsRatio: descriptor.savingsRatio,
                 totalPages,
                 processedPages: 0,
+                remainingDeferredPages: 0,
                 skippedUnchangedPages,
                 skippedSemanticDuplicates: 0,
                 netNewItemsCount: 0,
@@ -1461,6 +1467,8 @@ Responde ESTRICTAMENTE en JSON puro:
             allWindows.push(deltaPages.slice(i, i + PAGES_PER_WINDOW));
         }
         const activeWindows = allWindows.slice(0, maxWindows);
+        const deferredWindows = allWindows.slice(maxWindows);
+        const remainingDeferredPages = deferredWindows.reduce((acc, w) => acc + w.length, 0);
 
         const existingFactFingerprints = new Set<string>();
         const liveVault = assetData.knowledge_vault || {};
@@ -1672,11 +1680,14 @@ Responde ESTRICTAMENTE en JSON puro:
                 sanitized_filename: sanitizedFilename,
                 page_fingerprints_seen: pageFingerprintsSeen,
                 status: 'AUTO_DEDUPLICATED_NO_DELTA',
+                deferred_status: remainingDeferredPages > 0 ? 'PARTIAL_DEFERRED' : null,
+                remaining_deferred_pages: remainingDeferredPages,
                 estado_aprobacion: 'BORRADOR_IA',
                 proposed_items: [],
                 dedup_metrics: {
                     totalPages,
                     processedPages,
+                    remainingDeferredPages,
                     skippedUnchangedPages,
                     skippedSemanticDuplicates,
                     netNewItemsCount: 0,
@@ -1695,6 +1706,7 @@ Responde ESTRICTAMENTE en JSON puro:
                 savingsRatio: descriptor.savingsRatio,
                 totalPages,
                 processedPages,
+                remainingDeferredPages,
                 skippedUnchangedPages,
                 skippedSemanticDuplicates,
                 netNewItemsCount: 0,
@@ -1716,11 +1728,14 @@ Responde ESTRICTAMENTE en JSON puro:
             sanitized_filename: sanitizedFilename,
             page_fingerprints_seen: pageFingerprintsSeen,
             status: 'PENDING_HUMAN_REVIEW',
+            deferred_status: remainingDeferredPages > 0 ? 'PARTIAL_DEFERRED' : null,
+            remaining_deferred_pages: remainingDeferredPages,
             estado_aprobacion: 'BORRADOR_IA',
             proposed_items: proposedItems,
             dedup_metrics: {
                 totalPages,
                 processedPages,
+                remainingDeferredPages,
                 skippedUnchangedPages,
                 skippedSemanticDuplicates,
                 netNewItemsCount: proposedItems.length,
@@ -1739,6 +1754,7 @@ Responde ESTRICTAMENTE en JSON puro:
             savingsRatio: descriptor.savingsRatio,
             totalPages,
             processedPages,
+            remainingDeferredPages,
             skippedUnchangedPages,
             skippedSemanticDuplicates,
             netNewItemsCount: proposedItems.length,

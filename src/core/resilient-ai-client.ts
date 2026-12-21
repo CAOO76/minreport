@@ -77,6 +77,8 @@ export interface FileUriPart {
     mimeType: string;
 }
 
+export const PRE_SANITIZED_PROMPT_SYMBOL = Symbol.for('minreport.airlock.preSanitizedPrompt');
+
 export interface AIInferenceRequest {
     prompt: string;
     systemInstruction?: string;
@@ -93,6 +95,16 @@ export interface AIInferenceRequest {
     maxOutputTokens?: number;
     requireHITL?: boolean;
     bypassCache?: boolean;
+    /**
+     * Marca explícita de que `prompt` ya pasó por `createEphemeralLegalTokenizer` / `scrubDeterministicPii`
+     * en el caller, evitando una doble pasada destructiva sobre ejemplos UTM/legales del propio prompt.
+     * Solo se respeta cuando no hay búsqueda externa (`useGoogleSearch`/`useUrlContext` desactivados).
+     */
+    promptPreSanitized?: boolean;
+    /**
+     * Marca opcional por símbolo interno (mismo efecto que `promptPreSanitized: true`, no enumerable en JSON).
+     */
+    [PRE_SANITIZED_PROMPT_SYMBOL]?: boolean;
     useGoogleSearch?: boolean;
     /** Compuerta Fail-Closed: exige al menos 1 fuente web verificable (`groundingSources.length > 0`), abortando en lugar de responder de memoria */
     requireGroundedEvidence?: boolean;
@@ -920,13 +932,15 @@ export class ResilientAIClient {
             mime: req.responseMimeType || 'text/plain',
             schema: schemaSig,
             media: mediaDigests,
+            ...(req.thinkingLevel ? { thinkingLevel: req.thinkingLevel } : {}),
+            ...(typeof req.maxOutputTokens === 'number' ? { maxOutputTokens: req.maxOutputTokens } : {}),
         });
         return createHash('sha256').update(normalized).digest('hex');
     }
 
-    private static buildTierOrder(preferred?: SwarmTier): SwarmTier[] {
+    public static buildTierOrder(preferred?: SwarmTier): SwarmTier[] {
         if (preferred === 'ANCHOR_HA') return ['ANCHOR_HA', 'SECONDARY'];
-        if (preferred === 'SECONDARY') return ['SECONDARY', 'ANCHOR_HA', 'PRIMARY'];
+        if (preferred === 'SECONDARY') return ['SECONDARY', 'PRIMARY', 'ANCHOR_HA'];
         return ['PRIMARY', 'SECONDARY', 'ANCHOR_HA'];
     }
 
@@ -1139,19 +1153,41 @@ export class ResilientAIClient {
         return ConfidentialityAirlockService.scrubDeterministicPii(rawText || '', countryCode).scrubbed;
     }
 
+    public static markRequestPreSanitized<T extends AIInferenceRequest>(req: T): T {
+        Object.defineProperty(req, PRE_SANITIZED_PROMPT_SYMBOL, {
+            value: true,
+            enumerable: false,
+            configurable: true,
+        });
+        return req;
+    }
+
     /**
-     * Ejecución central resiliente con fallback Pro -> Flash -> Flash-Lite
+     * Ejecución central resiliente con fallback Pro -> Flash -> Flash-Lite (o Flash -> Pro -> Flash-Lite si preferredTier === 'SECONDARY').
      * SEC-02: Sanitización determinista Ley N° 21.719 (`always-on`) sobre prompt y systemInstruction salientes.
+     * Evita doble pasada destructiva cuando el caller marca explícitamente `promptPreSanitized: true` (o `PRE_SANITIZED_PROMPT_SYMBOL`)
+     * y no existe egreso a búsqueda web externa (`useGoogleSearch`/`useUrlContext`).
      */
     public static async generate(rawReq: AIInferenceRequest): Promise<AIInferenceResponse> {
         const startTime = Date.now();
+        const useGoogleSearch = rawReq.useGoogleSearch === true;
+        const useUrlContext = rawReq.useUrlContext === true;
+        const hasExternalEgress = useGoogleSearch || useUrlContext;
+        const isPromptPreSanitized =
+            !hasExternalEgress &&
+            (rawReq.promptPreSanitized === true || rawReq[PRE_SANITIZED_PROMPT_SYMBOL] === true);
+
         const sanitizedSystemInstruction =
             typeof rawReq.systemInstruction === 'string'
                 ? this.sanitizePromptForLey21719(rawReq.systemInstruction, rawReq.countryCode)
                 : undefined;
         const req: AIInferenceRequest = {
             ...rawReq,
-            prompt: this.sanitizePromptForLey21719(rawReq.prompt, rawReq.countryCode),
+            useGoogleSearch,
+            useUrlContext,
+            prompt: isPromptPreSanitized
+                ? rawReq.prompt
+                : this.sanitizePromptForLey21719(rawReq.prompt, rawReq.countryCode),
             systemInstruction: sanitizedSystemInstruction,
         };
 
@@ -1164,9 +1200,13 @@ export class ResilientAIClient {
                       req.module,
                       req.systemInstruction
                   );
-        const effectiveSystemInstruction = enrichedSys
-            ? this.sanitizePromptForLey21719(enrichedSys)
-            : undefined;
+        // Evitar segunda pasada destructiva sobre `systemInstruction` si no se inyectaron reglas nuevas de pilot_feedback
+        const effectiveSystemInstruction =
+            enrichedSys === req.systemInstruction
+                ? req.systemInstruction
+                : enrichedSys
+                ? this.sanitizePromptForLey21719(enrichedSys, req.countryCode)
+                : undefined;
 
         const isPrivateNoPersist =
             req.bypassCache === true || req.dataClassification === 'TENANT_PRIVATE';
@@ -1363,7 +1403,11 @@ export class ResilientAIClient {
                     }
 
                     // En llamadas con googleSearch usar 'low' por defecto para evitar la latencia de 'HIGH' en Gemini 3.x;
-                    // en extracciones deterministas sin herramientas (temp <= 0.1) usar 'none' (MINIMAL) por defecto.
+                    // en extracciones estructuradas privadas (TENANT_PRIVATE + JSON/responseSchema) usar 'low' por defecto si no se indica thinkingLevel;
+                    // en el resto de extracciones deterministas sin herramientas (temp <= 0.1) mantener 'none' (MINIMAL) salvo indicación explícita del caller.
+                    const isPrivateStructuredJson =
+                        req.dataClassification === 'TENANT_PRIVATE' &&
+                        (Boolean(req.responseSchema) || req.responseMimeType === 'application/json');
                     const allowMediumEscalation =
                         !(typeof req.maxOutputTokens === 'number' && req.maxOutputTokens < 1600);
                     const effectiveThinkingLevel: ThinkingLevel | undefined = hasGroundingTools
@@ -1372,7 +1416,12 @@ export class ResilientAIClient {
                             : req.thinkingLevel === 'none'
                             ? 'low'
                             : req.thinkingLevel || 'low'
-                        : req.thinkingLevel || ((req.temperature ?? 0.2) <= 0.1 ? 'none' : undefined);
+                        : req.thinkingLevel ||
+                          (isPrivateStructuredJson
+                              ? 'low'
+                              : (req.temperature ?? 0.2) <= 0.1
+                              ? 'none'
+                              : undefined);
 
                     const thinkingCfg = this.buildThinkingConfig(modelName, effectiveThinkingLevel, req.thinkingBudget);
                     if (thinkingCfg) {
@@ -1634,9 +1683,13 @@ export class ResilientAIClient {
             req.bypassCache === true || req.dataClassification === 'TENANT_PRIVATE';
         const effectiveReq: AIInferenceRequest = {
             ...req,
+            useGoogleSearch: req.useGoogleSearch === true,
             bypassCache: mustBypassCache,
             responseMimeType: req.useGoogleSearch || req.useUrlContext ? undefined : req.responseMimeType || 'application/json',
         };
+        if (req[PRE_SANITIZED_PROMPT_SYMBOL] === true) {
+            ResilientAIClient.markRequestPreSanitized(effectiveReq);
+        }
 
         const response = await this.generate(effectiveReq);
         const preferObject = isZodObjectSchema(zodSchema);

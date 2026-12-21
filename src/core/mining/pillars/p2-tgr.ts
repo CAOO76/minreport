@@ -17,6 +17,11 @@ import {
     type MiningDocumentExtractionResult,
 } from './schemas';
 import {
+    buildFindingFromCrossCheckFlag,
+    buildMissingCriticalFinding,
+    deduplicatePillarFindings,
+} from './registry';
+import {
     coerceNumberValue,
     computeLeapAwareYearEndFebDate,
     enrichDeadlinesWithEvidenceRef,
@@ -981,6 +986,99 @@ export async function runP2TgrDualExtractor(params: {
               }
             : undefined);
 
+    const rawFindings = crossCheckFlags.map((flag) =>
+        buildFindingFromCrossCheckFlag({
+            pillarId: 'P2_TGR',
+            flag,
+            defaultRemediationTab: 'PATENTE',
+            casSha256: casMetadata.casSha256,
+        })
+    );
+    const isReceiptSubtype = tgrProp?.documentSubtype === 'COMPROBANTE_TRANSACCION';
+    if (!isReceiptSubtype) {
+        if (!tgrProp?.rolNacionalMinero) {
+            rawFindings.push(
+                buildMissingCriticalFinding({
+                    pillarId: 'P2_TGR',
+                    ruleCode: 'ROL_NACIONAL_MINERO_MISSING',
+                    field: 'tgrPatent.rolNacionalMinero',
+                    title: 'Certificado TGR sin ROL Nacional Minero (código 0013).',
+                    remediationTab: 'PATENTE',
+                    severity: 'CRITICAL',
+                    casSha256: casMetadata.casSha256,
+                })
+            );
+        }
+        if (!tgrProp?.folioNumber) {
+            rawFindings.push(
+                buildMissingCriticalFinding({
+                    pillarId: 'P2_TGR',
+                    ruleCode: 'TGR_FOLIO_MISSING',
+                    field: 'tgrPatent.folioNumber',
+                    title: 'Certificado TGR sin número de folio (código 0007).',
+                    remediationTab: 'PATENTE',
+                    severity: 'ATTENTION',
+                    casSha256: casMetadata.casSha256,
+                })
+            );
+        }
+        if (!Array.isArray(tgrProp?.paidYears) || tgrProp.paidYears.length === 0) {
+            rawFindings.push(
+                buildMissingCriticalFinding({
+                    pillarId: 'P2_TGR',
+                    ruleCode: 'TGR_PAID_YEARS_MISSING',
+                    field: 'tgrPatent.paidYears',
+                    title: 'Certificado TGR sin período tributario acreditado.',
+                    remediationTab: 'PATENTE',
+                    severity: 'ATTENTION',
+                    casSha256: casMetadata.casSha256,
+                })
+            );
+        }
+    } else {
+        if (!tgrProp?.folioNumber) {
+            rawFindings.push(
+                buildMissingCriticalFinding({
+                    pillarId: 'P2_TGR',
+                    ruleCode: 'TGR_RECEIPT_FOLIO_MISSING',
+                    field: 'tgrPatent.folioNumber',
+                    title: 'Comprobante TGR sin número de folio.',
+                    remediationTab: 'PATENTE',
+                    severity: 'ATTENTION',
+                    casSha256: casMetadata.casSha256,
+                })
+            );
+        }
+        if (!tgrProp?.paymentDate) {
+            rawFindings.push(
+                buildMissingCriticalFinding({
+                    pillarId: 'P2_TGR',
+                    ruleCode: 'TGR_RECEIPT_PAYMENT_DATE_MISSING',
+                    field: 'tgrPatent.paymentDate',
+                    title: 'Comprobante TGR sin fecha de pago.',
+                    remediationTab: 'PATENTE',
+                    severity: 'ATTENTION',
+                    casSha256: casMetadata.casSha256,
+                })
+            );
+        }
+    }
+    if (tgrProp?.latePaymentWithSurcharge || (typeof tgrProp?.sancionArt149Clp === 'number' && tgrProp.sancionArt149Clp > 0)) {
+        rawFindings.push(
+            buildMissingCriticalFinding({
+                pillarId: 'P2_TGR',
+                ruleCode: 'TGR_LATE_PAYMENT_SURCHARGE',
+                field: 'tgrPatent.sancionArt149Clp',
+                title: 'Patente TGR pagada fuera de plazo con sanción o recargo Art. 149.',
+                remediationTab: 'PATENTE',
+                severity: 'ATTENTION',
+                kind: 'WARNING',
+                casSha256: casMetadata.casSha256,
+            })
+        );
+    }
+    const findings = deduplicatePillarFindings(rawFindings);
+
     return {
         mode: 'LEGAL_REGULATORY_KYC',
         documentCategory: 'PATENTE_TGR',
@@ -1002,7 +1100,8 @@ export async function runP2TgrDualExtractor(params: {
         },
         extractedDeadlines,
         crossCheckFlags,
+        findings,
         casMetadata,
         pageStats,
-    };
+    } as MiningDocumentExtractionResult;
 }

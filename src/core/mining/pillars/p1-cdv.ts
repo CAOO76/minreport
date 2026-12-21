@@ -19,6 +19,11 @@ import {
     type MiningDocumentExtractionResult,
 } from './schemas';
 import {
+    buildFindingFromCrossCheckFlag,
+    buildMissingCriticalFinding,
+    deduplicatePillarFindings,
+} from './registry';
+import {
     enrichDeadlinesWithEvidenceRef,
     enrichFactsWithEvidenceRef,
     normalizeIsoDateOrNull,
@@ -32,7 +37,8 @@ import {
  * Clasifica determinísticamente la frescura documental del Certificado de Dominio Vigente (CDV):
  * - `MISSING_DATE`: sin fecha de emisión declarada.
  * - `OBSOLETE_90D`: antigüedad > 90 días corridos (límite oficial SERNAGEOMIN / ENAMI).
- * - `AGING_60D`: antigüedad entre 61 y 90 días corridos (alerta preventiva/alta).
+ * - `AGING_76_90`: antigüedad entre 76 y 90 días corridos (alerta crítica de renovación).
+ * - `AGING_61_75`: antigüedad entre 61 y 75 días corridos (alerta preventiva).
  * - `VALID`: antigüedad <= 60 días corridos.
  */
 export function evaluateCdvFreshnessStatus(
@@ -43,7 +49,8 @@ export function evaluateCdvFreshnessStatus(
     if (issueMs === null) return 'MISSING_DATE';
     const ageDays = Math.floor((nowMs - issueMs) / (24 * 60 * 60 * 1000));
     if (ageDays > 90) return 'OBSOLETE_90D';
-    if (ageDays >= 61) return 'AGING_60D';
+    if (ageDays >= 76) return 'AGING_76_90';
+    if (ageDays >= 61) return 'AGING_61_75';
     return 'VALID';
 }
 
@@ -350,12 +357,20 @@ export async function runP1CdvExtractor(params: {
         relatedEntity: ctx.projectId,
     }));
 
-    if (cdvFreshnessStatus === 'AGING_60D' && !crossCheckFlags.some((f) => f.flagCode.startsWith('CDV_'))) {
+    if (cdvFreshnessStatus === 'AGING_76_90' && !crossCheckFlags.some((f) => f.flagCode.startsWith('CDV_'))) {
         crossCheckFlags.push({
-            flagCode: 'CDV_AGING_60D',
+            flagCode: 'CDV_AGING_76_90D',
+            severity: 'CRITICAL',
+            message:
+                'CDV con antigüedad entre 76 y 90 días: renovación urgente requerida para trámites SERNAGEOMIN/ENAMI.',
+            relatedEntity: ctx.projectId,
+        });
+    } else if (cdvFreshnessStatus === 'AGING_61_75' && !crossCheckFlags.some((f) => f.flagCode.startsWith('CDV_'))) {
+        crossCheckFlags.push({
+            flagCode: 'CDV_AGING_61_75D',
             severity: 'ATTENTION',
             message:
-                'CDV con antigüedad entre 61 y 90 días: planificar renovación próxima para trámites SERNAGEOMIN/ENAMI.',
+                'CDV con antigüedad entre 61 y 75 días: planificar renovación próxima para trámites SERNAGEOMIN/ENAMI.',
             relatedEntity: ctx.projectId,
         });
     }
@@ -378,6 +393,81 @@ export async function runP1CdvExtractor(params: {
         hydrated.extractedDeadlines || [],
         'cdv_dl'
     );
+
+    const rawFindings = crossCheckFlags.map((flag) =>
+        buildFindingFromCrossCheckFlag({
+            pillarId: 'P1_CDV',
+            flag,
+            defaultRemediationTab: 'DOMINIO',
+            casSha256: casMetadata.casSha256,
+        })
+    );
+    if (!cdvIssueDate) {
+        rawFindings.push(
+            buildMissingCriticalFinding({
+                pillarId: 'P1_CDV',
+                ruleCode: 'CDV_ISSUE_DATE_MISSING',
+                field: 'cdv.cdvIssueDate',
+                title: 'CDV sin fecha de emisión declarada.',
+                remediationTab: 'DOMINIO',
+                severity: 'ATTENTION',
+                casSha256: casMetadata.casSha256,
+            })
+        );
+    }
+    if (!rawTenure.concessionName && !primaryCdvConcession?.concessionName) {
+        rawFindings.push(
+            buildMissingCriticalFinding({
+                pillarId: 'P1_CDV',
+                ruleCode: 'CDV_CONCESSION_NAME_MISSING',
+                field: 'tenure.concessionName',
+                title: 'CDV sin nombre de concesión identificado.',
+                remediationTab: 'DOMINIO',
+                severity: 'CRITICAL',
+                casSha256: casMetadata.casSha256,
+            })
+        );
+    }
+    if (!rawTenure.registeredOwnerName && !primaryCdvConcession?.registeredOwnerName) {
+        rawFindings.push(
+            buildMissingCriticalFinding({
+                pillarId: 'P1_CDV',
+                ruleCode: 'CDV_OWNER_NAME_MISSING',
+                field: 'tenure.registeredOwnerName',
+                title: 'CDV sin titular inscrito identificado.',
+                remediationTab: 'DOMINIO',
+                severity: 'CRITICAL',
+                casSha256: casMetadata.casSha256,
+            })
+        );
+    }
+    if (!rawTenure.conservadorMinas || !rawTenure.fojas || !rawTenure.numero || !rawTenure.anio) {
+        rawFindings.push(
+            buildMissingCriticalFinding({
+                pillarId: 'P1_CDV',
+                ruleCode: 'CDV_INSCRIPTION_KEYS_MISSING',
+                field: 'tenure.inscriptionKeys',
+                title: 'CDV sin llaves registrales completas (Conservador, fojas, número y año).',
+                remediationTab: 'DOMINIO',
+                severity: 'ATTENTION',
+                casSha256: casMetadata.casSha256,
+            })
+        );
+    }
+    if (!rawTenure.commune && !rawTenure.region) {
+        rawFindings.push(
+            buildMissingCriticalFinding({
+                pillarId: 'P1_CDV',
+                ruleCode: 'CDV_LOCATION_MISSING',
+                field: 'tenure.commune',
+                title: 'CDV sin comuna ni región declarada.',
+                remediationTab: 'DOMINIO',
+                severity: 'ATTENTION',
+                casSha256: casMetadata.casSha256,
+            })
+        );
+    }
+    const findings = deduplicatePillarFindings(rawFindings);
 
     return {
         mode: 'LEGAL_REGULATORY_KYC',
@@ -402,7 +492,8 @@ export async function runP1CdvExtractor(params: {
         },
         extractedDeadlines,
         crossCheckFlags,
+        findings,
         casMetadata,
         pageStats,
-    };
+    } as MiningDocumentExtractionResult;
 }

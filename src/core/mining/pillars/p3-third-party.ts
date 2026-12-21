@@ -18,6 +18,11 @@ import {
     type MiningDocumentExtractionResult,
 } from './schemas';
 import {
+    buildFindingFromCrossCheckFlag,
+    buildMissingCriticalFinding,
+    deduplicatePillarFindings,
+} from './registry';
+import {
     deriveEndDateFromRelativeRule,
     enrichDeadlinesWithEvidenceRef,
     enrichFactsWithEvidenceRef,
@@ -292,6 +297,55 @@ export async function runP3ThirdPartyExtractor(params: {
         ...thirdPartyRolSurface,
     };
 
+    const rawFindings = crossCheckFlags.map((flag) =>
+        buildFindingFromCrossCheckFlag({
+            pillarId: 'P3_THIRD_PARTY',
+            flag,
+            defaultRemediationTab: 'TIPO_USO',
+            casSha256: casMetadata.casSha256,
+        })
+    );
+    if (!cleanGrantorName) {
+        rawFindings.push(
+            buildMissingCriticalFinding({
+                pillarId: 'P3_THIRD_PARTY',
+                ruleCode: 'THIRD_PARTY_GRANTOR_MISSING',
+                field: 'thirdPartyContract.grantorName',
+                title: 'Título de tercero sin otorgante/arrendador identificado.',
+                remediationTab: 'TIPO_USO',
+                severity: 'CRITICAL',
+                casSha256: casMetadata.casSha256,
+            })
+        );
+    }
+    if (!hydrated.isIndefinite && !cleanEndDate) {
+        rawFindings.push(
+            buildMissingCriticalFinding({
+                pillarId: 'P3_THIRD_PARTY',
+                ruleCode: 'THIRD_PARTY_EXPIRY_MISSING',
+                field: 'thirdPartyContract.endDate',
+                title: 'Título de tercero sin fecha de término acreditada.',
+                remediationTab: 'TIPO_USO',
+                severity: 'ATTENTION',
+                casSha256: casMetadata.casSha256,
+            })
+        );
+    }
+    if (!hydrated.notaryOrRegistryRef) {
+        rawFindings.push(
+            buildMissingCriticalFinding({
+                pillarId: 'P3_THIRD_PARTY',
+                ruleCode: 'THIRD_PARTY_REGISTRY_REF_MISSING',
+                field: 'thirdPartyContract.notaryOrRegistryRef',
+                title: 'Título de tercero sin referencia notarial o registral.',
+                remediationTab: 'TIPO_USO',
+                severity: 'ATTENTION',
+                casSha256: casMetadata.casSha256,
+            })
+        );
+    }
+    const findings = deduplicatePillarFindings(rawFindings);
+
     return {
         mode: 'HYBRID_THIRD_PARTY_CONTRACT',
         documentCategory: 'CONTRATO_TERCERO',
@@ -318,7 +372,8 @@ export async function runP3ThirdPartyExtractor(params: {
         },
         extractedDeadlines,
         crossCheckFlags,
+        findings,
         casMetadata,
         pageStats,
-    };
+    } as MiningDocumentExtractionResult;
 }

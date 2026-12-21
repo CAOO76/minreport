@@ -1,20 +1,30 @@
 import {
     computeEffectiveLegalExpiryDate,
     type BuyersSummary,
+    type CdvFreshnessStatus,
     type ComplianceAlertCategory,
+    type ComplianceAlertStatus,
+    type DynamicCrossCheckFlag,
     type DynamicFactSeverity,
     type EnamiSummary,
+    type FindingsSummary,
     type OfftakeSummary,
     type OperationalEligibility,
+    type PillarFindingKind,
+    type PillarFindingPillarId,
+    type PillarFindingsBucketKey,
+    type PillarFindingsBucketSummary,
     type ProjectAlertsSummary,
     type RemediationTab,
 } from '../../contracts/mining-projects.contracts';
+import { validateChileanRut } from '../../utils/taxIdValidator';
 import {
     addYearsPreservingLeap,
     deriveInstrumentExpiryDate,
     parseChileanDateToIso,
     parseChileanDecimalNumber,
 } from './ChileanLegalDateParser';
+import { buildDeterministicFindingId } from './pillars/offtake-crosscheck';
 
 /**
  * MINREPORT — MOTOR SÍNCRONO DETERMINISTA DE ALERTAS DE CUMPLIMIENTO MINERO (CHILE)
@@ -39,21 +49,45 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 export interface EvaluatedComplianceAlert {
     alertId: string;
+    findingId?: string;
     tenantId: string;
     projectId: string;
     category: ComplianceAlertCategory;
+    kind?: PillarFindingKind;
     ruleCode: string;
+    pillarId?: PillarFindingPillarId;
+    field?: string;
     severity: DynamicFactSeverity;
     blocking: boolean;
+    blockingOperation?: boolean;
     remediationTab?: RemediationTab;
     title: string;
     summary: string;
     dueDate: string | null;
     daysRemaining: number | null;
-    status: 'OPEN';
+    status: ComplianceAlertStatus;
+    clarificationDocId?: string | null;
     sourceRef?: string;
     sourceEntityId?: string;
     metadata?: Record<string, unknown>;
+}
+
+/**
+ * Evaluador unificado de frescura de CDV (`AGING_61_75` / `AGING_76_90`).
+ */
+export function evaluateCdvFreshnessUnified(
+    cdvIssueDate?: string | null,
+    nowMs: number = Date.now()
+): CdvFreshnessStatus {
+    const ms = parseDateUtcMs(cdvIssueDate);
+    if (ms === null) return 'MISSING_DATE';
+    const d = new Date(nowMs);
+    const todayUtcMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+    const ageDays = Math.floor((todayUtcMs - ms) / DAY_MS);
+    if (ageDays > 90) return 'OBSOLETE_90D';
+    if (ageDays >= 76) return 'AGING_76_90';
+    if (ageDays >= 61) return 'AGING_61_75';
+    return 'VALID';
 }
 
 export interface TgrPatentTaxPeriodEvaluation {
@@ -70,7 +104,10 @@ export interface ReconcileProjectAlertsResult {
     tenantId: string;
     activeAlerts: EvaluatedComplianceAlert[];
     resolvedAlertIds: string[];
+    resolvedByDocAlertIds?: string[];
     alertsSummary: ProjectAlertsSummary;
+    findingsSummary: FindingsSummary;
+    realEligibility: OperationalEligibility;
     effectiveLegalExpiryDate: string | null;
     offtakeSummary?: OfftakeSummary;
     enamiSummary?: EnamiSummary;
@@ -84,7 +121,9 @@ export interface EvaluateProjectAlertsPureInput {
     projectData: Record<string, any>;
     tenures: Array<{ id: string; data: Record<string, any> }>;
     legalDocuments?: Array<{ id: string; data: Record<string, any> }>;
+    pillarExtractions?: Array<{ id: string; data: Record<string, any> }>;
     offtakeDigests?: Array<{ id: string; data: Record<string, any> }>;
+    offtakeCrossCheckFlags?: DynamicCrossCheckFlag[];
     clarificationDocuments?: Array<Record<string, any>>;
     accountTaxId?: string | null;
     nowMs?: number;
@@ -293,6 +332,8 @@ function doesClarificationMatchAlert(
     doc: Record<string, any>,
     alert: EvaluatedComplianceAlert
 ): boolean {
+    const docFindingId = String(doc.findingId || '').trim();
+    if (docFindingId && alert.findingId && docFindingId === alert.findingId) return true;
     const docAlertId = String(doc.linkedAlertId || '').trim();
     if (docAlertId && docAlertId === alert.alertId) return true;
     const docCode = String(doc.linkedAlertCode || '').trim().toUpperCase();
@@ -301,6 +342,45 @@ function doesClarificationMatchAlert(
     if (docCode === alertCode) return true;
     const aliases = CLARIFICATION_RULE_ALIASES[alertCode];
     return Boolean(aliases && aliases.includes(docCode));
+}
+
+function extractClarificationDocsFromLegalDocuments(
+    legalDocuments: Array<{ id: string; data: Record<string, any> }>
+): Array<Record<string, any>> {
+    const out: Array<Record<string, any>> = [];
+    for (const item of legalDocuments) {
+        const d = item.data || {};
+        const cat = String(d.documentCategory || '').trim().toUpperCase();
+        if (cat !== 'ACLARACION_DOCUMENTAL') continue;
+        const block =
+            d.clarificationDocument && typeof d.clarificationDocument === 'object'
+                ? (d.clarificationDocument as Record<string, any>)
+                : {};
+        out.push({
+            clarificationId: String(d.clarificationId || block.clarificationId || item.id).trim(),
+            findingId: d.findingId ?? block.findingId ?? null,
+            linkedAlertCode: String(
+                d.linkedAlertCode || block.linkedAlertCode || d.ruleCode || ''
+            ).trim(),
+            linkedAlertId: String(d.linkedAlertId || block.linkedAlertId || '').trim(),
+            filename: String(
+                d.originalFilename || d.filename || block.filename || d.documentTitle || item.id
+            ).trim(),
+            documentTitle: String(d.documentTitle || block.documentTitle || d.summaryTitle || '').trim(),
+            verifiedEffectiveExpiryDate:
+                d.verifiedEffectiveExpiryDate ?? block.verifiedEffectiveExpiryDate ?? null,
+            verifiedGrantorOrHolderName:
+                d.verifiedGrantorOrHolderName ?? block.verifiedGrantorOrHolderName ?? null,
+            rolNacionalMinero: d.rolNacionalMinero ?? block.rolNacionalMinero ?? null,
+            surfaceHa: d.surfaceHa ?? block.surfaceHa ?? null,
+            resolutionStatus: String(
+                d.resolutionStatus || block.resolutionStatus || 'ATTACHED_PENDING_REVIEW'
+            ).trim(),
+            casSha256: d.casSha256 || block.casSha256 || undefined,
+            _sourceLegalDocId: item.id,
+        });
+    }
+    return out;
 }
 
 export function suggestClarificationDocumentForAlert(alertCode: string): string {
@@ -350,6 +430,14 @@ export function suggestClarificationDocumentForAlert(alertCode: string): string 
         case 'INSTRUMENT_EXPIRY_UNVERIFIED':
         case 'INSTRUMENT_MISSING':
             return 'Resolución Exenta SERNAGEOMIN vigente (PEC, Proyecto de Explotación o Declaración Minera)';
+        case 'DM_EXCEEDS_1000_TPM_DS1_2024':
+            return 'Resolución SERNAGEOMIN de Proyecto Minero / PEC (> 1.000 t/mes, D.S. N° 1/2024) o ajuste de capacidad DM';
+        case 'MISSING_PATENT_PAYER_CLAUSE':
+            return 'Anexo o escritura aclaratoria que establezca expresamente quién paga la Patente Minera';
+        case 'INVALID_CHILEAN_RUT_MOD11':
+            return 'Documento oficial rectificatorio con RUT chileno válido (Módulo-11)';
+        case 'CLOSURE_PLAN_MISSING':
+        case 'CLOSURE_PLAN_EXPIRY_UNVERIFIED':
         case 'CLOSURE_PLAN_EXPIRED':
         case 'CLOSURE_PLAN_EXPIRING_60D':
         case 'CLOSURE_PLAN_EXPIRING_180D':
@@ -358,6 +446,11 @@ export function suggestClarificationDocumentForAlert(alertCode: string): string 
             return 'Certificado aclaratorio de comuna/ubicación oficial SERNAGEOMIN o Conservador de Minas';
         case 'CROSS_PILLAR_ROL_CONFLICT':
             return 'Certificado de Pago TGR (Código 0013) o nómina oficial SERNAGEOMIN que rectifique el Rol Nacional Minero';
+        case 'CROSS_PILLAR_SURFACE_CONFLICT':
+        case 'CROSS_PILLAR_PERTENENCIAS_CONFLICT':
+            return 'Acta de mensura, Certificado TGR o Resolución SERNAGEOMIN que rectifique superficie (ha) / pertenencias';
+        case 'CROSS_PILLAR_OWNER_CONFLICT':
+            return 'Certificado de Dominio Vigente (CDV) actualizado o poder/ratificación que acredite titularidad';
         case 'SITE_EXACT_COORDS_MISSING':
             return 'Archivo KMZ/KML oficial de la faena o ingreso de coordenadas UTM/GPS verificadas en terreno';
         case 'ENAMI_PADRON_EXPIRED':
@@ -568,20 +661,395 @@ function sortAlertsForSummary(alerts: EvaluatedComplianceAlert[]): EvaluatedComp
     });
 }
 
+export function inferAlertKindFromRuleCode(ruleCode: string): PillarFindingKind {
+    const code = String(ruleCode || '').trim().toUpperCase();
+    if (
+        code.endsWith('_MISSING') ||
+        code === 'INSTRUMENT_EXPIRY_UNVERIFIED' ||
+        code === 'CLOSURE_PLAN_EXPIRY_UNVERIFIED' ||
+        code === 'MISSING_PATENT_PAYER_CLAUSE' ||
+        code === 'MISSING_ENAMI_COMMERCIAL_FACULTY'
+    ) {
+        return 'MISSING_CRITICAL';
+    }
+    if (
+        code.includes('CONFLICT') ||
+        code.includes('MISMATCH') ||
+        code === 'EFFECTIVE_VALIDITY_TRUNCATED' ||
+        code === 'OFFTAKE_EXCEEDS_LEASE_OR_PERMIT_EXPIRY'
+    ) {
+        return 'CONFLICT_CROSS_PILLAR';
+    }
+    if (
+        code === 'DM_EXCEEDS_1000_TPM_DS1_2024' ||
+        code === 'CONCESSION_EXPLORATION_ONLY' ||
+        code === 'EXPLORATION_CONCESSION_NO_EXPLOITATION' ||
+        code === 'PROJECT_IN_DESIGN_NO_EXPLOITATION' ||
+        code === 'ENAMI_QUOTA_EXCEEDS_SERNAGEOMIN' ||
+        code === 'COMERCIAL_QUOTA_EXCEEDS_TPM' ||
+        code === 'OFFTAKE_QUOTA_EXCEEDS_SERNAGEOMIN_TPM' ||
+        code === 'ENAMI_THIRD_PARTY_DURATION_UNDER_1Y' ||
+        code === 'ART169_NOT_INSCRIBED' ||
+        code === 'DS594_HYPOBARIA_3000M'
+    ) {
+        return 'REGULATORY_LIMIT';
+    }
+    if (code === 'INVALID_CHILEAN_RUT_MOD11') {
+        return 'INVALID_FORMAT';
+    }
+    if (
+        code.includes('EXPIRED') ||
+        code.includes('EXPIRING') ||
+        code.includes('AGING') ||
+        code.includes('OBSOLETE') ||
+        code.includes('OVERDUE') ||
+        code.includes('DUE_') ||
+        code.includes('DEADLINE')
+    ) {
+        return 'EXPIRY';
+    }
+    return 'WARNING';
+}
+
+export function inferPillarBucketForAlert(
+    alert: Pick<EvaluatedComplianceAlert, 'ruleCode' | 'remediationTab' | 'category'>
+): PillarFindingsBucketKey {
+    const code = String(alert.ruleCode || '').trim().toUpperCase();
+    if (code === 'INVALID_CHILEAN_RUT_MOD11' && alert.remediationTab === 'OVERVIEW') return 'P5_KYC';
+    const tab = alert.remediationTab;
+    if (tab === 'DOMINIO') return 'P1_CDV';
+    if (tab === 'PATENTE') return 'P2_TGR';
+    if (tab === 'TIPO_USO') return 'P3_THIRD_PARTY';
+    if (tab === 'INSTRUMENTO') return 'P4_SERNAGEOMIN';
+    if (tab === 'ENAMI') return 'P6_ENAMI';
+    if (tab === 'PODERES_COMPRA') return 'P7_COMPRADORES';
+    if (tab === 'UBICACION') return 'UBICACION';
+    if (alert.category === 'CDV_ENAMI_AGING' || alert.category === 'CONCESSION_STATUS') return 'P1_CDV';
+    if (alert.category === 'TGR_PATENT') return 'P2_TGR';
+    if (alert.category === 'THIRD_PARTY_CONTRACT' || alert.category === 'THIRD_PARTY_TITLE') return 'P3_THIRD_PARTY';
+    if (alert.category === 'SERNAGEOMIN_RESOLUTION' || alert.category === 'TEMP_SUSPENSION_CLOSURE') return 'P4_SERNAGEOMIN';
+    if (alert.category === 'ENAMI_PADRON') return 'P6_ENAMI';
+    if (alert.category === 'BUYER_CONTRACT_DEADLINE') return 'P7_COMPRADORES';
+    if (alert.category === 'DS594_HYPOBARIA' || alert.category === 'SITE_LOCATION') return 'UBICACION';
+    return 'P5_KYC';
+}
+
+export function buildFindingsSummaryAndRealEligibility(params: {
+    projectData: Record<string, any>;
+    tenures: Array<{ id: string; data: Record<string, any> }>;
+    legalDocuments?: Array<{ id: string; data: Record<string, any> }>;
+    offtakeDigests?: Array<{ id: string; data: Record<string, any> }>;
+    alerts: EvaluatedComplianceAlert[];
+    evaluatedAtMs: number;
+    regulatoryStage?: string | null;
+    accountTaxId?: string | null;
+}): {
+    findingsSummary: FindingsSummary;
+    realEligibility: OperationalEligibility;
+} {
+    const data = params.projectData || {};
+    const tenures = params.tenures || [];
+    const primaryTenure = tenures[0]?.data || {};
+    const legalDocuments = params.legalDocuments || [];
+    const offtakeDigests = params.offtakeDigests || [];
+    const alerts = params.alerts || [];
+    const normalizedStage = String(
+        params.regulatoryStage ?? data.regulatoryStage ?? 'DESIGN_NO_EXPLOITATION'
+    )
+        .trim()
+        .toUpperCase();
+    const sern = (data.sernageomin && typeof data.sernageomin === 'object'
+        ? data.sernageomin
+        : {}) as Record<string, any>;
+    const digest = (data.instrumentDigest && typeof data.instrumentDigest === 'object'
+        ? data.instrumentDigest
+        : {}) as Record<string, any>;
+    const enamiPadron = (data.enamiPadron && typeof data.enamiPadron === 'object'
+        ? data.enamiPadron
+        : {}) as Record<string, any>;
+
+    const makeEmptyBucket = (
+        remediationTab: RemediationTab,
+        applicable = true
+    ): PillarFindingsBucketSummary => ({
+        criticalPresent: 0,
+        criticalTotal: 0,
+        criticalMissing: 0,
+        conflicts: 0,
+        blockingCount: 0,
+        clarificationsPending: 0,
+        openFindingsCount: 0,
+        remediationTab,
+        applicable,
+    });
+
+    const byPillar: FindingsSummary['byPillar'] = {
+        P1_CDV: makeEmptyBucket('DOMINIO', true),
+        P2_TGR: makeEmptyBucket('PATENTE', true),
+        P3_THIRD_PARTY: makeEmptyBucket('TIPO_USO', false),
+        P4_SERNAGEOMIN: makeEmptyBucket('INSTRUMENTO', normalizedStage !== 'DESIGN_NO_EXPLOITATION'),
+        P5_KYC: makeEmptyBucket('OVERVIEW', false),
+        P6_ENAMI: makeEmptyBucket('ENAMI', false),
+        P7_COMPRADORES: makeEmptyBucket('PODERES_COMPRA', false),
+        UBICACION: makeEmptyBucket('UBICACION', true),
+    };
+
+    const countCheck = (key: PillarFindingsBucketKey, ok: boolean) => {
+        const b = byPillar[key];
+        b.criticalTotal += 1;
+        if (ok) b.criticalPresent += 1;
+        else b.criticalMissing += 1;
+    };
+
+    const hasAlertRule = (codes: string[]) =>
+        alerts.some((a) => codes.includes(String(a.ruleCode || '').toUpperCase()));
+
+    // P1: CDV / DOMINIO
+    const hasGlobalCdvDoc = legalDocuments.some((d) => d.data?.documentCategory === 'CDV');
+    const hasCdvDoc = Boolean(
+        primaryTenure.cdvIssueDate || primaryTenure.cdvCasSha256 || primaryTenure.cdvDownloadUrl || hasGlobalCdvDoc
+    );
+    const cdvFresh = evaluateCdvFreshnessUnified(primaryTenure.cdvIssueDate, params.evaluatedAtMs);
+    countCheck('P1_CDV', hasCdvDoc);
+    countCheck('P1_CDV', Boolean(primaryTenure.cdvIssueDate) && cdvFresh !== 'OBSOLETE_90D' && cdvFresh !== 'MISSING_DATE');
+    countCheck('P1_CDV', Boolean(String(primaryTenure.concessionName || '').trim()));
+    countCheck('P1_CDV', String(primaryTenure.concessionType || 'EXPLOITATION').toUpperCase() === 'EXPLOITATION');
+    countCheck('P1_CDV', Boolean(String(primaryTenure.registeredOwnerName || '').trim()));
+    countCheck(
+        'P1_CDV',
+        Boolean(
+            String(primaryTenure.conservadorMinas || '').trim() &&
+                String(primaryTenure.fojas || '').trim() &&
+                String(primaryTenure.numero || '').trim() &&
+                primaryTenure.anio
+        )
+    );
+    countCheck(
+        'P1_CDV',
+        Boolean(String(primaryTenure.commune || data.commune || '').trim())
+    );
+
+    // P2: TGR / PATENTE
+    const hasGlobalTgr = legalDocuments.some((d) => d.data?.documentCategory === 'PATENTE_TGR') || Boolean(data.tgrPatentCasSha256);
+    const hasTgrCert = Boolean(primaryTenure.tgrPatentCasSha256 || hasGlobalTgr);
+    const hasRol = Boolean(
+        String(primaryTenure.rolNacionalMinero || data.rolNacionalMinero || digest.rolNacionalMinero || '').trim()
+    );
+    const hasSurfaceOrPert = Boolean(
+        Number(primaryTenure.surfaceHa || data.totalSurfaceHa || data.surfaceHa || 0) > 0 ||
+            Number(primaryTenure.cantidadPertenencias || 0) > 0
+    );
+    countCheck('P2_TGR', hasTgrCert && !hasAlertRule(['TGR_CERTIFICADO_MISSING']));
+    countCheck('P2_TGR', hasRol && !hasAlertRule(['ROL_NACIONAL_MINERO_MISSING']));
+    countCheck('P2_TGR', !hasAlertRule(['TGR_PATENT_OVERDUE', 'TGR_PATENT_MISSING']));
+    countCheck('P2_TGR', hasSurfaceOrPert);
+
+    // P3: TIPO_USO (condicional cuando NO es propio)
+    const titleType = String(primaryTenure.exploitationTitleType || 'OWNED').toUpperCase();
+    const tp = primaryTenure.thirdPartyContract && typeof primaryTenure.thirdPartyContract === 'object'
+        ? (primaryTenure.thirdPartyContract as Record<string, any>)
+        : null;
+    const needsThirdParty =
+        primaryTenure.ownershipMatchStatus === 'THIRD_PARTY_REQUIRED' ||
+        titleType !== 'OWNED' ||
+        String(data.declaredOwnershipMode || '').toUpperCase() === 'THIRD_PARTY' ||
+        Boolean(tp);
+    byPillar.P3_THIRD_PARTY.applicable = needsThirdParty;
+    if (needsThirdParty) {
+        countCheck('P3_THIRD_PARTY', Boolean(tp));
+        countCheck('P3_THIRD_PARTY', Boolean(String(tp?.grantorName || '').trim()));
+        countCheck('P3_THIRD_PARTY', Boolean(tp?.isIndefinite === true || tp?.endDate));
+        countCheck(
+            'P3_THIRD_PARTY',
+            Boolean(tp?.patentPayerParty && String(tp.patentPayerParty).toUpperCase() !== 'UNSPECIFIED')
+        );
+        if (titleType === 'PURCHASE_OPTION_ART169' || tp?.contractType === 'PURCHASE_OPTION_ART169') {
+            countCheck('P3_THIRD_PARTY', tp?.hipotecasInscribed === true);
+        }
+    }
+
+    // P4: SERNAGEOMIN (aplicable si no está en diseño sin explotación)
+    if (normalizedStage !== 'DESIGN_NO_EXPLOITATION') {
+        const hasInst = Boolean(
+            sern.resolutionCasSha256 ||
+                digest.casSha256 ||
+                sern.resolutionNumber ||
+                digest.resolutionNumber ||
+                sern.expiryDate ||
+                digest.expiryDate
+        );
+        const tpmVal = Number(sern.authorizedMonthlyTpm ?? digest.authorizedMonthlyTpm ?? 0);
+        const closureExempt =
+            String(sern.closurePlanType || digest.closurePlanType || '').toUpperCase() === 'EXEMPT_DM';
+        const hasClosure =
+            closureExempt ||
+            Boolean(
+                sern.closurePlanResolution ||
+                    digest.closurePlanResolution ||
+                    sern.closurePlanExpiryDate ||
+                    digest.closurePlanExpiryDate
+            );
+        countCheck('P4_SERNAGEOMIN', hasInst && !hasAlertRule(['INSTRUMENT_MISSING']));
+        countCheck('P4_SERNAGEOMIN', Boolean(String(sern.resolutionNumber || digest.resolutionNumber || '').trim()));
+        countCheck('P4_SERNAGEOMIN', Boolean(sern.resolutionDate || digest.resolutionDate));
+        countCheck(
+            'P4_SERNAGEOMIN',
+            !hasAlertRule(['INSTRUMENT_EXPIRY_UNVERIFIED', 'INSTRUMENT_EXPIRED', 'INSTRUMENT_MISSING'])
+        );
+        countCheck('P4_SERNAGEOMIN', tpmVal > 0 && !hasAlertRule(['DM_EXCEEDS_1000_TPM_DS1_2024']));
+        countCheck('P4_SERNAGEOMIN', hasClosure && !hasAlertRule(['CLOSURE_PLAN_MISSING']));
+        if (!closureExempt && hasClosure) {
+            countCheck(
+                'P4_SERNAGEOMIN',
+                !hasAlertRule(['CLOSURE_PLAN_EXPIRY_UNVERIFIED', 'CLOSURE_PLAN_EXPIRED'])
+            );
+        }
+    }
+
+    // P5: KYC (aplicable cuando hay RUT de cuenta, vigencia societaria ENAMI o alertas KYC)
+    const hasKycContext = Boolean(
+        params.accountTaxId ||
+            enamiPadron.corporateGoodStandingDate ||
+            enamiPadron.legalRepPowersExpiryDate ||
+            hasAlertRule(['INVALID_CHILEAN_RUT_MOD11'])
+    );
+    byPillar.P5_KYC.applicable = hasKycContext;
+    if (hasKycContext) {
+        if (params.accountTaxId) {
+            countCheck('P5_KYC', validateChileanRut(params.accountTaxId).valid);
+        }
+        if (enamiPadron.corporateGoodStandingDate || enamiPadron.legalRepPowersExpiryDate) {
+            countCheck('P5_KYC', !hasAlertRule(['ENAMI_CORP_CERT_EXPIRED_90D']));
+        }
+    }
+
+    // P6: ENAMI (condicional)
+    const hasEnamiDocs =
+        enamiPadron.enrolled === true ||
+        (Array.isArray(enamiPadron.documents) && enamiPadron.documents.length > 0) ||
+        Boolean(enamiPadron.padronCasSha256) ||
+        offtakeDigests.some((d) => String(d.data?.documentCategory || '').toUpperCase().startsWith('ENAMI_'));
+    byPillar.P6_ENAMI.applicable = hasEnamiDocs;
+    if (hasEnamiDocs) {
+        countCheck('P6_ENAMI', Boolean(String(enamiPadron.padronNumber || '').trim()));
+        countCheck('P6_ENAMI', Boolean(enamiPadron.expiryDate) && !hasAlertRule(['ENAMI_PADRON_EXPIRED']));
+        countCheck('P6_ENAMI', Number(enamiPadron.authorizedMonthlyTms || 0) > 0);
+        countCheck('P6_ENAMI', Boolean(enamiPadron.corporateGoodStandingDate) && !hasAlertRule(['ENAMI_CORP_CERT_EXPIRED_90D']));
+    }
+
+    // P7: COMPRADORES (condicional)
+    const privateDigests = offtakeDigests.filter(
+        (d) => !String(d.data?.documentCategory || '').toUpperCase().startsWith('ENAMI_')
+    );
+    byPillar.P7_COMPRADORES.applicable = privateDigests.length > 0;
+    if (privateDigests.length > 0) {
+        const allHaveBuyer = privateDigests.every((d) => Boolean(String(d.data?.buyerEntityName || '').trim()));
+        const allHaveExpiry = privateDigests.every((d) => Boolean(extractDigestExpiryIso(d.data || {})));
+        const allHaveTms = privateDigests.every((d) => {
+            const v = extractDigestMonthlyTms(d.data || {});
+            return v !== null && v > 0;
+        });
+        countCheck('P7_COMPRADORES', allHaveBuyer);
+        countCheck('P7_COMPRADORES', allHaveExpiry);
+        countCheck('P7_COMPRADORES', allHaveTms);
+    }
+
+    // UBICACION
+    const hasExactCoords =
+        data.hasExactLocation === true ||
+        (data.geoFix &&
+            typeof data.geoFix.lat === 'number' &&
+            typeof data.geoFix.lng === 'number' &&
+            String(data.locationPrecision || '').toUpperCase() !== 'COMMUNE_CENTROID' &&
+            String(data.locationPrecision || '').toUpperCase() !== 'NONE');
+    countCheck('UBICACION', Boolean(hasExactCoords) && !hasAlertRule(['SITE_EXACT_COORDS_MISSING']));
+    countCheck('UBICACION', Boolean(String(data.commune || primaryTenure.commune || '').trim()));
+
+    // Agregar conteos de alertas activas / conflictos / bloqueos / aclaraciones por bucket
+    let blockingAlertsCount = 0;
+    let criticalNonBlockingCount = 0;
+    for (const a of alerts) {
+        const bucketKey = inferPillarBucketForAlert(a);
+        const b = byPillar[bucketKey];
+        const kind = a.kind || inferAlertKindFromRuleCode(a.ruleCode);
+        b.openFindingsCount = (b.openFindingsCount || 0) + 1;
+        if (kind === 'CONFLICT_CROSS_PILLAR') b.conflicts += 1;
+        if (a.blocking || a.blockingOperation) {
+            b.blockingCount += 1;
+            blockingAlertsCount += 1;
+        } else if (a.severity === 'CRITICAL') {
+            criticalNonBlockingCount += 1;
+        }
+        if (a.status === 'CLARIFIED_PENDING_REVIEW' || a.metadata?.hasClarificationAttachment === true) {
+            b.clarificationsPending += 1;
+        }
+    }
+
+    let totalCriticalPresent = 0;
+    let totalCriticalRequired = 0;
+    let totalCriticalMissing = 0;
+    let totalConflicts = 0;
+    let totalBlocking = 0;
+    let totalClarificationsPending = 0;
+
+    for (const b of Object.values(byPillar)) {
+        totalCriticalPresent += b.criticalPresent;
+        totalCriticalRequired += b.criticalTotal;
+        totalCriticalMissing += b.criticalMissing;
+        totalConflicts += b.conflicts;
+        totalBlocking += b.blockingCount;
+        totalClarificationsPending += b.clarificationsPending;
+    }
+
+    const findingsSummary: FindingsSummary = {
+        byPillar,
+        totalCriticalPresent,
+        totalCriticalRequired,
+        totalCriticalMissing,
+        totalConflicts,
+        totalBlocking,
+        totalClarificationsPending,
+        evaluatedAtMs: params.evaluatedAtMs,
+    };
+
+    const realEligibility: OperationalEligibility =
+        normalizedStage === 'DESIGN_NO_EXPLOITATION'
+            ? 'DESIGN_ONLY'
+            : blockingAlertsCount > 0
+            ? 'BLOCKED_LEGAL'
+            : totalCriticalMissing > 0 || totalConflicts > 0 || criticalNonBlockingCount > 0
+            ? 'ELIGIBLE_WITH_GAPS'
+            : 'ELIGIBLE';
+
+    return { findingsSummary, realEligibility };
+}
+
 export function buildAlertsSummaryFromList(
     alerts: EvaluatedComplianceAlert[],
     evaluatedAtMs: number,
-    regulatoryStage?: string | null
+    regulatoryStage?: string | null,
+    extra?: {
+        findingsSummary?: FindingsSummary;
+        realEligibility?: OperationalEligibility;
+    }
 ): ProjectAlertsSummary {
     const sorted = sortAlertsForSummary(alerts);
     let criticalCount = 0;
     let attentionCount = 0;
     let blockingCount = 0;
+    let openGapsCount = 0;
 
     for (const a of sorted) {
         if (a.severity === 'CRITICAL') criticalCount += 1;
         else if (a.severity === 'ATTENTION') attentionCount += 1;
-        if (a.blocking) blockingCount += 1;
+        if (a.blocking || a.blockingOperation) blockingCount += 1;
+        else if (
+            a.severity === 'CRITICAL' ||
+            (a.kind || inferAlertKindFromRuleCode(a.ruleCode)) === 'MISSING_CRITICAL' ||
+            (a.kind || inferAlertKindFromRuleCode(a.ruleCode)) === 'CONFLICT_CROSS_PILLAR'
+        ) {
+            openGapsCount += 1;
+        }
     }
 
     const normalizedStage = String(regulatoryStage || '').trim().toUpperCase();
@@ -591,6 +1059,16 @@ export function buildAlertsSummaryFromList(
             : blockingCount > 0
             ? 'BLOCKED_LEGAL'
             : 'ELIGIBLE';
+
+    const realEligibility: OperationalEligibility =
+        extra?.realEligibility ||
+        (normalizedStage === 'DESIGN_NO_EXPLOITATION'
+            ? 'DESIGN_ONLY'
+            : blockingCount > 0
+            ? 'BLOCKED_LEGAL'
+            : openGapsCount > 0
+            ? 'ELIGIBLE_WITH_GAPS'
+            : 'ELIGIBLE');
 
     const blockingReasons = sorted
         .filter((a) => a.blocking)
@@ -606,7 +1084,10 @@ export function buildAlertsSummaryFromList(
         criticalCount,
         attentionCount,
         blockingCount,
+        openGapsCount,
         operationalEligibility,
+        realEligibility,
+        ...(extra?.findingsSummary ? { findingsSummary: extra.findingsSummary } : {}),
         blockingReasons,
         topAlerts: sorted.slice(0, 6).map((a) => ({
             alertId: a.alertId,
@@ -1095,9 +1576,13 @@ export function applyClarificationResolutions(
 ): {
     activeAlerts: EvaluatedComplianceAlert[];
     resolvedAlertIds: string[];
+    resolvedByDocAlertIds: string[];
+    resolvedByDocMap: Record<string, string>;
 } {
     const activeAlerts: EvaluatedComplianceAlert[] = [];
     const resolvedAlertIds: string[] = [];
+    const resolvedByDocAlertIds: string[] = [];
+    const resolvedByDocMap: Record<string, string> = {};
 
     for (const alert of alerts) {
         const matchingDocs = clarificationDocs.filter((doc) =>
@@ -1119,11 +1604,29 @@ export function applyClarificationResolutions(
                 const verifiedExpiryMs = parseStrictIsoDateUtcMs(doc.verifiedEffectiveExpiryDate);
                 return verifiedExpiryMs !== null && verifiedExpiryMs > todayUtcMs;
             }
+            if (alertCodeUpper === 'CROSS_PILLAR_ROL_CONFLICT') {
+                return (
+                    String(doc.rolNacionalMinero || '').trim().length >= 4 ||
+                    status === 'RESOLVED_BY_DOC'
+                );
+            }
+            if (
+                alertCodeUpper === 'CROSS_PILLAR_SURFACE_CONFLICT' ||
+                alertCodeUpper === 'CROSS_PILLAR_PERTENENCIAS_CONFLICT'
+            ) {
+                const surf = Number(doc.surfaceHa);
+                return (Number.isFinite(surf) && surf > 0) || status === 'RESOLVED_BY_DOC';
+            }
             return true;
         });
 
         if (resolvedDoc) {
+            const clarId = String(
+                resolvedDoc.clarificationId || resolvedDoc._sourceLegalDocId || resolvedDoc.casSha256 || ''
+            ).trim();
             resolvedAlertIds.push(alert.alertId);
+            resolvedByDocAlertIds.push(alert.alertId);
+            if (clarId) resolvedByDocMap[alert.alertId] = clarId;
             continue;
         }
 
@@ -1131,8 +1634,17 @@ export function applyClarificationResolutions(
         const clarificationFilename = String(
             latestAttachment.filename || latestAttachment.documentTitle || ''
         ).trim();
+        const clarificationDocId =
+            String(
+                latestAttachment.clarificationId ||
+                    latestAttachment._sourceLegalDocId ||
+                    latestAttachment.casSha256 ||
+                    ''
+            ).trim() || null;
         activeAlerts.push({
             ...alert,
+            status: 'CLARIFIED_PENDING_REVIEW',
+            clarificationDocId,
             metadata: {
                 ...(alert.metadata || {}),
                 hasClarificationAttachment: true,
@@ -1141,7 +1653,7 @@ export function applyClarificationResolutions(
         });
     }
 
-    return { activeAlerts, resolvedAlertIds };
+    return { activeAlerts, resolvedAlertIds, resolvedByDocAlertIds, resolvedByDocMap };
 }
 
 /**
@@ -1153,7 +1665,11 @@ export function evaluateProjectComplianceAlerts(
 ): {
     alerts: EvaluatedComplianceAlert[];
     resolvedAlertIds: string[];
+    resolvedByDocAlertIds: string[];
+    resolvedByDocMap: Record<string, string>;
     alertsSummary: ProjectAlertsSummary;
+    findingsSummary: FindingsSummary;
+    realEligibility: OperationalEligibility;
     effectiveLegalExpiryDate: string | null;
     offtakeSummary: OfftakeSummary;
     enamiSummary: EnamiSummary;
@@ -1174,10 +1690,23 @@ export function evaluateProjectComplianceAlerts(
     const regulatoryStage = String(data.regulatoryStage || 'DESIGN_NO_EXPLOITATION').trim().toUpperCase();
 
     if (operationalStatus === 'CLOSED') {
+        const emptyFindings = buildFindingsSummaryAndRealEligibility({
+            projectData: data,
+            tenures: [],
+            legalDocuments: [],
+            offtakeDigests: [],
+            alerts: [],
+            evaluatedAtMs: nowMs,
+            regulatoryStage,
+        });
         return {
             alerts: [],
             resolvedAlertIds: [],
-            alertsSummary: buildAlertsSummaryFromList([], nowMs, regulatoryStage),
+            resolvedByDocAlertIds: [],
+            resolvedByDocMap: {},
+            alertsSummary: buildAlertsSummaryFromList([], nowMs, regulatoryStage, emptyFindings),
+            findingsSummary: emptyFindings.findingsSummary,
+            realEligibility: emptyFindings.realEligibility,
             effectiveLegalExpiryDate: null,
             offtakeSummary: {
                 activeContractCount: 0,
@@ -1201,9 +1730,13 @@ export function evaluateProjectComplianceAlerts(
         };
     }
 
+    const legalDocuments = Array.isArray(input.legalDocuments) ? input.legalDocuments : [];
+    const pillarExtractions = Array.isArray(input.pillarExtractions) ? input.pillarExtractions : [];
+    const clarificationDocsFromLegal = extractClarificationDocsFromLegalDocuments(legalDocuments);
     const clarificationDocs: Array<Record<string, any>> = [
         ...(Array.isArray(data.clarificationDocuments) ? data.clarificationDocuments : []),
         ...(Array.isArray(input.clarificationDocuments) ? input.clarificationDocuments : []),
+        ...clarificationDocsFromLegal,
     ].filter((doc): doc is Record<string, any> => Boolean(doc && typeof doc === 'object'));
 
     const alerts: EvaluatedComplianceAlert[] = [];
@@ -1211,11 +1744,27 @@ export function evaluateProjectComplianceAlerts(
     const pushAlert = (alert: EvaluatedComplianceAlert) => {
         if (seenIds.has(alert.alertId)) return;
         seenIds.add(alert.alertId);
-        alerts.push(alert);
+        const kind = alert.kind || inferAlertKindFromRuleCode(alert.ruleCode);
+        const inferredBucket = inferPillarBucketForAlert(alert);
+        const pillarId: PillarFindingPillarId =
+            alert.pillarId || (inferredBucket === 'UBICACION' ? 'P8_GLOBAL' : inferredBucket);
+        const field = alert.field || alert.ruleCode.toLowerCase();
+        const findingId =
+            alert.findingId ||
+            buildDeterministicFindingId(pillarId, alert.ruleCode, field, [
+                { pillarId, documentId: alert.sourceEntityId || alert.projectId },
+            ]);
+        alerts.push({
+            ...alert,
+            findingId,
+            kind,
+            pillarId,
+            field,
+            blockingOperation: alert.blockingOperation ?? alert.blocking,
+        });
     };
 
     const pidKey = sanitizeIdPart(projectId);
-    const legalDocuments = Array.isArray(input.legalDocuments) ? input.legalDocuments : [];
     const sernageomin = (
         data.sernageomin && typeof data.sernageomin === 'object' ? data.sernageomin : {}
     ) as Record<string, any>;
@@ -1417,8 +1966,18 @@ export function evaluateProjectComplianceAlerts(
         explicitClosureExpiryRaw ||
             sernageomin.closurePlanResolutionDate ||
             instrumentDigest.closurePlanResolutionDate ||
-            closureUsefulLifeRaw !== undefined && closureUsefulLifeRaw !== null
+            (closureUsefulLifeRaw !== undefined && closureUsefulLifeRaw !== null)
     );
+    const closurePlanTypeUpper = String(
+        sernageomin.closurePlanType || instrumentDigest.closurePlanType || ''
+    )
+        .trim()
+        .toUpperCase();
+    const closurePlanResolutionText = String(
+        sernageomin.closurePlanResolution || instrumentDigest.closurePlanResolution || ''
+    ).trim();
+    const isClosurePlanExempt = closurePlanTypeUpper === 'EXEMPT_DM';
+
     const derivedClosureExpiry = hasClosurePlanEvidence
         ? deriveInstrumentExpiryDate({
               explicitExpiryDate: explicitClosureExpiryRaw,
@@ -1429,6 +1988,79 @@ export function evaluateProjectComplianceAlerts(
     const closurePlanExpiryMs = derivedClosureExpiry.expiryDate
         ? parseDateUtcMs(derivedClosureExpiry.expiryDate)
         : null;
+
+    const hasInstrumentDocumentOrResolution = Boolean(
+        instrumentDigest.casSha256 ||
+            sernageomin.resolutionCasSha256 ||
+            sernageomin.resolutionNumber ||
+            instrumentDigest.resolutionNumber ||
+            instrumentLegalDoc ||
+            closurePlanTypeUpper === 'PENDING'
+    );
+    const isInstrumentExpired =
+        instrumentExpiryMs !== null && Math.floor((instrumentExpiryMs - todayUtcMs) / DAY_MS) <= 0;
+
+    if (
+        regulatoryStage !== 'DESIGN_NO_EXPLOITATION' &&
+        hasInstrumentDocumentOrResolution &&
+        !isInstrumentExpired &&
+        !isClosurePlanExempt &&
+        !closurePlanResolutionText &&
+        closurePlanExpiryMs === null
+    ) {
+        const isDm =
+            regulatoryStage === 'DECLARACION_MINERA' ||
+            instrumentDigest.instrumentCategory === 'DECLARACION_MINERA';
+        const msg =
+            'Plan de Cierre Ley 20.551 no acreditado: registre resolución aprobatoria o exención aplicable.';
+        pushAlert({
+            alertId: `${pidKey}_closure_plan_missing`,
+            tenantId,
+            projectId,
+            category: 'TEMP_SUSPENSION_CLOSURE',
+            kind: 'MISSING_CRITICAL',
+            ruleCode: 'CLOSURE_PLAN_MISSING',
+            pillarId: 'P4_SERNAGEOMIN',
+            field: 'closurePlanResolution',
+            severity: isDm ? 'ATTENTION' : 'CRITICAL',
+            blocking: false,
+            blockingOperation: false,
+            remediationTab: 'INSTRUMENTO',
+            title: msg,
+            summary: msg,
+            dueDate: null,
+            daysRemaining: null,
+            status: 'OPEN',
+            sourceRef: `project_profiles/${projectId}`,
+        });
+    } else if (
+        regulatoryStage !== 'DESIGN_NO_EXPLOITATION' &&
+        !isClosurePlanExempt &&
+        closurePlanResolutionText &&
+        closurePlanExpiryMs === null
+    ) {
+        const msg = `Plan de Cierre Ley 20.551 (${closurePlanResolutionText}) sin fecha de vencimiento verificada ni vida útil computable.`;
+        pushAlert({
+            alertId: `${pidKey}_closure_plan_expiry_unverified`,
+            tenantId,
+            projectId,
+            category: 'TEMP_SUSPENSION_CLOSURE',
+            kind: 'MISSING_CRITICAL',
+            ruleCode: 'CLOSURE_PLAN_EXPIRY_UNVERIFIED',
+            pillarId: 'P4_SERNAGEOMIN',
+            field: 'closurePlanExpiryDate',
+            severity: 'ATTENTION',
+            blocking: false,
+            blockingOperation: false,
+            remediationTab: 'INSTRUMENTO',
+            title: msg,
+            summary: msg,
+            dueDate: null,
+            daysRemaining: null,
+            status: 'OPEN',
+            sourceRef: `project_profiles/${projectId}`,
+        });
+    }
 
     if (closurePlanExpiryMs !== null) {
         const closureDaysRemaining = Math.floor((closurePlanExpiryMs - todayUtcMs) / DAY_MS);
@@ -1517,6 +2149,40 @@ export function evaluateProjectComplianceAlerts(
                 instrumentDigest.authorizedMonthlyTpm ??
                 data.authorizedMonthlyTpm
         ) ?? 0;
+
+    // 1c. Tope legal Declaración Minera D.S. N° 1/2024 (> 1.000 t/mes -> CRITICAL bloqueante)
+    const isDeclaracionMinera =
+        regulatoryStage === 'DECLARACION_MINERA' ||
+        String(instrumentDigest.instrumentCategory || '').trim().toUpperCase() ===
+            'DECLARACION_MINERA';
+    if (isDeclaracionMinera && sernMonthlyTpm > 1000) {
+        const msg = `Capacidad (${sernMonthlyTpm} t/mes) supera el tope D.S. N° 1/2024 de 1.000 t/mes para Declaración Minera; corresponde Proyecto Minero / PEC.`;
+        pushAlert({
+            alertId: `${pidKey}_dm_exceeds_1000_tpm_ds1_2024`,
+            tenantId,
+            projectId,
+            category: 'SERNAGEOMIN_RESOLUTION',
+            kind: 'REGULATORY_LIMIT',
+            ruleCode: 'DM_EXCEEDS_1000_TPM_DS1_2024',
+            pillarId: 'P4_SERNAGEOMIN',
+            field: 'authorizedMonthlyTpm',
+            severity: 'CRITICAL',
+            blocking: true,
+            blockingOperation: true,
+            remediationTab: 'INSTRUMENTO',
+            title: msg,
+            summary: msg,
+            dueDate: null,
+            daysRemaining: null,
+            status: 'OPEN',
+            sourceRef: `project_profiles/${projectId}`,
+            metadata: {
+                authorizedMonthlyTpm: sernMonthlyTpm,
+                legalLimitTpm: 1000,
+                decree: 'D.S. N° 1/2024',
+            },
+        });
+    }
 
     let earliestContractEndIso: string | null = null;
 
@@ -2059,6 +2725,77 @@ export function evaluateProjectComplianceAlerts(
                 sourceRef,
                 sourceEntityId: tenure.id,
             });
+        }
+
+        // 4d. Cláusula de pago de Patente Minera no especificada en contrato de terceros
+        if (
+            titleType !== 'OWNED' &&
+            thirdPartyContract &&
+            (!thirdPartyContract.patentPayerParty ||
+                String(thirdPartyContract.patentPayerParty).trim().toUpperCase() === 'UNSPECIFIED')
+        ) {
+            const msg =
+                'El contrato de tercero no estipula expresamente quién paga la Patente Minera.';
+            pushAlert({
+                alertId: `${pidKey}_${tidKey}_missing_patent_payer_clause`,
+                tenantId,
+                projectId,
+                category: 'THIRD_PARTY_CONTRACT',
+                kind: 'MISSING_CRITICAL',
+                ruleCode: 'MISSING_PATENT_PAYER_CLAUSE',
+                pillarId: 'P3_THIRD_PARTY',
+                field: 'thirdPartyContract.patentPayerParty',
+                severity: 'ATTENTION',
+                blocking: false,
+                blockingOperation: false,
+                remediationTab: 'TIPO_USO',
+                title: msg,
+                summary: msg,
+                dueDate: null,
+                daysRemaining: null,
+                status: 'OPEN',
+                sourceRef,
+                sourceEntityId: tenure.id,
+            });
+        }
+
+        // 4e. Validación determinista Módulo-11 de RUTs chilenos en pertenencia y contrato
+        const rutCandidates: Array<{ field: string; value: unknown; tab: RemediationTab; pillarId: PillarFindingPillarId }> = [
+            { field: 'tenure.registeredOwnerTaxId', value: t.registeredOwnerTaxId, tab: 'DOMINIO', pillarId: 'P1_CDV' },
+            { field: 'tenure.tgrPayerTaxId', value: t.tgrPayerTaxId, tab: 'PATENTE', pillarId: 'P2_TGR' },
+            { field: 'tenure.tgrReceiptPayerTaxId', value: t.tgrReceiptPayerTaxId, tab: 'PATENTE', pillarId: 'P2_TGR' },
+            { field: 'thirdPartyContract.grantorTaxId', value: thirdPartyContract?.grantorTaxId, tab: 'TIPO_USO', pillarId: 'P3_THIRD_PARTY' },
+            { field: 'thirdPartyContract.operatorTaxId', value: thirdPartyContract?.operatorTaxId, tab: 'TIPO_USO', pillarId: 'P3_THIRD_PARTY' },
+        ];
+        for (const cand of rutCandidates) {
+            const rawRut = String(cand.value || '').trim();
+            if (!rawRut) continue;
+            const res = validateChileanRut(rawRut);
+            if (!res.valid) {
+                const msg = `RUT inválido según Módulo-11 en ${cand.field} (${rawRut}).`;
+                pushAlert({
+                    alertId: `${pidKey}_${tidKey}_invalid_rut_${sanitizeIdPart(cand.field)}`,
+                    tenantId,
+                    projectId,
+                    category: cand.tab === 'PATENTE' ? 'TGR_PATENT' : cand.tab === 'TIPO_USO' ? 'THIRD_PARTY_CONTRACT' : 'CDV_ENAMI_AGING',
+                    kind: 'INVALID_FORMAT',
+                    ruleCode: 'INVALID_CHILEAN_RUT_MOD11',
+                    pillarId: cand.pillarId,
+                    field: cand.field,
+                    severity: 'ATTENTION',
+                    blocking: false,
+                    blockingOperation: false,
+                    remediationTab: cand.tab,
+                    title: msg,
+                    summary: msg,
+                    dueDate: null,
+                    daysRemaining: null,
+                    status: 'OPEN',
+                    sourceRef,
+                    sourceEntityId: tenure.id,
+                    metadata: { invalidValue: rawRut, field: cand.field },
+                });
+            }
         }
 
         // 5. Contrato de tercero vencido o por vencer (`THIRD_PARTY_TITLE_EXPIRED`)
@@ -2606,23 +3343,27 @@ export function evaluateProjectComplianceAlerts(
 
     const { offtakeSummary, enamiSummary, buyersSummary, p6DigestTms, p7DigestTms } =
         computeOfftakeSummaryAndTms(offtakeDigests, todayUtcMs);
-    const p6CommittedTms = enamiMonthlyTms > 0 ? enamiMonthlyTms : p6DigestTms;
-    const totalCommittedCommercialTms = p6CommittedTms + p7DigestTms;
+    const p6CommittedTms = Math.max(enamiMonthlyTms, p6DigestTms);
+    const totalCommittedCommercialTms = Number((p6CommittedTms + p7DigestTms).toFixed(3));
     if (
         sernMonthlyTpm > 0 &&
         totalCommittedCommercialTms > sernMonthlyTpm &&
-        (p7DigestTms > 0 || offtakeDigests.length > 0)
+        (p6CommittedTms > 0 || p7DigestTms > 0)
     ) {
-        const msg = `Cupo comercial comprometido (${totalCommittedCommercialTms} TMS/mes en poderes de compra/ENAMI) supera capacidad autorizada SERNAGEOMIN (${sernMonthlyTpm} tpm).`;
+        const msg = `Cupo comercial sumado P6+P7 (${totalCommittedCommercialTms} TMS/mes: ENAMI ${p6CommittedTms} + Compradores ${p7DigestTms}) supera capacidad autorizada SERNAGEOMIN (${sernMonthlyTpm} tpm).`;
         pushAlert({
             alertId: `${pidKey}_comercial_quota_exceeds_tpm`,
             tenantId,
             projectId,
             category: 'BUYER_CONTRACT_DEADLINE',
+            kind: 'REGULATORY_LIMIT',
             ruleCode: 'COMERCIAL_QUOTA_EXCEEDS_TPM',
+            pillarId: p7DigestTms > 0 ? 'P7_COMPRADORES' : 'P6_ENAMI',
+            field: 'monthlyVolumeLimitTms',
             severity: 'ATTENTION',
             blocking: false,
-            remediationTab: 'PODERES_COMPRA',
+            blockingOperation: false,
+            remediationTab: p7DigestTms > 0 ? 'PODERES_COMPRA' : 'ENAMI',
             title: msg,
             summary: msg,
             dueDate: null,
@@ -2630,10 +3371,87 @@ export function evaluateProjectComplianceAlerts(
             status: 'OPEN',
             sourceRef: `project_profiles/${projectId}`,
             metadata: {
+                p6CommittedTms,
+                p7CommittedTms: p7DigestTms,
                 committedMonthlyTms: totalCommittedCommercialTms,
                 authorizedMonthlyTpm: sernMonthlyTpm,
             },
         });
+    }
+
+    // 8b. Persistir `offtakeCrossCheckFlags` calculados por P8 (antes efímeros)
+    const persistedOfftakeFlags: DynamicCrossCheckFlag[] = [
+        ...(Array.isArray(input.offtakeCrossCheckFlags) ? input.offtakeCrossCheckFlags : []),
+        ...(Array.isArray(data.offtakeCrossCheckFlags) ? data.offtakeCrossCheckFlags : []),
+    ];
+    for (const fl of persistedOfftakeFlags) {
+        if (!fl || typeof fl !== 'object' || !fl.flagCode) continue;
+        const codeUpper = String(fl.flagCode).trim().toUpperCase();
+        const isBlockingFlag =
+            codeUpper === 'PROJECT_IN_DESIGN_NO_EXPLOITATION' ||
+            codeUpper === 'PROJECT_TITLE_EXPIRED' ||
+            codeUpper === 'EXPLORATION_CONCESSION_NO_EXPLOITATION';
+        const targetTab: RemediationTab =
+            codeUpper === 'PROJECT_IN_DESIGN_NO_EXPLOITATION'
+                ? 'INSTRUMENTO'
+                : codeUpper === 'PROJECT_TITLE_EXPIRED' ||
+                  codeUpper === 'EXPLORATION_CONCESSION_NO_EXPLOITATION'
+                ? 'DOMINIO'
+                : buyersSummary.activeContractCount > 0
+                ? 'PODERES_COMPRA'
+                : 'ENAMI';
+        pushAlert({
+            alertId: `${pidKey}_offtake_${sanitizeIdPart(codeUpper)}`,
+            tenantId,
+            projectId,
+            category: isBlockingFlag ? 'CONCESSION_STATUS' : 'BUYER_CONTRACT_DEADLINE',
+            kind: inferAlertKindFromRuleCode(codeUpper),
+            ruleCode: codeUpper,
+            pillarId: 'P8_GLOBAL',
+            field: 'offtakeCrossCheckFlags',
+            severity: fl.severity || 'CRITICAL',
+            blocking: isBlockingFlag,
+            blockingOperation: isBlockingFlag,
+            remediationTab: targetTab,
+            title: String(fl.message || codeUpper).slice(0, 220),
+            summary: String(fl.message || codeUpper).slice(0, 400),
+            dueDate: null,
+            daysRemaining: null,
+            status: 'OPEN',
+            sourceRef: `project_profiles/${projectId}`,
+        });
+    }
+
+    // 8c. Propagar taxIdChecks inválidos desde `pillarExtractions`
+    for (const pe of pillarExtractions) {
+        const checks = pe.data?.deterministicValidations?.taxIdChecks;
+        if (!Array.isArray(checks)) continue;
+        for (const chk of checks) {
+            if (!chk || chk.valid !== false || !chk.value) continue;
+            const field = String(chk.field || 'taxId');
+            const msg = `RUT inválido según Módulo-11 en ${field} (${chk.value}).`;
+            pushAlert({
+                alertId: `${pidKey}_pe_invalid_rut_${sanitizeIdPart(field)}`,
+                tenantId,
+                projectId,
+                category: 'CROSS_PILLAR_CONFLICT',
+                kind: 'INVALID_FORMAT',
+                ruleCode: 'INVALID_CHILEAN_RUT_MOD11',
+                pillarId: 'P5_KYC',
+                field,
+                severity: 'ATTENTION',
+                blocking: false,
+                blockingOperation: false,
+                remediationTab: 'OVERVIEW',
+                title: msg,
+                summary: msg,
+                dueDate: null,
+                daysRemaining: null,
+                status: 'OPEN',
+                sourceRef: `pillar_extractions/${pe.id}`,
+                sourceEntityId: pe.id,
+            });
+        }
     }
 
     // 9. Hipobaria Intermitente Crónica DS 594 (`>= 3.000 m.s.n.m.`, ATTENTION)
@@ -2830,6 +3648,171 @@ export function evaluateProjectComplianceAlerts(
         });
     }
 
+    // 9e. Conflicto de superficie (`surfaceHa`) entre P1 / P2 / P4 (`CROSS_PILLAR_SURFACE_CONFLICT`)
+    const surfaceByPillar: Record<string, number> = {};
+    if (
+        data.crossPillarEvidence?.surfaceByPillar &&
+        typeof data.crossPillarEvidence.surfaceByPillar === 'object'
+    ) {
+        for (const [k, v] of Object.entries(data.crossPillarEvidence.surfaceByPillar)) {
+            const n = Number(v);
+            if (Number.isFinite(n) && n > 0) surfaceByPillar[k] = n;
+        }
+    }
+    if (!surfaceByPillar.P1_CDV && tenures[0]?.data?.surfaceHa) {
+        const n = Number(tenures[0].data.surfaceHa);
+        if (Number.isFinite(n) && n > 0) surfaceByPillar.P1_CDV = n;
+    }
+    if (!surfaceByPillar.P4_INSTRUMENT && instrumentDigest.surfaceHa) {
+        const n = Number(instrumentDigest.surfaceHa);
+        if (Number.isFinite(n) && n > 0) surfaceByPillar.P4_INSTRUMENT = n;
+    }
+    for (const pe of pillarExtractions) {
+        const d = pe.data || {};
+        const p = String(d.pillar || '').toUpperCase();
+        const surfCand = Number(
+            d.structuredProposal?.tgrPatent?.surfaceHa ??
+                d.structuredProposal?.tenure?.surfaceHa ??
+                d.structuredProposal?.cdv?.concessions?.[0]?.surfaceHa ??
+                d.instrumentDigest?.surfaceHa
+        );
+        if (Number.isFinite(surfCand) && surfCand > 0) {
+            if (p.includes('TGR')) surfaceByPillar.P2_TGR_CERT = surfCand;
+            else if (p.includes('CDV')) surfaceByPillar.P1_CDV = surfCand;
+            else if (p.includes('SERN') || p.includes('INSTR')) surfaceByPillar.P4_INSTRUMENT = surfCand;
+        }
+    }
+    const surfaceEntries = Object.entries(surfaceByPillar);
+    if (surfaceEntries.length >= 2) {
+        const vals = surfaceEntries.map(([, v]) => v);
+        const minS = Math.min(...vals);
+        const maxS = Math.max(...vals);
+        const tol = Math.max(0.5, maxS * 0.01);
+        if (maxS - minS > tol) {
+            const detail = surfaceEntries.map(([p, v]) => `${p}: ${v} ha`).join(' vs ');
+            const msg = `Conflicto de superficie entre pilares (${detail}).`.slice(0, 220);
+            pushAlert({
+                alertId: `${pidKey}_cross_pillar_surface_conflict`,
+                tenantId,
+                projectId,
+                category: 'CROSS_PILLAR_CONFLICT',
+                kind: 'CONFLICT_CROSS_PILLAR',
+                ruleCode: 'CROSS_PILLAR_SURFACE_CONFLICT',
+                pillarId: 'P8_GLOBAL',
+                field: 'surfaceHa',
+                severity: 'CRITICAL',
+                blocking: false,
+                blockingOperation: false,
+                remediationTab: 'PATENTE',
+                title: msg,
+                summary: msg,
+                dueDate: null,
+                daysRemaining: null,
+                status: 'OPEN',
+                sourceRef: `project_profiles/${projectId}`,
+                metadata: { surfaceByPillar },
+            });
+        }
+    }
+
+    // 9f. Conflicto de cantidad de pertenencias entre P1 / P2 / P4 (`CROSS_PILLAR_PERTENENCIAS_CONFLICT`)
+    const pertByPillar: Record<string, number> = {};
+    if (
+        data.crossPillarEvidence?.pertenenciasByPillar &&
+        typeof data.crossPillarEvidence.pertenenciasByPillar === 'object'
+    ) {
+        for (const [k, v] of Object.entries(data.crossPillarEvidence.pertenenciasByPillar)) {
+            const n = Math.round(Number(v));
+            if (Number.isFinite(n) && n > 0) pertByPillar[k] = n;
+        }
+    }
+    if (!pertByPillar.P1_CDV && tenures[0]?.data?.cantidadPertenencias) {
+        const n = Math.round(Number(tenures[0].data.cantidadPertenencias));
+        if (Number.isFinite(n) && n > 0) pertByPillar.P1_CDV = n;
+    }
+    if (!pertByPillar.P2_TGR_CERT && tenures[0]?.data?.tgrCantidadPertenencias) {
+        const n = Math.round(Number(tenures[0].data.tgrCantidadPertenencias));
+        if (Number.isFinite(n) && n > 0) pertByPillar.P2_TGR_CERT = n;
+    }
+    const pertEntries = Object.entries(pertByPillar);
+    if (pertEntries.length >= 2) {
+        const uniquePerts = new Set(pertEntries.map(([, v]) => v));
+        if (uniquePerts.size >= 2) {
+            const detail = pertEntries.map(([p, v]) => `${p}: ${v}`).join(' vs ');
+            const msg = `Conflicto de cantidad de pertenencias entre pilares (${detail}).`.slice(0, 220);
+            pushAlert({
+                alertId: `${pidKey}_cross_pillar_pertenencias_conflict`,
+                tenantId,
+                projectId,
+                category: 'CROSS_PILLAR_CONFLICT',
+                kind: 'CONFLICT_CROSS_PILLAR',
+                ruleCode: 'CROSS_PILLAR_PERTENENCIAS_CONFLICT',
+                pillarId: 'P8_GLOBAL',
+                field: 'cantidadPertenencias',
+                severity: 'ATTENTION',
+                blocking: false,
+                blockingOperation: false,
+                remediationTab: 'PATENTE',
+                title: msg,
+                summary: msg,
+                dueDate: null,
+                daysRemaining: null,
+                status: 'OPEN',
+                sourceRef: `project_profiles/${projectId}`,
+                metadata: { pertenenciasByPillar: pertByPillar },
+            });
+        }
+    }
+
+    // 9g. Conflicto de titular cruzado (CDV vs P4/P5/P2 cuando está explícito en `crossPillarEvidence.ownerByPillar`)
+    const ownerByPillar: Record<string, string> = {};
+    if (
+        data.crossPillarEvidence?.ownerByPillar &&
+        typeof data.crossPillarEvidence.ownerByPillar === 'object'
+    ) {
+        for (const [k, v] of Object.entries(data.crossPillarEvidence.ownerByPillar)) {
+            const s = String(v || '').trim();
+            if (s) ownerByPillar[k] = s;
+        }
+    }
+    const cdvOwner = ownerByPillar.P1_CDV || String(tenures[0]?.data?.registeredOwnerName || '').trim();
+    if (cdvOwner) {
+        const discordantOwners: string[] = [];
+        for (const [pKey, pOwner] of Object.entries(ownerByPillar)) {
+            if (pKey === 'P1_CDV') continue;
+            if (!entityNamesMatchSignificantTokens(cdvOwner, pOwner)) {
+                discordantOwners.push(`${pKey}: ${pOwner}`);
+            }
+        }
+        if (discordantOwners.length > 0) {
+            const msg = `Conflicto de titularidad cruzada: P1_CDV (${cdvOwner}) vs ${discordantOwners.join(' | ')}.`.slice(
+                0,
+                220
+            );
+            pushAlert({
+                alertId: `${pidKey}_cross_pillar_owner_conflict`,
+                tenantId,
+                projectId,
+                category: 'CROSS_PILLAR_CONFLICT',
+                kind: 'CONFLICT_CROSS_PILLAR',
+                ruleCode: 'CROSS_PILLAR_OWNER_CONFLICT',
+                pillarId: 'P8_GLOBAL',
+                field: 'registeredOwnerName',
+                severity: 'CRITICAL',
+                blocking: false,
+                blockingOperation: false,
+                remediationTab: 'DOMINIO',
+                title: msg,
+                summary: msg,
+                dueDate: null,
+                daysRemaining: null,
+                status: 'OPEN',
+                sourceRef: `project_profiles/${projectId}`,
+                metadata: { cdvOwner, ownerByPillar },
+            });
+        }
+    }
+
     const effectiveLegalExpiryDate = computeEffectiveLegalExpiryDate(
         computeEffectiveLegalExpiryDate(
             instrumentExpiryMs !== null ? formatDateIso(instrumentExpiryMs) : null,
@@ -2838,18 +3821,34 @@ export function evaluateProjectComplianceAlerts(
         earliestContractEndIso
     );
 
-    const { activeAlerts, resolvedAlertIds } = applyClarificationResolutions(
-        alerts,
-        clarificationDocs,
-        todayUtcMs
-    );
+    const { activeAlerts, resolvedAlertIds, resolvedByDocAlertIds, resolvedByDocMap } =
+        applyClarificationResolutions(alerts, clarificationDocs, todayUtcMs);
 
-    const alertsSummary = buildAlertsSummaryFromList(activeAlerts, nowMs, regulatoryStage);
+    const sortedActiveAlerts = sortAlertsForSummary(activeAlerts);
+    const { findingsSummary, realEligibility } = buildFindingsSummaryAndRealEligibility({
+        projectData: data,
+        tenures,
+        legalDocuments,
+        offtakeDigests,
+        alerts: sortedActiveAlerts,
+        evaluatedAtMs: nowMs,
+        regulatoryStage,
+        accountTaxId: input.accountTaxId,
+    });
+
+    const alertsSummary = buildAlertsSummaryFromList(sortedActiveAlerts, nowMs, regulatoryStage, {
+        findingsSummary,
+        realEligibility,
+    });
 
     return {
-        alerts: sortAlertsForSummary(activeAlerts),
+        alerts: sortedActiveAlerts,
         resolvedAlertIds,
+        resolvedByDocAlertIds,
+        resolvedByDocMap,
         alertsSummary,
+        findingsSummary,
+        realEligibility,
         effectiveLegalExpiryDate,
         offtakeSummary,
         enamiSummary,
@@ -2881,12 +3880,23 @@ export async function reconcileProjectAlerts(
     const projectSnap = await projectRef.get();
 
     if (!projectSnap.exists) {
+        const emptyFindings = buildFindingsSummaryAndRealEligibility({
+            projectData: {},
+            tenures: [],
+            legalDocuments: [],
+            offtakeDigests: [],
+            alerts: [],
+            evaluatedAtMs: nowMs,
+        });
         return {
             projectId: cleanProjectId,
             tenantId: cleanTenantId,
             activeAlerts: [],
             resolvedAlertIds: [],
-            alertsSummary: buildAlertsSummaryFromList([], nowMs),
+            resolvedByDocAlertIds: [],
+            alertsSummary: buildAlertsSummaryFromList([], nowMs, undefined, emptyFindings),
+            findingsSummary: emptyFindings.findingsSummary,
+            realEligibility: emptyFindings.realEligibility,
             effectiveLegalExpiryDate: null,
             evaluatedAtMs: nowMs,
         };
@@ -2901,35 +3911,44 @@ export async function reconcileProjectAlerts(
         throw new Error('TENANT_MISMATCH: El proyecto no pertenece al tenant especificado.');
     }
 
-    const [tenuresSnap, legalDocsSnap, offtakeSnap, existingAlertsSnap, accountSnap] = await Promise.all([
-        projectRef
-            .collection('mining_tenures')
-            .get()
-            .catch(() => ({ docs: [] })),
-        projectRef
-            .collection('legal_documents')
-            .get()
-            .catch(() => ({ docs: [] })),
-        projectRef
-            .collection('commercial_offtake_digests')
-            .get()
-            .catch(() => ({ docs: [] })),
-        projectRef
-            .collection('compliance_alerts')
-            .get()
-            .catch(() => ({ docs: [] })),
-        firestoreDb
-            .collection('accounts')
-            .doc(cleanTenantId)
-            .get()
-            .catch(() => null),
-    ]);
+    const [tenuresSnap, legalDocsSnap, pillarExtractionsSnap, offtakeSnap, existingAlertsSnap, accountSnap] =
+        await Promise.all([
+            projectRef
+                .collection('mining_tenures')
+                .get()
+                .catch(() => ({ docs: [] })),
+            projectRef
+                .collection('legal_documents')
+                .get()
+                .catch(() => ({ docs: [] })),
+            projectRef
+                .collection('pillar_extractions')
+                .get()
+                .catch(() => ({ docs: [] })),
+            projectRef
+                .collection('commercial_offtake_digests')
+                .get()
+                .catch(() => ({ docs: [] })),
+            projectRef
+                .collection('compliance_alerts')
+                .get()
+                .catch(() => ({ docs: [] })),
+            firestoreDb
+                .collection('accounts')
+                .doc(cleanTenantId)
+                .get()
+                .catch(() => null),
+        ]);
 
     const tenures = (tenuresSnap.docs || []).map((d: any) => ({
         id: d.id,
         data: d.data() || {},
     }));
     const legalDocuments = (legalDocsSnap.docs || []).map((d: any) => ({
+        id: d.id,
+        data: d.data() || {},
+    }));
+    const pillarExtractions = (pillarExtractionsSnap.docs || []).map((d: any) => ({
         id: d.id,
         data: d.data() || {},
     }));
@@ -2944,7 +3963,11 @@ export async function reconcileProjectAlerts(
     const {
         alerts,
         resolvedAlertIds: clarificationResolvedIds,
+        resolvedByDocAlertIds,
+        resolvedByDocMap,
         alertsSummary,
+        findingsSummary,
+        realEligibility,
         effectiveLegalExpiryDate,
         offtakeSummary,
         enamiSummary,
@@ -2955,7 +3978,11 @@ export async function reconcileProjectAlerts(
         projectData,
         tenures,
         legalDocuments,
+        pillarExtractions,
         offtakeDigests,
+        offtakeCrossCheckFlags: Array.isArray(projectData.offtakeCrossCheckFlags)
+            ? projectData.offtakeCrossCheckFlags
+            : undefined,
         accountTaxId,
         nowMs,
     });
@@ -2963,15 +3990,30 @@ export async function reconcileProjectAlerts(
     const activeIdSet = new Set(alerts.map((a) => a.alertId));
     const alertsCol = projectRef.collection('compliance_alerts');
 
-    // Persistir alertas activas
+    // Persistir alertas activas (incl. `CLARIFIED_PENDING_REVIEW` con `clarificationDocId`)
     for (const alert of alerts) {
+        const persistedStatus: ComplianceAlertStatus =
+            alert.status === 'CLARIFIED_PENDING_REVIEW' ? 'CLARIFIED_PENDING_REVIEW' : 'OPEN';
         await alertsCol.doc(alert.alertId).set(
             {
                 ...alert,
-                status: 'OPEN',
+                status: persistedStatus,
                 evaluatedAt: nowIso,
                 updatedAt: nowIso,
                 createdAt: nowIso,
+            },
+            { merge: true }
+        );
+    }
+
+    // Marcar explícitamente alertas resueltas por `ACLARACION_DOCUMENTAL` (`RESOLVED_BY_DOC`)
+    for (const docResolvedId of resolvedByDocAlertIds) {
+        await alertsCol.doc(docResolvedId).set(
+            {
+                status: 'RESOLVED_BY_DOC',
+                clarificationDocId: resolvedByDocMap[docResolvedId] || null,
+                resolvedAt: nowIso,
+                updatedAt: nowIso,
             },
             { merge: true }
         );
@@ -2983,7 +4025,13 @@ export async function reconcileProjectAlerts(
     for (const existingDoc of existingAlertsSnap.docs || []) {
         const existingData = existingDoc.data() || {};
         const prevStatus = String(existingData.status || 'OPEN').toUpperCase();
-        if ((prevStatus === 'OPEN' || prevStatus === 'ACKNOWLEDGED') && !activeIdSet.has(existingDoc.id)) {
+        if (
+            (prevStatus === 'OPEN' ||
+                prevStatus === 'ACKNOWLEDGED' ||
+                prevStatus === 'CLARIFIED_PENDING_REVIEW') &&
+            !activeIdSet.has(existingDoc.id) &&
+            !seenResolved.has(existingDoc.id)
+        ) {
             await alertsCol.doc(existingDoc.id).set(
                 {
                     status: 'RESOLVED',
@@ -2992,10 +4040,8 @@ export async function reconcileProjectAlerts(
                 },
                 { merge: true }
             );
-            if (!seenResolved.has(existingDoc.id)) {
-                seenResolved.add(existingDoc.id);
-                resolvedAlertIds.push(existingDoc.id);
-            }
+            seenResolved.add(existingDoc.id);
+            resolvedAlertIds.push(existingDoc.id);
         }
     }
 
@@ -3026,6 +4072,7 @@ export async function reconcileProjectAlerts(
         operationalStatus: projectData.operationalStatus || 'ACTIVE',
         regulatoryStage: projectData.regulatoryStage || 'DESIGN_NO_EXPLOITATION',
         operationalEligibility: resolvedEligibility,
+        realEligibility,
         authorizedMonthlyTpm,
         effectiveManagerUid:
             projectData.effectiveManagerUid ?? projectData.primaryManagerUid ?? null,
@@ -3037,7 +4084,9 @@ export async function reconcileProjectAlerts(
 
     const projectPatch: Record<string, any> = {
         alertsSummary,
+        findingsSummary,
         operationalEligibility: resolvedEligibility,
+        realEligibility,
         passiveModuleSnapshot,
         offtakeSummary,
         enamiSummary,
@@ -3055,7 +4104,10 @@ export async function reconcileProjectAlerts(
         tenantId: cleanTenantId,
         activeAlerts: alerts,
         resolvedAlertIds,
+        resolvedByDocAlertIds,
         alertsSummary,
+        findingsSummary,
+        realEligibility,
         effectiveLegalExpiryDate,
         offtakeSummary,
         enamiSummary,
@@ -3068,6 +4120,9 @@ export class MiningComplianceAlertsEngine {
     public static readonly evaluateProjectComplianceAlerts = evaluateProjectComplianceAlerts;
     public static readonly reconcileProjectAlerts = reconcileProjectAlerts;
     public static readonly buildAlertsSummaryFromList = buildAlertsSummaryFromList;
+    public static readonly buildFindingsSummaryAndRealEligibility =
+        buildFindingsSummaryAndRealEligibility;
+    public static readonly evaluateCdvFreshnessUnified = evaluateCdvFreshnessUnified;
     public static readonly evaluateTgrPatentTaxPeriod = evaluateTgrPatentTaxPeriod;
     public static readonly applyClarificationResolutions = applyClarificationResolutions;
     public static readonly suggestClarificationDocumentForAlert =

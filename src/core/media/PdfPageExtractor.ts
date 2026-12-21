@@ -139,20 +139,24 @@ export function computeEffectivePageTexts(
 }
 
 /**
- * Extrae el texto nativo por página (`mupdf` WASM) de un buffer PDF, acotado a `maxPages`,
- * aplicando detección anti-boilerplate (>= 50% de páginas) para calcular `effectiveBodyChars`
+ * Extrae el texto nativo por página (`mupdf` WASM) de un buffer PDF sin tope duro de 500 páginas.
+ * Si `maxPages` es `undefined`/`null`/`<= 0`/`Infinity`, inspecciona el 100% de las páginas del PDF.
+ * Aplica detección anti-boilerplate (>= 50% de páginas) para calcular `effectiveBodyChars`
  * e `isVisualFirst`, liberando determinísticamente `sText`, `page` y `doc` en memoria WASM.
  */
 export async function extractPdfPageTexts(
     buffer: Buffer,
-    maxPages: number = 60,
+    maxPages?: number,
     nativeTextThresholdChars: number = DEFAULT_NATIVE_TEXT_THRESHOLD_CHARS
 ): Promise<ComputedPdfPageText[]> {
     if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
         return [];
     }
 
-    const safeMaxPages = Math.max(1, Math.min(500, Math.floor(maxPages || 60)));
+    const explicitMax =
+        typeof maxPages === 'number' && Number.isFinite(maxPages) && maxPages > 0
+            ? Math.floor(maxPages)
+            : null;
     const safeThreshold = Math.max(1, Math.floor(nativeTextThresholdChars || DEFAULT_NATIVE_TEXT_THRESHOLD_CHARS));
 
     return withMupdfSemaphore(async () => {
@@ -164,7 +168,7 @@ export async function extractPdfPageTexts(
         try {
             doc = mupdf.Document.openDocument(buffer, 'application/pdf');
             const totalPages = Number(doc.countPages?.() || 0);
-            const count = Math.min(totalPages, safeMaxPages);
+            const count = explicitMax !== null ? Math.min(totalPages, explicitMax) : totalPages;
 
             for (let i = 0; i < count; i++) {
                 let page: any = null;

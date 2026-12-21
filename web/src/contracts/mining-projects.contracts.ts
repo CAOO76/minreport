@@ -62,14 +62,14 @@ export const GeoCandidateSchema = z.object({
     zone: z.string().trim().max(16).optional(),
     datum: z.string().trim().max(40).optional(),
     elevationM: z.number().finite().min(-1000).max(12000).nullable().optional(),
-    sourcePage: z.number().int().min(1).max(2000).nullable().optional(),
+    sourcePage: z.number().int().min(1).nullable().optional(),
 });
 export type GeoCandidate = z.infer<typeof GeoCandidateSchema>;
 
 export const FieldProvenanceEntrySchema = z.object({
     pillar: z.string().trim().min(1).max(64),
     casSha256: Sha256HexSchema.nullable().optional(),
-    sourcePage: z.number().int().min(1).max(2000).nullable().optional(),
+    sourcePage: z.number().int().min(1).nullable().optional(),
     verbatimExcerpt: z.string().trim().max(800).nullable().optional(),
     updatedAt: z.string().trim().max(64).optional(),
 });
@@ -209,7 +209,7 @@ export const InstrumentAmendmentSchema = z.object({
     summary: z.string().trim().min(1).max(1000),
     newExpiryDate: IsoDateStringSchema.nullable().optional(),
     newMonthlyTpm: z.number().nonnegative().max(10_000_000).nullable().optional(),
-    sourcePage: z.number().int().min(1).max(2000).nullable().optional(),
+    sourcePage: z.number().int().min(1).nullable().optional(),
 });
 export type InstrumentAmendment = z.infer<typeof InstrumentAmendmentSchema>;
 
@@ -217,7 +217,7 @@ export const InstrumentExtensionSchema = z.object({
     label: z.string().trim().min(1).max(240),
     extendedUntilDate: IsoDateStringSchema.nullable().optional(),
     resolutionNumber: z.string().trim().max(120).nullable().optional(),
-    sourcePage: z.number().int().min(1).max(2000).nullable().optional(),
+    sourcePage: z.number().int().min(1).nullable().optional(),
 });
 export type InstrumentExtension = z.infer<typeof InstrumentExtensionSchema>;
 
@@ -251,7 +251,7 @@ export const EnamiPlantQuotaSchema = z.object({
     buyerPower: z.string().trim().max(160).nullable().optional(),
     monthlyTms: z.number().nonnegative().max(1_000_000).nullable().optional(),
     mineralType: z.string().trim().max(80).nullable().optional(),
-    sourcePage: z.number().int().min(1).max(2000).nullable().optional(),
+    sourcePage: z.number().int().min(1).nullable().optional(),
 });
 export type EnamiPlantQuota = z.infer<typeof EnamiPlantQuotaSchema>;
 
@@ -361,7 +361,7 @@ export const ExtractedProjectMediaSchema = z.object({
     mediaId: z.string().trim().min(1).max(128),
     kind: ExtractedProjectMediaKindSchema,
     caption: z.string().trim().min(1).max(320),
-    sourcePage: z.number().int().min(1).max(2000),
+    sourcePage: z.number().int().min(1),
     casSha256: Sha256HexSchema,
     downloadUrl: z.string().trim().min(1).max(1024),
     mimeType: z.string().trim().min(3).max(80),
@@ -400,6 +400,8 @@ export type OwnershipMatchResult = z.infer<typeof OwnershipMatchResultSchema>;
 export const CdvFreshnessStatusSchema = z.enum([
     'VALID',
     'AGING_60D',
+    'AGING_61_75',
+    'AGING_76_90',
     'OBSOLETE_90D',
     'MISSING_DATE',
 ]);
@@ -810,7 +812,7 @@ export const SiteFuelPriceHistoryRecordSchema = z.object({
 export type SiteFuelPriceHistoryRecord = z.infer<typeof SiteFuelPriceHistoryRecordSchema>;
 
 export const EvidenceRefSchema = z.object({
-    sourcePage: z.number().int().min(1).max(2000).optional(),
+    sourcePage: z.number().int().min(1).optional(),
     verbatimExcerpt: z.string().trim().max(400).optional(),
     casSha256: Sha256HexSchema.optional(),
 });
@@ -837,9 +839,9 @@ export const DynamicContractFactSchema = z.object({
     value: z.string().trim().min(1).max(500),
     unit: z.string().trim().max(40).optional(),
     severity: DynamicFactSeveritySchema.default('NOMINAL'),
-    sourcePage: z.number().int().min(1).max(2000),
+    sourcePage: z.number().int().min(1),
     verbatimExcerpt: z.string().trim().min(1).max(800),
-    confidence: z.number().min(0).max(1),
+    confidence: z.number().min(0).max(1).nullable().optional(),
     hitlApproved: z.boolean().optional(),
     editedValue: z.string().trim().max(500).optional(),
     evidenceRef: EvidenceRefSchema.optional(),
@@ -854,7 +856,7 @@ export const DynamicExtractedDeadlineSchema = z.object({
     dueDate: IsoDateStringSchema,
     leadAlertDays: z.number().int().min(1).max(365).default(30),
     consequence: z.string().trim().min(2).max(300),
-    sourcePage: z.number().int().min(1).max(2000),
+    sourcePage: z.number().int().min(1),
     hitlApproved: z.boolean().optional(),
     evidenceRef: EvidenceRefSchema.optional(),
 });
@@ -915,6 +917,7 @@ export type InstrumentDigest = z.infer<typeof InstrumentDigestSchema>;
 
 export const OperationalEligibilitySchema = z.enum([
     'ELIGIBLE',
+    'ELIGIBLE_WITH_GAPS',
     'BLOCKED_LEGAL',
     'DESIGN_ONLY',
 ]);
@@ -932,7 +935,114 @@ export const RemediationTabSchema = z.enum([
 ]);
 export type RemediationTab = z.infer<typeof RemediationTabSchema>;
 
-export const TgrPatentStatusSchema = z.enum(['VALID', 'OVERDUE', 'MISSING']);
+export const PillarFindingKindSchema = z.enum([
+    'MISSING_CRITICAL',
+    'CONFLICT_CROSS_PILLAR',
+    'EXPIRY',
+    'REGULATORY_LIMIT',
+    'INVALID_FORMAT',
+    'WARNING',
+]);
+export type PillarFindingKind = z.infer<typeof PillarFindingKindSchema>;
+
+export const PillarFindingSeveritySchema = z.enum(['CRITICAL', 'ATTENTION', 'NOMINAL']);
+export type PillarFindingSeverity = z.infer<typeof PillarFindingSeveritySchema>;
+
+export const PillarFindingPillarIdSchema = z.enum([
+    'P1_CDV',
+    'P2_TGR',
+    'P3_THIRD_PARTY',
+    'P4_SERNAGEOMIN',
+    'P5_KYC',
+    'P6_ENAMI',
+    'P7_COMPRADORES',
+    'P8_GLOBAL',
+]);
+export type PillarFindingPillarId = z.infer<typeof PillarFindingPillarIdSchema>;
+
+export const PillarFindingStatusSchema = z.enum([
+    'OPEN',
+    'CLARIFIED_PENDING_REVIEW',
+    'RESOLVED_BY_DOC',
+    'RESOLVED_AUTO',
+]);
+export type PillarFindingStatus = z.infer<typeof PillarFindingStatusSchema>;
+
+export const PillarFindingSourceSchema = z.object({
+    pillarId: z.string(),
+    documentId: z.string().optional(),
+    casSha256: z.string().optional(),
+    value: z.string().nullable().optional(),
+    sourcePage: z.number().int().min(1).nullable().optional(),
+});
+export type PillarFindingSource = z.infer<typeof PillarFindingSourceSchema>;
+
+export const PillarFindingSchema = z.object({
+    findingId: z.string().min(1).max(160),
+    kind: PillarFindingKindSchema,
+    severity: PillarFindingSeveritySchema,
+    ruleCode: z.string().min(2).max(80),
+    pillarId: PillarFindingPillarIdSchema,
+    field: z.string().min(1).max(120),
+    sources: z.array(PillarFindingSourceSchema).default([]),
+    sourcePage: z.number().int().min(1).nullable().optional(),
+    remediationTab: RemediationTabSchema,
+    blockingOperation: z.boolean(),
+    status: PillarFindingStatusSchema,
+    clarificationDocId: z.string().nullable().optional(),
+    dueDate: IsoDateStringSchema.nullable().optional(),
+    daysRemaining: z.number().int().nullable().optional(),
+    title: z.string().min(2).max(220),
+});
+export type PillarFinding = z.infer<typeof PillarFindingSchema>;
+
+export const PillarFindingsBucketKeySchema = z.enum([
+    'P1_CDV',
+    'P2_TGR',
+    'P3_THIRD_PARTY',
+    'P4_SERNAGEOMIN',
+    'P5_KYC',
+    'P6_ENAMI',
+    'P7_COMPRADORES',
+    'UBICACION',
+]);
+export type PillarFindingsBucketKey = z.infer<typeof PillarFindingsBucketKeySchema>;
+
+export const PillarFindingsBucketSummarySchema = z.object({
+    criticalPresent: z.number().int().nonnegative(),
+    criticalTotal: z.number().int().nonnegative(),
+    criticalMissing: z.number().int().nonnegative(),
+    conflicts: z.number().int().nonnegative(),
+    blockingCount: z.number().int().nonnegative(),
+    clarificationsPending: z.number().int().nonnegative(),
+    openFindingsCount: z.number().int().nonnegative().optional(),
+    remediationTab: RemediationTabSchema,
+    applicable: z.boolean().optional(),
+});
+export type PillarFindingsBucketSummary = z.infer<typeof PillarFindingsBucketSummarySchema>;
+
+export const FindingsSummarySchema = z.object({
+    byPillar: z.object({
+        P1_CDV: PillarFindingsBucketSummarySchema,
+        P2_TGR: PillarFindingsBucketSummarySchema,
+        P3_THIRD_PARTY: PillarFindingsBucketSummarySchema,
+        P4_SERNAGEOMIN: PillarFindingsBucketSummarySchema,
+        P5_KYC: PillarFindingsBucketSummarySchema,
+        P6_ENAMI: PillarFindingsBucketSummarySchema,
+        P7_COMPRADORES: PillarFindingsBucketSummarySchema,
+        UBICACION: PillarFindingsBucketSummarySchema,
+    }),
+    totalCriticalPresent: z.number().int().nonnegative(),
+    totalCriticalRequired: z.number().int().nonnegative(),
+    totalCriticalMissing: z.number().int().nonnegative(),
+    totalConflicts: z.number().int().nonnegative(),
+    totalBlocking: z.number().int().nonnegative(),
+    totalClarificationsPending: z.number().int().nonnegative(),
+    evaluatedAtMs: z.number().int().nonnegative(),
+});
+export type FindingsSummary = z.infer<typeof FindingsSummarySchema>;
+
+export const TgrPatentStatusSchema = z.enum(['VALID', 'DUE_MARCH', 'OVERDUE', 'MISSING']);
 export type TgrPatentStatus = z.infer<typeof TgrPatentStatusSchema>;
 
 export const TgrDocumentSubtypeSchema = z.enum(['CERTIFICADO_PAGO', 'COMPROBANTE_TRANSACCION']);
@@ -991,7 +1101,10 @@ export const ProjectAlertsSummarySchema = z.object({
     criticalCount: z.number().int().nonnegative(),
     attentionCount: z.number().int().nonnegative(),
     blockingCount: z.number().int().nonnegative().optional(),
+    openGapsCount: z.number().int().nonnegative().optional(),
     operationalEligibility: OperationalEligibilitySchema.optional(),
+    realEligibility: OperationalEligibilitySchema.optional(),
+    findingsSummary: FindingsSummarySchema.nullable().optional(),
     blockingReasons: z
         .array(
             z.object({
@@ -1038,6 +1151,7 @@ export type ClarificationResolutionStatus = z.infer<
 
 export const ClarificationDocumentSchema = z.object({
     clarificationId: z.string().trim().min(1).max(80).optional(),
+    findingId: z.string().trim().max(160).nullable().optional(),
     linkedAlertCode: z.string().trim().min(2).max(80),
     linkedAlertId: z.string().trim().max(120).optional(),
     casSha256: Sha256HexSchema,
@@ -1049,6 +1163,8 @@ export const ClarificationDocumentSchema = z.object({
     extractedSummary: z.string().trim().max(1000).optional(),
     verifiedEffectiveExpiryDate: IsoDateStringSchema.nullable().optional(),
     verifiedGrantorOrHolderName: z.string().trim().max(200).nullable().optional(),
+    rolNacionalMinero: z.string().trim().max(64).nullable().optional(),
+    surfaceHa: z.number().nonnegative().max(1_000_000).nullable().optional(),
     resolutionStatus: ClarificationResolutionStatusSchema.default('ATTACHED_PENDING_REVIEW'),
     uploadedAtIso: z.string().trim().max(40).optional(),
 });
@@ -1121,7 +1237,10 @@ export const MiningProjectProfileSchema = z.object({
     buyersSummary: BuyersSummarySchema.optional(),
     instrumentDigest: InstrumentDigestSchema.nullable().optional(),
     alertsSummary: ProjectAlertsSummarySchema.nullable().optional(),
+    findings: z.array(PillarFindingSchema).optional(),
+    findingsSummary: FindingsSummarySchema.nullable().optional(),
     operationalEligibility: OperationalEligibilitySchema.optional(),
+    realEligibility: OperationalEligibilitySchema.optional(),
     ownershipSummary: ProjectOwnershipSummarySchema.nullable().optional(),
     instrumentSummary: ProjectInstrumentSummarySchema.nullable().optional(),
     hasLocation: z.boolean().optional(),
@@ -1134,6 +1253,10 @@ export const MiningProjectProfileSchema = z.object({
     coverMediaUrl: z.string().trim().max(1024).nullable().optional(),
     kmzAsset: KmzGeometrySummarySchema.nullable().optional(),
     effectiveLegalExpiryDate: IsoDateStringSchema.nullable().optional(),
+    effectiveLegalExpirySource: z
+        .enum(['INSTRUMENT', 'CLOSURE_PLAN', 'THIRD_PARTY_CONTRACT'])
+        .nullable()
+        .optional(),
     clarificationDocuments: z.array(ClarificationDocumentSchema).max(20).optional(),
     passiveModuleSnapshot: PassiveModuleSnapshotSchema.optional(),
     createdAt: z.union([z.number(), z.string()]).optional(),
@@ -1208,6 +1331,8 @@ export const ThirdPartyMiningContractSchema = z.object({
     customTitleLabel: z.string().trim().max(160).nullable().optional(),
     grantorName: z.string().trim().min(2).max(180),
     grantorTaxId: z.string().trim().max(32).optional().default(''),
+    operatorName: z.string().trim().max(180).nullable().optional(),
+    operatorTaxId: z.string().trim().max(32).nullable().optional(),
     startDate: IsoDateStringSchema.nullable().optional(),
     endDate: IsoDateStringSchema.nullable().optional(),
     isIndefinite: z.boolean().optional(),
@@ -1295,6 +1420,7 @@ export const MiningTenureSchema = z
         tgrTotalPagadoClp: z.number().nonnegative().max(100_000_000_000).nullable().optional(),
         tgrSancionArt149Clp: z.number().nonnegative().max(100_000_000_000).nullable().optional(),
         tgrLatePaymentWithSurcharge: z.boolean().nullable().optional(),
+        tgrCurrency: z.string().trim().max(16).nullable().optional(),
         tgrReceiptCasSha256: Sha256HexSchema.nullable().optional(),
         tgrReceiptFilename: z.string().trim().max(240).nullable().optional(),
         tgrReceiptFolio: z.string().trim().max(64).nullable().optional(),
@@ -1704,7 +1830,7 @@ export const DynamicCrossCheckFlagSchema = z.object({
     severity: DynamicFactSeveritySchema,
     message: z.string().trim().min(2).max(400),
     relatedEntity: z.string().trim().max(120).optional(),
-    sourcePage: z.number().int().min(1).max(2000).optional(),
+    sourcePage: z.number().int().min(1).optional(),
 });
 export type DynamicCrossCheckFlag = z.infer<typeof DynamicCrossCheckFlagSchema>;
 
@@ -1732,7 +1858,7 @@ export const DynamicSectionKindSchema = z.enum([
 export type DynamicSectionKind = z.infer<typeof DynamicSectionKindSchema>;
 
 export const DynamicSectionEvidenceRefSchema = z.object({
-    sourcePage: z.number().int().min(1).max(2000).nullable().optional(),
+    sourcePage: z.number().int().min(1).nullable().optional(),
     verbatimExcerpt: z.string().trim().max(800).nullable().optional(),
 });
 export type DynamicSectionEvidenceRef = z.infer<typeof DynamicSectionEvidenceRefSchema>;
@@ -1756,7 +1882,7 @@ export const DynamicContractKeyClauseSchema = z.object({
     summary: z.string().trim().min(1).max(2000),
     obligationParty: ContractObligationPartySchema.nullable().optional(),
     isPrivateEconomic: z.boolean(),
-    sourcePage: z.number().int().min(1).max(2000).nullable().optional(),
+    sourcePage: z.number().int().min(1).nullable().optional(),
     verbatimExcerpt: z.string().trim().max(800).nullable().optional(),
 });
 export type DynamicContractKeyClause = z.infer<typeof DynamicContractKeyClauseSchema>;
@@ -1766,7 +1892,7 @@ export const DynamicContractFinancialTermSchema = z.object({
     value: z.string().trim().min(1).max(600),
     unit: z.string().trim().max(64).nullable().optional(),
     notes: z.string().trim().max(1000).nullable().optional(),
-    sourcePage: z.number().int().min(1).max(2000).nullable().optional(),
+    sourcePage: z.number().int().min(1).nullable().optional(),
     verbatimExcerpt: z.string().trim().max(800).nullable().optional(),
 });
 export type DynamicContractFinancialTerm = z.infer<typeof DynamicContractFinancialTermSchema>;
@@ -1776,7 +1902,7 @@ export const DynamicContractTableSchema = z.object({
     headers: z.array(z.string().trim().max(160)).max(30).default([]),
     rows: z.array(z.array(z.string().trim().max(400)).max(30)).max(200).default([]),
     isPrivateEconomic: z.boolean(),
-    sourcePage: z.number().int().min(1).max(2000).nullable().optional(),
+    sourcePage: z.number().int().min(1).nullable().optional(),
 });
 export type DynamicContractTable = z.infer<typeof DynamicContractTableSchema>;
 
@@ -1784,7 +1910,7 @@ export const DynamicContractDeliverableSchema = z.object({
     label: z.string().trim().min(1).max(200),
     detail: z.string().trim().min(1).max(1000),
     frequency: z.string().trim().max(120).nullable().optional(),
-    sourcePage: z.number().int().min(1).max(2000).nullable().optional(),
+    sourcePage: z.number().int().min(1).nullable().optional(),
 });
 export type DynamicContractDeliverable = z.infer<typeof DynamicContractDeliverableSchema>;
 
@@ -1794,7 +1920,7 @@ export type DynamicContractObligationParty = z.infer<typeof DynamicContractOblig
 export const DynamicContractObligationSchema = z.object({
     party: DynamicContractObligationPartySchema,
     summary: z.string().trim().min(1).max(1200),
-    sourcePage: z.number().int().min(1).max(2000).nullable().optional(),
+    sourcePage: z.number().int().min(1).nullable().optional(),
 });
 export type DynamicContractObligation = z.infer<typeof DynamicContractObligationSchema>;
 
@@ -1802,7 +1928,7 @@ export const DynamicContractPenaltySchema = z.object({
     trigger: z.string().trim().min(1).max(500),
     consequence: z.string().trim().min(1).max(1000),
     isPrivateEconomic: z.boolean(),
-    sourcePage: z.number().int().min(1).max(2000).nullable().optional(),
+    sourcePage: z.number().int().min(1).nullable().optional(),
 });
 export type DynamicContractPenalty = z.infer<typeof DynamicContractPenaltySchema>;
 
@@ -1818,6 +1944,8 @@ export const DynamicContractDigestSchema = z.object({
     contractTypeLabel: z.string().trim().max(160).nullable().optional(),
     documentLanguage: z.string().trim().max(16).nullable().optional(),
     effectiveDates: ContractEffectiveDatesSchema.nullable().optional(),
+    monthlyVolumeLimitTms: z.number().nonnegative().max(10_000_000).nullable().optional(),
+    documentSummary: z.string().trim().max(4000).nullable().optional(),
     dynamicSections: z.array(DynamicContractSectionSchema).max(60).optional(),
     keyClauses: z.array(DynamicContractKeyClauseSchema).max(100).optional(),
     financialTerms: z.array(DynamicContractFinancialTermSchema).max(100).optional(),
@@ -1899,23 +2027,41 @@ export const KnownComplianceAlertRuleCodeSchema = z.enum([
     'INSTRUMENT_EXPIRED',
     'INSTRUMENT_EXPIRING_SOON',
     'INSTRUMENT_EXPIRY_UNVERIFIED',
+    'DM_EXCEEDS_1000_TPM_DS1_2024',
+    'CLOSURE_PLAN_MISSING',
     'CLOSURE_PLAN_EXPIRED',
+    'CLOSURE_PLAN_EXPIRY_UNVERIFIED',
     'CDV_OBSOLETE_90D',
+    'CDV_AGING_61_75D',
+    'CDV_AGING_76_90D',
     'THIRD_PARTY_TITLE_MISSING',
     'THIRD_PARTY_TITLE_EXPIRED',
     'THIRD_PARTY_GRANTOR_CDV_MISMATCH',
+    'MISSING_PATENT_PAYER_CLAUSE',
+    'INVALID_CHILEAN_RUT_MOD11',
     'CONCESSION_EXPLORATION_ONLY',
     'EFFECTIVE_VALIDITY_TRUNCATED',
     'TGR_PATENT_OVERDUE',
+    'COMERCIAL_QUOTA_EXCEEDS_TPM',
     'CROSS_PILLAR_COMMUNE_CONFLICT',
     'CROSS_PILLAR_ROL_CONFLICT',
+    'CROSS_PILLAR_SURFACE_CONFLICT',
+    'CROSS_PILLAR_PERTENENCIAS_CONFLICT',
+    'CROSS_PILLAR_OWNER_CONFLICT',
     'SITE_EXACT_COORDS_MISSING',
+    'OFFTAKE_EXCEEDS_LEASE_OR_PERMIT_EXPIRY',
+    'OFFTAKE_QUOTA_EXCEEDS_SERNAGEOMIN_TPM',
+    'PROJECT_IN_DESIGN_NO_EXPLOITATION',
+    'PROJECT_TITLE_EXPIRED',
+    'EXPLORATION_CONCESSION_NO_EXPLOITATION',
 ]);
 export type KnownComplianceAlertRuleCode = z.infer<typeof KnownComplianceAlertRuleCodeSchema>;
 
 export const ComplianceAlertStatusSchema = z.enum([
     'OPEN',
     'ACKNOWLEDGED',
+    'CLARIFIED_PENDING_REVIEW',
+    'RESOLVED_BY_DOC',
     'RESOLVED',
     'EXPIRED',
 ]);
@@ -1923,18 +2069,26 @@ export type ComplianceAlertStatus = z.infer<typeof ComplianceAlertStatusSchema>;
 
 export const ComplianceAlertSchema = z.object({
     alertId: z.string().trim().min(1).max(128),
+    findingId: z.string().trim().min(1).max(160).optional(),
     tenantId: z.string().trim().min(1).max(128),
     projectId: z.string().trim().min(1).max(128),
     category: ComplianceAlertCategorySchema,
+    kind: PillarFindingKindSchema.optional(),
     ruleCode: z.string().trim().min(2).max(80),
+    pillarId: PillarFindingPillarIdSchema.optional(),
+    field: z.string().trim().max(120).optional(),
+    sources: z.array(PillarFindingSourceSchema).optional(),
+    sourcePage: z.number().int().min(1).nullable().optional(),
     severity: DynamicFactSeveritySchema,
     blocking: z.boolean().optional(),
+    blockingOperation: z.boolean().optional(),
     remediationTab: RemediationTabSchema.optional(),
     title: z.string().trim().min(2).max(220),
     summary: z.string().trim().max(400).optional(),
     dueDate: IsoDateStringSchema.nullable().optional(),
     daysRemaining: z.number().int().nullable().optional(),
     status: ComplianceAlertStatusSchema.default('OPEN'),
+    clarificationDocId: z.string().trim().max(160).nullable().optional(),
     sourceRef: z.string().trim().max(200).optional(),
     sourceEntityId: z.string().trim().max(128).optional(),
     createdAt: z.union([z.number(), z.string()]).optional(),
@@ -2038,6 +2192,32 @@ export type EnamiReadinessReport = z.infer<typeof EnamiReadinessReportSchema>;
 
 // ── 7. Evidencia Inmutable por Pilar (`pillar_extractions`) y Re-Proceso CAS ─
 
+export const PillarTaxIdCheckSchema = z.object({
+    field: z.string().min(1).max(120),
+    value: z.string().max(120),
+    valid: z.boolean(),
+    normalized: z.string().max(120),
+});
+export type PillarTaxIdCheck = z.infer<typeof PillarTaxIdCheckSchema>;
+
+export const PillarDeterministicValidationsSchema = z.object({
+    tenureFlags: z
+        .array(
+            z.object({
+                code: z.string().min(1).max(80),
+                severity: z.enum(['ATTENTION', 'CRITICAL']),
+                blocking: z.boolean(),
+                message: z.string().max(500),
+            })
+        )
+        .default([]),
+    crossCheckFlags: z.array(DynamicCrossCheckFlagSchema).default([]),
+    effectiveLegalExpiryDate: IsoDateStringSchema.nullable().optional(),
+    taxIdChecks: z.array(PillarTaxIdCheckSchema).default([]),
+    cdvFreshnessStatus: CdvFreshnessStatusSchema.optional(),
+});
+export type PillarDeterministicValidations = z.infer<typeof PillarDeterministicValidationsSchema>;
+
 export const PillarExtractionRecordSchema = z.object({
     extractionId: z.string().trim().min(1).max(160),
     tenantId: z.string().trim().min(1).max(128),
@@ -2058,6 +2238,8 @@ export const PillarExtractionRecordSchema = z.object({
     privateEconomicFacts: z.array(DynamicContractFactSchema).max(120).optional(),
     extractedMedia: z.array(ExtractedProjectMediaSchema).max(40).optional(),
     executiveSummary: z.string().trim().max(4000).nullable().optional(),
+    findings: z.array(PillarFindingSchema).optional(),
+    deterministicValidations: PillarDeterministicValidationsSchema.optional(),
 });
 export type PillarExtractionRecord = z.infer<typeof PillarExtractionRecordSchema>;
 

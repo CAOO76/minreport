@@ -7,11 +7,17 @@ import {
 import { type ExtractedPdfPageText } from '../../media/PdfPageExtractor';
 import { type EphemeralLegalTokenizer } from '../../privacy/ConfidentialityAirlockService';
 import { type InlineMediaPart } from '../../resilient-ai-client';
+import { evaluateOfftakeCrossCheckFlags } from './offtake-crosscheck';
 import {
     filterPublicFactsForOperations,
     isPrivateEconomicSection,
     isPrivateEconomicText,
 } from './privacy';
+import {
+    buildFindingFromCrossCheckFlag,
+    buildMissingCriticalFinding,
+    deduplicatePillarFindings,
+} from './registry';
 import {
     BuyerContractAdaptiveAiSchema,
     type MiningDocumentExtractionContext,
@@ -172,7 +178,7 @@ export async function runP7OtherBuyersExtractor(params: {
         severity: 'NOMINAL',
         sourcePage: ft.sourcePage ?? 1,
         verbatimExcerpt: (ft.verbatimExcerpt || ft.notes || `${ft.label}: ${ft.value}`).slice(0, 600),
-        confidence: 0.9,
+        confidence: null,
         isPrivateEconomic: true,
         hitlApproved: false,
     }));
@@ -187,12 +193,19 @@ export async function runP7OtherBuyersExtractor(params: {
         'buyer_dl'
     );
 
-    // Aislamiento P7: los cruces contra SERNAGEOMIN / arriendo P3 se ejecutan exclusivamente en P8 (`ProjectConsolidationEngine`).
-    const crossCheckFlags = hydrated.aiCrossCheckFlags || [];
-
-    const buyerEntityName = (hydrated.buyerEntityName || 'Comprador Privado').trim();
+    const rawBuyerName = hydrated.buyerEntityName?.trim() || '';
+    const buyerEntityName = rawBuyerName || 'Comprador Privado';
     const modality = (hydrated.modality || hydrated.contractTypeLabel || effectiveCategory).trim();
     const contractEndDate = hydrated.contractEndDate || hydrated.effectiveDates?.endsAt || undefined;
+
+    const crossCheckFlags = evaluateOfftakeCrossCheckFlags({
+        project: ctx.project,
+        existingTenures: ctx.existingTenures,
+        contractEndDate,
+        monthlyVolumeLimitTms: hydrated.monthlyVolumeLimitTms ?? undefined,
+        extractedDeadlines,
+        aiFlags: hydrated.aiCrossCheckFlags,
+    });
 
     const digest = DynamicContractDigestSchema.parse({
         projectId: ctx.projectId,
@@ -201,6 +214,10 @@ export async function runP7OtherBuyersExtractor(params: {
         buyerEntityName,
         modality,
         summaryTitle: hydrated.summaryTitle || hydrated.contractTitle || `${buyerEntityName} — ${modality}`,
+        ...(hydrated.documentSummary ? { documentSummary: hydrated.documentSummary } : {}),
+        ...(typeof hydrated.monthlyVolumeLimitTms === 'number'
+            ? { monthlyVolumeLimitTms: hydrated.monthlyVolumeLimitTms }
+            : {}),
         ...(hydrated.contractTitle ? { contractTitle: hydrated.contractTitle } : {}),
         ...(hydrated.contractTypeLabel ? { contractTypeLabel: hydrated.contractTypeLabel } : {}),
         ...(hydrated.documentLanguage ? { documentLanguage: hydrated.documentLanguage } : {}),
@@ -228,6 +245,55 @@ export async function runP7OtherBuyersExtractor(params: {
         hydrated.locationHints,
         hydrated.locationHints?.region
     );
+
+    const rawFindings = crossCheckFlags.map((flag) =>
+        buildFindingFromCrossCheckFlag({
+            pillarId: 'P7_COMPRADORES',
+            flag,
+            defaultRemediationTab: 'PODERES_COMPRA',
+            casSha256: casMetadata.casSha256,
+        })
+    );
+    if (!rawBuyerName) {
+        rawFindings.push(
+            buildMissingCriticalFinding({
+                pillarId: 'P7_COMPRADORES',
+                ruleCode: 'BUYER_ENTITY_NAME_MISSING',
+                field: 'buyerEntityName',
+                title: 'Contrato de compra sin razón social del comprador identificada.',
+                remediationTab: 'PODERES_COMPRA',
+                severity: 'ATTENTION',
+                casSha256: casMetadata.casSha256,
+            })
+        );
+    }
+    if (!contractEndDate) {
+        rawFindings.push(
+            buildMissingCriticalFinding({
+                pillarId: 'P7_COMPRADORES',
+                ruleCode: 'BUYER_CONTRACT_EXPIRY_MISSING',
+                field: 'contractEndDate',
+                title: 'Contrato de compra sin fecha de término acreditada.',
+                remediationTab: 'PODERES_COMPRA',
+                severity: 'ATTENTION',
+                casSha256: casMetadata.casSha256,
+            })
+        );
+    }
+    if (typeof hydrated.monthlyVolumeLimitTms !== 'number' || hydrated.monthlyVolumeLimitTms <= 0) {
+        rawFindings.push(
+            buildMissingCriticalFinding({
+                pillarId: 'P7_COMPRADORES',
+                ruleCode: 'BUYER_VOLUME_LIMIT_MISSING',
+                field: 'monthlyVolumeLimitTms',
+                title: 'Contrato de compra sin cupo mensual declarado (TMS/mes).',
+                remediationTab: 'PODERES_COMPRA',
+                severity: 'ATTENTION',
+                casSha256: casMetadata.casSha256,
+            })
+        );
+    }
+    const findings = deduplicatePillarFindings(rawFindings);
 
     return {
         mode: 'DYNAMIC_OFFTAKE_DIGEST',
@@ -271,7 +337,8 @@ export async function runP7OtherBuyersExtractor(params: {
                 : []),
         ],
         crossCheckFlags,
+        findings,
         casMetadata,
         pageStats,
-    };
+    } as MiningDocumentExtractionResult;
 }

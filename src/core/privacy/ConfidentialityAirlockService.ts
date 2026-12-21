@@ -5,7 +5,7 @@ import { AuditLedger } from '../audit-ledger';
 import { CasStorageService } from '../media/CasStorageService';
 import { MediaDigestorServer } from '../media/MediaDigestorServer';
 import { ResilientAIClient } from '../resilient-ai-client';
-import { validateTaxId } from '../../utils/taxIdValidator';
+import { validateChileanRut, validateTaxId } from '../../utils/taxIdValidator';
 
 /**
  * CONFIDENTIALITY AIRLOCK SERVICE v4.0 (Zero-Trust Commons Gatekeeper — ISO 27001)
@@ -87,6 +87,46 @@ export interface EphemeralLegalTokenizer {
 
 const EPHEMERAL_PLACEHOLDER_REGEX = /<<(RUT|TEL|EMAIL|UTM|GPS|CONTRACT)_(\d+)>>/g;
 
+const NON_RUT_PRECEDING_CONTEXT_REGEX =
+    /(?:FOLIO|RESOLUCI[OÓ]N(?:\s+EXENTA)?|RES\.?\s*(?:EX\.?)?|ROL(?:\s+NACIONAL(?:\s+MINERO)?)?|DECRETO(?:\s+SUPREMO)?|OFICIO(?:\s+ORD\.?)?|EXPEDIENTE|REPERTORIO|FOJAS|FACTURA|BOLETA|GU[IÍ]A|PADR[OÓ]N|PATENTE|COMPROBANTE)\s*(?:N[°º.]?\s*)?[:#-]?\s*$/i;
+
+const EXPLICIT_RUT_PRECEDING_CONTEXT_REGEX =
+    /(?:\bR\.?U\.?T\.?|\bR\.?U\.?N\.?|\bC\.?I\.?|C[EÉ]DULA(?:\s+DE\s+IDENTIDAD)?|\bTAX\s*ID|IDENTIFICADOR\s+TRIBUTARIO)\s*(?:N[°º.]?\s*)?[:#-]?\s*$/i;
+
+/**
+ * Valida Módulo-11 y contexto antes de tokenizar/redactar un candidato de RUT chileno,
+ * evitando destruir folios, resoluciones o números tipo `1234567-8` con DV inválido o sin contexto RUT.
+ */
+function shouldRedactChileanRutMatch(fullText: string, match: string, offset: number): boolean {
+    if (!validateChileanRut(match).valid) {
+        return false;
+    }
+    const preceding = fullText.slice(Math.max(0, offset - 36), offset);
+    if (EXPLICIT_RUT_PRECEDING_CONTEXT_REGEX.test(preceding)) {
+        return true;
+    }
+    if (NON_RUT_PRECEDING_CONTEXT_REGEX.test(preceding)) {
+        return false;
+    }
+    // Con separadores de miles chilenos (ej. 76.000.000-0, 12.345.678-5) y DV Módulo-11 válido se trata como RUT.
+    if (match.includes('.')) {
+        return true;
+    }
+    // Sin puntos (ej. 1234567-4), exigir contexto RUT/RUN/CI para no destruir folios/resoluciones coincidentes.
+    return false;
+}
+
+/**
+ * Regex no destructiva de referencias contractuales / OC / licitaciones:
+ * - Captura `OC`, `PO` y `LICITACIÓN` con dígitos (`OC-445566`, `PO 12345`, `LICITACIÓN-2026-04`).
+ * - Captura `CONTRATO` únicamente cuando tiene separador explícito (`-`, `#`, `:`), marcador `N°`,
+ *   o código alfanumérico con guion/barra (`CONTRATO-ENAMI-2026-091`, `CONTRATO ENAMI-2026-091`),
+ *   evitando destruir referencias genéricas o legales tipo `CONTRATO 18248`.
+ */
+function buildContractRefRegex(): RegExp {
+    return /\b(?:(?:OC|PO|LICITACI[OÓ]N)\s*[-#:]?\s*(?=[A-Z0-9/-]*\d)[A-Z0-9/-]{3,28}|CONTRATO(?:\s*[-#:][ ]*(?=[A-Z0-9/-]*\d)[A-Z0-9/-]{3,28}|\s+N[°º.]?\s*(?=[A-Z0-9/-]*\d)[A-Z0-9/-]{3,28}|\s+(?=[A-Z0-9/-]*[A-Z])(?=[A-Z0-9/-]*\d)(?=[A-Z0-9/-]*[-/])[A-Z0-9/-]{4,28}))\b/gi;
+}
+
 /**
  * Tokenizador Reversible Efímero en RAM (Carril A `TENANT_PRIVATE` — Ley N° 21.719 / CDPA).
  *
@@ -152,8 +192,18 @@ export function createEphemeralLegalTokenizer(): EphemeralLegalTokenizer {
         // 1. EMAIL (antes de TEL y RUT para no fragmentar dominios/locales con números)
         replacePattern(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, 'EMAIL');
 
-        // 2. RUT chileno (ej. 76.123.456-K, 12345678-9)
-        replacePattern(/(?<![\d-])\b\d{1,2}\.?\d{3}\.?\d{3}-[\dkK]\b/g, 'RUT');
+        // 2. RUT chileno validado por Módulo-11 y contexto (no destruye folios/resoluciones ni números tipo 1234567-8)
+        const rutRegex = /(?<![\d-])\b\d{1,2}\.?\d{3}\.?\d{3}-[\dkK]\b/g;
+        text = text.replace(rutRegex, (match, offset: number, fullStr: string) => {
+            if (match.startsWith('<<') && match.endsWith('>>')) {
+                return match;
+            }
+            if (!shouldRedactChileanRutMatch(fullStr, match, offset)) {
+                return match;
+            }
+            localCats.add('RUT');
+            return registerToken('RUT', match);
+        });
 
         // 3. TEL (teléfonos móviles/fijos de Chile +56 9..., +56 2..., 9 XXXX XXXX e ITU-T E.164)
         replacePattern(
@@ -199,11 +249,8 @@ export function createEphemeralLegalTokenizer(): EphemeralLegalTokenizer {
             return `${prefix}${registerToken('UTM', coordPair)}`;
         });
 
-        // 6. CONTRACT (contratos, órdenes de compra, licitaciones y referencias comerciales con dígitos)
-        replacePattern(
-            /\b(?:OC|PO|CONTRATO|LICITACI[OÓ]N)\s*[-#:]?\s*(?=[A-Z0-9/-]*\d)[A-Z0-9/-]{3,28}\b/gi,
-            'CONTRACT'
-        );
+        // 6. CONTRACT (no destructivo: preserva referencias genéricas/legales como "CONTRATO 18248")
+        replacePattern(buildContractRefRegex(), 'CONTRACT');
 
         return {
             tokenizedText: text,
@@ -353,8 +400,19 @@ export class ConfidentialityAirlockService {
             return match;
         });
 
-        // 2.d RUT Chileno (ej. 12.345.678-9, 76543210-K)
-        applyRule(/(?<![\d-])\b\d{1,2}\.?\d{3}\.?\d{3}-[\dkK]\b/g, '[RUT_RESERVADO]', 'RUT_IDENTIFICADOR');
+        // 2.d RUT Chileno validado por Módulo-11 y contexto (evita destruir folios/resoluciones o números tipo 1234567-8)
+        const rutRegex = /(?<![\d-])\b\d{1,2}\.?\d{3}\.?\d{3}-[\dkK]\b/g;
+        let rutMatched = false;
+        s = s.replace(rutRegex, (match, offset: number, fullStr: string) => {
+            if (!shouldRedactChileanRutMatch(fullStr, match, offset)) {
+                return match;
+            }
+            rutMatched = true;
+            return '[RUT_RESERVADO]';
+        });
+        if (rutMatched) {
+            cats.add('RUT_IDENTIFICADOR');
+        }
 
         // 3. Teléfonos móviles/fijos de Chile (+56 9 ..., +56 2 ..., 9 XXXX XXXX) e internacionales ITU-T E.164 (+[1-9]\d{6,14})
         applyRule(
@@ -406,12 +464,8 @@ export class ConfidentialityAirlockService {
             s = s.replace(scrubTabularVertexUtmRegex, '$1[UTM_FAENA_RESERVADA]');
         }
 
-        // 6. Contratos, órdenes de compra, licitaciones y referencias comerciales con dígitos
-        applyRule(
-            /\b(?:OC|PO|CONTRATO|LICITACI[OÓ]N)\s*[-#:]?\s*(?=[A-Z0-9-]*\d)[A-Z0-9-]{3,24}\b/gi,
-            '[REF_CONTRACTUAL_RESERVADA]',
-            'CONTRATO_OC'
-        );
+        // 6. Contratos, órdenes de compra y licitaciones (no destructivo: preserva "CONTRATO 18248")
+        applyRule(buildContractRefRegex(), '[REF_CONTRACTUAL_RESERVADA]', 'CONTRATO_OC');
 
         // 7. Patentes vehiculares chilenas (PPU) contextualizadas sin afectar modelos/normas OEM (PC200-8, WA380-6, ISO 7000)
         applyRule(
@@ -453,12 +507,19 @@ export class ConfidentialityAirlockService {
             }
         );
 
-        // 9. Números de serie individuales explícitos (S/N, N° de serie, Serial No., Chasis N°, N° interno)
-        applyRule(
-            /\b(?:s\/n[°º]?|sn\s*[:#]|n[°º.]?\s*(?:de\s+)?serie|n[uú]mero\s+de\s+serie|serial(?:\s+(?:no\.?|number|#))?|chasis\s*(?:n[°º.]?|#|:)|n[°º.]?\s*interno|c[oó]d(?:igo)?\.?\s+interno)\s*[:#-]?\s*(?!\[|[A-HJ-NPR-Z0-9]{8}-XXXXXXXXX\b)(?=[A-Z0-9/-]*\d)[A-Z0-9][A-Z0-9/-]{2,23}\b/gi,
-            '[SERIE_UNIDAD_RESERVADA]',
-            'SERIAL_INDIVIDUAL_REDACTED'
-        );
+        // 9. Números de serie individuales explícitos (S/N:/S/N#, N° de serie, Serial No., Chasis N°, N° interno).
+        // Requiere separador explícito `[:#]` para `S/N` / `SN` para no destruir domicilios legales ("Camino S/N 1234", "Lote S/N Km 5"),
+        // y preserva la etiqueta contextual para no romper evidencia legal o técnica.
+        const serialRuleRegex =
+            /(\b(?:(?:s\/n[°º]?|sn)\s*[:#]|(?:n[°º.]?\s*(?:de\s+)?serie|n[uú]mero\s+de\s+serie|serial(?:\s+(?:no\.?|number|#))?|chasis\s*(?:n[°º.]?|#|:)|n[°º.]?\s*interno|c[oó]d(?:igo)?\.?\s+interno)\s*[:#-]?\s*))\s*(?!\[|[A-HJ-NPR-Z0-9]{8}-XXXXXXXXX\b)(?=[A-Z0-9/-]*\d)[A-Z0-9][A-Z0-9/-]{2,23}\b/gi;
+        if (serialRuleRegex.test(s)) {
+            cats.add('SERIAL_INDIVIDUAL_REDACTED');
+            serialRuleRegex.lastIndex = 0;
+            s = s.replace(serialRuleRegex, (_, label: string) => {
+                const prefix = label.endsWith(' ') ? label : `${label} `;
+                return `${prefix}[SERIE_UNIDAD_RESERVADA]`;
+            });
+        }
 
         return {
             scrubbed: s.trim(),

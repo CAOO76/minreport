@@ -3,9 +3,11 @@ import {
     type BuyersSummary,
     type DynamicCrossCheckFlag,
     type EnamiSummary,
+    type FindingsSummary,
     type OfftakeSummary,
     type OperationalEligibility,
     type PassiveModuleSnapshot,
+    type PillarFinding,
     type ProjectInstrumentSummary,
     type ProjectOwnershipSummary,
     type RegulatoryStage,
@@ -19,9 +21,14 @@ import {
 import { deriveInstrumentExpiryDate, parseChileanDateToIso } from './ChileanLegalDateParser';
 import {
     MiningComplianceAlertsEngine,
+    evaluateProjectComplianceAlerts,
     type ReconcileProjectAlertsResult,
 } from './MiningComplianceAlertsEngine';
-import { evaluateOfftakeCrossCheckFlags } from './pillars/offtake-crosscheck';
+import {
+    buildDeterministicFindingId,
+    evaluateOfftakeCrossCheckFlags,
+    offtakeFlagsToPillarFindings,
+} from './pillars/offtake-crosscheck';
 import { normalizePillarId } from './pillars/registry';
 import {
     parseChileanUtmFlexible,
@@ -104,9 +111,15 @@ export interface ConsolidatedPureOutput {
     buyersSummary: BuyersSummary;
     offtakeSummary: OfftakeSummary;
     offtakeCrossCheckFlags: DynamicCrossCheckFlag[];
+    findings: PillarFinding[];
+    findingsSummary: FindingsSummary;
+    realEligibility: OperationalEligibility;
     crossPillarEvidence: {
         rolByPillar: Record<string, string>;
         communeByPillar: Record<string, string>;
+        surfaceByPillar: Record<string, number>;
+        pertenenciasByPillar: Record<string, number>;
+        ownerByPillar: Record<string, string>;
     };
 }
 
@@ -247,7 +260,7 @@ function inferPillarFromDoc(doc: Record<string, any>): ConsolidationPillarSource
     if (cat === 'CDV') return 'P1_CDV';
     if (cat === 'CONTRATO_TERCERO') return 'P3_THIRD_PARTY';
     if (cat === 'RES_SERNAGEOMIN_PM' || cat === 'RES_SERNAGEOMIN_DM') return 'P4_INSTRUMENT';
-    if (cat === 'CARPETA_SII' || cat === 'PODERES_RES_CBR' || cat === 'OTRO') return 'P5_CLARIFICATION';
+    if (cat === 'CARPETA_SII' || cat === 'PODERES_RES_CBR' || cat === 'ACLARACION_DOCUMENTAL' || cat === 'OTRO') return 'P5_CLARIFICATION';
     if (cat === 'PATENTE_TGR') {
         const sub = stripAccentsUpper(
             doc.documentSubtype ||
@@ -699,13 +712,46 @@ export function consolidateProjectStatePure(input: ConsolidatedPureInput): Conso
             tenurePatch.registeredOwnerName = p1OwnerName;
             setProv('tenure.registeredOwnerName', 'P1_CDV', p1Cdv.casSha256);
         }
-        // Aislamiento estricto: `registeredOwnerTaxId` SOLO desde `P1_CDV`. Si el CDV no imprime RUT, limpiar contaminación TGR!
+        // Aislamiento estricto: `registeredOwnerTaxId` SOLO desde `P1_CDV`.
+        // Si el CDV no imprime RUT, NO blanquear a ciegas; limpiar solo si hay contaminación TGR probada.
         if (p1OwnerTaxId) {
             tenurePatch.registeredOwnerTaxId = p1OwnerTaxId;
             setProv('tenure.registeredOwnerTaxId', 'P1_CDV', p1Cdv.casSha256);
         } else {
-            tenurePatch.registeredOwnerTaxId = '';
-            setProv('tenure.registeredOwnerTaxId', 'P1_CDV', p1Cdv.casSha256);
+            const existingOwnerTax = cleanTaxIdCompact(existingTenure.registeredOwnerTaxId);
+            const tgrTaxIds = new Set(
+                [
+                    existingTenure.tgrPayerTaxId,
+                    existingTenure.tgrReceiptPayerTaxId,
+                    p2Cert?.tgrPatent?.ownerTaxId,
+                    p2Receipt?.tgrPatent?.ownerTaxId,
+                ]
+                    .map(cleanTaxIdCompact)
+                    .filter(Boolean)
+            );
+            const ownerForCheck = p1OwnerName || cleanString(existingTenure.registeredOwnerName);
+            const isProvenTgrContamination =
+                Boolean(existingOwnerTax) &&
+                (tgrTaxIds.has(existingOwnerTax) ||
+                    (isMiningLegalEntityName(ownerForCheck) &&
+                        isChileanNaturalPersonRut(existingOwnerTax)));
+            if (isProvenTgrContamination) {
+                tenurePatch.registeredOwnerTaxId = '';
+                setProv('tenure.registeredOwnerTaxId', 'P1_CDV', p1Cdv.casSha256);
+            }
+        }
+        // Propagar `cdv.gravamenes[]` y `concessions[1..n]` (antes descartados en P8)
+        if (Array.isArray(p1Cdv.cdv?.gravamenes)) {
+            tenurePatch.cdvGravamenes = p1Cdv.cdv!.gravamenes;
+            projectPatch.cdvGravamenesCount = p1Cdv.cdv!.gravamenes.length;
+            setProv('tenure.cdvGravamenes', 'P1_CDV', p1Cdv.casSha256);
+        }
+        if (Array.isArray(p1Cdv.cdv?.concessions) && p1Cdv.cdv!.concessions.length > 0) {
+            tenurePatch.concessions = p1Cdv.cdv!.concessions;
+            if (p1Cdv.cdv!.concessions.length > 1) {
+                tenurePatch.additionalConcessions = p1Cdv.cdv!.concessions.slice(1);
+                setProv('tenure.additionalConcessions', 'P1_CDV', p1Cdv.casSha256);
+            }
         }
         if (p1ConcessionName) {
             tenurePatch.concessionName = p1ConcessionName;
@@ -785,6 +831,9 @@ export function consolidateProjectStatePure(input: ConsolidatedPureInput): Conso
         if (typeof tp.latePaymentWithSurcharge === 'boolean') {
             tenurePatch.tgrLatePaymentWithSurcharge = tp.latePaymentWithSurcharge;
         }
+        if (cleanString(tp.currency)) {
+            tenurePatch.tgrCurrency = cleanString(tp.currency);
+        }
         if (tp.fojas) tenurePatch.tgrFojas = tp.fojas;
         if (tp.numero) tenurePatch.tgrNumero = tp.numero;
         if (typeof tp.anio === 'number') tenurePatch.tgrAnio = tp.anio;
@@ -806,6 +855,12 @@ export function consolidateProjectStatePure(input: ConsolidatedPureInput): Conso
         if (rp.bankInstitution) tenurePatch.tgrReceiptBankInstitution = rp.bankInstitution;
         if (rp.transactionId) tenurePatch.tgrReceiptTransactionId = rp.transactionId;
         if (rp.ownerTaxId) tenurePatch.tgrReceiptPayerTaxId = rp.ownerTaxId;
+        if (typeof rp.latePaymentWithSurcharge === 'boolean' && tenurePatch.tgrLatePaymentWithSurcharge === undefined) {
+            tenurePatch.tgrLatePaymentWithSurcharge = rp.latePaymentWithSurcharge;
+        }
+        if (cleanString(rp.currency) && !tenurePatch.tgrCurrency) {
+            tenurePatch.tgrCurrency = cleanString(rp.currency);
+        }
         if (!p2Cert && !existingTenure.tgrPatentCasSha256) {
             tenurePatch.tgrDocumentSubtype = 'COMPROBANTE_TRANSACCION';
         }
@@ -827,6 +882,8 @@ export function consolidateProjectStatePure(input: ConsolidatedPureInput): Conso
             ...(tp.customTitleLabel ? { customTitleLabel: tp.customTitleLabel } : {}),
             ...(cleanGrantor && !isFakePlaceholder ? { grantorName: cleanGrantor } : {}),
             ...(cleanString(tp.grantorTaxId) ? { grantorTaxId: cleanString(tp.grantorTaxId) } : {}),
+            ...(cleanString(tp.operatorName) ? { operatorName: cleanString(tp.operatorName) } : {}),
+            ...(cleanString(tp.operatorTaxId) ? { operatorTaxId: cleanString(tp.operatorTaxId) } : {}),
             ...(tp.startDate !== undefined ? { startDate: tp.startDate } : {}),
             ...(tp.endDate !== undefined ? { endDate: tp.endDate } : {}),
             ...(typeof tp.isIndefinite === 'boolean' ? { isIndefinite: tp.isIndefinite } : {}),
@@ -1161,6 +1218,11 @@ export function consolidateProjectStatePure(input: ConsolidatedPureInput): Conso
         p4Instrument?.casSha256 || existingDigest.casSha256 || null
     );
 
+    const surfaceByPillar: Record<string, number> = {};
+    for (const c of surfaceCandidates) {
+        if (!surfaceByPillar[c.pillar]) surfaceByPillar[c.pillar] = c.value;
+    }
+
     if (surfaceCandidates.length > 0) {
         const winningSurf = surfaceCandidates[0];
         tenurePatch.surfaceHa = winningSurf.value;
@@ -1187,10 +1249,30 @@ export function consolidateProjectStatePure(input: ConsolidatedPureInput): Conso
         p4Instrument?.casSha256 || existingDigest.casSha256 || null
     );
 
+    const pertenenciasByPillar: Record<string, number> = {};
+    for (const c of pertCandidates) {
+        if (!pertenenciasByPillar[c.pillar]) pertenenciasByPillar[c.pillar] = c.value;
+    }
+
     if (pertCandidates.length > 0) {
         const winningPert = pertCandidates[0];
         tenurePatch.cantidadPertenencias = winningPert.value;
         setProv('tenure.cantidadPertenencias', winningPert.pillar, winningPert.casSha256);
+    }
+
+    // Evidencia cruzada de titularidad (`ownerByPillar`): CDV vs P4 `concessionsCovered` vs P5 aclaración
+    const ownerByPillar: Record<string, string> = {};
+    const ownerP1 = cleanString(p1OwnerName || existingTenure.registeredOwnerName);
+    if (ownerP1) ownerByPillar.P1_CDV = ownerP1;
+    const ownerP4 = cleanString(
+        p4Digest?.concessionsCovered?.[0]?.ownerName ||
+            p4Digest?.ownerName ||
+            p4Instrument?.tenure?.registeredOwnerName
+    );
+    if (ownerP4) ownerByPillar.P4_INSTRUMENT = ownerP4;
+    const p2PayerForOwner = cleanString(p2Cert?.tgrPatent?.ownerName || p2Cert?.tgrPatent?.payerName);
+    if (p2PayerForOwner && cleanString(p2Cert?.tgrPatent?.ownerName)) {
+        ownerByPillar.P2_TGR_CERT = cleanString(p2Cert!.tgrPatent!.ownerName);
     }
 
     // ── 7. Comuna y Región + Registro de Evidencia Cruzada Comunal ──
@@ -1450,8 +1532,42 @@ export function consolidateProjectStatePure(input: ConsolidatedPureInput): Conso
     }
 
     // ── 9b. P5_CLARIFICATION, P6_ENAMI, P7_COMPRADORES y `offtakeDigests` ──
+    const p5ClarBlock = (p5Clarification?.raw?.clarificationDocument &&
+    typeof p5Clarification.raw.clarificationDocument === 'object'
+        ? p5Clarification.raw.clarificationDocument
+        : p5Clarification?.raw || null) as Record<string, any> | null;
+
     if (p5Clarification) {
         setProv('clarification.latest', 'P5_CLARIFICATION', p5Clarification.casSha256);
+        const p5VerifiedExpiry = parseChileanDateToIso(p5ClarBlock?.verifiedEffectiveExpiryDate);
+        const p5VerifiedHolder = cleanString(p5ClarBlock?.verifiedGrantorOrHolderName);
+        const p5VerifiedRol = normalizeRolValue(p5ClarBlock?.rolNacionalMinero);
+        const p5VerifiedSurface = cleanPositiveNumber(p5ClarBlock?.surfaceHa);
+        if (p5VerifiedExpiry) {
+            projectPatch.verifiedEffectiveExpiryDate = p5VerifiedExpiry;
+            setProv('verifiedEffectiveExpiryDate', 'P5_CLARIFICATION', p5Clarification.casSha256);
+        }
+        if (p5VerifiedHolder) {
+            ownerByPillar.P5_CLARIFICATION = p5VerifiedHolder;
+            projectPatch.verifiedGrantorOrHolderName = p5VerifiedHolder;
+            setProv('verifiedGrantorOrHolderName', 'P5_CLARIFICATION', p5Clarification.casSha256);
+        }
+        if (p5VerifiedRol) {
+            rolByPillar.P5_CLARIFICATION = p5VerifiedRol;
+            if (!tenurePatch.rolNacionalMinero && !cleanString(existingTenure.rolNacionalMinero)) {
+                tenurePatch.rolNacionalMinero = p5VerifiedRol;
+                projectPatch.rolNacionalMinero = p5VerifiedRol;
+            }
+            setProv('tenure.rolNacionalMinero', 'P5_CLARIFICATION', p5Clarification.casSha256);
+        }
+        if (p5VerifiedSurface !== null) {
+            surfaceByPillar.P5_CLARIFICATION = p5VerifiedSurface;
+            if (!tenurePatch.surfaceHa && !cleanPositiveNumber(existingTenure.surfaceHa)) {
+                tenurePatch.surfaceHa = p5VerifiedSurface;
+                projectPatch.totalSurfaceHa = p5VerifiedSurface;
+            }
+            setProv('tenure.surfaceHa', 'P5_CLARIFICATION', p5Clarification.casSha256);
+        }
     }
 
     const existingEnamiPadron =
@@ -1464,8 +1580,37 @@ export function consolidateProjectStatePure(input: ConsolidatedPureInput): Conso
             ? (p6Enami.structured.enamiPadron as Record<string, any>)
             : null;
 
-    if (p6Enami) {
-        setProv('enamiPadron', 'P6_ENAMI', p6Enami.casSha256);
+    if (p6Enami || p6StructuredEnami) {
+        const mergedEnamiPadron: Record<string, any> = {
+            ...(existingEnamiPadron || {}),
+            ...(p6StructuredEnami || {}),
+            enrolled:
+                p6StructuredEnami?.enrolled ??
+                existingEnamiPadron?.enrolled ??
+                Boolean(p6StructuredEnami?.padronNumber || existingEnamiPadron?.padronNumber),
+            ...(p6Enami?.casSha256 && !p6StructuredEnami?.padronCasSha256
+                ? { padronCasSha256: p6Enami.casSha256 }
+                : {}),
+        };
+        if (
+            Array.isArray(existingEnamiPadron?.documents) ||
+            Array.isArray(p6StructuredEnami?.documents)
+        ) {
+            const seenDocSha = new Set<string>();
+            const mergedDocs: any[] = [];
+            for (const doc of [
+                ...(Array.isArray(existingEnamiPadron?.documents) ? existingEnamiPadron!.documents : []),
+                ...(Array.isArray(p6StructuredEnami?.documents) ? p6StructuredEnami!.documents : []),
+            ]) {
+                const key = String(doc?.casSha256 || doc?.category || '');
+                if (!key || seenDocSha.has(key)) continue;
+                seenDocSha.add(key);
+                mergedDocs.push(doc);
+            }
+            mergedEnamiPadron.documents = mergedDocs;
+        }
+        projectPatch.enamiPadron = mergedEnamiPadron;
+        setProv('enamiPadron', 'P6_ENAMI', p6Enami?.casSha256 || null);
     }
     if (p7Compradores) {
         setProv('buyers.latest', 'P7_OFFTAKE', p7Compradores.casSha256);
@@ -1745,7 +1890,9 @@ export function consolidateProjectStatePure(input: ConsolidatedPureInput): Conso
         }
     }
 
-    // ── 10. Resúmenes O(1) (`ownershipSummary`, `instrumentSummary`, `passiveModuleSnapshot`, `crossPillarEvidence`) ──
+    projectPatch.offtakeCrossCheckFlags = offtakeCrossCheckFlags;
+
+    // ── 10. Resúmenes O(1) (`ownershipSummary`, `instrumentSummary`, `passiveModuleSnapshot`, `crossPillarEvidence`, `findings`, `findingsSummary`, `realEligibility`) ──
     const titleType = (cleanString(mergedTenure.exploitationTitleType) || 'OWNED') as any;
     const isOwn = titleType === 'OWNED';
     const ownershipSummary: ProjectOwnershipSummary = {
@@ -1779,8 +1926,85 @@ export function consolidateProjectStatePure(input: ConsolidatedPureInput): Conso
     const crossPillarEvidence = {
         rolByPillar,
         communeByPillar,
+        surfaceByPillar,
+        pertenenciasByPillar,
+        ownerByPillar,
     };
     projectPatch.crossPillarEvidence = crossPillarEvidence;
+
+    // Construir `findings` consolidados (offtake + alertas/conflictos evaluados) + `findingsSummary` + `realEligibility`
+    const alertEvalForConsolidation = evaluateProjectComplianceAlerts({
+        projectId: input.projectId,
+        tenantId: input.tenantId,
+        projectData: {
+            ...projectData,
+            ...projectPatch,
+            sernageomin: mergedSern,
+            instrumentDigest: mergedDigest,
+        },
+        tenures: mergedTenuresForCrossCheck.map((td, idx) => ({
+            id: tenures[idx]?.id || `ten_${input.projectId}_${idx}`,
+            data: td,
+        })),
+        legalDocuments: input.legalDocuments || [],
+        pillarExtractions: input.pillarExtractions || [],
+        offtakeDigests: input.offtakeDigests || [],
+        offtakeCrossCheckFlags,
+        nowMs,
+    });
+
+    const findingsMap = new Map<string, PillarFinding>();
+    for (const flFinding of offtakeFlagsToPillarFindings(offtakeCrossCheckFlags, {
+        pillarId: 'P8_GLOBAL',
+    })) {
+        findingsMap.set(flFinding.findingId, flFinding);
+    }
+    for (const pe of input.pillarExtractions || []) {
+        if (Array.isArray(pe.data?.findings)) {
+            for (const f of pe.data.findings as PillarFinding[]) {
+                if (f && typeof f === 'object' && f.findingId && !findingsMap.has(f.findingId)) {
+                    findingsMap.set(f.findingId, f);
+                }
+            }
+        }
+    }
+    for (const a of alertEvalForConsolidation.alerts) {
+        const pillarId = a.pillarId || 'P8_GLOBAL';
+        const field = a.field || a.ruleCode.toLowerCase();
+        const findingId = a.findingId || buildDeterministicFindingId(pillarId, a.ruleCode, field, []);
+        if (!findingsMap.has(findingId)) {
+            findingsMap.set(findingId, {
+                findingId,
+                kind: a.kind || 'WARNING',
+                severity: a.severity,
+                ruleCode: a.ruleCode,
+                pillarId,
+                field,
+                sources: a.sourceEntityId ? [{ pillarId, documentId: a.sourceEntityId }] : [],
+                sourcePage: null,
+                remediationTab: a.remediationTab || 'OVERVIEW',
+                blockingOperation: Boolean(a.blockingOperation ?? a.blocking),
+                status:
+                    a.status === 'CLARIFIED_PENDING_REVIEW'
+                        ? 'CLARIFIED_PENDING_REVIEW'
+                        : a.status === 'RESOLVED_BY_DOC'
+                        ? 'RESOLVED_BY_DOC'
+                        : 'OPEN',
+                clarificationDocId: a.clarificationDocId ?? null,
+                dueDate: a.dueDate ?? null,
+                daysRemaining: a.daysRemaining ?? null,
+                title: a.title.slice(0, 220),
+            });
+        }
+    }
+
+    const findings = Array.from(findingsMap.values());
+    const findingsSummary = alertEvalForConsolidation.findingsSummary;
+    const realEligibility = alertEvalForConsolidation.realEligibility;
+
+    projectPatch.findings = findings;
+    projectPatch.findingsSummary = findingsSummary;
+    projectPatch.realEligibility = realEligibility;
     projectPatch.fieldProvenance = fieldProvenance;
     projectPatch.lastConsolidatedAt = nowIso;
     projectPatch.updatedAt = nowIso;
@@ -1826,6 +2050,9 @@ export function consolidateProjectStatePure(input: ConsolidatedPureInput): Conso
         buyersSummary,
         offtakeSummary,
         offtakeCrossCheckFlags,
+        findings,
+        findingsSummary,
+        realEligibility,
         crossPillarEvidence,
     };
 }

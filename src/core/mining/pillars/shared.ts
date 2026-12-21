@@ -18,7 +18,7 @@ import * as wgs84ProjectionModule from '../../geo/wgs84UtmProjection';
 import { parseChileanUtmString } from '../../geo/wgs84UtmProjection';
 import { type ExtractedPdfPageText } from '../../media/PdfPageExtractor';
 import { type EphemeralLegalTokenizer } from '../../privacy/ConfidentialityAirlockService';
-import { ResilientAIClient, type InlineMediaPart } from '../../resilient-ai-client';
+import { ResilientAIClient, type FileUriPart, type InlineMediaPart } from '../../resilient-ai-client';
 import {
     addMonthsPreservingEnd,
     addYearsPreservingLeap,
@@ -29,11 +29,14 @@ import {
 import { z } from 'zod';
 
 /**
- * Constantes de segmentación por ventanas (`pdf-lib`, 10–14 páginas por sub-PDF).
- * Eliminan los truncamientos duros de 40 páginas / 90k caracteres / 8 páginas escaneadas.
+ * Constantes de segmentación por ventanas con solape (`pdf-lib`, 10–12 páginas por sub-PDF, `overlap = 2`).
+ * Sin tope duro de páginas: el 100% del PDF se procesa con `stride = windowSize - overlap`.
  */
-const SEGMENTED_PDF_WINDOW_PAGES = 12;
-export const MAX_INSPECTABLE_PDF_PAGES = 500;
+export const SEGMENTED_PDF_WINDOW_PAGES = 12;
+export const SEGMENTED_PDF_OVERLAP_PAGES = 2;
+export const SEGMENTED_WINDOWING_VERSION = 'w12o2_v2';
+export const MAX_INLINE_WINDOW_BYTES = 15 * 1024 * 1024; // 15 MB por ventana inline
+export const DEFAULT_WINDOW_CONCURRENCY = 3;
 const SINGLE_PASS_MAX_PAGES = 12;
 export const SINGLE_PASS_MAX_SCANNED_PAGES = 8;
 const SINGLE_PASS_MAX_NATIVE_CHARS = 90_000;
@@ -48,7 +51,14 @@ export type MiningExtractionSanitizeMode =
 export type PdfPageTextLike = Omit<ExtractedPdfPageText, 'effectiveBodyChars' | 'isVisualFirst'> &
     Partial<Pick<ExtractedPdfPageText, 'effectiveBodyChars' | 'isVisualFirst'>>;
 
-interface PdfExtractionWindow {
+export interface PdfWindowRange {
+    windowIndex: number; // 1-based
+    totalWindows: number;
+    startPage: number; // 1-based inclusive
+    endPage: number; // 1-based inclusive
+}
+
+export interface PdfExtractionWindow {
     windowIndex: number;
     totalWindows: number;
     startPage: number; // 1-based inclusive
@@ -57,7 +67,31 @@ interface PdfExtractionWindow {
     tokenizedNativeText: string;
     isVisualFirst: boolean;
     pdfMediaPart?: InlineMediaPart;
+    splitInlineMediaParts?: InlineMediaPart[];
+    fileParts?: FileUriPart[];
+    transport?: 'VERTEX_GCS_FILE_URI' | 'INLINE_WINDOW_PDF';
     pngFallbackMedia?: InlineMediaPart[];
+}
+
+export interface WindowExecutionStats {
+    pagesTotal: number;
+    pagesDigested: number;
+    pagesFailed: number;
+    failedWindowRanges: Array<{ windowIndex: number; startPage: number; endPage: number; error?: string }>;
+    truncatedCollections: string[];
+    windowSize: number;
+    overlap: number;
+    totalWindows: number;
+}
+
+export function recordTruncatedCollection(
+    collector: string[] | undefined,
+    collectionName: string
+): void {
+    if (!collector) return;
+    if (!collector.includes(collectionName)) {
+        collector.push(collectionName);
+    }
 }
 
 export function isPlainObjectRecord(val: unknown): val is Record<string, any> {
@@ -255,12 +289,14 @@ export function deriveEndDateFromRelativeRule(
 export function clampPageNumber(val: unknown): number {
     const n = coerceNumberValue(val, { integer: true });
     if (n === undefined || n < 1) return 1;
-    return Math.min(2000, n);
+    return n;
 }
 
-function clampConfidenceValue(val: unknown): number {
+export function clampConfidenceValue(val: unknown): number | null {
+    if (val === undefined || val === null) return null;
+    if (typeof val === 'string' && val.trim() === '') return null;
     const n = coerceNumberValue(val, { allowThousandsDot: false });
-    if (n === undefined) return 0.85;
+    if (n === undefined) return null;
     return Math.min(1, Math.max(0, n));
 }
 
@@ -450,17 +486,26 @@ export function normalizeExploitationTitleTypeEnum(val: unknown, excludeOwned: b
     return undefined;
 }
 
-export function sanitizeStringArray(raw: unknown, maxItems: number, maxItemLen: number): string[] {
+export function sanitizeStringArray(
+    raw: unknown,
+    maxItems: number,
+    maxItemLen: number,
+    truncatedCollections?: string[],
+    collectionName?: string
+): string[] {
     if (!Array.isArray(raw)) return [];
     const out: string[] = [];
     const seen = new Set<string>();
     for (const item of raw) {
         const s = coerceOptionalString(item, maxItemLen);
         if (s && !seen.has(s.toLowerCase())) {
+            if (out.length >= maxItems) {
+                if (collectionName) recordTruncatedCollection(truncatedCollections, collectionName);
+                break;
+            }
             seen.add(s.toLowerCase());
             out.push(s);
         }
-        if (out.length >= maxItems) break;
     }
     return out;
 }
@@ -476,7 +521,11 @@ export function buildEvidenceRef(raw: unknown, fallbackPage: number, fallbackExc
     };
 }
 
-export function sanitizeProposedFieldsArray(raw: unknown): Array<Record<string, any>> {
+export function sanitizeProposedFieldsArray(
+    raw: unknown,
+    truncatedCollections?: string[],
+    collectionName: string = 'proposedFields'
+): Array<Record<string, any>> {
     if (!Array.isArray(raw)) return [];
     const out: Array<Record<string, any>> = [];
     for (let i = 0; i < raw.length; i++) {
@@ -485,6 +534,11 @@ export function sanitizeProposedFieldsArray(raw: unknown): Array<Record<string, 
         const label = coerceOptionalString(item.label, 160);
         const value = coerceOptionalString(item.value, 500);
         if (!label || !value) continue;
+
+        if (out.length >= 160) {
+            recordTruncatedCollection(truncatedCollections, collectionName);
+            break;
+        }
 
         const section = coerceOptionalString(item.section, 100) || 'GENERAL';
         const slug = label
@@ -511,12 +565,16 @@ export function sanitizeProposedFieldsArray(raw: unknown): Array<Record<string, 
         };
         if (unit) clean.unit = unit;
         out.push(clean);
-        if (out.length >= 160) break;
     }
     return out;
 }
 
-export function sanitizeDynamicFactsArray(raw: unknown, maxItems: number): Array<Record<string, any>> {
+export function sanitizeDynamicFactsArray(
+    raw: unknown,
+    maxItems: number,
+    truncatedCollections?: string[],
+    collectionName: string = 'facts'
+): Array<Record<string, any>> {
     if (!Array.isArray(raw)) return [];
     const out: Array<Record<string, any>> = [];
     for (const item of raw) {
@@ -524,6 +582,11 @@ export function sanitizeDynamicFactsArray(raw: unknown, maxItems: number): Array
         const label = coerceOptionalString(item.label, 160);
         const value = coerceOptionalString(item.value, 500);
         if (!label || !value) continue;
+
+        if (out.length >= maxItems) {
+            recordTruncatedCollection(truncatedCollections, collectionName);
+            break;
+        }
 
         const section = coerceOptionalString(item.section, 120) || 'GENERAL';
         const unit = coerceOptionalString(item.unit, 40);
@@ -550,12 +613,16 @@ export function sanitizeDynamicFactsArray(raw: unknown, maxItems: number): Array
         if (hitlApproved !== undefined) clean.hitlApproved = hitlApproved;
         if (editedValue) clean.editedValue = editedValue;
         out.push(clean);
-        if (out.length >= maxItems) break;
     }
     return out;
 }
 
-export function sanitizeExtractedDeadlinesArray(raw: unknown, maxItems: number): Array<Record<string, any>> {
+export function sanitizeExtractedDeadlinesArray(
+    raw: unknown,
+    maxItems: number,
+    truncatedCollections?: string[],
+    collectionName: string = 'extractedDeadlines'
+): Array<Record<string, any>> {
     if (!Array.isArray(raw)) return [];
     const out: Array<Record<string, any>> = [];
     for (const item of raw) {
@@ -563,6 +630,11 @@ export function sanitizeExtractedDeadlinesArray(raw: unknown, maxItems: number):
         const label = coerceOptionalString(item.label, 180);
         const dueDate = normalizeIsoDateString(item.dueDate);
         if (!label || label.length < 2 || !dueDate) continue;
+
+        if (out.length >= maxItems) {
+            recordTruncatedCollection(truncatedCollections, collectionName);
+            break;
+        }
 
         const rawConsequence = coerceOptionalString(item.consequence, 300);
         const consequence = rawConsequence && rawConsequence.length >= 2 ? rawConsequence : label.slice(0, 300);
@@ -585,12 +657,16 @@ export function sanitizeExtractedDeadlinesArray(raw: unknown, maxItems: number):
         if (deadlineId) clean.deadlineId = deadlineId;
         if (hitlApproved !== undefined) clean.hitlApproved = hitlApproved;
         out.push(clean);
-        if (out.length >= maxItems) break;
     }
     return out;
 }
 
-export function sanitizeCrossCheckFlagsArray(raw: unknown, maxItems: number): Array<Record<string, any>> {
+export function sanitizeCrossCheckFlagsArray(
+    raw: unknown,
+    maxItems: number,
+    truncatedCollections?: string[],
+    collectionName: string = 'aiCrossCheckFlags'
+): Array<Record<string, any>> {
     if (!Array.isArray(raw)) return [];
     const out: Array<Record<string, any>> = [];
     for (const item of raw) {
@@ -599,8 +675,13 @@ export function sanitizeCrossCheckFlagsArray(raw: unknown, maxItems: number): Ar
         const message = coerceOptionalString(item.message, 400);
         if (!flagCode || flagCode.length < 2 || !message || message.length < 2) continue;
 
+        if (out.length >= maxItems) {
+            recordTruncatedCollection(truncatedCollections, collectionName);
+            break;
+        }
+
         const relatedEntity = coerceOptionalString(item.relatedEntity, 120);
-        const sourcePage = coerceNumberValue(item.sourcePage, { integer: true, min: 1, max: 2000 });
+        const sourcePage = coerceNumberValue(item.sourcePage, { integer: true, min: 1 });
 
         const clean: Record<string, any> = {
             flagCode,
@@ -610,12 +691,15 @@ export function sanitizeCrossCheckFlagsArray(raw: unknown, maxItems: number): Ar
         if (relatedEntity) clean.relatedEntity = relatedEntity;
         if (sourcePage !== undefined) clean.sourcePage = sourcePage;
         out.push(clean);
-        if (out.length >= maxItems) break;
     }
     return out;
 }
 
-export function sanitizeConcessionsCoveredArray(raw: unknown): Array<{
+export function sanitizeConcessionsCoveredArray(
+    raw: unknown,
+    truncatedCollections?: string[],
+    collectionName: string = 'concessionsCovered'
+): Array<{
     concessionName: string;
     rolNacionalMinero?: string;
     surfaceHa?: number | null;
@@ -625,12 +709,22 @@ export function sanitizeConcessionsCoveredArray(raw: unknown): Array<{
     for (const item of raw) {
         if (typeof item === 'string') {
             const name = coerceOptionalString(item, 180);
-            if (name) out.push({ concessionName: name });
+            if (name) {
+                if (out.length >= 60) {
+                    recordTruncatedCollection(truncatedCollections, collectionName);
+                    break;
+                }
+                out.push({ concessionName: name });
+            }
             continue;
         }
         if (!isPlainObjectRecord(item)) continue;
         const concessionName = coerceOptionalString(item.concessionName ?? item.name, 180);
         if (!concessionName) continue;
+        if (out.length >= 60) {
+            recordTruncatedCollection(truncatedCollections, collectionName);
+            break;
+        }
         const rolNacionalMinero = coerceOptionalString(item.rolNacionalMinero ?? item.rol, 64);
         const surfaceHa = coerceNumberValue(item.surfaceHa, { nonnegative: true, max: 1_000_000 });
         out.push({
@@ -638,7 +732,6 @@ export function sanitizeConcessionsCoveredArray(raw: unknown): Array<{
             ...(rolNacionalMinero ? { rolNacionalMinero } : {}),
             ...(surfaceHa !== undefined ? { surfaceHa } : {}),
         });
-        if (out.length >= 60) break;
     }
     return out;
 }
@@ -799,7 +892,11 @@ export function extractElevationMetersFromText(raw?: string | null): number | un
     return n !== undefined ? Math.round(n * 10) / 10 : undefined;
 }
 
-export function sanitizeUtmVerticesArray(raw: unknown): Array<Record<string, any>> {
+export function sanitizeUtmVerticesArray(
+    raw: unknown,
+    truncatedCollections?: string[],
+    collectionName: string = 'utmVertices'
+): Array<Record<string, any>> {
     if (!Array.isArray(raw)) return [];
     const out: Array<Record<string, any>> = [];
     const seen = new Set<string>();
@@ -842,11 +939,14 @@ export function sanitizeUtmVerticesArray(raw: unknown): Array<Record<string, any
         const sourcePage = coerceNumberValue(item.sourcePage ?? item.evidenceRef?.sourcePage, {
             integer: true,
             min: 1,
-            max: 2000,
         });
 
         const sig = `${stripAccentsUpper(label)}|${Math.round(eastingM)}|${Math.round(northingM)}`;
         if (seen.has(sig)) continue;
+        if (out.length >= 120) {
+            recordTruncatedCollection(truncatedCollections, collectionName);
+            break;
+        }
         seen.add(sig);
 
         const clean: Record<string, any> = {
@@ -861,7 +961,6 @@ export function sanitizeUtmVerticesArray(raw: unknown): Array<Record<string, any
         if (sourcePage !== undefined) clean.sourcePage = sourcePage;
 
         out.push(clean);
-        if (out.length >= 120) break;
     }
 
     return out;
@@ -871,7 +970,10 @@ export function sanitizeUtmVerticesArray(raw: unknown): Array<Record<string, any
  * Sanitiza `locationHints` pre-rehidratación conservando placeholders del Airlock
  * (`<<UTM_*>>`, `<<GPS_*>>`) para que no se pierdan las coordenadas numéricas antes de rehidratar.
  */
-export function sanitizeLocationHintsRecord(raw: unknown): Record<string, any> | undefined {
+export function sanitizeLocationHintsRecord(
+    raw: unknown,
+    truncatedCollections?: string[]
+): Record<string, any> | undefined {
     if (!isPlainObjectRecord(raw)) return undefined;
     const clean: Record<string, any> = {};
 
@@ -929,7 +1031,7 @@ export function sanitizeLocationHintsRecord(raw: unknown): Record<string, any> |
     const siteSector = coerceOptionalString(raw.siteSector, 160);
     if (siteSector) clean.siteSector = siteSector;
 
-    const utmVertices = sanitizeUtmVerticesArray(raw.utmVertices);
+    const utmVertices = sanitizeUtmVerticesArray(raw.utmVertices, truncatedCollections, 'locationHints.utmVertices');
     if (utmVertices.length > 0) clean.utmVertices = utmVertices;
 
     return Object.keys(clean).length > 0 ? clean : undefined;
@@ -1266,43 +1368,196 @@ export function shouldUseSegmentedPdfWindows(
 }
 
 /**
- * Divide el PDF completo en ventanas de 10–14 páginas usando `pdf-lib`
- * para envío multimodal nativo `application/pdf` sin truncamientos de páginas ni caracteres.
- * Cuando una ventana es `isVisualFirst` (p.ej. trampa de pies de página institucionales
- * SERNAGEOMIN), omite inyectar el texto contaminado para forzar lectura visual pura del PDF.
+ * Calcula los rangos de ventana con solape (`windowSize` 10–12, `overlap` default 2, `stride = windowSize - overlap`).
+ * Garantiza cobertura del 100% de páginas `1..totalPages` sin omitir bordes entre ventanas ni generar ventanas redundantes.
  */
-async function buildSegmentedPdfWindows(params: {
+export function computePdfWindowRanges(
+    totalPages: number,
+    windowSize: number = SEGMENTED_PDF_WINDOW_PAGES,
+    overlap: number = SEGMENTED_PDF_OVERLAP_PAGES
+): PdfWindowRange[] {
+    const safeTotal = Math.max(0, Math.floor(totalPages));
+    if (safeTotal === 0) return [];
+    const safeWin = Math.max(1, Math.min(12, Math.floor(windowSize || SEGMENTED_PDF_WINDOW_PAGES)));
+    const safeOverlap =
+        safeWin <= 1 ? 0 : Math.max(0, Math.min(safeWin - 1, Math.floor(overlap ?? SEGMENTED_PDF_OVERLAP_PAGES)));
+    const stride = Math.max(1, safeWin - safeOverlap);
+
+    const ranges: Array<{ startPage: number; endPage: number }> = [];
+    for (let start = 1; start <= safeTotal; start += stride) {
+        const end = Math.min(safeTotal, start + safeWin - 1);
+        ranges.push({ startPage: start, endPage: end });
+        if (end >= safeTotal) break;
+    }
+
+    const totalWindows = ranges.length;
+    return ranges.map((r, idx) => ({
+        windowIndex: idx + 1,
+        totalWindows,
+        startPage: r.startPage,
+        endPage: r.endPage,
+    }));
+}
+
+export interface SplitPdfChunk {
+    startPage: number; // 1-based inclusive
+    endPage: number; // 1-based inclusive
+    buffer: Buffer;
+}
+
+/**
+ * Divide recursivamente por la mitad un sub-PDF inline si supera `maxBytes` (default 15 MB),
+ * hasta que cada parte sea `<= maxBytes` o contenga 1 sola página.
+ */
+export async function splitPdfBufferRecursively(
+    masterPdfDoc: PDFDocument,
+    zeroBasedIndices: number[],
+    pageNumbers: number[],
+    maxBytes: number = MAX_INLINE_WINDOW_BYTES,
+    prebuiltBuffer?: Buffer
+): Promise<SplitPdfChunk[]> {
+    if (zeroBasedIndices.length === 0) return [];
+    let currentBuffer = prebuiltBuffer;
+    if (!currentBuffer) {
+        const subPdf = await PDFDocument.create();
+        const copiedPages = await subPdf.copyPages(masterPdfDoc, zeroBasedIndices);
+        for (const cp of copiedPages) subPdf.addPage(cp);
+        currentBuffer = Buffer.from(await subPdf.save({ useObjectStreams: true }));
+    }
+
+    if (currentBuffer.length <= maxBytes || zeroBasedIndices.length <= 1) {
+        return [
+            {
+                startPage: pageNumbers[0],
+                endPage: pageNumbers[pageNumbers.length - 1],
+                buffer: currentBuffer,
+            },
+        ];
+    }
+
+    const mid = Math.ceil(zeroBasedIndices.length / 2);
+    const left = await splitPdfBufferRecursively(
+        masterPdfDoc,
+        zeroBasedIndices.slice(0, mid),
+        pageNumbers.slice(0, mid),
+        maxBytes
+    );
+    const right = await splitPdfBufferRecursively(
+        masterPdfDoc,
+        zeroBasedIndices.slice(mid),
+        pageNumbers.slice(mid),
+        maxBytes
+    );
+    return [...left, ...right];
+}
+
+/**
+ * Resuelve el transporte soberano por ventana:
+ * - Producción (`USE_VERTEX_AI=true` + URI `gs://` en bucket GCS real): `fileData` vía Vertex AI `southamerica-west1`.
+ * - Local / emulador: `inlineData` por ventana (subdividido recursivamente si supera 15 MB).
+ */
+export function resolveWindowMediaTransport(params: {
+    useVertexAi?: boolean;
+    gcsUri?: string | null;
+    windowPdfBuffer?: Buffer | null;
+    splitChunks?: SplitPdfChunk[];
+    maxInlineBytes?: number;
+}): {
+    transport: 'VERTEX_GCS_FILE_URI' | 'INLINE_WINDOW_PDF';
+    fileParts?: FileUriPart[];
+    media?: InlineMediaPart[];
+} {
+    const useVertex =
+        typeof params.useVertexAi === 'boolean'
+            ? params.useVertexAi
+            : process.env.USE_VERTEX_AI === 'true';
+    const gcsUri = typeof params.gcsUri === 'string' ? params.gcsUri.trim() : '';
+
+    if (useVertex && gcsUri.startsWith('gs://') && gcsUri.length > 6) {
+        return {
+            transport: 'VERTEX_GCS_FILE_URI',
+            fileParts: [{ fileUri: gcsUri, mimeType: 'application/pdf' }],
+            media: undefined,
+        };
+    }
+
+    if (Array.isArray(params.splitChunks) && params.splitChunks.length > 0) {
+        return {
+            transport: 'INLINE_WINDOW_PDF',
+            media: params.splitChunks.map((c) => ({
+                mimeType: 'application/pdf',
+                dataBase64: c.buffer.toString('base64'),
+            })),
+        };
+    }
+
+    if (params.windowPdfBuffer && params.windowPdfBuffer.length > 0) {
+        return {
+            transport: 'INLINE_WINDOW_PDF',
+            media: [
+                {
+                    mimeType: 'application/pdf',
+                    dataBase64: params.windowPdfBuffer.toString('base64'),
+                },
+            ],
+        };
+    }
+
+    return {
+        transport: 'INLINE_WINDOW_PDF',
+    };
+}
+
+/**
+ * Divide el PDF completo en ventanas de 10–12 páginas con solape (`overlap = 2`) usando `pdf-lib`.
+ * Sin tope duro de páginas: `stride = windowSize - overlap`.
+ * En modo `USE_VERTEX_AI=true` + `gcsUri` (`gs://`), evita serializar base64 inline.
+ * En modo local/emulador, subdivide recursivamente cualquier ventana `> 15 MB` hasta `<= 15 MB` o 1 página.
+ */
+export async function buildSegmentedPdfWindows(params: {
     pdfBuffer: Buffer;
     pages: PdfPageTextLike[];
     tokenizer: EphemeralLegalTokenizer;
     windowSize?: number;
+    overlap?: number;
+    gcsUri?: string | null;
+    maxInlineBytes?: number;
+    useVertexAi?: boolean;
 }): Promise<PdfExtractionWindow[]> {
-    const windowSize = Math.max(10, Math.min(14, params.windowSize ?? SEGMENTED_PDF_WINDOW_PAGES));
+    const windowSize = Math.max(1, Math.min(12, Math.floor(params.windowSize ?? SEGMENTED_PDF_WINDOW_PAGES)));
+    const overlap =
+        windowSize <= 1
+            ? 0
+            : Math.max(0, Math.min(windowSize - 1, Math.floor(params.overlap ?? SEGMENTED_PDF_OVERLAP_PAGES)));
+    const maxInlineBytes = params.maxInlineBytes ?? MAX_INLINE_WINDOW_BYTES;
     const allPages = params.pages;
     if (allPages.length === 0) return [];
+
+    const useVertex =
+        typeof params.useVertexAi === 'boolean'
+            ? params.useVertexAi
+            : process.env.USE_VERTEX_AI === 'true';
+    const hasGcsUri = Boolean(useVertex && params.gcsUri && params.gcsUri.trim().startsWith('gs://'));
 
     const repeatedLines = detectRepeatedInstitutionalLines(allPages);
 
     let masterPdfDoc: PDFDocument | null = null;
-    try {
-        masterPdfDoc = await PDFDocument.load(params.pdfBuffer, { ignoreEncryption: true });
-    } catch {
-        masterPdfDoc = null;
+    if (!hasGcsUri && Buffer.isBuffer(params.pdfBuffer) && params.pdfBuffer.length > 0) {
+        try {
+            masterPdfDoc = await PDFDocument.load(params.pdfBuffer, { ignoreEncryption: true });
+        } catch {
+            masterPdfDoc = null;
+        }
     }
 
     const totalPdfPages = masterPdfDoc ? masterPdfDoc.getPageCount() : allPages.length;
-    const chunks: PdfPageTextLike[][] = [];
-    for (let i = 0; i < allPages.length; i += windowSize) {
-        chunks.push(allPages.slice(i, i + windowSize));
-    }
-
+    const windowRanges = computePdfWindowRanges(allPages.length, windowSize, overlap);
     const windows: PdfExtractionWindow[] = [];
-    const totalWindows = chunks.length;
 
-    for (let wIdx = 0; wIdx < chunks.length; wIdx++) {
-        const chunkPages = chunks[wIdx];
-        const startPage = chunkPages[0].pageNumber;
-        const endPage = chunkPages[chunkPages.length - 1].pageNumber;
+    for (const range of windowRanges) {
+        const chunkPages = allPages.slice(range.startPage - 1, range.endPage);
+        const startPage = chunkPages[0]?.pageNumber ?? range.startPage;
+        const endPage = chunkPages[chunkPages.length - 1]?.pageNumber ?? range.endPage;
 
         let visualPagesInWindow = 0;
         const cleanNativeParts: string[] = [];
@@ -1326,26 +1581,51 @@ async function buildSegmentedPdfWindows(params: {
             chunkPages.length > 0 && visualPagesInWindow / chunkPages.length > 0.5;
 
         let pdfMediaPart: InlineMediaPart | undefined;
-        if (masterPdfDoc) {
-            const validZeroBasedIndices = chunkPages
-                .map((p) => p.pageIndex)
-                .filter((idx) => idx >= 0 && idx < totalPdfPages);
+        let splitInlineMediaParts: InlineMediaPart[] | undefined;
+        let fileParts: FileUriPart[] | undefined;
+        let transport: 'VERTEX_GCS_FILE_URI' | 'INLINE_WINDOW_PDF' = 'INLINE_WINDOW_PDF';
+
+        if (hasGcsUri) {
+            const resolved = resolveWindowMediaTransport({
+                useVertexAi: true,
+                gcsUri: params.gcsUri,
+            });
+            transport = resolved.transport;
+            fileParts = resolved.fileParts;
+        } else if (masterPdfDoc) {
+            const validZeroBasedIndices: number[] = [];
+            const validPageNumbers: number[] = [];
+            for (const p of chunkPages) {
+                if (p.pageIndex >= 0 && p.pageIndex < totalPdfPages) {
+                    validZeroBasedIndices.push(p.pageIndex);
+                    validPageNumbers.push(p.pageNumber);
+                }
+            }
             if (validZeroBasedIndices.length > 0) {
-                const subPdf = await PDFDocument.create();
-                const copiedPages = await subPdf.copyPages(masterPdfDoc, validZeroBasedIndices);
-                for (const cp of copiedPages) subPdf.addPage(cp);
-                const subPdfBytes = Buffer.from(await subPdf.save({ useObjectStreams: true }));
-                pdfMediaPart = {
-                    mimeType: 'application/pdf',
-                    dataBase64: subPdfBytes.toString('base64'),
-                };
+                const splitChunks = await splitPdfBufferRecursively(
+                    masterPdfDoc,
+                    validZeroBasedIndices,
+                    validPageNumbers,
+                    maxInlineBytes
+                );
+                if (splitChunks.length === 1) {
+                    pdfMediaPart = {
+                        mimeType: 'application/pdf',
+                        dataBase64: splitChunks[0].buffer.toString('base64'),
+                    };
+                } else {
+                    splitInlineMediaParts = splitChunks.map((c) => ({
+                        mimeType: 'application/pdf',
+                        dataBase64: c.buffer.toString('base64'),
+                    }));
+                    pdfMediaPart = splitInlineMediaParts[0];
+                }
             }
         }
 
-        // CORREGIR TRAMPA DEL PIE DE PÁGINA: si la ventana es visual-first y se adjunta PDF visual,
-        // NO inyectar texto contaminado lleno de pies institucionales ("Antonino Toro 956 – Antofagasta").
+        const hasPdfAttachment = Boolean(fileParts?.length || pdfMediaPart || splitInlineMediaParts?.length);
         const nativeChunkText =
-            windowIsVisualFirst && pdfMediaPart
+            windowIsVisualFirst && hasPdfAttachment
                 ? ''
                 : cleanNativeParts.join('\n\n');
         const tokenizedNativeText = nativeChunkText
@@ -1353,14 +1633,17 @@ async function buildSegmentedPdfWindows(params: {
             : '';
 
         windows.push({
-            windowIndex: wIdx + 1,
-            totalWindows,
+            windowIndex: range.windowIndex,
+            totalWindows: range.totalWindows,
             startPage,
             endPage,
             pages: chunkPages,
             tokenizedNativeText,
             isVisualFirst: windowIsVisualFirst,
+            transport,
+            ...(fileParts ? { fileParts } : {}),
             ...(pdfMediaPart ? { pdfMediaPart } : {}),
+            ...(splitInlineMediaParts ? { splitInlineMediaParts } : {}),
         });
     }
 
@@ -1381,80 +1664,71 @@ function mapWindowLocalPageToGlobal(
     return startPage;
 }
 
-function remapExtractionWindowPages(
+/**
+ * Visitor recursivo que remapea TODO `sourcePage` y `evidenceRef.sourcePage` en cualquier profundidad
+ * (cubre `instrument`, `thirdPartyContract`, `enamiPadron`, `plantQuotas`, `concessionsCovered`,
+ * `amendments`, `extensions`, `dynamicSections`, `dynamicSections[].evidenceRef`, `keyClauses`,
+ * `financialTerms`, `tables`, `deliverables`, `obligations`, `penalties`, `cdv.*`, `locationHints.*`, etc.).
+ */
+export function remapExtractionWindowPages(
     rawObj: Record<string, any>,
     startPage: number,
     endPage: number
 ): Record<string, any> {
     if (!isPlainObjectRecord(rawObj)) return rawObj;
-    const remapFactList = (arr: any) =>
-        Array.isArray(arr)
-            ? arr.map((item) => {
-                  if (!isPlainObjectRecord(item)) return item;
-                  const mappedPage = mapWindowLocalPageToGlobal(
-                      item.sourcePage ?? item.evidenceRef?.sourcePage,
-                      startPage,
-                      endPage
-                  );
-                  return {
-                      ...item,
-                      sourcePage: mappedPage,
-                      evidenceRef: {
-                          ...(isPlainObjectRecord(item.evidenceRef) ? item.evidenceRef : {}),
-                          sourcePage: mappedPage,
-                      },
-                  };
-              })
-            : arr;
 
-    const remapSimplePageList = (arr: any) =>
-        Array.isArray(arr)
-            ? arr.map((item) => {
-                  if (!isPlainObjectRecord(item)) return item;
-                  const mappedPage = mapWindowLocalPageToGlobal(
-                      item.sourcePage ?? item.evidenceRef?.sourcePage,
-                      startPage,
-                      endPage
-                  );
-                  return {
-                      ...item,
-                      sourcePage: mappedPage,
-                      ...(isPlainObjectRecord(item.evidenceRef)
-                          ? { evidenceRef: { ...item.evidenceRef, sourcePage: mappedPage } }
-                          : {}),
-                  };
-              })
-            : arr;
+    const visit = (node: unknown, seen: WeakSet<object>): any => {
+        if (node === null || node === undefined) return node;
+        if (typeof node !== 'object') return node;
+        if (seen.has(node as object)) return node;
 
-    const out = { ...rawObj };
-    if (out.proposedFields) out.proposedFields = remapSimplePageList(out.proposedFields);
-    if (out.additionalFacts) out.additionalFacts = remapFactList(out.additionalFacts);
-    if (out.criticalFacts) out.criticalFacts = remapFactList(out.criticalFacts);
-    if (out.privateEconomicFacts) out.privateEconomicFacts = remapFactList(out.privateEconomicFacts);
-    if (out.extractedDeadlines) out.extractedDeadlines = remapFactList(out.extractedDeadlines);
-    if (out.aiCrossCheckFlags) out.aiCrossCheckFlags = remapSimplePageList(out.aiCrossCheckFlags);
-    if (out.concessionVerticesUtm) out.concessionVerticesUtm = remapSimplePageList(out.concessionVerticesUtm);
-    if (isPlainObjectRecord(out.locationHints) && out.locationHints.utmVertices) {
-        out.locationHints = {
-            ...out.locationHints,
-            utmVertices: remapSimplePageList(out.locationHints.utmVertices),
-        };
-    }
-
-    if (isPlainObjectRecord(out.structuredProposal)) {
-        const sp = { ...out.structuredProposal };
-        if (isPlainObjectRecord(sp.cdv)) {
-            sp.cdv = {
-                ...sp.cdv,
-                ...(sp.cdv.concessions ? { concessions: remapSimplePageList(sp.cdv.concessions) } : {}),
-                ...(sp.cdv.gravamenes ? { gravamenes: remapSimplePageList(sp.cdv.gravamenes) } : {}),
-                ...(sp.cdv.utmVertices ? { utmVertices: remapSimplePageList(sp.cdv.utmVertices) } : {}),
-            };
+        if (Array.isArray(node)) {
+            seen.add(node);
+            return node.map((item) => visit(item, seen));
         }
-        out.structuredProposal = sp;
-    }
 
-    return out;
+        if (!isPlainObjectRecord(node)) return node;
+        seen.add(node);
+
+        const out: Record<string, any> = {};
+        for (const [key, value] of Object.entries(node)) {
+            if (key === 'sourcePage' && value !== undefined && value !== null) {
+                const parsed = coerceNumberValue(value, { integer: true });
+                if (parsed !== undefined && parsed >= 1) {
+                    out[key] = mapWindowLocalPageToGlobal(parsed, startPage, endPage);
+                    continue;
+                }
+            }
+            if (key === 'evidenceRef' && isPlainObjectRecord(value)) {
+                const clonedEv = visit(value, seen);
+                if (
+                    clonedEv.sourcePage === undefined ||
+                    clonedEv.sourcePage === null
+                ) {
+                    const parentSp = coerceNumberValue(node.sourcePage, { integer: true });
+                    if (parentSp !== undefined && parentSp >= 1) {
+                        clonedEv.sourcePage = mapWindowLocalPageToGlobal(parentSp, startPage, endPage);
+                    }
+                }
+                out[key] = clonedEv;
+                continue;
+            }
+            out[key] = visit(value, seen);
+        }
+
+        // Sincronizar `sourcePage` con `evidenceRef.sourcePage` si uno de los dos existía
+        if (
+            isPlainObjectRecord(out.evidenceRef) &&
+            typeof out.evidenceRef.sourcePage === 'number' &&
+            out.sourcePage === undefined &&
+            Object.prototype.hasOwnProperty.call(node, 'sourcePage')
+        ) {
+            out.sourcePage = out.evidenceRef.sourcePage;
+        }
+        return out;
+    };
+
+    return visit(rawObj, new WeakSet<object>());
 }
 
 function deduplicateObjectsBySignature(arr: any[], keyBuilder: (item: any) => string): any[] {
@@ -1473,12 +1747,226 @@ function deduplicateObjectsBySignature(arr: any[], keyBuilder: (item: any) => st
     return out;
 }
 
-function mergeRawObjectsConservatively(objects: Record<string, any>[]): Record<string, any> {
+const MUTABLE_CHRONOLOGICAL_FIELDS = new Set<string>([
+    'expiryDate',
+    'rawExpiryText',
+    'expiryBasis',
+    'authorizedMonthlyTpm',
+    'authorizedMonthlyTms',
+    'monthlyVolumeLimitTms',
+    'contractEndDate',
+    'endDate',
+    'enamiExpiryDate',
+    'effectiveTo',
+    'effectiveFrom',
+    'closurePlanExpiryDate',
+    'closurePlanResolution',
+    'closurePlanResolutionDate',
+    'closurePlanUsefulLifeYears',
+    'closurePlanType',
+    'closurePlanFinancialGuaranteeClpOrUf',
+    'closurePlanAuditDueDate',
+    'resolutionNumber',
+    'resolutionDate',
+    'notificationDate',
+    'usefulLifeYears',
+    'renewalRule',
+    'surfaceHa',
+    'cantidadPertenencias',
+    'tariffScheduleRef',
+    'isIndefinite',
+    'hasCommercialFacultyEnami',
+    'hipotecasInscribed',
+    'patentPayerParty',
+    'regulatoryStage',
+    'regulatorySubRegime',
+    'instrumentCategory',
+    'enrolled',
+    'modality',
+    'enamiModality',
+    'coordsCertPre1983Attached',
+    'corporateGoodStandingDate',
+    'legalRepPowersExpiryDate',
+    'periodEndDate',
+    'periodStartDate',
+    'dueDate',
+    'paymentDate',
+    'latestPaidYear',
+    'tasaAnual',
+    'totalPagadoClp',
+    'latePaymentWithSurcharge',
+    'reducedBenefit',
+]);
+
+const AMENDMENT_SIGNAL_REGEX =
+    /PRORROGA|ADENDA|ADDENDUM|MODIFIC|RENOVACION|AMPLIACION|EXTIENDE|EXTIENDESE|ANEXO/i;
+
+function extractChronologicalSignal(
+    obj: Record<string, any>,
+    windowOrderIndex: number
+): { dateMs: number | null; dateIso: string | null; isAmendment: boolean; orderIndex: number; sourcePage: number | null } {
+    const dateCandidates: string[] = [];
+    const directDateKeys = [
+        'amendmentDate',
+        'resolutionDate',
+        'notarizationDate',
+        'effectiveFrom',
+        'enamiIssueDate',
+        'cdvIssueDate',
+        'paymentDate',
+        'signedAt',
+        'startsAt',
+        'notificationDate',
+    ];
+    for (const k of directDateKeys) {
+        const iso = normalizeIsoDateOrNull(obj[k]);
+        if (iso) dateCandidates.push(iso);
+    }
+
+    let hasAmendmentList = false;
+    let maxAmendmentPage: number | null = null;
+    if (Array.isArray(obj.amendments) && obj.amendments.length > 0) {
+        hasAmendmentList = true;
+        for (const a of obj.amendments) {
+            if (!isPlainObjectRecord(a)) continue;
+            const iso = normalizeIsoDateOrNull(a.resolutionDate ?? a.amendmentDate ?? a.newExpiryDate);
+            if (iso) dateCandidates.push(iso);
+            if (typeof a.sourcePage === 'number' && (maxAmendmentPage === null || a.sourcePage > maxAmendmentPage)) {
+                maxAmendmentPage = a.sourcePage;
+            }
+        }
+    }
+    if (Array.isArray(obj.extensions) && obj.extensions.length > 0) {
+        hasAmendmentList = true;
+        for (const e of obj.extensions) {
+            if (!isPlainObjectRecord(e)) continue;
+            const iso = normalizeIsoDateOrNull(e.resolutionDate ?? e.extendedUntilDate);
+            if (iso) dateCandidates.push(iso);
+            if (typeof e.sourcePage === 'number' && (maxAmendmentPage === null || e.sourcePage > maxAmendmentPage)) {
+                maxAmendmentPage = e.sourcePage;
+            }
+        }
+    }
+
+    let bestIso: string | null = null;
+    let bestMs: number | null = null;
+    for (const iso of dateCandidates) {
+        const ms = parseDateMs(iso);
+        if (ms !== null && (bestMs === null || ms > bestMs)) {
+            bestMs = ms;
+            bestIso = iso;
+        }
+    }
+
+    const titleText = stripAccentsUpper(
+        `${obj.summaryTitle || ''} ${obj.originalDocumentTitle || ''} ${obj.executiveSummary || ''} ${obj.rawExpiryText || ''}`
+    );
+    const isAmendment =
+        obj.isAmendmentWindow === true ||
+        hasAmendmentList ||
+        AMENDMENT_SIGNAL_REGEX.test(titleText);
+
+    const directPage = coerceNumberValue(obj._windowStartPage ?? obj.sourcePage, { integer: true, min: 1 });
+    return {
+        dateMs: bestMs,
+        dateIso: bestIso,
+        isAmendment,
+        orderIndex: windowOrderIndex,
+        sourcePage: maxAmendmentPage ?? directPage ?? null,
+    };
+}
+
+function shouldIncomingSupersede(
+    existingMeta: ReturnType<typeof extractChronologicalSignal>,
+    incomingMeta: ReturnType<typeof extractChronologicalSignal>,
+    fieldKey: string,
+    isBoolean: boolean
+): boolean {
+    const isMutable = MUTABLE_CHRONOLOGICAL_FIELDS.has(fieldKey) || isBoolean;
+    if (!isMutable) {
+        // Para campos no mutables, si la ventana entrante trae una fecha estrictamente más nueva o es adenda, prevalece
+        if (incomingMeta.dateMs !== null && existingMeta.dateMs !== null && incomingMeta.dateMs > existingMeta.dateMs) {
+            return true;
+        }
+        return false;
+    }
+
+    // 1. Precedencia por fecha documental / resolución / adenda más reciente
+    if (incomingMeta.dateMs !== null && existingMeta.dateMs !== null) {
+        if (incomingMeta.dateMs !== existingMeta.dateMs) {
+            return incomingMeta.dateMs > existingMeta.dateMs;
+        }
+    } else if (incomingMeta.dateMs !== null && incomingMeta.isAmendment && !existingMeta.isAmendment) {
+        return true;
+    }
+
+    // 2. Señal explícita de prórroga/adenda posterior
+    if (incomingMeta.isAmendment !== existingMeta.isAmendment) {
+        return incomingMeta.isAmendment;
+    }
+
+    // 3. Ventana posterior en el documento gana en campos mutables (ej. cláusula/prórroga final)
+    return incomingMeta.orderIndex >= existingMeta.orderIndex;
+}
+
+/**
+ * Fusiona objetos extraídos de múltiples ventanas con solape aplicando:
+ * - Precedencia cronológica (`resolutionDate`/`amendmentDate`/fecha más reciente o adenda/prórroga posterior)
+ *   para campos mutables y booleanos (sin sticky-`true` ciego).
+ * - Conservación de historial en `supersedes[]` y `amendments[]`.
+ * - Deduplicación semántica en solape para todas las colecciones.
+ */
+export function mergeRawObjectsConservatively(
+    objects: Record<string, any>[],
+    opts?: { truncatedCollections?: string[] }
+): Record<string, any> {
     const merged: Record<string, any> = {};
-    for (const obj of objects) {
+    const fieldMeta = new Map<string, ReturnType<typeof extractChronologicalSignal>>();
+    const supersedes: Array<Record<string, any>> = [];
+    const seenSupersedes = new Set<string>();
+
+    const recordSupersede = (
+        field: string,
+        prevVal: any,
+        nextVal: any,
+        prevMeta: ReturnType<typeof extractChronologicalSignal> | undefined,
+        nextMeta: ReturnType<typeof extractChronologicalSignal>
+    ) => {
+        if (JSON.stringify(prevVal) === JSON.stringify(nextVal)) return;
+        const sig = `${field}|${JSON.stringify(prevVal)}|${JSON.stringify(nextVal)}`;
+        if (seenSupersedes.has(sig)) return;
+        seenSupersedes.add(sig);
+        supersedes.push({
+            field,
+            previousValue: prevVal,
+            newValue: nextVal,
+            ...(prevMeta?.dateIso ? { previousDate: prevMeta.dateIso } : {}),
+            ...(nextMeta.dateIso ? { newDate: nextMeta.dateIso } : {}),
+            ...(prevMeta?.sourcePage ? { previousSourcePage: prevMeta.sourcePage } : {}),
+            ...(nextMeta.sourcePage ? { newSourcePage: nextMeta.sourcePage } : {}),
+        });
+    };
+
+    for (let idx = 0; idx < objects.length; idx++) {
+        const obj = objects[idx];
+        if (!isPlainObjectRecord(obj)) continue;
+        const incomingMeta = extractChronologicalSignal(obj, idx);
+
         for (const [key, val] of Object.entries(obj)) {
-            if (val === undefined) continue;
+            if (val === undefined || key === '_windowStartPage' || key === '_windowEndPage') continue;
             const existing = merged[key];
+
+            if (key === 'supersedes' && Array.isArray(val)) {
+                for (const s of val) {
+                    if (!isPlainObjectRecord(s)) continue;
+                    const sig = `${s.field}|${JSON.stringify(s.previousValue)}|${JSON.stringify(s.newValue)}`;
+                    if (!seenSupersedes.has(sig)) {
+                        seenSupersedes.add(sig);
+                        supersedes.push(s);
+                    }
+                }
+                continue;
+            }
 
             if (Array.isArray(val)) {
                 if (Array.isArray(existing)) {
@@ -1491,77 +1979,194 @@ function mergeRawObjectsConservatively(objects: Record<string, any>[]): Record<s
 
             if (isPlainObjectRecord(val)) {
                 if (isPlainObjectRecord(existing)) {
-                    merged[key] = mergeRawObjectsConservatively([existing, val]);
+                    const prevMeta = fieldMeta.get(key) ?? incomingMeta;
+                    const childMerged = mergeRawObjectsConservatively(
+                        [
+                            { ...existing, ...(prevMeta.dateIso ? { resolutionDate: existing.resolutionDate ?? prevMeta.dateIso } : {}) },
+                            { ...val, ...(incomingMeta.dateIso ? { resolutionDate: val.resolutionDate ?? incomingMeta.dateIso } : {}) },
+                        ],
+                        opts
+                    );
+                    if (!('resolutionDate' in existing) && !('resolutionDate' in val) && childMerged.resolutionDate) {
+                        delete childMerged.resolutionDate;
+                    }
+                    merged[key] = childMerged;
+                    if (
+                        (incomingMeta.dateMs ?? -Infinity) >= (prevMeta.dateMs ?? -Infinity) ||
+                        incomingMeta.isAmendment
+                    ) {
+                        fieldMeta.set(key, incomingMeta);
+                    }
                 } else if (!(key in merged) || isEmptyRawScalar(existing)) {
-                    merged[key] = mergeRawObjectsConservatively([val]);
+                    merged[key] = mergeRawObjectsConservatively([val], opts);
+                    fieldMeta.set(key, incomingMeta);
                 }
-                continue;
-            }
-
-            if (typeof val === 'boolean' && val === true && existing === false) {
-                merged[key] = true;
                 continue;
             }
 
             if (!(key in merged) || (isEmptyRawScalar(existing) && !isEmptyRawScalar(val))) {
                 merged[key] = val;
+                fieldMeta.set(key, incomingMeta);
+                continue;
+            }
+
+            if (!isEmptyRawScalar(val)) {
+                const existingMeta = fieldMeta.get(key) ?? extractChronologicalSignal({}, 0);
+                const isBool = typeof val === 'boolean' && typeof existing === 'boolean';
+                if (shouldIncomingSupersede(existingMeta, incomingMeta, key, isBool)) {
+                    if (existing !== val) {
+                        recordSupersede(key, existing, val, existingMeta, incomingMeta);
+                    }
+                    merged[key] = val;
+                    fieldMeta.set(key, incomingMeta);
+                }
             }
         }
     }
 
-    // Deduplicación de colecciones tras combinar todas las ventanas
+    if (supersedes.length > 0) {
+        merged.supersedes = supersedes;
+    }
+
+    // Deduplicación semántica de colecciones tras combinar todas las ventanas con solape
+    const normSig = (v: unknown) => stripAccentsUpper(v).replace(/\s+/g, ' ').trim();
+
     if (Array.isArray(merged.criticalFacts)) {
         merged.criticalFacts = deduplicateObjectsBySignature(
             merged.criticalFacts,
-            (f) => `${stripAccentsUpper(f?.section)}|${stripAccentsUpper(f?.label)}|${stripAccentsUpper(f?.value)}`
+            (f) => `${normSig(f?.section)}|${normSig(f?.label)}|${normSig(f?.value)}`
         );
     }
     if (Array.isArray(merged.privateEconomicFacts)) {
         merged.privateEconomicFacts = deduplicateObjectsBySignature(
             merged.privateEconomicFacts,
-            (f) => `${stripAccentsUpper(f?.section)}|${stripAccentsUpper(f?.label)}|${stripAccentsUpper(f?.value)}`
+            (f) => `${normSig(f?.section)}|${normSig(f?.label)}|${normSig(f?.value)}`
         );
     }
     if (Array.isArray(merged.additionalFacts)) {
         merged.additionalFacts = deduplicateObjectsBySignature(
             merged.additionalFacts,
-            (f) => `${stripAccentsUpper(f?.section)}|${stripAccentsUpper(f?.label)}|${stripAccentsUpper(f?.value)}`
+            (f) => `${normSig(f?.section)}|${normSig(f?.label)}|${normSig(f?.value)}`
         );
     }
     if (Array.isArray(merged.proposedFields)) {
         merged.proposedFields = deduplicateObjectsBySignature(
             merged.proposedFields,
-            (f) => `${stripAccentsUpper(f?.label)}|${stripAccentsUpper(f?.value)}|${f?.sourcePage || ''}`
+            (f) => `${normSig(f?.label)}|${normSig(f?.value)}|${f?.sourcePage || ''}`
         );
     }
     if (Array.isArray(merged.extractedDeadlines)) {
         merged.extractedDeadlines = deduplicateObjectsBySignature(
             merged.extractedDeadlines,
-            (d) => `${stripAccentsUpper(d?.label)}|${String(d?.dueDate || '')}`
+            (d) => `${normSig(d?.label)}|${String(d?.dueDate || '')}`
+        );
+    }
+    if (Array.isArray(merged.amendments)) {
+        merged.amendments = deduplicateObjectsBySignature(
+            merged.amendments,
+            (a) => `${normSig(a?.resolutionNumber)}|${normSig(a?.resolutionDate)}|${normSig(a?.summary)}`
+        );
+    }
+    if (Array.isArray(merged.extensions)) {
+        merged.extensions = deduplicateObjectsBySignature(
+            merged.extensions,
+            (e) => `${normSig(e?.label)}|${normSig(e?.extendedUntilDate)}|${normSig(e?.resolutionNumber)}`
+        );
+    }
+    if (Array.isArray(merged.plantQuotas)) {
+        merged.plantQuotas = deduplicateObjectsBySignature(
+            merged.plantQuotas,
+            (q) => `${normSig(q?.plantName)}|${normSig(q?.buyerPower)}|${String(q?.monthlyTms ?? '')}`
+        );
+    }
+    if (Array.isArray(merged.dynamicSections)) {
+        merged.dynamicSections = deduplicateObjectsBySignature(
+            merged.dynamicSections,
+            (s) => `${normSig(s?.kind)}|${normSig(s?.heading)}`
+        );
+    }
+    if (Array.isArray(merged.keyClauses)) {
+        merged.keyClauses = deduplicateObjectsBySignature(
+            merged.keyClauses,
+            (c) => `${normSig(c?.clauseNumber)}|${normSig(c?.title)}|${normSig(c?.summary).slice(0, 80)}`
+        );
+    }
+    if (Array.isArray(merged.financialTerms)) {
+        merged.financialTerms = deduplicateObjectsBySignature(
+            merged.financialTerms,
+            (t) => `${normSig(t?.label)}|${normSig(t?.value)}|${normSig(t?.unit)}`
+        );
+    }
+    if (Array.isArray(merged.tables)) {
+        merged.tables = deduplicateObjectsBySignature(
+            merged.tables,
+            (t) => `${normSig(t?.title)}|${Array.isArray(t?.headers) ? t.headers.map(normSig).join(',') : ''}`
+        );
+    }
+    if (Array.isArray(merged.deliverables)) {
+        merged.deliverables = deduplicateObjectsBySignature(
+            merged.deliverables,
+            (d) => `${normSig(d?.label)}|${normSig(d?.frequency)}|${normSig(d?.detail).slice(0, 80)}`
+        );
+    }
+    if (Array.isArray(merged.obligations)) {
+        merged.obligations = deduplicateObjectsBySignature(
+            merged.obligations,
+            (o) => `${normSig(o?.party)}|${normSig(o?.summary).slice(0, 100)}`
+        );
+    }
+    if (Array.isArray(merged.penalties)) {
+        merged.penalties = deduplicateObjectsBySignature(
+            merged.penalties,
+            (p) => `${normSig(p?.trigger)}|${normSig(p?.consequence).slice(0, 80)}`
         );
     }
     if (Array.isArray(merged.mineralTargets)) {
-        merged.mineralTargets = sanitizeStringArray(merged.mineralTargets, 12, 40);
+        merged.mineralTargets = sanitizeStringArray(
+            merged.mineralTargets,
+            12,
+            40,
+            opts?.truncatedCollections,
+            'mineralTargets'
+        );
     }
     if (Array.isArray(merged.enamiEnabledPlants)) {
-        merged.enamiEnabledPlants = sanitizeStringArray(merged.enamiEnabledPlants, 40, 120);
+        merged.enamiEnabledPlants = sanitizeStringArray(
+            merged.enamiEnabledPlants,
+            40,
+            120,
+            opts?.truncatedCollections,
+            'enamiEnabledPlants'
+        );
     }
     if (Array.isArray(merged.authorizedMinerals)) {
-        merged.authorizedMinerals = sanitizeStringArray(merged.authorizedMinerals, 20, 80);
+        merged.authorizedMinerals = sanitizeStringArray(
+            merged.authorizedMinerals,
+            20,
+            80,
+            opts?.truncatedCollections,
+            'authorizedMinerals'
+        );
     }
     if (Array.isArray(merged.authorizedTransporters)) {
-        merged.authorizedTransporters = sanitizeStringArray(merged.authorizedTransporters, 50, 160);
+        merged.authorizedTransporters = sanitizeStringArray(
+            merged.authorizedTransporters,
+            50,
+            160,
+            opts?.truncatedCollections,
+            'authorizedTransporters'
+        );
     }
     if (Array.isArray(merged.concessionsCovered)) {
         merged.concessionsCovered = deduplicateObjectsBySignature(
             merged.concessionsCovered,
-            (c) => `${stripAccentsUpper(c?.concessionName)}|${stripAccentsUpper(c?.rolNacionalMinero)}`
+            (c) => `${normSig(c?.concessionName)}|${normSig(c?.rolNacionalMinero)}`
         );
     }
     if (Array.isArray(merged.concessionVerticesUtm)) {
         merged.concessionVerticesUtm = deduplicateObjectsBySignature(
             merged.concessionVerticesUtm,
-            (v) => `${stripAccentsUpper(v?.label)}|${Math.round(Number(v?.eastingM || 0))}|${Math.round(Number(v?.northingM || 0))}`
+            (v) => `${normSig(v?.label)}|${Math.round(Number(v?.eastingM || 0))}|${Math.round(Number(v?.northingM || 0))}`
         );
     }
     if (isPlainObjectRecord(merged.locationHints) && Array.isArray(merged.locationHints.utmVertices)) {
@@ -1569,7 +2174,7 @@ function mergeRawObjectsConservatively(objects: Record<string, any>[]): Record<s
             ...merged.locationHints,
             utmVertices: deduplicateObjectsBySignature(
                 merged.locationHints.utmVertices,
-                (v) => `${stripAccentsUpper(v?.label)}|${Math.round(Number(v?.eastingM || 0))}|${Math.round(Number(v?.northingM || 0))}`
+                (v) => `${normSig(v?.label)}|${Math.round(Number(v?.eastingM || 0))}|${Math.round(Number(v?.northingM || 0))}`
             ),
         };
     }
@@ -1590,6 +2195,28 @@ export function unwrapRawExtractionRoot(raw: unknown): Record<string, any> {
     return {};
 }
 
+export async function runWithBoundedConcurrency<T, R>(
+    items: T[],
+    concurrency: number,
+    worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+    const safeConcurrency = Math.max(1, Math.min(4, Math.floor(concurrency || DEFAULT_WINDOW_CONCURRENCY)));
+    const results: R[] = new Array(items.length);
+    let cursor = 0;
+
+    const runWorker = async () => {
+        while (true) {
+            const idx = cursor++;
+            if (idx >= items.length) break;
+            results[idx] = await worker(items[idx], idx);
+        }
+    };
+
+    const workers = Array.from({ length: Math.min(safeConcurrency, items.length) }, () => runWorker());
+    await Promise.all(workers);
+    return results;
+}
+
 export async function runSegmentedOrSingleStructuredExtraction<T>(params: {
     tenantId: string;
     pages: PdfPageTextLike[];
@@ -1598,6 +2225,12 @@ export async function runSegmentedOrSingleStructuredExtraction<T>(params: {
     singlePassMedia: InlineMediaPart[];
     singlePassRawNativeText: string;
     zodSchema: z.ZodType<T, z.ZodTypeDef, any>;
+    gcsUri?: string | null;
+    windowSize?: number;
+    overlap?: number;
+    maxConcurrentWindows?: number;
+    allowPartial?: boolean;
+    truncatedCollections?: string[];
     buildPrompt: (args: {
         windowHeader: string;
         tokenizedNativeText: string;
@@ -1605,8 +2238,9 @@ export async function runSegmentedOrSingleStructuredExtraction<T>(params: {
         hasImages: boolean;
         isVisualFirst?: boolean;
     }) => string;
-}): Promise<{ data: T; usedSegmentedWindows: boolean }> {
+}): Promise<{ data: T; usedSegmentedWindows: boolean; windowStats?: WindowExecutionStats }> {
     const useSegmented = shouldUseSegmentedPdfWindows(params.pages, params.singlePassRawNativeText.length);
+    const truncatedCollections = params.truncatedCollections ?? [];
 
     if (!useSegmented) {
         const singlePassVisualFirst =
@@ -1648,6 +2282,10 @@ export async function runSegmentedOrSingleStructuredExtraction<T>(params: {
             isVisualFirst: singlePassVisualFirst,
         });
 
+        const transport = resolveWindowMediaTransport({
+            gcsUri: params.gcsUri,
+        });
+
         const { data } = await ResilientAIClient.generateStructured(
             {
                 module: 'core',
@@ -1659,7 +2297,11 @@ export async function runSegmentedOrSingleStructuredExtraction<T>(params: {
                 useGoogleSearch: false,
                 bypassCache: true,
                 requireHITL: true,
-                media: params.singlePassMedia.length > 0 ? params.singlePassMedia : undefined,
+                fileParts: transport.fileParts,
+                media:
+                    !transport.fileParts && params.singlePassMedia.length > 0
+                        ? params.singlePassMedia
+                        : undefined,
                 prompt,
             },
             params.zodSchema
@@ -1667,63 +2309,121 @@ export async function runSegmentedOrSingleStructuredExtraction<T>(params: {
         return { data, usedSegmentedWindows: false };
     }
 
+    const effectiveWindowSize = params.windowSize ?? SEGMENTED_PDF_WINDOW_PAGES;
+    const effectiveOverlap = params.overlap ?? SEGMENTED_PDF_OVERLAP_PAGES;
+
     const windows = await buildSegmentedPdfWindows({
         pdfBuffer: params.pdfBuffer,
         pages: params.pages,
         tokenizer: params.tokenizer,
-        windowSize: SEGMENTED_PDF_WINDOW_PAGES,
+        windowSize: effectiveWindowSize,
+        overlap: effectiveOverlap,
+        gcsUri: params.gcsUri,
     });
 
-    const windowOutputs: Record<string, any>[] = [];
+    const failedWindowRanges: WindowExecutionStats['failedWindowRanges'] = [];
+    const digestedPagesSet = new Set<number>();
+    const failedPagesSet = new Set<number>();
+    const orderedOutputs: Array<Record<string, any> | null> = new Array(windows.length).fill(null);
 
-    for (const win of windows) {
-        const visualNotice = win.isVisualFirst
-            ? ' MODO VISUAL-FIRST ESTRICTO: el texto nativo fue omitido por contener solo pies de página institucionales o glifos sin mapa Unicode. Lee VISUALMENTE cada página del PDF adjunto con foco exhaustivo en tablas de coordenadas UTM (Boca Mina, vértices L1..L6, datum PSAD-56/SAD-69/WGS84, huso, altitud m.s.n.m.), ROL Nacional Minero, hectáreas, cantidad de pertenencias, Plan de Cierre Ley 20.551 y condiciones de vigencia. IGNORA domicilios institucionales en pies de página.'
-            : '';
-        const windowHeader = `\n[VENTANA SEGMENTADA ${win.windowIndex}/${win.totalWindows} — PÁGINAS GLOBALES ${win.startPage} A ${win.endPage} DEL DOCUMENTO COMPLETO (INFORME DE FOLIO 1 AL CIERRE/ANEXOS). Reporta el número de página GLOBAL (${win.startPage}..${win.endPage}) en sourcePage.${visualNotice}]`;
+    await runWithBoundedConcurrency(
+        windows,
+        params.maxConcurrentWindows ?? DEFAULT_WINDOW_CONCURRENCY,
+        async (win, idx) => {
+            const visualNotice = win.isVisualFirst
+                ? ' MODO VISUAL-FIRST ESTRICTO: el texto nativo fue omitido por contener solo pies de página institucionales o glifos sin mapa Unicode. Lee VISUALMENTE cada página del PDF adjunto con foco exhaustivo en tablas de coordenadas UTM (Boca Mina, vértices L1..L6, datum PSAD-56/SAD-69/WGS84, huso, altitud m.s.n.m.), ROL Nacional Minero, hectáreas, cantidad de pertenencias, Plan de Cierre Ley 20.551 y condiciones de vigencia. IGNORA domicilios institucionales en pies de página.'
+                : '';
+            const windowHeader = `\n[VENTANA SEGMENTADA ${win.windowIndex}/${win.totalWindows} (solape ${effectiveOverlap} págs) — PÁGINAS GLOBALES ${win.startPage} A ${win.endPage} DEL DOCUMENTO COMPLETO (INFORME DE FOLIO 1 AL CIERRE/ANEXOS). Reporta el número de página GLOBAL (${win.startPage}..${win.endPage}) en sourcePage.${visualNotice}]`;
 
-        const mediaPayload: InlineMediaPart[] | undefined = win.pdfMediaPart
-            ? [win.pdfMediaPart]
-            : params.singlePassMedia.length > 0
-            ? params.singlePassMedia
-            : undefined;
+            const filePartsPayload = win.fileParts && win.fileParts.length > 0 ? win.fileParts : undefined;
+            const mediaPayload: InlineMediaPart[] | undefined = filePartsPayload
+                ? undefined
+                : win.splitInlineMediaParts && win.splitInlineMediaParts.length > 0
+                ? win.splitInlineMediaParts
+                : win.pdfMediaPart
+                ? [win.pdfMediaPart]
+                : params.singlePassMedia.length > 0
+                ? params.singlePassMedia
+                : undefined;
 
-        const prompt = params.buildPrompt({
-            windowHeader,
-            tokenizedNativeText: win.tokenizedNativeText,
-            isPdfMultimodal: Boolean(win.pdfMediaPart),
-            hasImages: Boolean(mediaPayload && mediaPayload.length > 0),
-            isVisualFirst: win.isVisualFirst,
-        });
+            const prompt = params.buildPrompt({
+                windowHeader,
+                tokenizedNativeText: win.tokenizedNativeText,
+                isPdfMultimodal: Boolean(filePartsPayload || win.pdfMediaPart || win.splitInlineMediaParts?.length),
+                hasImages: Boolean(mediaPayload && mediaPayload.length > 0),
+                isVisualFirst: win.isVisualFirst,
+            });
 
-        const { data } = await ResilientAIClient.generateStructured(
-            {
-                module: 'core',
-                tenantId: params.tenantId,
-                dataClassification: 'TENANT_PRIVATE',
-                countryCode: 'CL',
-                preferredTier: 'PRIMARY',
-                temperature: 0,
-                useGoogleSearch: false,
-                bypassCache: true,
-                requireHITL: true,
-                media: mediaPayload,
-                prompt,
-            },
-            params.zodSchema
-        );
+            try {
+                const { data } = await ResilientAIClient.generateStructured(
+                    {
+                        module: 'core',
+                        tenantId: params.tenantId,
+                        dataClassification: 'TENANT_PRIVATE',
+                        countryCode: 'CL',
+                        preferredTier: 'PRIMARY',
+                        temperature: 0,
+                        useGoogleSearch: false,
+                        bypassCache: true,
+                        requireHITL: true,
+                        fileParts: filePartsPayload,
+                        media: mediaPayload,
+                        prompt,
+                    },
+                    params.zodSchema
+                );
 
-        const remapped = remapExtractionWindowPages(
-            data as unknown as Record<string, any>,
-            win.startPage,
-            win.endPage
-        );
-        windowOutputs.push(remapped);
+                const remapped = remapExtractionWindowPages(
+                    data as unknown as Record<string, any>,
+                    win.startPage,
+                    win.endPage
+                );
+                remapped._windowStartPage = win.startPage;
+                remapped._windowEndPage = win.endPage;
+                orderedOutputs[idx] = remapped;
+                for (let p = win.startPage; p <= win.endPage; p++) {
+                    digestedPagesSet.add(p);
+                }
+            } catch (err: any) {
+                if (!params.allowPartial) {
+                    throw err;
+                }
+                failedWindowRanges.push({
+                    windowIndex: win.windowIndex,
+                    startPage: win.startPage,
+                    endPage: win.endPage,
+                    error: String(err?.message || err || 'WINDOW_EXTRACTION_FAILED'),
+                });
+                for (let p = win.startPage; p <= win.endPage; p++) {
+                    failedPagesSet.add(p);
+                }
+            }
+        }
+    );
+
+    // Páginas que quedaron solo en ventanas fallidas cuentan como failed
+    for (const dp of digestedPagesSet) {
+        failedPagesSet.delete(dp);
     }
 
-    const mergedRaw = mergeRawObjectsConservatively(windowOutputs);
+    const completedOutputs = orderedOutputs.filter(
+        (x): x is Record<string, any> => x !== null
+    );
+    const mergedRaw = mergeRawObjectsConservatively(completedOutputs, { truncatedCollections });
     const mergedValidated = params.zodSchema.parse(mergedRaw);
-    return { data: mergedValidated, usedSegmentedWindows: true };
+
+    const windowStats: WindowExecutionStats = {
+        pagesTotal: params.pages.length,
+        pagesDigested: digestedPagesSet.size,
+        pagesFailed: failedPagesSet.size,
+        failedWindowRanges: failedWindowRanges.sort((a, b) => a.windowIndex - b.windowIndex),
+        truncatedCollections,
+        windowSize: effectiveWindowSize,
+        overlap: effectiveOverlap,
+        totalWindows: windows.length,
+    };
+
+    return { data: mergedValidated, usedSegmentedWindows: true, windowStats };
 }
 
 export {

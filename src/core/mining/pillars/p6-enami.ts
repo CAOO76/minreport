@@ -11,6 +11,11 @@ import { type InlineMediaPart } from '../../resilient-ai-client';
 import { evaluateOfftakeCrossCheckFlags } from './offtake-crosscheck';
 import { filterPublicFactsForOperations, isPrivateEconomicFact } from './privacy';
 import {
+    buildFindingFromCrossCheckFlag,
+    buildMissingCriticalFinding,
+    deduplicatePillarFindings,
+} from './registry';
+import {
     EnamiDocumentAiSchema,
     type MiningDocumentExtractionContext,
     type MiningDocumentExtractionResult,
@@ -258,6 +263,81 @@ export async function runP6EnamiExtractor(params: {
         hydrated.locationHints?.region
     );
 
+    const rawFindings = crossCheckFlags.map((flag) =>
+        buildFindingFromCrossCheckFlag({
+            pillarId: 'P6_ENAMI',
+            flag,
+            defaultRemediationTab: 'ENAMI',
+            casSha256: casMetadata.casSha256,
+        })
+    );
+    if (!padronNumber) {
+        rawFindings.push(
+            buildMissingCriticalFinding({
+                pillarId: 'P6_ENAMI',
+                ruleCode: 'ENAMI_PADRON_NUMBER_MISSING',
+                field: 'enamiPadron.padronNumber',
+                title: 'Documento ENAMI sin número de padrón o código Kairos.',
+                remediationTab: 'ENAMI',
+                severity: 'ATTENTION',
+                casSha256: casMetadata.casSha256,
+            })
+        );
+    }
+    if (!expiryDate) {
+        rawFindings.push(
+            buildMissingCriticalFinding({
+                pillarId: 'P6_ENAMI',
+                ruleCode: 'ENAMI_EXPIRY_DATE_MISSING',
+                field: 'enamiPadron.expiryDate',
+                title: 'Documento ENAMI sin fecha de vencimiento acreditada.',
+                remediationTab: 'ENAMI',
+                severity: 'ATTENTION',
+                casSha256: casMetadata.casSha256,
+            })
+        );
+    }
+    if (authorizedMonthlyTms === null || authorizedMonthlyTms <= 0) {
+        rawFindings.push(
+            buildMissingCriticalFinding({
+                pillarId: 'P6_ENAMI',
+                ruleCode: 'ENAMI_QUOTA_MISSING',
+                field: 'enamiPadron.authorizedMonthlyTms',
+                title: 'Documento ENAMI sin cupo mensual autorizado (TMS/mes).',
+                remediationTab: 'ENAMI',
+                severity: 'ATTENTION',
+                casSha256: casMetadata.casSha256,
+            })
+        );
+    }
+    if (!corporateGoodStandingDate) {
+        rawFindings.push(
+            buildMissingCriticalFinding({
+                pillarId: 'P6_ENAMI',
+                ruleCode: 'ENAMI_CORP_CERT_MISSING',
+                field: 'enamiPadron.corporateGoodStandingDate',
+                title: 'Padrón ENAMI sin fecha de certificado de vigencia social.',
+                remediationTab: 'ENAMI',
+                severity: 'ATTENTION',
+                casSha256: casMetadata.casSha256,
+            })
+        );
+    }
+    if (!legalRepPowersExpiryDate) {
+        rawFindings.push(
+            buildMissingCriticalFinding({
+                pillarId: 'P6_ENAMI',
+                ruleCode: 'ENAMI_REP_POWERS_MISSING',
+                field: 'enamiPadron.legalRepPowersExpiryDate',
+                title: 'Padrón ENAMI sin fecha de vigencia de poderes de representante legal.',
+                remediationTab: 'ENAMI',
+                severity: 'ATTENTION',
+                casSha256: casMetadata.casSha256,
+            })
+        );
+    }
+    const findings = deduplicatePillarFindings(rawFindings);
+
     return {
         mode: 'DYNAMIC_OFFTAKE_DIGEST',
         documentCategory: effectiveCategory,
@@ -284,7 +364,8 @@ export async function runP6EnamiExtractor(params: {
         digest,
         extractedDeadlines,
         crossCheckFlags,
+        findings,
         casMetadata,
         pageStats,
-    };
+    } as MiningDocumentExtractionResult;
 }

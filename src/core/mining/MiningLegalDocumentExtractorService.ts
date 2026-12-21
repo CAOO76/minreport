@@ -50,9 +50,9 @@ import {
     extractElevationMetersFromText,
     hasMajorityVisualFirstPages,
     isPageVisualFirst,
-    MAX_INSPECTABLE_PDF_PAGES,
     parseChileanUtmFlexible,
     rehydrateAndSanitizeLocationHints,
+    SEGMENTED_WINDOWING_VERSION,
     shouldUseSegmentedPdfWindows,
     SINGLE_PASS_MAX_SCANNED_PAGES,
     stripRepeatedInstitutionalLinesFromPageText,
@@ -159,6 +159,32 @@ const DOCUMENT_CATEGORY_CRITERIA: Record<MiningDocumentCategory, string> = {
     MAQUILA_AGREEMENT: 'Contrato de procesamiento o maquila en planta de beneficio de terceros.',
     OTRO: 'Otro documento minero, técnico o comercial que no encaja exactamente en las categorías anteriores.',
 };
+
+export function buildPillarExtractionCacheDocId(params: {
+    casSha256: string;
+    agentId: string;
+    agentVersion: string;
+    documentCategory: string;
+    slotHint?: string | null;
+    harvestVisuals?: boolean;
+    windowingVersion?: string;
+}): string {
+    const normalizeToken = (val: string | null | undefined, fallback: string) =>
+        String(val || fallback)
+            .trim()
+            .toLowerCase()
+            .replace(/[^a-z0-9._-]+/g, '_')
+            .replace(/^_+|_+$/g, '') || fallback;
+
+    const sha = normalizeToken(params.casSha256, 'nosha');
+    const agent = normalizeToken(params.agentId, 'agent');
+    const ver = normalizeToken(params.agentVersion, 'v1');
+    const cat = normalizeToken(params.documentCategory, 'otro');
+    const slot = normalizeToken(params.slotHint, 'noslot');
+    const vis = params.harvestVisuals === false ? 'vis0' : 'vis1';
+    const winVer = normalizeToken(params.windowingVersion, SEGMENTED_WINDOWING_VERSION);
+    return `${sha}_${agent}_${ver}_${cat}_${slot}_${vis}_${winVer}`;
+}
 
 export class MiningLegalDocumentExtractorService {
     /**
@@ -273,7 +299,10 @@ export class MiningLegalDocumentExtractorService {
         pdfBuffer: Buffer,
         ctx: MiningDocumentExtractionContext & { db?: any; forceReextract?: boolean }
     ): Promise<MiningDocumentExtractionResult> {
-        const inspectCap = Math.max(1, Math.min(MAX_INSPECTABLE_PDF_PAGES, ctx.maxPages || MAX_INSPECTABLE_PDF_PAGES));
+        const inspectCap =
+            typeof ctx.maxPages === 'number' && Number.isFinite(ctx.maxPages) && ctx.maxPages > 0
+                ? Math.floor(ctx.maxPages)
+                : undefined;
         const pages = await extractPdfPageTexts(pdfBuffer, inspectCap, DEFAULT_NATIVE_TEXT_THRESHOLD_CHARS);
 
         const repeatedLines = detectRepeatedInstitutionalLines(pages);
@@ -479,10 +508,19 @@ export class MiningLegalDocumentExtractorService {
                 (documentCategory === 'OTRO' && ctx.hintCategory === 'ACLARACION_DOCUMENTAL');
 
             const agentMeta = resolvePillarAgentByCategory(resolvedCategory);
+            const cacheCategoryKey = isClarificationDocument ? 'ACLARACION_DOCUMENTAL' : resolvedCategory;
             const cacheDb = ctx.db;
             const cacheDocId =
                 ctx.tenantId && ctx.casSha256
-                    ? `${ctx.casSha256.toLowerCase()}_${agentMeta.id}_${agentMeta.version}`
+                    ? buildPillarExtractionCacheDocId({
+                          casSha256: ctx.casSha256,
+                          agentId: agentMeta.id,
+                          agentVersion: agentMeta.version,
+                          documentCategory: cacheCategoryKey,
+                          slotHint: ctx.slotHint,
+                          harvestVisuals: ctx.harvestVisuals,
+                          windowingVersion: SEGMENTED_WINDOWING_VERSION,
+                      })
                     : null;
             const cacheRef =
                 cacheDb && typeof cacheDb.collection === 'function' && cacheDocId
@@ -518,6 +556,10 @@ export class MiningLegalDocumentExtractorService {
                             casSha256: ctx.casSha256.toLowerCase(),
                             pillarId: agentMeta.id,
                             agentVersion: agentMeta.version,
+                            documentCategory: cacheCategoryKey,
+                            slotHint: ctx.slotHint || null,
+                            harvestVisuals: ctx.harvestVisuals !== false,
+                            windowingVersion: SEGMENTED_WINDOWING_VERSION,
                             schemaName: agentMeta.schemaName,
                             cachedAt: new Date().toISOString(),
                             result,
@@ -530,26 +572,26 @@ export class MiningLegalDocumentExtractorService {
                 return result;
             };
 
-            if (!isClarificationDocument) {
-                const cachedHit = await tryReadCache();
-                if (cachedHit) {
-                    return cachedHit;
-                }
+            const cachedHit = await tryReadCache();
+            if (cachedHit) {
+                return cachedHit;
             }
 
             if (isClarificationDocument) {
-                return applyDeterministicUtmFallback(
-                    await runClarificationDocumentExtractor({
-                        pdfBuffer,
-                        pages,
-                        singlePassMedia: renderedScannedMedia,
-                        rawNativeCombined,
-                        tokenizer,
-                        ctx,
-                        classification,
-                        casMetadata,
-                        pageStats,
-                    })
+                return tryWriteCache(
+                    applyDeterministicUtmFallback(
+                        await runClarificationDocumentExtractor({
+                            pdfBuffer,
+                            pages,
+                            singlePassMedia: renderedScannedMedia,
+                            rawNativeCombined,
+                            tokenizer,
+                            ctx,
+                            classification,
+                            casMetadata,
+                            pageStats,
+                        })
+                    )
                 );
             }
 
