@@ -25,8 +25,10 @@ import {
     type MiningDocumentExtractionResult,
 } from './schemas';
 import {
+    deriveEndDateFromRelativeRule,
     enrichDeadlinesWithEvidenceRef,
     enrichFactsWithEvidenceRef,
+    normalizeIsoDateOrNull,
     rehydrateAndSanitizeLocationHints,
     runSegmentedOrSingleStructuredExtraction,
     stripAccentsUpper,
@@ -34,6 +36,18 @@ import {
 
 const EXPLICIT_MONETARY_EXCERPT_REGEX =
     /\b(?:c?USD|US\$|CLP|EUR)\s*[\d.,]+|\b\d[\d.,]*\s*(?:c?USD|US\$|USD\/TMS|USD\/t|CLP\/t|UF\/mes|¢\/lb)\b/i;
+
+const SYNTHETIC_BUYER_PLACEHOLDER_REGEX =
+    /^(?:COMPRADOR\s+PRIVADO|NO\s+DECLARADO|NO\s+ESPECIFICADO|PENDIENTE|DESCONOCIDO|N\/?A|-+)$/i;
+
+function sanitizeBuyerEntityName(raw?: string | null): string {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return '';
+    if (SYNTHETIC_BUYER_PLACEHOLDER_REGEX.test(stripAccentsUpper(trimmed))) {
+        return '';
+    }
+    return trimmed;
+}
 
 function isolateAdaptiveEconomicFacts(
     critical: DynamicContractFact[],
@@ -99,7 +113,10 @@ export async function runP7OtherBuyersExtractor(params: {
         pageStats,
     } = params;
 
-    const { data: rawAiData } = await runSegmentedOrSingleStructuredExtraction({
+    const truncatedCollector: string[] = Array.isArray(ctx.truncatedCollections)
+        ? [...ctx.truncatedCollections]
+        : [];
+    const { data: rawAiData, windowStats } = await runSegmentedOrSingleStructuredExtraction({
         tenantId: ctx.tenantId,
         pages,
         pdfBuffer,
@@ -107,6 +124,11 @@ export async function runP7OtherBuyersExtractor(params: {
         singlePassMedia,
         singlePassRawNativeText: rawNativeCombined,
         zodSchema: BuyerContractAdaptiveAiSchema,
+        gcsUri: ctx.gcsUri,
+        windowSize: ctx.windowSize,
+        overlap: ctx.overlap,
+        maxConcurrentWindows: ctx.maxConcurrentWindows,
+        truncatedCollections: truncatedCollector,
         buildPrompt: ({ windowHeader, tokenizedNativeText, isPdfMultimodal }) =>
             [
                 `Actúa como Abogado Minero y Analista Comercial de Poderes de Compra Privados y Maquilas en Chile (${effectiveCategory}). Pilar P7: Agente Adaptativo sin formato fijo.`,
@@ -360,22 +382,90 @@ export async function runP7OtherBuyersExtractor(params: {
         ...synthesizedPrivatePenaltyFacts,
     ]);
 
-    const extractedDeadlines: DynamicExtractedDeadline[] = enrichDeadlinesWithEvidenceRef(
+    const baseDeadlines: DynamicExtractedDeadline[] = enrichDeadlinesWithEvidenceRef(
         hydrated.extractedDeadlines || [],
         'buyer_dl'
     );
 
-    const rawBuyerName = hydrated.buyerEntityName?.trim() || '';
-    const buyerEntityName = rawBuyerName || 'Comprador Privado';
+    const rawBuyerName = sanitizeBuyerEntityName(hydrated.buyerEntityName);
+    const buyerEntityName = rawBuyerName;
     const modality = (hydrated.modality || hydrated.contractTypeLabel || effectiveCategory).trim();
-    const contractEndDate = hydrated.contractEndDate || hydrated.effectiveDates?.endsAt || undefined;
+
+    const startsAtIso = normalizeIsoDateOrNull(hydrated.effectiveDates?.startsAt);
+    const signedAtIso = normalizeIsoDateOrNull(hydrated.effectiveDates?.signedAt);
+    const explicitEndDate =
+        normalizeIsoDateOrNull(hydrated.contractEndDate) ??
+        normalizeIsoDateOrNull(hydrated.effectiveDates?.endsAt);
+
+    let derivedRelativeEndDate: string | null = null;
+    if (!explicitEndDate) {
+        const relativeAnchorIso = startsAtIso ?? signedAtIso;
+        if (relativeAnchorIso) {
+            const candidateRuleTexts: string[] = [];
+            if (hydrated.effectiveDates?.renewalClause) {
+                candidateRuleTexts.push(hydrated.effectiveDates.renewalClause);
+            }
+            for (const f of criticalFacts) {
+                if (/vigencia|plazo|duraci[oó]n|t[eé]rmino/i.test(`${f.section} ${f.label}`)) {
+                    candidateRuleTexts.push(`${f.label}: ${f.value} ${f.verbatimExcerpt}`);
+                }
+            }
+            for (const cl of publicKeyClauses) {
+                if (/vigencia|plazo|duraci[oó]n|t[eé]rmino/i.test(cl.title)) {
+                    candidateRuleTexts.push(`${cl.title}: ${cl.summary} ${cl.verbatimExcerpt || ''}`);
+                }
+            }
+            if (hydrated.documentSummary) {
+                candidateRuleTexts.push(hydrated.documentSummary);
+            }
+            for (const text of candidateRuleTexts) {
+                const derived = deriveEndDateFromRelativeRule(relativeAnchorIso, text);
+                if (derived) {
+                    derivedRelativeEndDate = derived;
+                    break;
+                }
+            }
+        }
+    }
+
+    const contractEndDate = explicitEndDate ?? derivedRelativeEndDate ?? undefined;
+    const normalizedEffectiveDates = hydrated.effectiveDates
+        ? {
+              ...hydrated.effectiveDates,
+              ...(signedAtIso ? { signedAt: signedAtIso } : {}),
+              ...(startsAtIso ? { startsAt: startsAtIso } : {}),
+              ...(contractEndDate ? { endsAt: contractEndDate } : {}),
+          }
+        : contractEndDate
+        ? { endsAt: contractEndDate }
+        : undefined;
+
+    const finalExtractedDeadlines: DynamicExtractedDeadline[] = [
+        ...baseDeadlines,
+        ...(contractEndDate && !baseDeadlines.some((d) => d.dueDate === contractEndDate)
+            ? [
+                  {
+                      deadlineId: 'buyer_dl_end',
+                      label: 'Término vigencia contrato de compra',
+                      dueDate: contractEndDate,
+                      leadAlertDays: 60,
+                      consequence: 'Expiración contractual con comprador privado.',
+                      sourcePage: 1,
+                      evidenceRef: {
+                          sourcePage: 1,
+                          verbatimExcerpt: `${buyerEntityName || modality} (${contractEndDate})`.slice(0, 400),
+                      },
+                  },
+              ]
+            : []),
+    ];
 
     const crossCheckFlags = evaluateOfftakeCrossCheckFlags({
         project: ctx.project,
         existingTenures: ctx.existingTenures,
         contractEndDate,
         monthlyVolumeLimitTms: hydrated.monthlyVolumeLimitTms ?? undefined,
-        extractedDeadlines,
+        extractedDeadlines: finalExtractedDeadlines,
         aiFlags: hydrated.aiCrossCheckFlags,
     });
 
@@ -385,7 +475,10 @@ export async function runP7OtherBuyersExtractor(params: {
         documentCategory: effectiveCategory,
         buyerEntityName,
         modality,
-        summaryTitle: hydrated.summaryTitle || hydrated.contractTitle || `${buyerEntityName} — ${modality}`,
+        summaryTitle:
+            hydrated.summaryTitle ||
+            hydrated.contractTitle ||
+            (buyerEntityName ? `${buyerEntityName} — ${modality}` : modality),
         ...(hydrated.documentSummary ? { documentSummary: hydrated.documentSummary } : {}),
         ...(typeof hydrated.monthlyVolumeLimitTms === 'number'
             ? { monthlyVolumeLimitTms: hydrated.monthlyVolumeLimitTms }
@@ -393,15 +486,26 @@ export async function runP7OtherBuyersExtractor(params: {
         ...(hydrated.contractTitle ? { contractTitle: hydrated.contractTitle } : {}),
         ...(hydrated.contractTypeLabel ? { contractTypeLabel: hydrated.contractTypeLabel } : {}),
         ...(hydrated.documentLanguage ? { documentLanguage: hydrated.documentLanguage } : {}),
-        ...(hydrated.effectiveDates ? { effectiveDates: hydrated.effectiveDates } : {}),
+        ...(normalizedEffectiveDates ? { effectiveDates: normalizedEffectiveDates } : {}),
         ...(publicDynamicSections.length > 0 ? { dynamicSections: publicDynamicSections } : {}),
         ...(publicKeyClauses.length > 0 ? { keyClauses: publicKeyClauses } : {}),
         ...(publicTables.length > 0 ? { tables: publicTables } : {}),
         ...(deliverables.length > 0 ? { deliverables } : {}),
         ...(obligations.length > 0 ? { obligations } : {}),
         ...(publicPenalties.length > 0 ? { penalties: publicPenalties } : {}),
+        ...(Array.isArray(hydrated.supersedes) && hydrated.supersedes.length > 0
+            ? { supersedes: hydrated.supersedes }
+            : {}),
+        ...(Array.isArray(hydrated.temporalConflicts) && hydrated.temporalConflicts.length > 0
+            ? { temporalConflicts: hydrated.temporalConflicts }
+            : {}),
+        ...(Array.isArray(hydrated.expiryByConcession) && hydrated.expiryByConcession.length > 0
+            ? { expiryByConcession: hydrated.expiryByConcession }
+            : {}),
+        ...(typeof hydrated.renewable === 'boolean' ? { renewable: hydrated.renewable } : {}),
+        ...(hydrated.anchorKind ? { anchorKind: hydrated.anchorKind } : {}),
         criticalFacts,
-        extractedDeadlines,
+        extractedDeadlines: finalExtractedDeadlines,
         crossCheckFlags,
         casSha256: casMetadata.casSha256,
         originalFilename: casMetadata.originalFilename,
@@ -465,13 +569,24 @@ export async function runP7OtherBuyersExtractor(params: {
         );
     }
     const findings = deduplicatePillarFindings(rawFindings);
+    const mergedTruncatedCollections = Array.from(
+        new Set([
+            ...truncatedCollector,
+            ...(Array.isArray(windowStats?.truncatedCollections)
+                ? windowStats.truncatedCollections
+                : []),
+            ...(Array.isArray((hydrated as any).truncatedCollections)
+                ? ((hydrated as any).truncatedCollections as string[])
+                : []),
+        ])
+    );
 
     return {
         mode: 'DYNAMIC_OFFTAKE_DIGEST',
         documentCategory: effectiveCategory,
         classificationConfidence: classification.confidence,
         classificationEngine: classification.engineUsed,
-        summaryTitle: digest.summaryTitle || buyerEntityName,
+        summaryTitle: digest.summaryTitle || buyerEntityName || modality,
         executiveSummary: hydrated.documentSummary || undefined,
         criticalFacts,
         privateEconomicFacts,
@@ -488,27 +603,24 @@ export async function runP7OtherBuyersExtractor(params: {
             confidence: f.confidence,
         })),
         digest,
-        extractedDeadlines: [
-            ...extractedDeadlines,
-            ...(contractEndDate && !extractedDeadlines.some((d) => d.dueDate === contractEndDate)
-                ? [
-                      {
-                          deadlineId: `buyer_dl_end`,
-                          label: 'Término vigencia contrato de compra',
-                          dueDate: contractEndDate,
-                          leadAlertDays: 60,
-                          consequence: 'Expiración contractual con comprador privado.',
-                          sourcePage: 1,
-                          evidenceRef: {
-                              sourcePage: 1,
-                              verbatimExcerpt: `${buyerEntityName} (${contractEndDate})`.slice(0, 400),
-                          },
-                      },
-                  ]
-                : []),
-        ],
+        extractedDeadlines: finalExtractedDeadlines,
         crossCheckFlags,
         findings,
+        ...(Array.isArray(hydrated.supersedes) && hydrated.supersedes.length > 0
+            ? { supersedes: hydrated.supersedes }
+            : {}),
+        ...(Array.isArray(hydrated.temporalConflicts) && hydrated.temporalConflicts.length > 0
+            ? { temporalConflicts: hydrated.temporalConflicts }
+            : {}),
+        ...(Array.isArray(hydrated.expiryByConcession) && hydrated.expiryByConcession.length > 0
+            ? { expiryByConcession: hydrated.expiryByConcession }
+            : {}),
+        ...(typeof hydrated.renewable === 'boolean' ? { renewable: hydrated.renewable } : {}),
+        ...(hydrated.anchorKind ? { anchorKind: hydrated.anchorKind } : {}),
+        ...(windowStats ? { windowStats } : {}),
+        ...(mergedTruncatedCollections.length > 0
+            ? { truncatedCollections: mergedTruncatedCollections }
+            : {}),
         casMetadata,
         pageStats,
     } as MiningDocumentExtractionResult;

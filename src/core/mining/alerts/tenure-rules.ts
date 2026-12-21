@@ -565,8 +565,12 @@ export function evaluateTenureComplianceAlerts(input: TenureComplianceRulesInput
         }
 
         // 4d. Cláusula de pago de Patente Minera no especificada en contrato de terceros
+        // Exime compraventa definitiva (`PURCHASE_SALE`) donde se transfiere el dominio al operador.
+        const isPurchaseSaleTitle =
+            titleType === 'PURCHASE_SALE' || effectiveThirdPartyContractType === 'PURCHASE_SALE';
         if (
             titleType !== 'OWNED' &&
+            !isPurchaseSaleTitle &&
             thirdPartyContract &&
             (!thirdPartyContract.patentPayerParty ||
                 String(thirdPartyContract.patentPayerParty).trim().toUpperCase() === 'UNSPECIFIED')
@@ -710,8 +714,38 @@ export function evaluateTenureComplianceAlerts(input: TenureComplianceRulesInput
                 earliestContractEndIso = contractEndIso;
             }
             const daysRemaining = Math.floor((contractEndMs - todayUtcMs) / DAY_MS);
+            const isTacitlyRenewable = thirdPartyContract?.renewable === true;
 
-            if (daysRemaining <= 0) {
+            if (isTacitlyRenewable && daysRemaining <= 60) {
+                const msg = `Renovación tácita pendiente de confirmación (ciclo ${contractEndCl}): confirme escribiendo "RENOVAR" y código dinámico por correo.`;
+                pushAlert({
+                    alertId: `${pidKey}_${tidKey}_renewal_verification_required`,
+                    tenantId,
+                    projectId,
+                    category: 'THIRD_PARTY_CONTRACT',
+                    kind: 'EXPIRY',
+                    ruleCode: 'RENEWAL_VERIFICATION_REQUIRED',
+                    pillarId: 'P3_THIRD_PARTY',
+                    field: 'thirdPartyContract.endDate',
+                    severity: 'ATTENTION',
+                    blocking: false,
+                    blockingOperation: false,
+                    remediationTab: 'TIPO_USO',
+                    title: msg,
+                    summary: msg,
+                    dueDate: contractEndIso,
+                    daysRemaining,
+                    status: 'OPEN',
+                    sourceRef,
+                    sourceEntityId: tenure.id,
+                    metadata: {
+                        tenureId: tenure.id,
+                        renewable: true,
+                        cycleEndDate: contractEndIso,
+                        confirmationKeyword: 'RENOVAR',
+                    },
+                });
+            } else if (daysRemaining <= 0) {
                 const msg = `Título habilitante de tercero vencido (${contractEndCl}) — operación bloqueada.`;
                 pushAlert({
                     alertId: `${pidKey}_${tidKey}_third_party_title_expired`,

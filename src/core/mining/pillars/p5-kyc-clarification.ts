@@ -9,6 +9,7 @@ import { validateTaxId } from '../../../utils/taxIdValidator';
 import { type ExtractedPdfPageText } from '../../media/PdfPageExtractor';
 import { type EphemeralLegalTokenizer } from '../../privacy/ConfidentialityAirlockService';
 import { type InlineMediaPart } from '../../resilient-ai-client';
+import { formatChileanDateDdMmYyyy } from '../alerts/alert-helpers';
 import {
     buildFindingFromCrossCheckFlag,
     buildMissingCriticalFinding,
@@ -28,11 +29,33 @@ import {
     enrichFactsWithEvidenceRef,
     extractRolAndSurfaceFromFacts,
     normalizeIsoDateOrNull,
+    parseDateMs,
     rehydrateAndSanitizeLocationHints,
     runSegmentedOrSingleStructuredExtraction,
+    stripAccentsUpper,
 } from './shared';
 
 export { P5KycOnlyAiSchema };
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const POWER_MAX_VALIDITY_DAYS = 90;
+const PLACEHOLDER_CVE_FOLIO_REGEX =
+    /^(?:N\/?A|S\/?N|NO\s+DECLARADO|NO\s+ESPECIFICADO|PENDIENTE|SIN\s+(?:CVE|FOLIO|NUMERO)|-+)$/i;
+
+function mergeTruncatedCollections(
+    ...lists: Array<string[] | undefined | null>
+): string[] {
+    const out: string[] = [];
+    for (const list of lists) {
+        if (!Array.isArray(list)) continue;
+        for (const item of list) {
+            if (typeof item === 'string' && item.trim() && !out.includes(item.trim())) {
+                out.push(item.trim());
+            }
+        }
+    }
+    return out;
+}
 
 export async function runClarificationDocumentExtractor(params: {
     pdfBuffer: Buffer;
@@ -57,7 +80,10 @@ export async function runClarificationDocumentExtractor(params: {
         pageStats,
     } = params;
 
-    const { data: rawClarification } = await runSegmentedOrSingleStructuredExtraction({
+    const truncatedCollector: string[] = Array.isArray(ctx.truncatedCollections)
+        ? [...ctx.truncatedCollections]
+        : [];
+    const { data: rawClarification, windowStats } = await runSegmentedOrSingleStructuredExtraction({
         tenantId: ctx.tenantId,
         pages,
         pdfBuffer,
@@ -65,6 +91,11 @@ export async function runClarificationDocumentExtractor(params: {
         singlePassMedia,
         singlePassRawNativeText: rawNativeCombined,
         zodSchema: ClarificationDocumentAiSchema,
+        gcsUri: ctx.gcsUri,
+        windowSize: ctx.windowSize,
+        overlap: ctx.overlap,
+        maxConcurrentWindows: ctx.maxConcurrentWindows,
+        truncatedCollections: truncatedCollector,
         buildPrompt: ({ windowHeader, tokenizedNativeText, isPdfMultimodal }) =>
             [
                 'Actúa como Abogado Especialista en Derecho Minero Chileno y Cumplimiento SERNAGEOMIN / Conservador de Minas / TGR.',
@@ -133,9 +164,15 @@ export async function runClarificationDocumentExtractor(params: {
         );
     }
 
+    const mergedTruncatedCollections = mergeTruncatedCollections(
+        truncatedCollector,
+        windowStats?.truncatedCollections,
+        (hydrated as any).truncatedCollections
+    );
+
     return {
         mode: 'CLARIFICATION_DOCUMENT',
-        documentCategory: 'OTRO',
+        documentCategory: 'ACLARACION_DOCUMENTAL' as any,
         classificationConfidence: classification.confidence,
         classificationEngine: classification.engineUsed,
         summaryTitle: clarificationDocument.documentTitle,
@@ -146,6 +183,21 @@ export async function runClarificationDocumentExtractor(params: {
         extractedDeadlines,
         crossCheckFlags: [],
         findings: deduplicatePillarFindings(findings),
+        ...(Array.isArray(hydrated.supersedes) && hydrated.supersedes.length > 0
+            ? { supersedes: hydrated.supersedes }
+            : {}),
+        ...(Array.isArray(hydrated.temporalConflicts) && hydrated.temporalConflicts.length > 0
+            ? { temporalConflicts: hydrated.temporalConflicts }
+            : {}),
+        ...(Array.isArray(hydrated.expiryByConcession) && hydrated.expiryByConcession.length > 0
+            ? { expiryByConcession: hydrated.expiryByConcession }
+            : {}),
+        ...(typeof hydrated.renewable === 'boolean' ? { renewable: hydrated.renewable } : {}),
+        ...(hydrated.anchorKind ? { anchorKind: hydrated.anchorKind } : {}),
+        ...(windowStats ? { windowStats } : {}),
+        ...(mergedTruncatedCollections.length > 0
+            ? { truncatedCollections: mergedTruncatedCollections }
+            : {}),
         casMetadata,
         pageStats,
     } as MiningDocumentExtractionResult;
@@ -176,7 +228,10 @@ export async function runP5KycLegalExtractor(params: {
         pageStats,
     } = params;
 
-    const { data: rawLegalData } = await runSegmentedOrSingleStructuredExtraction({
+    const truncatedCollector: string[] = Array.isArray(ctx.truncatedCollections)
+        ? [...ctx.truncatedCollections]
+        : [];
+    const { data: rawLegalData, windowStats } = await runSegmentedOrSingleStructuredExtraction({
         tenantId: ctx.tenantId,
         pages,
         pdfBuffer,
@@ -184,6 +239,11 @@ export async function runP5KycLegalExtractor(params: {
         singlePassMedia,
         singlePassRawNativeText: rawNativeCombined,
         zodSchema: P5KycOnlyAiSchema,
+        gcsUri: ctx.gcsUri,
+        windowSize: ctx.windowSize,
+        overlap: ctx.overlap,
+        maxConcurrentWindows: ctx.maxConcurrentWindows,
+        truncatedCollections: truncatedCollector,
         buildPrompt: ({ windowHeader, tokenizedNativeText, isPdfMultimodal }) =>
             [
                 `Actúa como Especialista Legal-Corporativo en Chile (SII, RES/CBR, Poderes). Pilar P5 KYC. Categoría detectada: ${documentCategory}.`,
@@ -206,7 +266,23 @@ export async function runP5KycLegalExtractor(params: {
     });
 
     const hydrated = tokenizer.rehydrateValue(rawLegalData);
-    const kycProp = hydrated.structuredProposal?.kyc;
+    const kycPropRaw = hydrated.structuredProposal?.kyc;
+    const normalizedPowerIssueDate = normalizeIsoDateOrNull(kycPropRaw?.powerIssueDate);
+    const rawCveOrFolio = String(kycPropRaw?.cveOrFolio || '').trim();
+    const isCvePlaceholder =
+        rawCveOrFolio.length > 0 && PLACEHOLDER_CVE_FOLIO_REGEX.test(stripAccentsUpper(rawCveOrFolio));
+    const cleanCveOrFolio = rawCveOrFolio && !isCvePlaceholder ? rawCveOrFolio : '';
+    const kycProp = kycPropRaw
+        ? {
+              ...kycPropRaw,
+              ...(normalizedPowerIssueDate ? { powerIssueDate: normalizedPowerIssueDate } : {}),
+              ...(cleanCveOrFolio
+                  ? { cveOrFolio: cleanCveOrFolio }
+                  : isCvePlaceholder
+                  ? { cveOrFolio: undefined }
+                  : {}),
+          }
+        : undefined;
 
     const taxIdChecks: LegalDeterministicValidationReport['taxIdChecks'] = [];
     const checkRutField = (field: string, val?: string) => {
@@ -233,6 +309,38 @@ export async function runP5KycLegalExtractor(params: {
         }
     }
 
+    // Validación determinista de vigencia de poderes (`powerIssueDate <= 90 días`)
+    let powerExpiryDueDate: string | null = null;
+    let powerDaysRemaining: number | null = null;
+    if (normalizedPowerIssueDate) {
+        const powerIssueMs = parseDateMs(normalizedPowerIssueDate);
+        if (powerIssueMs !== null) {
+            const ageDays = Math.floor((Date.now() - powerIssueMs) / DAY_MS);
+            if (ageDays > POWER_MAX_VALIDITY_DAYS) {
+                powerExpiryDueDate = new Date(powerIssueMs + POWER_MAX_VALIDITY_DAYS * DAY_MS)
+                    .toISOString()
+                    .slice(0, 10);
+                powerDaysRemaining = POWER_MAX_VALIDITY_DAYS - ageDays;
+                crossCheckFlags.push({
+                    flagCode: 'POWER_EXPIRED_90D',
+                    severity: 'ATTENTION',
+                    message: `Certificado de vigencia de poderes emitido el ${formatChileanDateDdMmYyyy(normalizedPowerIssueDate)} supera los 90 días (${ageDays} días); requiere renovación ante RES/CBR.`,
+                });
+            }
+        }
+    }
+
+    // Validación determinista de `cveOrFolio` (RES / CBR)
+    const isCveOrFolioInvalid =
+        cleanCveOrFolio.length > 0 && (cleanCveOrFolio.length < 2 || !/\d/.test(cleanCveOrFolio));
+    if (isCveOrFolioInvalid) {
+        crossCheckFlags.push({
+            flagCode: 'KYC_CVE_OR_FOLIO_INVALID',
+            severity: 'ATTENTION',
+            message: `Código CVE (RES) o Folio/Repertorio (CBR) detectado (${cleanCveOrFolio}) no cumple formato verificable.`,
+        });
+    }
+
     const additionalFacts: DynamicContractFact[] = enrichFactsWithEvidenceRef(
         hydrated.additionalFacts || [],
         'kyc_fact'
@@ -254,6 +362,9 @@ export async function runP5KycLegalExtractor(params: {
             flag,
             defaultRemediationTab: 'OVERVIEW',
             casSha256: casMetadata.casSha256,
+            ...(flag.flagCode === 'POWER_EXPIRED_90D'
+                ? { dueDate: powerExpiryDueDate, daysRemaining: powerDaysRemaining }
+                : {}),
         })
     );
     if (documentCategory === 'CARPETA_SII') {
@@ -310,7 +421,26 @@ export async function runP5KycLegalExtractor(params: {
                 })
             );
         }
+        if (!cleanCveOrFolio) {
+            rawFindings.push(
+                buildMissingCriticalFinding({
+                    pillarId: 'P5_KYC',
+                    ruleCode: 'KYC_CVE_OR_FOLIO_MISSING',
+                    field: 'kyc.cveOrFolio',
+                    title: 'Escritura de poderes sin código CVE (RES) ni Folio/Repertorio (CBR) verificado.',
+                    remediationTab: 'OVERVIEW',
+                    severity: 'ATTENTION',
+                    casSha256: casMetadata.casSha256,
+                })
+            );
+        }
     }
+
+    const mergedTruncatedCollections = mergeTruncatedCollections(
+        truncatedCollector,
+        windowStats?.truncatedCollections,
+        (hydrated as any).truncatedCollections
+    );
 
     return {
         mode: 'LEGAL_REGULATORY_KYC',
@@ -334,6 +464,21 @@ export async function runP5KycLegalExtractor(params: {
         extractedDeadlines,
         crossCheckFlags,
         findings: deduplicatePillarFindings(rawFindings),
+        ...(Array.isArray(hydrated.supersedes) && hydrated.supersedes.length > 0
+            ? { supersedes: hydrated.supersedes }
+            : {}),
+        ...(Array.isArray(hydrated.temporalConflicts) && hydrated.temporalConflicts.length > 0
+            ? { temporalConflicts: hydrated.temporalConflicts }
+            : {}),
+        ...(Array.isArray(hydrated.expiryByConcession) && hydrated.expiryByConcession.length > 0
+            ? { expiryByConcession: hydrated.expiryByConcession }
+            : {}),
+        ...(typeof hydrated.renewable === 'boolean' ? { renewable: hydrated.renewable } : {}),
+        ...(hydrated.anchorKind ? { anchorKind: hydrated.anchorKind } : {}),
+        ...(windowStats ? { windowStats } : {}),
+        ...(mergedTruncatedCollections.length > 0
+            ? { truncatedCollections: mergedTruncatedCollections }
+            : {}),
         casMetadata,
         pageStats,
     } as MiningDocumentExtractionResult;

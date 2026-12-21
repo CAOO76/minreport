@@ -33,6 +33,18 @@ export const P5KycOnlyAiSchema = LegalStructuredExtractionAiSchema.transform((pa
     additionalFacts: parsed.additionalFacts,
     extractedDeadlines: parsed.extractedDeadlines,
     locationHints: parsed.locationHints,
+    ...(parsed.supersedes !== undefined ? { supersedes: parsed.supersedes } : {}),
+    ...(parsed.temporalConflicts !== undefined
+        ? { temporalConflicts: parsed.temporalConflicts }
+        : {}),
+    ...(parsed.expiryByConcession !== undefined
+        ? { expiryByConcession: parsed.expiryByConcession }
+        : {}),
+    ...(parsed.renewable !== undefined ? { renewable: parsed.renewable } : {}),
+    ...(parsed.anchorKind !== undefined ? { anchorKind: parsed.anchorKind } : {}),
+    ...(parsed.truncatedCollections !== undefined
+        ? { truncatedCollections: parsed.truncatedCollections }
+        : {}),
     structuredProposal: parsed.structuredProposal?.kyc
         ? { kyc: parsed.structuredProposal.kyc }
         : {},
@@ -201,6 +213,15 @@ export const RULE_CATALOG: Record<string, RuleCatalogEntry> = {
         kind: 'WARNING',
         severity: 'ATTENTION',
         remediationTab: 'UBICACION',
+        blockingOperation: false,
+        ownedByComplianceEngine: false,
+    },
+    CDV_ACTIVE_ENCUMBRANCE: {
+        pillarId: 'P1_CDV',
+        field: 'cdv.gravamenes',
+        kind: 'WARNING',
+        severity: 'ATTENTION',
+        remediationTab: 'DOMINIO',
         blockingOperation: false,
         ownedByComplianceEngine: false,
     },
@@ -441,6 +462,15 @@ export const RULE_CATALOG: Record<string, RuleCatalogEntry> = {
         severity: 'CRITICAL',
         remediationTab: 'TIPO_USO',
         blockingOperation: true,
+        ownedByComplianceEngine: true,
+    },
+    RENEWAL_VERIFICATION_REQUIRED: {
+        pillarId: 'P3_THIRD_PARTY',
+        field: 'thirdPartyContract.endDate',
+        kind: 'EXPIRY',
+        severity: 'ATTENTION',
+        remediationTab: 'TIPO_USO',
+        blockingOperation: false,
         ownedByComplianceEngine: true,
     },
     CONTRACT_EXPIRED: {
@@ -762,6 +792,33 @@ export const RULE_CATALOG: Record<string, RuleCatalogEntry> = {
         blockingOperation: false,
         ownedByComplianceEngine: false,
     },
+    POWER_EXPIRED_90D: {
+        pillarId: 'P5_KYC',
+        field: 'kyc.powerIssueDate',
+        kind: 'EXPIRY',
+        severity: 'ATTENTION',
+        remediationTab: 'OVERVIEW',
+        blockingOperation: false,
+        ownedByComplianceEngine: false,
+    },
+    KYC_CVE_OR_FOLIO_MISSING: {
+        pillarId: 'P5_KYC',
+        field: 'kyc.cveOrFolio',
+        kind: 'MISSING_CRITICAL',
+        severity: 'ATTENTION',
+        remediationTab: 'OVERVIEW',
+        blockingOperation: false,
+        ownedByComplianceEngine: false,
+    },
+    KYC_CVE_OR_FOLIO_INVALID: {
+        pillarId: 'P5_KYC',
+        field: 'kyc.cveOrFolio',
+        kind: 'INVALID_FORMAT',
+        severity: 'ATTENTION',
+        remediationTab: 'OVERVIEW',
+        blockingOperation: false,
+        ownedByComplianceEngine: false,
+    },
 
     // ── P6: ENAMI ──
     ENAMI_PADRON_EXPIRED: {
@@ -1030,6 +1087,9 @@ export const RULE_CATALOG: Record<string, RuleCatalogEntry> = {
         ownedByComplianceEngine: true,
     },
 };
+
+/** Alias de compatibilidad hacia `RULE_CATALOG` (SSOT P1..P8). */
+export const FLAG_FINDING_META: Record<string, RuleCatalogEntry> = RULE_CATALOG;
 
 const COMPLIANCE_OWNED_PREFIXES = [
     'INSTRUMENT_EXPIR',

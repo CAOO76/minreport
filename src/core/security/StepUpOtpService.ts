@@ -383,6 +383,96 @@ export type ConsumeStepUpProofResult =
           error: string;
       };
 
+export interface StepUpActionEmailCopy {
+    subject: string;
+    heading: string;
+    intro: string;
+}
+
+const STEPUP_ACTION_EMAIL_COPY: Record<string, StepUpActionEmailCopy> = {
+    THIRD_PARTY_RENEWAL_CONFIRM: {
+        subject: 'Código de verificación MINREPORT — Confirmación de renovación de contrato',
+        heading: 'Confirmación de renovación de contrato de terceros',
+        intro: 'Ingrese el siguiente código de 6 dígitos junto con la palabra "RENOVAR" para confirmar la nueva fecha de vigencia del contrato de explotación.',
+    },
+    TEMPORAL_CONFLICT_RESOLVE: {
+        subject: 'Código de verificación MINREPORT — Resolución de conflicto de vigencia',
+        heading: 'Resolución de conflicto entre documentos',
+        intro: 'Ingrese el siguiente código de 6 dígitos junto con la palabra "ACTUALIZAR" para confirmar el dato oficial seleccionado en el expediente de la faena.',
+    },
+    ACCOUNT_PROFILE_UPDATE: {
+        subject: 'Código de verificación MINREPORT — Actualización de perfil de cuenta',
+        heading: 'Actualización de perfil de cuenta',
+        intro: 'Ingrese el siguiente código de un solo uso para confirmar la actualización de los datos de la empresa.',
+    },
+    KYC_UPDATE: {
+        subject: 'Código de verificación MINREPORT — Actualización de antecedentes legales',
+        heading: 'Actualización de antecedentes legales',
+        intro: 'Ingrese el siguiente código de un solo uso para confirmar la actualización de la representación y antecedentes legales.',
+    },
+    TOPOLOGY_UPGRADE: {
+        subject: 'Código de verificación MINREPORT — Cambio de estructura multi-faena',
+        heading: 'Activación de operación multi-faena',
+        intro: 'Ingrese el siguiente código de un solo uso para confirmar el cambio de estructura operativa de la cuenta.',
+    },
+    PROJECT_CREATE: {
+        subject: 'Código de verificación MINREPORT — Registro de nueva faena minera',
+        heading: 'Registro de nueva faena minera',
+        intro: 'Ingrese el siguiente código de un solo uso para confirmar la creación de la faena minera.',
+    },
+    PROJECT_UPDATE: {
+        subject: 'Código de verificación MINREPORT — Actualización de faena minera',
+        heading: 'Actualización de ficha de faena minera',
+        intro: 'Ingrese el siguiente código de un solo uso para confirmar los cambios en el expediente de la faena.',
+    },
+    PROJECT_MUTATION: {
+        subject: 'Código de verificación MINREPORT — Modificación en faena minera',
+        heading: 'Modificación de expediente de faena',
+        intro: 'Ingrese el siguiente código de un solo uso para confirmar la operación solicitada en la faena minera.',
+    },
+    PROJECT_ONBOARDING_COMMIT: {
+        subject: 'Código de verificación MINREPORT — Cierre de registro de faena minera',
+        heading: 'Confirmación de registro de faena minera',
+        intro: 'Ingrese el siguiente código de un solo uso para confirmar el alta oficial del expediente de la faena.',
+    },
+    TENURE_UPSERT: {
+        subject: 'Código de verificación MINREPORT — Registro de propiedad minera',
+        heading: 'Actualización de propiedad minera',
+        intro: 'Ingrese el siguiente código de un solo uso para confirmar los cambios en la pertenencia minera o título habilitante.',
+    },
+    DOCUMENT_COMMIT_HITL: {
+        subject: 'Código de verificación MINREPORT — Incorporación de documento oficial',
+        heading: 'Confirmación de documento del expediente',
+        intro: 'Ingrese el siguiente código de un solo uso para confirmar la incorporación del documento revisado al expediente.',
+    },
+    MANAGER_ASSIGN: {
+        subject: 'Código de verificación MINREPORT — Asignación de encargado de faena',
+        heading: 'Asignación de responsable de faena',
+        intro: 'Ingrese el siguiente código de un solo uso para confirmar la asignación de responsables de la faena.',
+    },
+    STAFF_MUTATION: {
+        subject: 'Código de verificación MINREPORT — Gestión de equipo de faena',
+        heading: 'Actualización de personal asignado',
+        intro: 'Ingrese el siguiente código de un solo uso para confirmar los cambios en el equipo de la cuenta.',
+    },
+    GIS_FEATURE_CRITICAL: {
+        subject: 'Código de verificación MINREPORT — Zona crítica en mapa de faena',
+        heading: 'Modificación de zona crítica en mapa',
+        intro: 'Ingrese el siguiente código de un solo uso para confirmar los cambios en zonas críticas de seguridad de la faena.',
+    },
+};
+
+export function resolveStepUpEmailCopy(actionType: StepUpActionType | string): StepUpActionEmailCopy {
+    const key = String(actionType || 'OTHER').trim().toUpperCase();
+    return (
+        STEPUP_ACTION_EMAIL_COPY[key] || {
+            subject: 'Código de verificación MINREPORT — Autorización de operación',
+            heading: 'Confirmación de operación administrativa',
+            intro: 'Ingrese el siguiente código de un solo uso para autorizar la operación solicitada.',
+        }
+    );
+}
+
 export class StepUpOtpService {
     public static readonly COLLECTION_NAME = STEPUP_OTP_COLLECTION;
 
@@ -432,23 +522,25 @@ export class StepUpOtpService {
 
         await db.collection(this.COLLECTION_NAME).doc(challengeId).set(record);
 
+        const emailCopy = resolveStepUpEmailCopy(actionType);
+
         await EmailService.sendEmail({
             from: 'MINREPORT Security <no-reply@minreport.com>',
             to: emailLower,
-            subject: `Código Step-Up OTP Admin B2B — ${actionType}`,
+            subject: emailCopy.subject,
             redactSensitiveOtp: true,
             html: `
                 <div style="font-family: 'Atkinson Hyperlegible Next', system-ui, sans-serif; max-width: 560px; background: #FFFFFF; color: #0F172A; border: 1px solid #E2E8F0; padding: 34px 21px;">
                     <div style="border-bottom: 1px solid #E2E8F0; padding-bottom: 13px; margin-bottom: 21px;">
                         <span style="font-size: 11px; font-weight: 700; letter-spacing: 0.08em; color: #C68346; text-transform: uppercase;">
-                            MINREPORT · AUTORIZACIÓN STEP-UP ADMIN B2B
+                            MINREPORT · VERIFICACIÓN DE SEGURIDAD
                         </span>
-                        <h2 style="font-size: 18px; color: #0F172A; margin: 8px 0 0 0; text-transform: uppercase;">
-                            Operación Protegida: ${actionType}
+                        <h2 style="font-size: 18px; color: #0F172A; margin: 8px 0 0 0;">
+                            ${emailCopy.heading}
                         </h2>
                     </div>
                     <p style="font-size: 14px; color: #475569; line-height: 1.5; margin: 0 0 21px 0;">
-                        Ingrese el siguiente código de un solo uso para autorizar la mutación administrativa:
+                        ${emailCopy.intro}
                     </p>
                     <div style="background: #F8FAFC; border: 1px solid #E2E8F0; border-left: 4px solid #C68346; padding: 21px; text-align: center; margin-bottom: 21px;">
                         <span style="font-family: 'Atkinson Hyperlegible Mono', monospace; font-size: 30px; font-weight: 700; letter-spacing: 0.25em; color: #0F172A;">
@@ -456,7 +548,7 @@ export class StepUpOtpService {
                         </span>
                     </div>
                     <p style="font-size: 11px; font-family: monospace; color: #475569; margin: 0;">
-                        ID: ${challengeId} · VIGENCIA: 5 MINUTOS · REGIÓN SOUTHAMERICA-WEST1 · USO ÚNICO.
+                        VIGENCIA: 5 MINUTOS · USO ÚNICO · SI NO SOLICITÓ ESTA OPERACIÓN, IGNORE ESTE CORREO.
                     </p>
                 </div>
             `,
@@ -594,6 +686,15 @@ export class StepUpOtpService {
             proofExpiresInSeconds: Math.floor(STEPUP_PROOF_TTL_MS / 1000),
             verifiedAt: new Date(nowMs).toISOString(),
         };
+    }
+
+    /**
+     * Alias semántico de `consumeStepUpProof` para verificación y consumo único de `stepUpProof`.
+     */
+    public static async verifyStepUpProof(
+        params: ConsumeStepUpProofParams
+    ): Promise<ConsumeStepUpProofResult> {
+        return this.consumeStepUpProof(params);
     }
 
     /**

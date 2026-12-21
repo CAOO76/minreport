@@ -12,7 +12,34 @@ import {
 } from '../../../contracts/mining-projects.contracts';
 import { formatChileanDateDdMmYyyy } from '../alerts/alert-helpers';
 import { buildCanonicalFindingId, RULE_CATALOG } from './registry';
-import { normalizeIsoDateOrNull, parseDateMs } from './shared';
+import { normalizeIsoDateOrNull, parseDateMs, stripAccentsUpper } from './shared';
+
+/** Hitos post-cierre, auditoría, garantía o remediación excluidos del cruce contra vigencia de extracción. */
+const POST_CLOSURE_OR_AUDIT_DEADLINE_REGEX =
+    /(?:CIERRE|AUDITOR|GARANT|POST[\s-]*CIERRE|REMEDIAC)/i;
+
+/** Margen técnico conservador (%) para comparación TMS (seco) vs TPM (húmedo SERNAGEOMIN) sin humedad declarada. */
+export const OFFTAKE_MOISTURE_TOLERANCE_PCT = 5;
+
+/**
+ * Calcula el equivalente seco (`effectiveDryTpmEquivalent`, TMS/mes) a partir de la capacidad
+ * autorizada SERNAGEOMIN (TPM húmedo) cuando existe humedad declarada (`0 < moisturePct < 50`).
+ */
+export function computeEffectiveDryTpmEquivalent(
+    authorizedMonthlyTpm: number,
+    moisturePct?: number | null
+): number {
+    if (!Number.isFinite(authorizedMonthlyTpm) || authorizedMonthlyTpm <= 0) return 0;
+    if (
+        typeof moisturePct === 'number' &&
+        Number.isFinite(moisturePct) &&
+        moisturePct > 0 &&
+        moisturePct < 50
+    ) {
+        return Number((authorizedMonthlyTpm * (1 - moisturePct / 100)).toFixed(3));
+    }
+    return Number(authorizedMonthlyTpm.toFixed(3));
+}
 
 /**
  * Construye un `findingId` determinista retrocompatible delegando al formato canónico `cf_<24hex>`.
@@ -157,6 +184,8 @@ export function evaluateOfftakeCrossCheckFlags(params: {
     existingTenures?: Array<Partial<MiningTenure>>;
     contractEndDate?: string | null;
     monthlyVolumeLimitTms?: number | null;
+    moisturePct?: number | null;
+    nowMs?: number;
     extractedDeadlines?: DynamicExtractedDeadline[];
     aiFlags?: DynamicCrossCheckFlag[];
     pillarId?: PillarFindingPillarId;
@@ -235,6 +264,10 @@ export function evaluateOfftakeCrossCheckFlags(params: {
         candidateContractDates.push({ iso: directEnd });
     }
     for (const dl of params.extractedDeadlines || []) {
+        const dlTextNorm = stripAccentsUpper(`${dl.label || ''} ${dl.consequence || ''}`);
+        if (POST_CLOSURE_OR_AUDIT_DEADLINE_REGEX.test(dlTextNorm)) {
+            continue;
+        }
         const dlIso = normalizeIsoDateOrNull(dl.dueDate);
         if (dlIso) {
             candidateContractDates.push({ iso: dlIso, sourcePage: dl.sourcePage });
@@ -258,15 +291,42 @@ export function evaluateOfftakeCrossCheckFlags(params: {
         }
     }
 
+    // Evaluar solo cuotas activas (omitir contratos ya expirados si `contractEndDate` está en el pasado)
+    const nowRefMs =
+        typeof params.nowMs === 'number' && Number.isFinite(params.nowMs)
+            ? params.nowMs
+            : Date.now();
+    const todayStartUtcMs = Date.parse(`${new Date(nowRefMs).toISOString().slice(0, 10)}T00:00:00.000Z`);
+    const directEndMs = parseDateMs(directEnd);
+    const isContractQuotaExpired = directEndMs !== null && directEndMs < todayStartUtcMs;
+
     const authorizedTpm = Number(project?.sernageomin?.authorizedMonthlyTpm ?? 0);
     const contractMonthlyTms = Number(params.monthlyVolumeLimitTms ?? 0);
-    if (authorizedTpm > 0 && contractMonthlyTms > authorizedTpm) {
-        pushUnique({
-            flagCode: 'OFFTAKE_QUOTA_EXCEEDS_SERNAGEOMIN_TPM',
-            severity: 'CRITICAL',
-            message: `Cupo mensual del poder de compra (${contractMonthlyTms} TMS/mes) excede el tope autorizado SERNAGEOMIN de la faena (${authorizedTpm} tpm).`,
-            relatedEntity: project?.projectId,
-        });
+    if (!isContractQuotaExpired && authorizedTpm > 0 && contractMonthlyTms > 0) {
+        const hasDeclaredMoisture =
+            typeof params.moisturePct === 'number' &&
+            Number.isFinite(params.moisturePct) &&
+            params.moisturePct > 0 &&
+            params.moisturePct < 50;
+        const effectiveDryTpmEquivalent = computeEffectiveDryTpmEquivalent(
+            authorizedTpm,
+            hasDeclaredMoisture ? params.moisturePct : null
+        );
+        const comparisonThresholdTms = hasDeclaredMoisture
+            ? effectiveDryTpmEquivalent
+            : Number((authorizedTpm * (1 + OFFTAKE_MOISTURE_TOLERANCE_PCT / 100)).toFixed(3));
+
+        if (contractMonthlyTms > comparisonThresholdTms) {
+            const message = hasDeclaredMoisture
+                ? `Cupo mensual del poder de compra (${contractMonthlyTms} TMS/mes) excede el equivalente seco autorizado SERNAGEOMIN (${effectiveDryTpmEquivalent} TMS/mes, desde ${authorizedTpm} tpm con ${params.moisturePct}% humedad).`
+                : `Cupo mensual del poder de compra (${contractMonthlyTms} TMS/mes) excede el tope autorizado SERNAGEOMIN (${authorizedTpm} tpm; margen técnico humedad ${OFFTAKE_MOISTURE_TOLERANCE_PCT}%: ${comparisonThresholdTms} TMS/mes).`;
+            pushUnique({
+                flagCode: 'OFFTAKE_QUOTA_EXCEEDS_SERNAGEOMIN_TPM',
+                severity: 'CRITICAL',
+                message,
+                relatedEntity: project?.projectId,
+            });
+        }
     }
 
     return flags;
@@ -280,6 +340,8 @@ export function evaluateOfftakeCrossCheckFindings(params: {
     existingTenures?: Array<Partial<MiningTenure>>;
     contractEndDate?: string | null;
     monthlyVolumeLimitTms?: number | null;
+    moisturePct?: number | null;
+    nowMs?: number;
     extractedDeadlines?: DynamicExtractedDeadline[];
     aiFlags?: DynamicCrossCheckFlag[];
     pillarId?: PillarFindingPillarId;

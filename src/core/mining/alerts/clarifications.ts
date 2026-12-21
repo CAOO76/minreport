@@ -23,6 +23,7 @@ export const EXPIRY_CLARIFICATION_RULE_CODES = new Set([
     'THIRD_PARTY_TITLE_EXPIRED',
     'THIRD_PARTY_TITLE_30D',
     'THIRD_PARTY_TITLE_90D',
+    'RENEWAL_VERIFICATION_REQUIRED',
     'INSTRUMENT_EXPIRED',
     'CLOSURE_PLAN_EXPIRED',
     'INSTRUMENT_EXPIRY_UNVERIFIED',
@@ -62,11 +63,20 @@ export function extractClarificationDocsFromLegalDocuments(
     for (const item of legalDocuments) {
         const d = item.data || {};
         const cat = String(d.documentCategory || '').trim().toUpperCase();
-        if (cat !== 'ACLARACION_DOCUMENTAL') continue;
-        const block =
+        const slot = String(d.slotHint || '').trim().toUpperCase();
+        const hasClarificationBlock = Boolean(
             d.clarificationDocument && typeof d.clarificationDocument === 'object'
-                ? (d.clarificationDocument as Record<string, any>)
-                : {};
+        );
+        if (
+            cat !== 'ACLARACION_DOCUMENTAL' &&
+            slot !== 'ACLARACION_DOCUMENTAL' &&
+            !hasClarificationBlock
+        ) {
+            continue;
+        }
+        const block = hasClarificationBlock
+            ? (d.clarificationDocument as Record<string, any>)
+            : {};
         out.push({
             clarificationId: String(d.clarificationId || block.clarificationId || item.id).trim(),
             findingId: d.findingId ?? block.findingId ?? null,
@@ -104,6 +114,12 @@ export function suggestClarificationDocumentForAlert(alertCode: string): string 
         case 'THIRD_PARTY_CONTRACT_EXPIRED':
         case 'THIRD_PARTY_TITLE_EXPIRED':
             return 'Nuevo contrato notariado o escritura de renovación vigente del título habilitante de explotación';
+        case 'RENEWAL_VERIFICATION_REQUIRED':
+            return 'Confirmación manual de renovación tácita ("RENOVAR" y código dinámico por correo) o anexo de prórroga vigente';
+        case 'CDV_ACTIVE_ENCUMBRANCE':
+            return 'Certificado de alzamiento o escritura aclaratoria de gravámenes, hipotecas o prohibiciones vigentes';
+        case 'POWER_EXPIRED_90D':
+            return 'Certificado de vigencia de poderes actualizado (<= 90 días) emitido por RES o Conservador de Bienes Raíces';
         case 'THIRD_PARTY_TITLE_MISSING':
             return 'Contrato notariado habilitante de explotación por terceros (arriendo, cesión, usufructo, opción Art. 169 o mandato)';
         case 'THIRD_PARTY_GRANTOR_CDV_MISMATCH':

@@ -298,7 +298,7 @@ export const EnamiPadronStatusSchema = z.object({
     issueDate: IsoDateStringSchema.nullable().optional(),
     expiryDate: IsoDateStringSchema.nullable().optional(),
     authorizedMonthlyTms: z.number().nonnegative().max(1_000_000).nullable().optional(),
-    enabledPlants: z.array(z.string().trim().min(1).max(120)).max(20).optional().default([]),
+    enabledPlants: z.array(z.string().trim().min(1).max(120)).max(40).optional().default([]),
     modality: EnamiPadronModalitySchema.default('NONE'),
     padronCasSha256: Sha256HexSchema.nullable().optional(),
     authorizedMinerals: z.array(z.string().trim().min(1).max(80)).max(20).optional().default([]),
@@ -314,6 +314,8 @@ export const EnamiPadronStatusSchema = z.object({
     effectiveTo: IsoDateStringSchema.nullable().optional(),
     renewalRule: z.string().trim().max(320).nullable().optional(),
     anexoSubtype: EnamiAnexoSubtypeSchema.nullable().optional(),
+    amendments: z.array(InstrumentAmendmentSchema).max(60).optional(),
+    extensions: z.array(InstrumentExtensionSchema).max(60).optional(),
     documents: z.array(EnamiPadronDocumentSchema).optional().default([]),
 });
 export type EnamiPadronStatus = z.infer<typeof EnamiPadronStatusSchema>;
@@ -1406,6 +1408,7 @@ export const UpdateMiningProjectPayloadSchema = z.object({
     elevationM: z.number().finite().min(-1000).max(12000).nullable().optional(),
     hipobariaDs594Active: z.boolean().optional(),
     coverMediaUrl: z.string().trim().max(1024).nullable().optional(),
+    activateDraft: z.boolean().optional(),
     confirmationKeyword: z.literal('ACTUALIZAR'),
     stepUpProof: z.string().trim().min(16).max(256),
 });
@@ -1431,6 +1434,24 @@ export const ThirdPartyMiningContractSchema = z.object({
     isIndefinite: z.boolean().optional(),
     relativeTermRule: z.string().trim().max(240).optional(),
     renewable: z.boolean().optional(),
+    inscriptionDate: z.string().trim().max(32).nullable().optional(),
+    notificationDate: z.string().trim().max(32).nullable().optional(),
+    lastRenewalConfirmedAt: z.string().trim().max(48).nullable().optional(),
+    lastRenewalConfirmedBy: z.string().trim().max(128).nullable().optional(),
+    renewalConfirmations: z
+        .array(
+            z.object({
+                confirmedAt: z.string(),
+                confirmedByUid: z.string(),
+                confirmedByEmail: z.string().optional(),
+                previousEndDate: z.string().nullable().optional(),
+                newEndDate: z.string(),
+                note: z.string().max(300).optional(),
+                stepUpChallengeId: z.string().optional(),
+            })
+        )
+        .max(30)
+        .optional(),
     anchorKind: TemporalAnchorKindSchema.optional(),
     notaryOrRegistryRef: z.string().trim().max(160).optional().default(''),
     repertorioNumber: z.string().trim().max(80).nullable().optional(),
@@ -1774,6 +1795,29 @@ export const UpsertMiningTenurePayloadSchema = z.object({
 });
 export type UpsertMiningTenurePayload = z.infer<typeof UpsertMiningTenurePayloadSchema>;
 
+export const ConfirmThirdPartyRenewalPayloadSchema = z.object({
+    newEndDate: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/),
+    renewalNote: z.string().trim().max(300).optional(),
+    confirmationKeyword: z.literal('RENOVAR'),
+    stepUpProof: z.string().trim().min(16).max(256),
+});
+export type ConfirmThirdPartyRenewalPayload = z.infer<
+    typeof ConfirmThirdPartyRenewalPayloadSchema
+>;
+
+export const ResolveTemporalConflictPayloadSchema = z.object({
+    findingId: z.string().trim().min(1).max(160),
+    field: z.string().trim().min(1).max(120),
+    chosenValue: z.string().trim().min(1).max(400),
+    sourcePage: z.number().int().min(1).nullable().optional(),
+    casSha256: z.string().trim().max(128).nullable().optional(),
+    confirmationKeyword: z.literal('ACTUALIZAR'),
+    stepUpProof: z.string().trim().min(16).max(256),
+});
+export type ResolveTemporalConflictPayload = z.infer<
+    typeof ResolveTemporalConflictPayloadSchema
+>;
+
 /**
  * Regla vinculante: `effectiveLegalExpiryDate = min(permitExpiryDate, contractEndDate)`.
  * Retorna fecha ISO `YYYY-MM-DD` más restrictiva, o `null` si ninguna fecha está definida.
@@ -1888,7 +1932,7 @@ export function evaluateMiningTenureFlags(
         });
     }
 
-    if (tenure.thirdPartyContract?.endDate) {
+    if (tenure.thirdPartyContract?.endDate && tenure.thirdPartyContract.renewable !== true) {
         const endMs = Date.parse(`${tenure.thirdPartyContract.endDate.slice(0, 10)}T23:59:59.999Z`);
         if (Number.isFinite(endMs) && nowMs > endMs) {
             flags.push({
@@ -2036,7 +2080,7 @@ export const DynamicContractDigestSchema = z.object({
     projectId: z.string().trim().min(1).max(128).optional(),
     tenantId: z.string().trim().min(1).max(128).optional(),
     documentCategory: MiningDocumentCategorySchema,
-    buyerEntityName: z.string().trim().min(1).max(200),
+    buyerEntityName: z.string().trim().max(200).default(''),
     modality: z.string().trim().min(1).max(160),
     summaryTitle: z.string().trim().max(220).optional(),
     contractTitle: z.string().trim().max(240).nullable().optional(),
@@ -2052,6 +2096,8 @@ export const DynamicContractDigestSchema = z.object({
     deliverables: z.array(DynamicContractDeliverableSchema).max(80).optional(),
     obligations: z.array(DynamicContractObligationSchema).max(100).optional(),
     penalties: z.array(DynamicContractPenaltySchema).max(80).optional(),
+    amendments: z.array(InstrumentAmendmentSchema).max(60).optional(),
+    extensions: z.array(InstrumentExtensionSchema).max(60).optional(),
     criticalFacts: z.array(DynamicContractFactSchema).max(200),
     extractedDeadlines: z.array(DynamicExtractedDeadlineSchema).max(100).default([]),
     crossCheckFlags: z.array(DynamicCrossCheckFlagSchema).max(100).default([]),
@@ -2138,11 +2184,14 @@ export const KnownComplianceAlertRuleCodeSchema = z.enum([
     'CDV_OBSOLETE_90D',
     'CDV_AGING_61_75D',
     'CDV_AGING_76_90D',
+    'CDV_ACTIVE_ENCUMBRANCE',
     'THIRD_PARTY_TITLE_MISSING',
     'THIRD_PARTY_TITLE_EXPIRED',
+    'RENEWAL_VERIFICATION_REQUIRED',
     'THIRD_PARTY_GRANTOR_CDV_MISMATCH',
     'MISSING_PATENT_PAYER_CLAUSE',
     'INVALID_CHILEAN_RUT_MOD11',
+    'POWER_EXPIRED_90D',
     'CONCESSION_EXPLORATION_ONLY',
     'EFFECTIVE_VALIDITY_TRUNCATED',
     'TEMPORAL_CONFLICT_AMBIGUOUS',
@@ -2220,6 +2269,8 @@ export const StepUpActionTypeSchema = z.enum([
     'PROJECT_MUTATION',
     'PROJECT_ONBOARDING_COMMIT',
     'TENURE_UPSERT',
+    'THIRD_PARTY_RENEWAL_CONFIRM',
+    'TEMPORAL_CONFLICT_RESOLVE',
     'DOCUMENT_COMMIT_HITL',
     'MANAGER_ASSIGN',
     'STAFF_MUTATION',
