@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import type { Response } from 'express';
+import { z } from 'zod';
 import { db } from '../../config/firebase';
 import {
     CommitHitlDocumentPayloadSchema,
@@ -8,12 +9,14 @@ import {
     EnamiPadronStatusSchema,
     ExtractedProjectMediaSchema,
     InstrumentDigestSchema,
+    MiningDocumentCategorySchema,
     RegulatoryStageSchema,
     SernageominMetadataSchema,
     ThirdPartyContractTypeSchema,
     type EnamiPadronDocumentCategory,
     type ExtractedProjectMedia,
     type InstrumentDigest,
+    type MiningDocumentCategory,
     type MiningTenure,
 } from '../../contracts/mining-projects.contracts';
 import { AuditLedger } from '../../core/audit-ledger';
@@ -55,6 +58,13 @@ import {
     selectEligibleCoverMediaUrl,
 } from './project-helpers';
 
+const CommitHitlRoutePayloadSchema = CommitHitlDocumentPayloadSchema.extend({
+    documentCategory: z.union([
+        MiningDocumentCategorySchema,
+        z.literal('ACLARACION_DOCUMENTAL'),
+    ]),
+});
+
 /**
  * Orquestador de `POST /api/b2b/projects/:projectId/documents/commit-hitl`.
  * Pre-valida contratos y reglas legales antes de consumir Step-Up OTP, persiste `legal_documents`,
@@ -66,7 +76,7 @@ export async function executeCommitHitl(req: B2BScopedRequest, res: Response): P
         const ctx = req.b2bContext!;
         const rawBody = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, any>;
         const projectId = String(req.params.projectId || '').trim();
-        const parsed = CommitHitlDocumentPayloadSchema.safeParse(rawBody);
+        const parsed = CommitHitlRoutePayloadSchema.safeParse(rawBody);
         if (!parsed.success) {
             return res.status(400).json({
                 error: 'Payload de confirmación documental inválido.',
@@ -227,8 +237,39 @@ export async function executeCommitHitl(req: B2BScopedRequest, res: Response): P
             }
         }
 
-        const isEnamiCategory = ENAMI_DOC_CATEGORIES.has(payload.documentCategory);
-        const isOfftakeCategory = OFFTAKE_DOC_CATEGORIES.has(payload.documentCategory);
+        const isEnamiCategory =
+            payload.documentCategory !== 'ACLARACION_DOCUMENTAL' &&
+            ENAMI_DOC_CATEGORIES.has(payload.documentCategory as MiningDocumentCategory);
+        const isOfftakeCategory =
+            payload.documentCategory !== 'ACLARACION_DOCUMENTAL' &&
+            OFFTAKE_DOC_CATEGORIES.has(payload.documentCategory as MiningDocumentCategory);
+
+        const rawClarificationBlock =
+            rawBody.clarificationDocument &&
+            typeof rawBody.clarificationDocument === 'object' &&
+            !Array.isArray(rawBody.clarificationDocument)
+                ? (rawBody.clarificationDocument as Record<string, any>)
+                : patchObj.clarificationDocument &&
+                  typeof patchObj.clarificationDocument === 'object' &&
+                  !Array.isArray(patchObj.clarificationDocument)
+                ? (patchObj.clarificationDocument as Record<string, any>)
+                : null;
+
+        const isClarificationDocument =
+            payload.documentCategory === 'ACLARACION_DOCUMENTAL' ||
+            String(payload.slotHint || '').trim().toUpperCase() === 'ACLARACION_DOCUMENTAL' ||
+            String(patchObj.documentCategoryAlias || '').trim().toUpperCase() === 'ACLARACION_DOCUMENTAL' ||
+            Boolean(
+                rawBody.linkedFindingId ||
+                    patchObj.linkedFindingId ||
+                    rawBody.findingId ||
+                    patchObj.findingId ||
+                    rawBody.linkedAlertCode ||
+                    patchObj.linkedAlertCode ||
+                    rawBody.linkedAlertId ||
+                    patchObj.linkedAlertId ||
+                    rawClarificationBlock
+            );
 
         const rawApprovedFacts = (payload.approvedFacts || payload.digest?.criticalFacts || []).filter(
             (f) => f.hitlApproved !== false
@@ -258,7 +299,7 @@ export async function executeCommitHitl(req: B2BScopedRequest, res: Response): P
         );
 
         let preValidatedDigestInput: Record<string, any> | null = null;
-        if (payload.digest || isEnamiCategory || isOfftakeCategory) {
+        if (!isClarificationDocument && (payload.digest || isEnamiCategory || isOfftakeCategory)) {
             const candidateDigestId =
                 payload.digest?.digestId || `dig_${crypto.randomBytes(6).toString('hex')}`;
             const digestPreCheck = DynamicContractDigestSchema.safeParse({
@@ -351,13 +392,204 @@ export async function executeCommitHitl(req: B2BScopedRequest, res: Response): P
 
         const hitlPageCount = extractPositivePageCount(rawBody) ?? extractPositivePageCount(patchObj);
 
+        const effectiveLegalDocCategory = isClarificationDocument
+            ? 'ACLARACION_DOCUMENTAL'
+            : payload.documentCategory;
+        const effectiveSlotHint = isClarificationDocument
+            ? payload.slotHint && String(payload.slotHint).trim().toUpperCase() === 'ACLARACION_DOCUMENTAL'
+                ? 'ACLARACION_DOCUMENTAL'
+                : 'ACLARACION_DOCUMENTAL'
+            : payload.slotHint ?? null;
+
+        const hitlResolvedPillar = resolveCanonicalPillarForExtraction({
+            documentCategory: effectiveLegalDocCategory,
+            slotHint: effectiveSlotHint,
+            documentSubtype: hitlTgrSubtype ?? null,
+        });
+        const canonicalExtractionId = `pext_${hitlResolvedPillar.toLowerCase()}_${payload.casSha256.toLowerCase().slice(0, 16)}`;
+        const priorExtractionSnap = await projectRef
+            .collection('pillar_extractions')
+            .doc(canonicalExtractionId)
+            .get()
+            .catch(() => null);
+        const priorExtractionData = priorExtractionSnap?.exists
+            ? (priorExtractionSnap.data() as Record<string, any>)
+            : null;
+
+        const priorClarBlock =
+            priorExtractionData?.clarificationDocument &&
+            typeof priorExtractionData.clarificationDocument === 'object'
+                ? (priorExtractionData.clarificationDocument as Record<string, any>)
+                : null;
+
+        const resolvedLinkedFindingId = isClarificationDocument
+            ? String(
+                  rawBody.linkedFindingId ??
+                      patchObj.linkedFindingId ??
+                      rawBody.findingId ??
+                      patchObj.findingId ??
+                      rawClarificationBlock?.findingId ??
+                      rawClarificationBlock?.linkedFindingId ??
+                      ''
+              ).trim() || null
+            : null;
+        const resolvedLinkedAlertCode = isClarificationDocument
+            ? String(
+                  rawBody.linkedAlertCode ??
+                      patchObj.linkedAlertCode ??
+                      rawClarificationBlock?.linkedAlertCode ??
+                      ''
+              ).trim() || null
+            : null;
+        const resolvedLinkedAlertId = isClarificationDocument
+            ? String(
+                  rawBody.linkedAlertId ??
+                      patchObj.linkedAlertId ??
+                      rawClarificationBlock?.linkedAlertId ??
+                      ''
+              ).trim() || null
+            : null;
+
+        const resolvedClarDocTitle = isClarificationDocument
+            ? String(
+                  rawClarificationBlock?.documentTitle ??
+                      patchObj.documentTitle ??
+                      rawBody.documentTitle ??
+                      priorClarBlock?.documentTitle ??
+                      payload.originalFilename ??
+                      'Documento Aclaratorio'
+              ).trim()
+            : null;
+        const resolvedClarSummary = isClarificationDocument
+            ? String(
+                  rawClarificationBlock?.extractedSummary ??
+                      rawClarificationBlock?.executiveSummary ??
+                      patchObj.extractedSummary ??
+                      patchObj.executiveSummary ??
+                      rawBody.executiveSummary ??
+                      priorClarBlock?.executiveSummary ??
+                      priorExtractionData?.executiveSummary ??
+                      ''
+              ).trim() || null
+            : null;
+        const resolvedClarVerifiedExpiry = isClarificationDocument
+            ? normalizeIsoDateOnly(
+                  rawClarificationBlock?.verifiedEffectiveExpiryDate ??
+                      patchObj.verifiedEffectiveExpiryDate ??
+                      rawBody.verifiedEffectiveExpiryDate ??
+                      priorClarBlock?.verifiedEffectiveExpiryDate
+              ) ?? null
+            : null;
+        const resolvedClarVerifiedHolder = isClarificationDocument
+            ? String(
+                  rawClarificationBlock?.verifiedGrantorOrHolderName ??
+                      patchObj.verifiedGrantorOrHolderName ??
+                      rawBody.verifiedGrantorOrHolderName ??
+                      priorClarBlock?.verifiedGrantorOrHolderName ??
+                      ''
+              ).trim() || null
+            : null;
+        const resolvedClarRol = isClarificationDocument
+            ? String(
+                  rawClarificationBlock?.rolNacionalMinero ??
+                      patchObj.rolNacionalMinero ??
+                      rawBody.rolNacionalMinero ??
+                      priorClarBlock?.rolNacionalMinero ??
+                      ''
+              ).trim() || null
+            : null;
+        const rawClarSurface = isClarificationDocument
+            ? rawClarificationBlock?.surfaceHa ??
+              patchObj.surfaceHa ??
+              rawBody.surfaceHa ??
+              priorClarBlock?.surfaceHa
+            : null;
+        const resolvedClarSurface =
+            typeof rawClarSurface === 'number' && Number.isFinite(rawClarSurface) && rawClarSurface > 0
+                ? rawClarSurface
+                : null;
+        const rawClarResolutionStatus = isClarificationDocument
+            ? String(
+                  rawClarificationBlock?.resolutionStatus ??
+                      patchObj.resolutionStatus ??
+                      rawBody.resolutionStatus ??
+                      ''
+              )
+                  .trim()
+                  .toUpperCase()
+            : '';
+        const resolvedClarResolutionStatus: 'RESOLVED_BY_DOC' | 'ATTACHED_PENDING_REVIEW' =
+            rawClarResolutionStatus === 'RESOLVED_BY_DOC'
+                ? 'RESOLVED_BY_DOC'
+                : rawClarResolutionStatus === 'ATTACHED_PENDING_REVIEW'
+                ? 'ATTACHED_PENDING_REVIEW'
+                : resolvedClarVerifiedExpiry ||
+                  resolvedClarVerifiedHolder ||
+                  resolvedClarRol ||
+                  resolvedClarSurface !== null
+                ? 'RESOLVED_BY_DOC'
+                : 'ATTACHED_PENDING_REVIEW';
+
+        const persistedClarificationDocument = isClarificationDocument
+            ? {
+                  clarificationId: String(rawClarificationBlock?.clarificationId || docId).trim(),
+                  ...(resolvedLinkedFindingId
+                      ? { findingId: resolvedLinkedFindingId, linkedFindingId: resolvedLinkedFindingId }
+                      : {}),
+                  ...(resolvedLinkedAlertCode ? { linkedAlertCode: resolvedLinkedAlertCode } : {}),
+                  ...(resolvedLinkedAlertId ? { linkedAlertId: resolvedLinkedAlertId } : {}),
+                  casSha256: payload.casSha256,
+                  filename: payload.originalFilename || resolvedClarDocTitle || docId,
+                  originalBytes: payload.originalBytes,
+                  optimizedBytes: payload.optimizedBytes,
+                  savingsPct: payload.savingsPct,
+                  ...(resolvedClarDocTitle ? { documentTitle: resolvedClarDocTitle } : {}),
+                  ...(resolvedClarSummary ? { extractedSummary: resolvedClarSummary } : {}),
+                  ...(resolvedClarVerifiedExpiry !== null
+                      ? { verifiedEffectiveExpiryDate: resolvedClarVerifiedExpiry }
+                      : {}),
+                  ...(resolvedClarVerifiedHolder !== null
+                      ? { verifiedGrantorOrHolderName: resolvedClarVerifiedHolder }
+                      : {}),
+                  ...(resolvedClarRol !== null ? { rolNacionalMinero: resolvedClarRol } : {}),
+                  ...(resolvedClarSurface !== null ? { surfaceHa: resolvedClarSurface } : {}),
+                  resolutionStatus: resolvedClarResolutionStatus,
+                  uploadedAtIso: nowIso,
+              }
+            : null;
+
         const legalDocRecord = {
             documentId: docId,
             projectId,
             tenantId: resourceTenantId,
-            documentCategory: payload.documentCategory,
-            ...(payload.slotHint ? { slotHint: payload.slotHint } : {}),
+            documentCategory: effectiveLegalDocCategory,
+            ...(effectiveSlotHint ? { slotHint: effectiveSlotHint } : {}),
             ...(hitlTgrSubtype ? { documentSubtype: hitlTgrSubtype } : {}),
+            ...(isClarificationDocument && persistedClarificationDocument
+                ? {
+                      clarificationId: persistedClarificationDocument.clarificationId,
+                      ...(resolvedLinkedFindingId
+                          ? {
+                                findingId: resolvedLinkedFindingId,
+                                linkedFindingId: resolvedLinkedFindingId,
+                            }
+                          : {}),
+                      ...(resolvedLinkedAlertCode ? { linkedAlertCode: resolvedLinkedAlertCode } : {}),
+                      ...(resolvedLinkedAlertId ? { linkedAlertId: resolvedLinkedAlertId } : {}),
+                      ...(resolvedClarDocTitle ? { documentTitle: resolvedClarDocTitle } : {}),
+                      ...(resolvedClarSummary ? { extractedSummary: resolvedClarSummary } : {}),
+                      ...(resolvedClarVerifiedExpiry !== null
+                          ? { verifiedEffectiveExpiryDate: resolvedClarVerifiedExpiry }
+                          : {}),
+                      ...(resolvedClarVerifiedHolder !== null
+                          ? { verifiedGrantorOrHolderName: resolvedClarVerifiedHolder }
+                          : {}),
+                      ...(resolvedClarRol !== null ? { rolNacionalMinero: resolvedClarRol } : {}),
+                      ...(resolvedClarSurface !== null ? { surfaceHa: resolvedClarSurface } : {}),
+                      resolutionStatus: resolvedClarResolutionStatus,
+                      clarificationDocument: persistedClarificationDocument,
+                  }
+                : {}),
             accessTier: payload.accessTier,
             casSha256: payload.casSha256,
             downloadUrl: casDownloadUrl,
@@ -544,21 +776,6 @@ export async function executeCommitHitl(req: B2BScopedRequest, res: Response): P
             payload.documentCategory === 'RES_SERNAGEOMIN_DM' ||
             payload.documentCategory === 'RES_SERNAGEOMIN_PM';
 
-        const hitlResolvedPillar = resolveCanonicalPillarForExtraction({
-            documentCategory: payload.documentCategory,
-            slotHint: payload.slotHint ?? null,
-            documentSubtype: hitlTgrSubtype ?? null,
-        });
-        const priorExtractionId = `pext_${hitlResolvedPillar.toLowerCase()}_${payload.casSha256.toLowerCase().slice(0, 16)}`;
-        const priorExtractionSnap = await projectRef
-            .collection('pillar_extractions')
-            .doc(priorExtractionId)
-            .get()
-            .catch(() => null);
-        const priorExtractionData = priorExtractionSnap?.exists
-            ? (priorExtractionSnap.data() as Record<string, any>)
-            : null;
-
         const rawRootExtractedMedia: unknown[] = [
             ...(Array.isArray(rawBody.extractedMedia) ? rawBody.extractedMedia : []),
             ...(Array.isArray(patchObj.extractedMedia) ? patchObj.extractedMedia : []),
@@ -609,7 +826,8 @@ export async function executeCommitHitl(req: B2BScopedRequest, res: Response): P
                 projectData.geoFix === undefined ||
                 String(projectData.locationPrecision || '').toUpperCase() === 'COMMUNE_CENTROID' ||
                 String(projectData.locationPrecision || '').toUpperCase() === 'NONE') &&
-            LOCATION_HINT_DOC_CATEGORIES.has(payload.documentCategory);
+            payload.documentCategory !== 'ACLARACION_DOCUMENTAL' &&
+            LOCATION_HINT_DOC_CATEGORIES.has(payload.documentCategory as MiningDocumentCategory);
         const resolvedHintLocation = canBackfillGeoFromDoc
             ? resolveExactGeoFixFromLocationHints(rawDocLocationHints, projectData.region)
             : null;
@@ -938,12 +1156,12 @@ export async function executeCommitHitl(req: B2BScopedRequest, res: Response): P
                 : {}),
         };
         const hitlPillarExtractionDoc = buildPillarExtractionFirestoreDoc({
-            extractionId: docId,
+            extractionId: canonicalExtractionId,
             tenantId: resourceTenantId,
             projectId,
             pillar: hitlResolvedPillar,
-            documentCategory: payload.documentCategory,
-            slotHint: payload.slotHint ?? priorExtractionData?.slotHint ?? null,
+            documentCategory: effectiveLegalDocCategory,
+            slotHint: effectiveSlotHint ?? priorExtractionData?.slotHint ?? null,
             documentSubtype: hitlTgrSubtype ?? priorExtractionData?.documentSubtype ?? null,
             casSha256: payload.casSha256,
             rawInputSha256: registryEntry?.rawInputSha256 ?? priorExtractionData?.rawInputSha256 ?? null,
@@ -968,15 +1186,12 @@ export async function executeCommitHitl(req: B2BScopedRequest, res: Response): P
                 (typeof rawBody.executiveSummary === 'string' && rawBody.executiveSummary.trim()
                     ? rawBody.executiveSummary.trim()
                     : null) ??
+                resolvedClarSummary ??
                 validatedInstrumentDigest?.executiveSummary ??
                 (typeof patchObj.executiveSummary === 'string' ? patchObj.executiveSummary : null) ??
                 priorExtractionData?.executiveSummary ??
                 null,
-            findings: Array.isArray(rawBody.findings)
-                ? rawBody.findings
-                : Array.isArray(priorExtractionData?.findings)
-                ? priorExtractionData.findings
-                : undefined,
+            findings: Array.isArray(rawBody.findings) ? rawBody.findings : undefined,
             deterministicValidations:
                 rawBody.deterministicValidations && typeof rawBody.deterministicValidations === 'object'
                     ? rawBody.deterministicValidations
@@ -985,8 +1200,11 @@ export async function executeCommitHitl(req: B2BScopedRequest, res: Response): P
                     ? priorExtractionData.deterministicValidations
                     : null,
         });
+        if (persistedClarificationDocument) {
+            hitlPillarExtractionDoc.clarificationDocument = persistedClarificationDocument;
+        }
         batch.set(
-            projectRef.collection('pillar_extractions').doc(docId),
+            projectRef.collection('pillar_extractions').doc(canonicalExtractionId),
             hitlPillarExtractionDoc,
             { merge: false }
         );
@@ -1027,10 +1245,14 @@ export async function executeCommitHitl(req: B2BScopedRequest, res: Response): P
             details: {
                 projectId,
                 documentId: docId,
+                extractionId: canonicalExtractionId,
                 digestId: committedDigestId,
                 tenureId: updatedTenureRecord?.tenureId ?? null,
-                documentCategory: payload.documentCategory,
-                slotHint: payload.slotHint ?? null,
+                documentCategory: effectiveLegalDocCategory,
+                slotHint: effectiveSlotHint ?? null,
+                ...(resolvedLinkedFindingId ? { linkedFindingId: resolvedLinkedFindingId } : {}),
+                ...(resolvedLinkedAlertCode ? { linkedAlertCode: resolvedLinkedAlertCode } : {}),
+                ...(resolvedLinkedAlertId ? { linkedAlertId: resolvedLinkedAlertId } : {}),
                 activateDraft: shouldActivateDraft,
                 casSha256: payload.casSha256,
                 originalBytes: payload.originalBytes,

@@ -7,12 +7,12 @@ import {
     CreateMiningProjectPayloadSchema,
     MiningProjectProfileSchema,
     OfftakeSummarySchema,
+    ResolveTemporalConflictPayloadSchema,
     UpdateMiningProjectPayloadSchema,
     type MiningProjectProfile,
 } from '../../contracts/mining-projects.contracts';
 import { AuditLedger } from '../../core/audit-ledger';
-import { deriveInstrumentExpiryDate } from '../../core/mining/ChileanLegalDateParser';
-import { MiningComplianceAlertsEngine } from '../../core/mining/MiningComplianceAlertsEngine';
+import { ProjectConsolidationEngine } from '../../core/mining/ProjectConsolidationEngine';
 import { StepUpOtpService } from '../../core/security/StepUpOtpService';
 import { extractClientIp, mutationRateLimiter } from '../../middleware/rateLimiter';
 import {
@@ -31,8 +31,269 @@ import {
 import {
     buildInstrumentSummaryFromProject,
     enrichProjectListRecord,
+    normalizeIsoDateOnly,
     selectEligibleCoverMediaUrl,
 } from './project-helpers';
+
+const RESOLVED_ALERT_STATUSES = new Set(['RESOLVED', 'RESOLVED_BY_DOC', 'RESOLVED_AUTO']);
+
+function isResolvedAlertStatus(status: unknown): boolean {
+    return RESOLVED_ALERT_STATUSES.has(String(status || 'OPEN').trim().toUpperCase());
+}
+
+type TemporalConflictDomain = 'SERNAGEOMIN' | 'THIRD_PARTY' | 'ENAMI' | 'OFFTAKE';
+
+const SERNAGEOMIN_TEMPORAL_FIELDS = new Set([
+    'expiryDate',
+    'resolutionDate',
+    'notificationDate',
+    'resolutionNumber',
+    'authorizedMonthlyTpm',
+    'usefulLifeYears',
+    'art21NoticeDate',
+    'closurePlanResolution',
+    'closurePlanResolutionDate',
+    'closurePlanExpiryDate',
+    'closurePlanUsefulLifeYears',
+    'closurePlanType',
+    'closurePlanAuditDueDate',
+    'rcaNumber',
+    'financialGuaranteeExpiryDate',
+    'quinquennialAuditDueDate',
+    'isIndefinite',
+]);
+
+const THIRD_PARTY_TEMPORAL_FIELDS = new Set([
+    'endDate',
+    'contractEndDate',
+    'startDate',
+    'isIndefinite',
+    'renewable',
+    'inscriptionDate',
+    'notificationDate',
+    'notarizationDate',
+    'grantorName',
+    'grantorTaxId',
+    'notaryOrRegistryRef',
+    'repertorioNumber',
+    'relativeTermRule',
+]);
+
+const ENAMI_TEMPORAL_FIELDS = new Set([
+    'expiryDate',
+    'enamiExpiryDate',
+    'effectiveTo',
+    'effectiveFrom',
+    'issueDate',
+    'authorizedMonthlyTms',
+    'padronNumber',
+    'corporateGoodStandingDate',
+    'legalRepPowersExpiryDate',
+    'contractNumber',
+    'renewalRule',
+]);
+
+const OFFTAKE_TEMPORAL_FIELDS = new Set([
+    'expiryDate',
+    'endDate',
+    'contractEndDate',
+    'effectiveTo',
+    'monthlyVolumeLimitTms',
+    'buyerEntityName',
+]);
+
+const TEMPORAL_DATE_LEAF_FIELDS = new Set([
+    'expiryDate',
+    'resolutionDate',
+    'notificationDate',
+    'art21NoticeDate',
+    'closurePlanResolutionDate',
+    'closurePlanExpiryDate',
+    'closurePlanAuditDueDate',
+    'financialGuaranteeExpiryDate',
+    'quinquennialAuditDueDate',
+    'endDate',
+    'contractEndDate',
+    'startDate',
+    'inscriptionDate',
+    'notarizationDate',
+    'enamiExpiryDate',
+    'effectiveTo',
+    'effectiveFrom',
+    'issueDate',
+    'corporateGoodStandingDate',
+    'legalRepPowersExpiryDate',
+]);
+
+const TEMPORAL_NUMERIC_LEAF_FIELDS = new Set([
+    'authorizedMonthlyTpm',
+    'authorizedMonthlyTms',
+    'usefulLifeYears',
+    'closurePlanUsefulLifeYears',
+    'monthlyVolumeLimitTms',
+]);
+
+const TEMPORAL_BOOLEAN_LEAF_FIELDS = new Set(['isIndefinite', 'renewable']);
+
+function resolveTemporalConflictTarget(params: {
+    rawField: string;
+    matchedPillarId?: string | null;
+}): { domain: TemporalConflictDomain; canonicalKey: string; leaf: string } | null {
+    const cleanField = String(params.rawField || '').trim();
+    if (!cleanField) return null;
+    const segments = cleanField.split('.').filter(Boolean);
+    if (segments.some((s) => s === '__proto__' || s === 'prototype' || s === 'constructor')) {
+        return null;
+    }
+
+    const leaf = segments[segments.length - 1] || cleanField;
+    const prefix = segments.length >= 2 ? segments.slice(0, -1).join('.').toLowerCase() : '';
+    const pillarUpper = String(params.matchedPillarId || '').trim().toUpperCase();
+
+    let domain: TemporalConflictDomain | null = null;
+    if (prefix === 'sernageomin' || prefix === 'instrumentdigest') {
+        domain = 'SERNAGEOMIN';
+    } else if (prefix === 'thirdpartycontract' || prefix === 'tenure.thirdpartycontract') {
+        domain = 'THIRD_PARTY';
+    } else if (prefix === 'enamipadron' || prefix === 'enami') {
+        domain = 'ENAMI';
+    } else if (prefix === 'offtake' || prefix === 'digest' || prefix === 'commercialofftake') {
+        domain = 'OFFTAKE';
+    } else if (!prefix) {
+        if (
+            leaf === 'closurePlanExpiryDate' ||
+            leaf === 'closurePlanResolutionDate' ||
+            leaf === 'closurePlanUsefulLifeYears' ||
+            leaf === 'closurePlanResolution' ||
+            leaf === 'resolutionDate' ||
+            leaf === 'resolutionNumber' ||
+            leaf === 'authorizedMonthlyTpm' ||
+            leaf === 'usefulLifeYears' ||
+            leaf === 'art21NoticeDate'
+        ) {
+            domain = 'SERNAGEOMIN';
+        } else if (leaf === 'enamiExpiryDate' || leaf === 'authorizedMonthlyTms' || leaf === 'padronNumber') {
+            domain = 'ENAMI';
+        } else if (
+            pillarUpper === 'P3_THIRD_PARTY' ||
+            ((leaf === 'contractEndDate' || leaf === 'endDate' || leaf === 'isIndefinite') &&
+                pillarUpper !== 'P4_SERNAGEOMIN' &&
+                pillarUpper !== 'P4_INSTRUMENT' &&
+                pillarUpper !== 'P6_ENAMI' &&
+                pillarUpper !== 'P7_COMPRADORES' &&
+                pillarUpper !== 'P7_OFFTAKE')
+        ) {
+            domain = 'THIRD_PARTY';
+        } else if (pillarUpper === 'P6_ENAMI') {
+            domain = 'ENAMI';
+        } else if (pillarUpper === 'P7_COMPRADORES' || pillarUpper === 'P7_OFFTAKE') {
+            domain = 'OFFTAKE';
+        } else {
+            domain = 'SERNAGEOMIN';
+        }
+    }
+
+    if (!domain) return null;
+
+    if (domain === 'SERNAGEOMIN') {
+        if (!SERNAGEOMIN_TEMPORAL_FIELDS.has(leaf)) return null;
+        return { domain, canonicalKey: leaf, leaf };
+    }
+    if (domain === 'THIRD_PARTY') {
+        if (!THIRD_PARTY_TEMPORAL_FIELDS.has(leaf)) return null;
+        return { domain, canonicalKey: leaf === 'contractEndDate' ? 'endDate' : leaf, leaf };
+    }
+    if (domain === 'ENAMI') {
+        if (!ENAMI_TEMPORAL_FIELDS.has(leaf)) return null;
+        return { domain, canonicalKey: leaf === 'enamiExpiryDate' ? 'expiryDate' : leaf, leaf };
+    }
+    if (!OFFTAKE_TEMPORAL_FIELDS.has(leaf)) return null;
+    return { domain, canonicalKey: leaf, leaf };
+}
+
+function coerceTemporalConflictValue(
+    leaf: string,
+    rawChosenValue: string
+): { value: unknown; isIndefiniteWord: boolean; resolvedEndDate?: string | null } {
+    const trimmed = String(rawChosenValue || '').trim();
+    const isIndefiniteWord = /^indefinid[oa]$/i.test(trimmed);
+
+    if (TEMPORAL_BOOLEAN_LEAF_FIELDS.has(leaf)) {
+        if (leaf === 'isIndefinite') {
+            const isoFromDateChoice = normalizeIsoDateOnly(trimmed);
+            if (isoFromDateChoice) {
+                return { value: false, isIndefiniteWord: false, resolvedEndDate: isoFromDateChoice };
+            }
+        }
+        if (/^(?:true|1|si|sí|indefinid[oa])$/i.test(trimmed)) {
+            return { value: true, isIndefiniteWord: leaf === 'isIndefinite' ? true : isIndefiniteWord };
+        }
+        if (/^(?:false|0|no)$/i.test(trimmed)) {
+            return { value: false, isIndefiniteWord: false };
+        }
+        return { value: Boolean(trimmed), isIndefiniteWord };
+    }
+
+    if (TEMPORAL_NUMERIC_LEAF_FIELDS.has(leaf)) {
+        const cleaned = trimmed.replace(/\./g, '').replace(',', '.');
+        const num = Number(cleaned);
+        if (Number.isFinite(num) && num >= 0) {
+            return { value: num, isIndefiniteWord: false };
+        }
+        return { value: trimmed, isIndefiniteWord: false };
+    }
+
+    if (TEMPORAL_DATE_LEAF_FIELDS.has(leaf)) {
+        if (isIndefiniteWord) {
+            return { value: null, isIndefiniteWord: true };
+        }
+        const iso = normalizeIsoDateOnly(trimmed);
+        return { value: iso ?? trimmed, isIndefiniteWord: false };
+    }
+
+    return { value: trimmed, isIndefiniteWord };
+}
+
+function doesTemporalFieldMatch(candidateField: unknown, requestedField: string, leaf: string): boolean {
+    const candClean = String(candidateField || '').trim().toLowerCase();
+    if (!candClean) return false;
+    const reqLower = requestedField.trim().toLowerCase();
+    const leafLower = leaf.trim().toLowerCase();
+    if (candClean === reqLower || candClean === leafLower) return true;
+    const candLeaf = candClean.split('.').pop() || candClean;
+    if (candLeaf === leafLower) return true;
+    if (
+        (leafLower === 'enddate' || leafLower === 'contractenddate') &&
+        (candLeaf === 'enddate' || candLeaf === 'contractenddate')
+    ) {
+        return true;
+    }
+    if (
+        (leafLower === 'expirydate' || leafLower === 'enamiexpirydate') &&
+        (candLeaf === 'expirydate' || candLeaf === 'enamiexpirydate')
+    ) {
+        return true;
+    }
+    return false;
+}
+
+function markTemporalConflictsListResolved(
+    list: unknown,
+    requestedField: string,
+    leaf: string
+): { updated: any[]; changed: boolean } {
+    if (!Array.isArray(list)) return { updated: [], changed: false };
+    let changed = false;
+    const updated = list.map((tc: any) => {
+        if (!tc || typeof tc !== 'object') return tc;
+        if (doesTemporalFieldMatch(tc.field, requestedField, leaf) && tc.status !== 'RESOLVED') {
+            changed = true;
+            return { ...tc, status: 'RESOLVED' };
+        }
+        return tc;
+    });
+    return { updated, changed };
+}
 
 /**
  * Rutas CRUD principales de faenas mineras (`/projects`, `/projects/assigned`,
@@ -123,7 +384,7 @@ export function registerProjectsStaticAndCrudRoutes(router: Router): void {
 
                     const alerts = (alertsSnap?.docs || [])
                         .map((a) => ({ alertId: a.id, ...(a.data() || {}) }))
-                        .filter((a: any) => String(a.status || 'OPEN').toUpperCase() !== 'RESOLVED');
+                        .filter((a: any) => !isResolvedAlertStatus(a.status));
 
                     const tenures = (tenuresSnap?.docs || []).map((t) => {
                         const td = t.data() || {};
@@ -622,7 +883,7 @@ export function registerProjectsStaticAndCrudRoutes(router: Router): void {
                 return res.status(404).json({ error: 'Proyecto minero no encontrado.' });
             }
 
-            let projectData: Record<string, any> = projectSnap.data() || {};
+            const projectData: Record<string, any> = projectSnap.data() || {};
             if (String(projectData.tenantId || '') !== ctx.tenantId && !ctx.isSuperAdmin && !ctx.isDevRoot) {
                 return res.status(403).json({ error: 'Acceso denegado a proyecto de otra cuenta.' });
             }
@@ -632,75 +893,6 @@ export function registerProjectsStaticAndCrudRoutes(router: Router): void {
                     error: 'Acceso denegado: la faena no está asignada a este usuario.',
                     code: 'PROJECT_ACCESS_DENIED',
                 });
-            }
-
-            const instrumentSummaryCheck = buildInstrumentSummaryFromProject(projectData);
-            const derivedExpiryCheck = deriveInstrumentExpiryDate({
-                explicitExpiryDate:
-                    projectData.instrumentDigest?.expiryDate ||
-                    projectData.sernageomin?.expiryDate ||
-                    null,
-                resolutionDate:
-                    projectData.instrumentDigest?.resolutionDate ||
-                    projectData.sernageomin?.resolutionDate ||
-                    null,
-                notificationDate:
-                    projectData.instrumentDigest?.art21NoticeDate ||
-                    projectData.sernageomin?.art21NoticeDate ||
-                    null,
-                usefulLifeYears: projectData.instrumentDigest?.usefulLifeYears ?? null,
-            });
-            const needsV3Reconcile =
-                (instrumentSummaryCheck.isExpired &&
-                    projectData.operationalEligibility !== 'BLOCKED_LEGAL') ||
-                (instrumentSummaryCheck.instrumentCategory !== 'PROYECTO_DISENO' &&
-                    !projectData.instrumentDigest?.expiryDate &&
-                    Boolean(instrumentSummaryCheck.expiryDate)) ||
-                (instrumentSummaryCheck.instrumentCategory !== 'PROYECTO_DISENO' &&
-                    !projectData.instrumentDigest?.expiryDate &&
-                    !projectData.sernageomin?.expiryDate &&
-                    projectData.operationalEligibility === 'ELIGIBLE');
-
-            if (needsV3Reconcile) {
-                const patchData: Record<string, any> = {
-                    instrumentSummary: instrumentSummaryCheck,
-                };
-                if (derivedExpiryCheck.expiryDate) {
-                    if (projectData.instrumentDigest && !projectData.instrumentDigest.expiryDate) {
-                        patchData.instrumentDigest = {
-                            ...projectData.instrumentDigest,
-                            expiryDate: derivedExpiryCheck.expiryDate,
-                            expiryBasis:
-                                projectData.instrumentDigest.expiryBasis ||
-                                derivedExpiryCheck.expiryBasis,
-                        };
-                    }
-                    if (projectData.sernageomin && !projectData.sernageomin.expiryDate) {
-                        patchData.sernageomin = {
-                            ...projectData.sernageomin,
-                            expiryDate: derivedExpiryCheck.expiryDate,
-                        };
-                    }
-                    patchData.effectiveLegalExpiryDate = computeEffectiveLegalExpiryDate(
-                        projectData.effectiveLegalExpiryDate ?? null,
-                        derivedExpiryCheck.expiryDate
-                    );
-                }
-                if (instrumentSummaryCheck.isExpired) {
-                    patchData.operationalEligibility = 'BLOCKED_LEGAL';
-                }
-
-                await projectRef.set(patchData, { merge: true }).catch(() => null);
-                await MiningComplianceAlertsEngine.reconcileProjectAlerts(
-                    db,
-                    String(projectData.tenantId || ctx.tenantId),
-                    projectId
-                ).catch(() => null);
-
-                const refreshedSnap = await projectRef.get().catch(() => null);
-                if (refreshedSnap?.exists) {
-                    projectData = refreshedSnap.data() || projectData;
-                }
             }
 
             const [
@@ -740,7 +932,9 @@ export function registerProjectsStaticAndCrudRoutes(router: Router): void {
             const offtakeDigests = digestsSnap
                 ? digestsSnap.docs.map((d) => ({ digestId: d.id, ...(d.data() || {}) }))
                 : [];
-            const complianceAlerts = alertsSnap.docs.map((d) => ({ alertId: d.id, ...(d.data() || {}) }));
+            const complianceAlerts = alertsSnap.docs
+                .map((d) => ({ alertId: d.id, ...(d.data() || {}) }))
+                .filter((a: any) => !isResolvedAlertStatus(a.status));
             const managerAssignments = assignmentsSnap.docs
                 .map((d) => ({ assignmentId: d.id, ...(d.data() || {}) }))
                 .sort((a: any, b: any) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
@@ -875,9 +1069,21 @@ export function registerProjectsStaticAndCrudRoutes(router: Router): void {
                 }
 
                 const tenuresSnap = await projectRef.collection('mining_tenures').limit(100).get();
+                const resolvedInstrumentExpiry =
+                    mergedSernageomin.expiryDate ??
+                    (payload.instrumentDigest !== undefined
+                        ? payload.instrumentDigest?.expiryDate
+                        : existing.instrumentDigest?.expiryDate) ??
+                    null;
+                const resolvedClosurePlanExpiry =
+                    mergedSernageomin.closurePlanExpiryDate ??
+                    (payload.instrumentDigest !== undefined
+                        ? payload.instrumentDigest?.closurePlanExpiryDate
+                        : existing.instrumentDigest?.closurePlanExpiryDate) ??
+                    null;
                 let effectiveLegalExpiryDate = computeEffectiveLegalExpiryDate(
-                    mergedSernageomin.expiryDate ?? null,
-                    null
+                    resolvedInstrumentExpiry,
+                    resolvedClosurePlanExpiry
                 );
                 for (const tDoc of tenuresSnap.docs) {
                     const endDate = tDoc.data()?.thirdPartyContract?.endDate ?? null;
@@ -920,7 +1126,7 @@ export function registerProjectsStaticAndCrudRoutes(router: Router): void {
                     updatedAt: nowIso,
                 };
                 updatedProject.instrumentSummary = buildInstrumentSummaryFromProject(updatedProject);
-                if ((req.body as Record<string, any>)?.activateDraft === true) {
+                if (payload.activateDraft === true) {
                     updatedProject.lifecycleState = 'ACTIVE';
                 }
                 const patchHasExactCoords = Boolean(
@@ -966,14 +1172,29 @@ export function registerProjectsStaticAndCrudRoutes(router: Router): void {
 
                 await projectRef.set(updatedProject, { merge: true });
 
-                const alertsResult = await MiningComplianceAlertsEngine.reconcileProjectAlerts(
+                const consolidated = await ProjectConsolidationEngine.consolidateProject(
                     db,
                     resourceTenantId,
-                    projectId
+                    projectId,
+                    payload.geoFix ? { preserveManualGeoFix: true } : undefined
                 ).catch(() => null);
-                if (alertsResult?.alertsSummary) {
-                    updatedProject.alertsSummary = alertsResult.alertsSummary;
-                }
+
+                const freshProjectSnap = await projectRef.get().catch(() => null);
+                const finalProjectData: Record<string, any> = freshProjectSnap?.exists
+                    ? freshProjectSnap.data() || updatedProject
+                    : {
+                          ...updatedProject,
+                          ...(consolidated?.projectPatch || {}),
+                      };
+                const resolvedAlertsSummary =
+                    consolidated?.reconciliation?.alertsSummary ??
+                    consolidated?.alertEval?.alertsSummary ??
+                    finalProjectData.alertsSummary ??
+                    null;
+                const resolvedEffectiveExpiry =
+                    consolidated?.effectiveLegalExpiryDate ??
+                    finalProjectData.effectiveLegalExpiryDate ??
+                    effectiveLegalExpiryDate;
 
                 await AuditLedger.record({
                     tenantId: resourceTenantId,
@@ -984,9 +1205,10 @@ export function registerProjectsStaticAndCrudRoutes(router: Router): void {
                     targetEntity: `project_profiles/${projectId}`,
                     details: {
                         projectId,
-                        regulatoryStage: updatedProject.regulatoryStage,
-                        operationalStatus: updatedProject.operationalStatus,
-                        effectiveLegalExpiryDate,
+                        regulatoryStage: finalProjectData.regulatoryStage ?? updatedProject.regulatoryStage,
+                        operationalStatus: finalProjectData.operationalStatus ?? updatedProject.operationalStatus,
+                        effectiveLegalExpiryDate: resolvedEffectiveExpiry,
+                        activateDraft: payload.activateDraft === true,
                         stepUpChallengeId: stepUpRes.stepUpChallengeId,
                         channel: 'WEB',
                     },
@@ -995,12 +1217,575 @@ export function registerProjectsStaticAndCrudRoutes(router: Router): void {
 
                 return res.status(200).json({
                     success: true,
-                    project: enrichProjectListRecord(updatedProject),
-                    alertsSummary: alertsResult?.alertsSummary ?? updatedProject.alertsSummary ?? null,
+                    project: enrichProjectListRecord({ projectId, ...finalProjectData }),
+                    alertsSummary: resolvedAlertsSummary,
+                    ...(consolidated?.findings ? { findings: consolidated.findings } : {}),
+                    ...(consolidated?.findingsSummary ? { findingsSummary: consolidated.findingsSummary } : {}),
+                    ...(consolidated?.realEligibility ? { realEligibility: consolidated.realEligibility } : {}),
                     stepUpChallengeId: stepUpRes.stepUpChallengeId,
                 });
             } catch (err: any) {
                 return res.status(500).json({ error: err?.message || 'Error actualizando proyecto minero.' });
+            }
+        }
+    );
+
+    /**
+     * POST /api/b2b/projects/:projectId/findings/:findingId/resolve-temporal-conflict
+     * Resuelve persistentemente un conflicto temporal ambiguo (`TEMPORAL_CONFLICT_AMBIGUOUS`)
+     * tras confirmación HITL (`ACTUALIZAR`) y verificación Step-Up OTP por correo (`TEMPORAL_CONFLICT_RESOLVE`).
+     */
+    router.post(
+        '/projects/:projectId/findings/:findingId/resolve-temporal-conflict',
+        requireContractualAdmin,
+        mutationRateLimiter,
+        async (req: B2BScopedRequest, res: Response) => {
+            try {
+                const ctx = req.b2bContext!;
+                const projectId = String(req.params.projectId || '').trim();
+                const paramFindingId = String(req.params.findingId || '').trim();
+                if (!projectId || !paramFindingId) {
+                    return res.status(400).json({ error: 'projectId y findingId son requeridos.' });
+                }
+
+                const projectRef = db.collection('project_profiles').doc(projectId);
+                const projectSnap = await projectRef.get();
+                if (!projectSnap.exists) {
+                    return res.status(404).json({ error: 'Proyecto minero no encontrado.' });
+                }
+                const projectData = projectSnap.data() || {};
+                const resourceTenantId = String(projectData.tenantId || '').trim() || ctx.tenantId;
+                if (resourceTenantId !== ctx.tenantId && !ctx.isSuperAdmin && !ctx.isDevRoot) {
+                    return res.status(403).json({ error: 'Acceso denegado.' });
+                }
+
+                const rawBody =
+                    req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+                        ? (req.body as Record<string, any>)
+                        : {};
+                const parsed = ResolveTemporalConflictPayloadSchema.safeParse({
+                    ...rawBody,
+                    findingId: rawBody.findingId || paramFindingId,
+                });
+                if (!parsed.success) {
+                    return res.status(400).json({
+                        error: 'Payload de resolución de conflicto temporal inválido.',
+                        code: 'INVALID_TEMPORAL_CONFLICT_PAYLOAD',
+                        details: parsed.error.format(),
+                    });
+                }
+
+                const { findingId, field, chosenValue, sourcePage, casSha256, stepUpProof } = parsed.data;
+                if (findingId !== paramFindingId) {
+                    return res.status(400).json({
+                        error: 'El findingId de la ruta no coincide con el payload.',
+                        code: 'FINDING_ID_MISMATCH',
+                    });
+                }
+
+                const [pillarExtractionsSnap, tenuresSnap, digestsSnap, alertsSnap] = await Promise.all([
+                    projectRef.collection('pillar_extractions').get().catch(() => ({ docs: [] })),
+                    projectRef.collection('mining_tenures').get().catch(() => ({ docs: [] })),
+                    projectRef.collection('commercial_offtake_digests').get().catch(() => ({ docs: [] })),
+                    projectRef.collection('compliance_alerts').get().catch(() => ({ docs: [] })),
+                ]);
+
+                // Identificar el pilar de origen del finding antes de validar el destino
+                let matchedPillarId: string | null = null;
+                if (Array.isArray(projectData.findings)) {
+                    const hit = projectData.findings.find(
+                        (f: any) => f && String(f.findingId || '').trim() === findingId
+                    );
+                    if (hit?.pillarId) matchedPillarId = String(hit.pillarId);
+                }
+                if (!matchedPillarId) {
+                    for (const peDoc of pillarExtractionsSnap.docs || []) {
+                        const peData = peDoc.data() || {};
+                        const hit = Array.isArray(peData.findings)
+                            ? peData.findings.find(
+                                  (f: any) => f && String(f.findingId || '').trim() === findingId
+                              )
+                            : null;
+                        if (hit?.pillarId) {
+                            matchedPillarId = String(hit.pillarId);
+                            break;
+                        }
+                        if (hit && peData.pillar) {
+                            matchedPillarId = String(peData.pillar);
+                            break;
+                        }
+                    }
+                }
+
+                const target = resolveTemporalConflictTarget({
+                    rawField: field,
+                    matchedPillarId,
+                });
+                if (!target) {
+                    return res.status(400).json({
+                        error: 'El campo indicado no es elegible para resolución de conflicto temporal.',
+                        code: 'UNSUPPORTED_TEMPORAL_CONFLICT_FIELD',
+                    });
+                }
+
+                const hashCheck = computeCanonicalRequestStepUpHash(req);
+                if (!hashCheck.ok) {
+                    return res.status(hashCheck.status).json({
+                        error: hashCheck.error,
+                        code: hashCheck.errorCode,
+                    });
+                }
+
+                const stepUpRes = await StepUpOtpService.verifyStepUpProof({
+                    stepUpProof,
+                    uid: ctx.uid,
+                    email: ctx.email,
+                    tenantId: ctx.tenantId,
+                    actionType: 'TEMPORAL_CONFLICT_RESOLVE',
+                    payloadHash: hashCheck.payloadHash,
+                    ipAddress: extractClientIp(req),
+                    channel: 'WEB',
+                });
+                if (!stepUpRes.ok) {
+                    return res.status(stepUpRes.status).json({
+                        error: stepUpRes.error,
+                        code: stepUpRes.errorCode,
+                    });
+                }
+
+                const nowIso = new Date().toISOString();
+                const {
+                    value: coercedValue,
+                    isIndefiniteWord,
+                    resolvedEndDate,
+                } = coerceTemporalConflictValue(target.leaf, chosenValue);
+
+                const applyValueToObj = (
+                    obj: Record<string, any>,
+                    key: string,
+                    domain: TemporalConflictDomain
+                ): Record<string, any> => {
+                    const next = { ...obj, [key]: coercedValue };
+                    if (domain === 'SERNAGEOMIN') {
+                        if (key === 'expiryDate') {
+                            if (isIndefiniteWord) {
+                                next.expiryDate = null;
+                                next.isIndefinite = true;
+                            } else if (typeof coercedValue === 'string' && coercedValue) {
+                                next.isIndefinite = false;
+                                if ('expiryBasis' in next || 'instrumentCategory' in next) {
+                                    next.expiryBasis = 'EXPLICIT_DATE';
+                                }
+                            }
+                        } else if (key === 'isIndefinite') {
+                            if (coercedValue === true) {
+                                next.expiryDate = null;
+                            } else if (resolvedEndDate) {
+                                next.expiryDate = resolvedEndDate;
+                                if ('expiryBasis' in next || 'instrumentCategory' in next) {
+                                    next.expiryBasis = 'EXPLICIT_DATE';
+                                }
+                            }
+                        }
+                    } else if (domain === 'THIRD_PARTY') {
+                        if (key === 'endDate') {
+                            if (isIndefiniteWord) {
+                                next.endDate = null;
+                                next.isIndefinite = true;
+                            } else if (typeof coercedValue === 'string' && coercedValue) {
+                                next.isIndefinite = false;
+                            }
+                        } else if (key === 'isIndefinite') {
+                            if (coercedValue === true) {
+                                next.endDate = null;
+                            } else if (resolvedEndDate) {
+                                next.endDate = resolvedEndDate;
+                            }
+                        }
+                    } else if (domain === 'ENAMI') {
+                        if (key === 'effectiveTo' && typeof coercedValue === 'string' && coercedValue) {
+                            next.expiryDate = coercedValue;
+                        }
+                    }
+                    return next;
+                };
+
+                const batch = db.batch();
+                const projectPatch: Record<string, any> = { updatedAt: nowIso };
+
+                // 1) Aplicar valor elegido al destino principal + marcar temporalConflicts en `instrumentDigest` / `thirdPartyContract`
+                if (target.domain === 'SERNAGEOMIN') {
+                    const nextSern = applyValueToObj(
+                        projectData.sernageomin && typeof projectData.sernageomin === 'object'
+                            ? projectData.sernageomin
+                            : {},
+                        target.canonicalKey,
+                        'SERNAGEOMIN'
+                    );
+                    projectPatch.sernageomin = nextSern;
+
+                    if (projectData.instrumentDigest && typeof projectData.instrumentDigest === 'object') {
+                        let nextDigest = applyValueToObj(
+                            projectData.instrumentDigest,
+                            target.canonicalKey,
+                            'SERNAGEOMIN'
+                        );
+                        const tcRes = markTemporalConflictsListResolved(
+                            nextDigest.temporalConflicts,
+                            field,
+                            target.leaf
+                        );
+                        if (tcRes.changed) {
+                            nextDigest = { ...nextDigest, temporalConflicts: tcRes.updated };
+                        }
+                        projectPatch.instrumentDigest = nextDigest;
+                    }
+                } else if (target.domain === 'THIRD_PARTY') {
+                    const targetTenureDoc =
+                        (tenuresSnap.docs || []).find((d: any) => d.data()?.thirdPartyContract) ||
+                        (tenuresSnap.docs || [])[0];
+                    if (targetTenureDoc) {
+                        const td = targetTenureDoc.data() || {};
+                        const prevContract =
+                            td.thirdPartyContract && typeof td.thirdPartyContract === 'object'
+                                ? td.thirdPartyContract
+                                : {};
+                        let nextContract = applyValueToObj(
+                            prevContract,
+                            target.canonicalKey,
+                            'THIRD_PARTY'
+                        );
+                        const tcRes = markTemporalConflictsListResolved(
+                            nextContract.temporalConflicts,
+                            field,
+                            target.leaf
+                        );
+                        if (tcRes.changed) {
+                            nextContract = { ...nextContract, temporalConflicts: tcRes.updated };
+                        }
+                        batch.set(
+                            projectRef.collection('mining_tenures').doc(targetTenureDoc.id),
+                            {
+                                thirdPartyContract: nextContract,
+                                updatedAt: nowIso,
+                            },
+                            { merge: true }
+                        );
+                    }
+                } else if (target.domain === 'ENAMI') {
+                    const nextEnami = applyValueToObj(
+                        projectData.enamiPadron && typeof projectData.enamiPadron === 'object'
+                            ? projectData.enamiPadron
+                            : {},
+                        target.canonicalKey,
+                        'ENAMI'
+                    );
+                    projectPatch.enamiPadron = nextEnami;
+                } else if (target.domain === 'OFFTAKE') {
+                    const cleanTargetSha = String(casSha256 || '').trim().toLowerCase();
+                    for (const dDoc of digestsSnap.docs || []) {
+                        const dd = dDoc.data() || {};
+                        const shaMatches =
+                            cleanTargetSha &&
+                            String(dd.casSha256 || '').trim().toLowerCase() === cleanTargetSha;
+                        const tcRes = markTemporalConflictsListResolved(
+                            dd.temporalConflicts,
+                            field,
+                            target.leaf
+                        );
+                        if (!shaMatches && !tcRes.changed && (digestsSnap.docs || []).length > 1) {
+                            continue;
+                        }
+                        const digestPatch: Record<string, any> = { updatedAt: nowIso };
+                        if (tcRes.changed) {
+                            digestPatch.temporalConflicts = tcRes.updated;
+                        }
+                        if (
+                            target.leaf === 'expiryDate' ||
+                            target.leaf === 'endDate' ||
+                            target.leaf === 'contractEndDate' ||
+                            target.leaf === 'effectiveTo'
+                        ) {
+                            digestPatch.effectiveDates = {
+                                ...(dd.effectiveDates && typeof dd.effectiveDates === 'object'
+                                    ? dd.effectiveDates
+                                    : {}),
+                                endsAt: typeof coercedValue === 'string' ? coercedValue : null,
+                            };
+                        } else if (target.leaf === 'monthlyVolumeLimitTms' && typeof coercedValue === 'number') {
+                            digestPatch.monthlyVolumeLimitTms = coercedValue;
+                        } else if (target.leaf === 'buyerEntityName' && typeof coercedValue === 'string') {
+                            digestPatch.buyerEntityName = coercedValue;
+                        }
+                        batch.set(
+                            projectRef.collection('commercial_offtake_digests').doc(dDoc.id),
+                            digestPatch,
+                            { merge: true }
+                        );
+                    }
+                }
+
+                // También marcar resuelto cualquier conflicto en `instrumentDigest.temporalConflicts` si aún estaba abierto
+                if (
+                    !projectPatch.instrumentDigest &&
+                    projectData.instrumentDigest &&
+                    typeof projectData.instrumentDigest === 'object'
+                ) {
+                    const tcRes = markTemporalConflictsListResolved(
+                        projectData.instrumentDigest.temporalConflicts,
+                        field,
+                        target.leaf
+                    );
+                    if (tcRes.changed) {
+                        projectPatch.instrumentDigest = {
+                            ...projectData.instrumentDigest,
+                            temporalConflicts: tcRes.updated,
+                        };
+                    }
+                }
+
+                // 2) Marcar hallazgo en `project_profiles.findings` como `RESOLVED_BY_DOC`
+                if (Array.isArray(projectData.findings)) {
+                    let findingsChanged = false;
+                    const updatedProjectFindings = projectData.findings.map((f: any) => {
+                        if (!f || typeof f !== 'object') return f;
+                        const matchesId = String(f.findingId || '').trim() === findingId;
+                        const matchesConflict =
+                            String(f.ruleCode || '').trim().toUpperCase() ===
+                                'TEMPORAL_CONFLICT_AMBIGUOUS' &&
+                            doesTemporalFieldMatch(f.field, field, target.leaf);
+                        if ((matchesId || matchesConflict) && f.status !== 'RESOLVED_BY_DOC') {
+                            findingsChanged = true;
+                            return { ...f, status: 'RESOLVED_BY_DOC' };
+                        }
+                        return f;
+                    });
+                    if (findingsChanged) {
+                        projectPatch.findings = updatedProjectFindings;
+                    }
+                }
+
+                batch.set(projectRef, projectPatch, { merge: true });
+
+                // 3) Sincronizar `pillar_extractions`: marcar `temporalConflicts` = RESOLVED, `findings` = RESOLVED_BY_DOC y aplicar `chosenValue` para que P8 no revierta el valor
+                for (const peDoc of pillarExtractionsSnap.docs || []) {
+                    const peData = peDoc.data() || {};
+                    const pePillar = String(peData.pillar || '').trim().toUpperCase();
+                    const pePatch: Record<string, any> = {};
+                    let peChanged = false;
+
+                    const rootTc = markTemporalConflictsListResolved(
+                        peData.temporalConflicts,
+                        field,
+                        target.leaf
+                    );
+                    if (rootTc.changed) {
+                        pePatch.temporalConflicts = rootTc.updated;
+                        peChanged = true;
+                    }
+
+                    if (Array.isArray(peData.findings)) {
+                        let peFindingsChanged = false;
+                        const nextPeFindings = peData.findings.map((f: any) => {
+                            if (!f || typeof f !== 'object') return f;
+                            const matchesId = String(f.findingId || '').trim() === findingId;
+                            const matchesConflict =
+                                String(f.ruleCode || '').trim().toUpperCase() ===
+                                    'TEMPORAL_CONFLICT_AMBIGUOUS' &&
+                                doesTemporalFieldMatch(f.field, field, target.leaf);
+                            if ((matchesId || matchesConflict) && f.status !== 'RESOLVED_BY_DOC') {
+                                peFindingsChanged = true;
+                                return { ...f, status: 'RESOLVED_BY_DOC' };
+                            }
+                            return f;
+                        });
+                        if (peFindingsChanged) {
+                            pePatch.findings = nextPeFindings;
+                            peChanged = true;
+                        }
+                    }
+
+                    const sp =
+                        peData.structuredProposal && typeof peData.structuredProposal === 'object'
+                            ? { ...peData.structuredProposal }
+                            : null;
+                    let spChanged = false;
+
+                    if (
+                        target.domain === 'SERNAGEOMIN' &&
+                        (pePillar === 'P4_INSTRUMENT' || pePillar === 'P4_SERNAGEOMIN' || peData.instrumentDigest)
+                    ) {
+                        if (peData.instrumentDigest && typeof peData.instrumentDigest === 'object') {
+                            let nextPeDigest = applyValueToObj(
+                                peData.instrumentDigest,
+                                target.canonicalKey,
+                                'SERNAGEOMIN'
+                            );
+                            const digTc = markTemporalConflictsListResolved(
+                                nextPeDigest.temporalConflicts,
+                                field,
+                                target.leaf
+                            );
+                            if (digTc.changed) {
+                                nextPeDigest = { ...nextPeDigest, temporalConflicts: digTc.updated };
+                            }
+                            pePatch.instrumentDigest = nextPeDigest;
+                            peChanged = true;
+                        }
+                        if (sp?.sernageomin && typeof sp.sernageomin === 'object') {
+                            sp.sernageomin = applyValueToObj(
+                                sp.sernageomin,
+                                target.canonicalKey,
+                                'SERNAGEOMIN'
+                            );
+                            spChanged = true;
+                        }
+                    } else if (
+                        target.domain === 'THIRD_PARTY' &&
+                        (pePillar === 'P3_THIRD_PARTY' ||
+                            sp?.thirdPartyContract ||
+                            peData.thirdPartyContract)
+                    ) {
+                        if (sp?.thirdPartyContract && typeof sp.thirdPartyContract === 'object') {
+                            let nextSpTp = applyValueToObj(
+                                sp.thirdPartyContract,
+                                target.canonicalKey,
+                                'THIRD_PARTY'
+                            );
+                            const tpTc = markTemporalConflictsListResolved(
+                                nextSpTp.temporalConflicts,
+                                field,
+                                target.leaf
+                            );
+                            if (tpTc.changed) {
+                                nextSpTp = { ...nextSpTp, temporalConflicts: tpTc.updated };
+                            }
+                            sp.thirdPartyContract = nextSpTp;
+                            spChanged = true;
+                        }
+                        if (peData.thirdPartyContract && typeof peData.thirdPartyContract === 'object') {
+                            let nextRootTp = applyValueToObj(
+                                peData.thirdPartyContract,
+                                target.canonicalKey,
+                                'THIRD_PARTY'
+                            );
+                            const tpTc = markTemporalConflictsListResolved(
+                                nextRootTp.temporalConflicts,
+                                field,
+                                target.leaf
+                            );
+                            if (tpTc.changed) {
+                                nextRootTp = { ...nextRootTp, temporalConflicts: tpTc.updated };
+                            }
+                            pePatch.thirdPartyContract = nextRootTp;
+                            peChanged = true;
+                        }
+                    } else if (
+                        target.domain === 'ENAMI' &&
+                        (pePillar === 'P6_ENAMI' || sp?.enamiPadron)
+                    ) {
+                        if (sp?.enamiPadron && typeof sp.enamiPadron === 'object') {
+                            sp.enamiPadron = applyValueToObj(
+                                sp.enamiPadron,
+                                target.canonicalKey,
+                                'ENAMI'
+                            );
+                            spChanged = true;
+                        }
+                    }
+
+                    if (spChanged && sp) {
+                        pePatch.structuredProposal = sp;
+                        peChanged = true;
+                    }
+                    if (peChanged) {
+                        pePatch.updatedAt = nowIso;
+                        batch.set(
+                            projectRef.collection('pillar_extractions').doc(peDoc.id),
+                            pePatch,
+                            { merge: true }
+                        );
+                    }
+                }
+
+                // 4) Marcar alertas existentes en `compliance_alerts` que correspondan al hallazgo como `RESOLVED_BY_DOC`
+                for (const aDoc of alertsSnap.docs || []) {
+                    const ad = aDoc.data() || {};
+                    const matchesId =
+                        aDoc.id === findingId || String(ad.findingId || '').trim() === findingId;
+                    const matchesConflict =
+                        String(ad.ruleCode || '').trim().toUpperCase() ===
+                            'TEMPORAL_CONFLICT_AMBIGUOUS' &&
+                        doesTemporalFieldMatch(ad.field, field, target.leaf);
+                    if ((matchesId || matchesConflict) && !isResolvedAlertStatus(ad.status)) {
+                        batch.set(
+                            projectRef.collection('compliance_alerts').doc(aDoc.id),
+                            {
+                                status: 'RESOLVED_BY_DOC',
+                                resolvedAt: nowIso,
+                                updatedAt: nowIso,
+                            },
+                            { merge: true }
+                        );
+                    }
+                }
+
+                await batch.commit();
+
+                await AuditLedger.record({
+                    tenantId: resourceTenantId,
+                    actorUid: ctx.uid,
+                    actorEmail: ctx.email,
+                    action: 'B2B_TEMPORAL_CONFLICT_RESOLVED',
+                    module: 'b2b-core',
+                    targetEntity: `project_profiles/${projectId}/findings/${findingId}`,
+                    details: {
+                        projectId,
+                        findingId,
+                        field,
+                        resolvedDomain: target.domain,
+                        resolvedFieldKey: target.canonicalKey,
+                        chosenValue: coercedValue,
+                        sourcePage: sourcePage ?? null,
+                        casSha256: casSha256 ?? null,
+                        confirmationKeyword: 'ACTUALIZAR',
+                        stepUpChallengeId: stepUpRes.stepUpChallengeId,
+                        channel: 'WEB',
+                    },
+                    ipAddress: extractClientIp(req),
+                });
+
+                const consolidated = await ProjectConsolidationEngine.consolidateProject(
+                    db,
+                    resourceTenantId,
+                    projectId
+                );
+
+                const [freshProjectSnap, freshAlertsSnap] = await Promise.all([
+                    projectRef.get(),
+                    projectRef.collection('compliance_alerts').limit(100).get().catch(() => ({ docs: [] })),
+                ]);
+
+                const freshProject = enrichProjectListRecord({
+                    projectId,
+                    ...(freshProjectSnap.data() || projectData),
+                });
+                const complianceAlerts = (freshAlertsSnap.docs || [])
+                    .map((d: any) => ({ alertId: d.id, ...(d.data() || {}) }))
+                    .filter((a: any) => !isResolvedAlertStatus(a.status));
+                const findings = consolidated.findings ?? freshProject.findings ?? [];
+
+                return res.status(200).json({
+                    success: true,
+                    project: freshProject,
+                    findings,
+                    complianceAlerts,
+                    stepUpChallengeId: stepUpRes.stepUpChallengeId,
+                });
+            } catch (err: any) {
+                return res.status(500).json({
+                    error: err?.message || 'Error resolviendo conflicto temporal del expediente.',
+                });
             }
         }
     );

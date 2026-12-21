@@ -11,11 +11,14 @@ import {
 import { AuditLedger } from '../../core/audit-ledger';
 import { SiteGeoIntelligenceService } from '../../core/geo/SiteGeoIntelligenceService';
 import { CasStorageService } from '../../core/media/CasStorageService';
-import { MiningComplianceAlertsEngine } from '../../core/mining/MiningComplianceAlertsEngine';
 import { MiningLegalDocumentExtractorService } from '../../core/mining/MiningLegalDocumentExtractorService';
 import { ProjectConsolidationEngine } from '../../core/mining/ProjectConsolidationEngine';
 import { aiRateLimiter, extractClientIp } from '../../middleware/rateLimiter';
-import { ENAMI_DOC_CATEGORIES } from './offtake-geo-helpers';
+import {
+    ENAMI_DOC_CATEGORIES,
+    sanitizePayloadForOperations,
+    segregateOfftakeFacts,
+} from './offtake-geo-helpers';
 import {
     requireContractualAdmin,
     sendSafePdfExtractionError,
@@ -75,6 +78,9 @@ export function registerReprocessCasRoute(router: Router): void {
                 interface ReprocessCandidate {
                     docId?: string;
                     fromLegalDocuments?: boolean;
+                    legalDocId?: string;
+                    fromOfftakeDigests?: boolean;
+                    offtakeDigestId?: string;
                     pillar: string;
                     documentCategory: MiningDocumentCategory | 'ACLARACION_DOCUMENTAL';
                     slotHint?: DocumentSlotHint;
@@ -85,6 +91,11 @@ export function registerReprocessCasRoute(router: Router): void {
                     optimizedBytes?: number;
                     savingsPct?: number;
                     accessTier?: 'CONTRACTUAL_PRIVATE' | 'PROJECT_SCOPED' | 'TENANT_OPERATIONAL';
+                }
+
+                const offtakeDigestById = new Map<string, Record<string, any>>();
+                for (const digSnap of offtakeSnap.docs || []) {
+                    offtakeDigestById.set(digSnap.id, digSnap.data() || {});
                 }
 
                 const candidatesByKey = new Map<string, ReprocessCandidate>();
@@ -99,6 +110,10 @@ export function registerReprocessCasRoute(router: Router): void {
                         candidatesByKey.set(key, {
                             ...prev,
                             docId: prev.docId || cand.docId,
+                            fromLegalDocuments: Boolean(prev.fromLegalDocuments || cand.fromLegalDocuments),
+                            legalDocId: prev.legalDocId || cand.legalDocId,
+                            fromOfftakeDigests: Boolean(prev.fromOfftakeDigests || cand.fromOfftakeDigests),
+                            offtakeDigestId: prev.offtakeDigestId || cand.offtakeDigestId,
                             slotHint: prev.slotHint || cand.slotHint,
                             originalFilename: prev.originalFilename || cand.originalFilename,
                             downloadUrl: prev.downloadUrl || cand.downloadUrl,
@@ -129,6 +144,7 @@ export function registerReprocessCasRoute(router: Router): void {
                     registerCandidate({
                         docId: docSnap.id,
                         fromLegalDocuments: true,
+                        legalDocId: docSnap.id,
                         pillar,
                         documentCategory: cat as MiningDocumentCategory | 'ACLARACION_DOCUMENTAL',
                         slotHint: explicitSlot || pillar,
@@ -258,6 +274,8 @@ export function registerReprocessCasRoute(router: Router): void {
                     const pillar = ENAMI_DOC_CATEGORIES.has(cat) ? 'P6_ENAMI' : 'P7_OFFTAKE';
                     registerCandidate({
                         docId: digSnap.id,
+                        fromOfftakeDigests: true,
+                        offtakeDigestId: digSnap.id,
                         pillar,
                         documentCategory: cat,
                         slotHint: pillar,
@@ -287,8 +305,7 @@ export function registerReprocessCasRoute(router: Router): void {
                 let errorCount = 0;
 
                 for (const item of candidatesByKey.values()) {
-                    const extractionDocId =
-                        item.docId || `pext_${item.pillar.toLowerCase()}_${item.casSha256.slice(0, 16)}`;
+                    const extractionDocId = `pext_${item.pillar.toLowerCase()}_${item.casSha256.slice(0, 16)}`;
                     try {
                         const registryEntry = await CasStorageService.resolveRegistryEntryBySha256(
                             item.casSha256,
@@ -386,23 +403,114 @@ export function registerReprocessCasRoute(router: Router): void {
                             .doc(extractionDocId)
                             .set(pillarDoc, { merge: false });
 
-                        if (
-                            item.fromLegalDocuments &&
-                            item.docId &&
-                            item.pillar === 'P4_INSTRUMENT' &&
-                            extraction.documentCategory &&
-                            extraction.documentCategory !== item.documentCategory
-                        ) {
+                        const targetLegalDocId =
+                            item.legalDocId || (item.fromLegalDocuments ? item.docId : undefined);
+                        if (item.fromLegalDocuments && targetLegalDocId) {
+                            const rawFactsForLegal =
+                                extraction.criticalFacts ||
+                                extraction.additionalFacts ||
+                                extraction.digest?.criticalFacts ||
+                                [];
+                            const isCommercialOrThirdParty =
+                                item.pillar === 'P3_THIRD_PARTY' ||
+                                item.pillar === 'P6_ENAMI' ||
+                                item.pillar === 'P7_OFFTAKE';
+                            const syncedLegalFacts = isCommercialOrThirdParty
+                                ? segregateOfftakeFacts(rawFactsForLegal, []).operationalCriticalFacts
+                                : rawFactsForLegal;
+                            const syncedLegalDeadlines = Array.isArray(extraction.extractedDeadlines)
+                                ? extraction.extractedDeadlines
+                                : [];
+                            const syncedLegalSummary =
+                                extraction.executiveSummary ??
+                                extraction.instrumentDigest?.executiveSummary ??
+                                extraction.digest?.documentSummary ??
+                                null;
+
                             await projectRef
                                 .collection('legal_documents')
-                                .doc(item.docId)
+                                .doc(targetLegalDocId)
                                 .set(
                                     {
-                                        documentCategory: extraction.documentCategory,
+                                        extractedDeadlines: syncedLegalDeadlines,
+                                        extractedFacts: syncedLegalFacts,
+                                        executiveSummary: syncedLegalSummary,
+                                        ...(item.pillar === 'P4_INSTRUMENT' &&
+                                        extraction.documentCategory &&
+                                        extraction.documentCategory !== item.documentCategory
+                                            ? { documentCategory: extraction.documentCategory }
+                                            : {}),
                                         updatedAt: extractedAtIso,
                                     },
                                     { merge: true }
                                 )
+                                .catch(() => {});
+                        }
+
+                        const targetOfftakeDigestId =
+                            item.offtakeDigestId || (item.fromOfftakeDigests ? item.docId : undefined);
+                        if (
+                            (item.pillar === 'P6_ENAMI' || item.pillar === 'P7_OFFTAKE') &&
+                            item.fromOfftakeDigests &&
+                            targetOfftakeDigestId
+                        ) {
+                            const existingDigest = offtakeDigestById.get(targetOfftakeDigestId) || {};
+                            const rawDigestObj =
+                                extraction.digest && typeof extraction.digest === 'object'
+                                    ? (extraction.digest as Record<string, any>)
+                                    : {};
+                            const rawDigestFacts = Array.isArray(rawDigestObj.criticalFacts)
+                                ? rawDigestObj.criticalFacts
+                                : extraction.criticalFacts || extraction.additionalFacts || [];
+                            const { operationalCriticalFacts: publicDigestFacts } = segregateOfftakeFacts(
+                                rawDigestFacts,
+                                Array.isArray(extraction.privateEconomicFacts)
+                                    ? extraction.privateEconomicFacts
+                                    : []
+                            );
+                            const publicDeadlines = Array.isArray(rawDigestObj.extractedDeadlines)
+                                ? rawDigestObj.extractedDeadlines
+                                : Array.isArray(extraction.extractedDeadlines)
+                                ? extraction.extractedDeadlines
+                                : [];
+
+                            const mergedDigestCandidate: Record<string, any> = {
+                                ...existingDigest,
+                                ...rawDigestObj,
+                                digestId: targetOfftakeDigestId,
+                                projectId,
+                                tenantId: resourceTenantId,
+                                documentCategory:
+                                    extraction.documentCategory ||
+                                    rawDigestObj.documentCategory ||
+                                    existingDigest.documentCategory ||
+                                    item.documentCategory,
+                                buyerEntityName:
+                                    rawDigestObj.buyerEntityName ||
+                                    existingDigest.buyerEntityName ||
+                                    (item.pillar === 'P6_ENAMI' ? 'ENAMI' : 'Poder de Compra'),
+                                modality:
+                                    rawDigestObj.modality ||
+                                    existingDigest.modality ||
+                                    extraction.documentCategory ||
+                                    item.documentCategory,
+                                criticalFacts: publicDigestFacts,
+                                extractedDeadlines: publicDeadlines,
+                                ...(extraction.executiveSummary && !rawDigestObj.documentSummary
+                                    ? { documentSummary: extraction.executiveSummary }
+                                    : {}),
+                                casSha256: item.casSha256,
+                                updatedAt: extractedAtIso,
+                            };
+                            const sanitizedPublicDigest =
+                                sanitizePayloadForOperations(mergedDigestCandidate);
+                            delete (sanitizedPublicDigest as any).financialTerms;
+                            delete (sanitizedPublicDigest as any).privateEconomicFacts;
+
+                            await projectRef
+                                .collection('commercial_offtake_digests')
+                                .doc(targetOfftakeDigestId)
+                                .set(sanitizedPublicDigest, { merge: false })
                                 .catch(() => {});
                         }
 
@@ -453,7 +561,7 @@ export function registerReprocessCasRoute(router: Router): void {
                 }
 
                 // Consolidación atómica P1..P7 -> P8 + alertas
-                const consolidated = await ProjectConsolidationEngine.consolidateProject(
+                let consolidated = await ProjectConsolidationEngine.consolidateProject(
                     db,
                     resourceTenantId,
                     projectId
@@ -490,11 +598,35 @@ export function registerReprocessCasRoute(router: Router): void {
                             forceRefresh: true,
                         });
                         if (refreshedIntel && refreshedIntel.hipobariaDs594Active !== prevHipobaria) {
-                            await MiningComplianceAlertsEngine.reconcileProjectAlerts(
-                                db,
-                                resourceTenantId,
-                                projectId
-                            ).catch(() => null);
+                            if (
+                                typeof refreshedIntel.elevationM === 'number' &&
+                                Number.isFinite(refreshedIntel.elevationM) &&
+                                postConsData.geoFix
+                            ) {
+                                await projectRef
+                                    .set(
+                                        {
+                                            geoFix: {
+                                                ...postConsData.geoFix,
+                                                altitudeM: refreshedIntel.elevationM,
+                                            },
+                                            elevationM: refreshedIntel.elevationM,
+                                            hipobariaDs594Active: refreshedIntel.hipobariaDs594Active,
+                                        },
+                                        { merge: true }
+                                    )
+                                    .catch(() => null);
+                            }
+                            const postGeoConsolidated =
+                                await ProjectConsolidationEngine.consolidateProject(
+                                    db,
+                                    resourceTenantId,
+                                    projectId,
+                                    { preserveManualGeoFix: true }
+                                ).catch(() => null);
+                            if (postGeoConsolidated) {
+                                consolidated = postGeoConsolidated;
+                            }
                         }
                     } catch (geoErr) {
                         console.warn('[B2B-PROJECTS] reprocess-cas geo refresh non-blocking warning:', geoErr);

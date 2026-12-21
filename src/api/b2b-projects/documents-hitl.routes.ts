@@ -1,8 +1,9 @@
 import type { Response, Router } from 'express';
 import { db } from '../../config/firebase';
-import type {
-    MiningProjectProfile,
-    MiningTenure,
+import {
+    computeEffectiveLegalExpiryDate,
+    type MiningProjectProfile,
+    type MiningTenure,
 } from '../../contracts/mining-projects.contracts';
 import { AuditLedger } from '../../core/audit-ledger';
 import { CasStorageService } from '../../core/media/CasStorageService';
@@ -389,7 +390,8 @@ export function registerReconcileAndDocumentRoutes(router: Router): void {
                         documentSubtype: legalDocData?.documentSubtype || pillarExtData?.documentSubtype || null,
                     });
 
-                const [allPillarExtSnap, tenuresSnap, digestsSnap] = await Promise.all([
+                const [allLegalDocsSnap, allPillarExtSnap, tenuresSnap, digestsSnap] = await Promise.all([
+                    projectRef.collection('legal_documents').limit(100).get().catch(() => ({ docs: [] })),
                     projectRef.collection('pillar_extractions').limit(100).get().catch(() => ({ docs: [] })),
                     projectRef.collection('mining_tenures').limit(100).get().catch(() => ({ docs: [] })),
                     projectRef
@@ -398,6 +400,18 @@ export function registerReconcileAndDocumentRoutes(router: Router): void {
                         .get()
                         .catch(() => ({ docs: [] })),
                 ]);
+
+                const isDeletedSernageominInstrument =
+                    targetCategory === 'RES_SERNAGEOMIN_PM' ||
+                    targetCategory === 'RES_SERNAGEOMIN_DM' ||
+                    targetPillar === 'P4_INSTRUMENT';
+                const hasOtherSernageominLegalDoc = (allLegalDocsSnap.docs || []).some((ld: any) => {
+                    if (ld.id === documentId) return false;
+                    const cat = String(ld.data()?.documentCategory || '').trim().toUpperCase();
+                    return cat === 'RES_SERNAGEOMIN_PM' || cat === 'RES_SERNAGEOMIN_DM';
+                });
+                const shouldClearAllSernageominMetadata =
+                    isDeletedSernageominInstrument && !hasOtherSernageominLegalDoc;
 
                 const nowIso = new Date().toISOString();
                 const batch = db.batch();
@@ -408,14 +422,16 @@ export function registerReconcileAndDocumentRoutes(router: Router): void {
                     batch.delete(pillarExtRef);
                 }
 
+                const deletedPillarExtIds = new Set<string>([documentId]);
                 if (targetCasSha256) {
                     for (const pDoc of allPillarExtSnap.docs || []) {
-                        if (pDoc.id === documentId) continue;
+                        if (deletedPillarExtIds.has(pDoc.id)) continue;
                         const pd = pDoc.data() || {};
                         const pdSha = String(pd.casSha256 || '').trim().toLowerCase();
                         const pdPillar = String(pd.pillar || '').trim().toUpperCase();
                         if (pdSha === targetCasSha256 && (!targetPillar || pdPillar === targetPillar)) {
                             batch.delete(projectRef.collection('pillar_extractions').doc(pDoc.id));
+                            deletedPillarExtIds.add(pDoc.id);
                         }
                     }
 
@@ -466,50 +482,111 @@ export function registerReconcileAndDocumentRoutes(router: Router): void {
                         }
                     }
 
-                    const pCleanPatch: Record<string, any> = {};
-                    if (
-                        String(projectData.instrumentDigest?.casSha256 || '')
-                            .trim()
-                            .toLowerCase() === targetCasSha256 ||
-                        String(projectData.sernageomin?.resolutionCasSha256 || '')
-                            .trim()
-                            .toLowerCase() === targetCasSha256
-                    ) {
-                        pCleanPatch.instrumentDigest = null;
-                        if (projectData.sernageomin && typeof projectData.sernageomin === 'object') {
-                            pCleanPatch.sernageomin = {
-                                ...projectData.sernageomin,
-                                resolutionCasSha256: null,
-                            };
-                        }
-                    }
-                    if (Array.isArray(projectData.enamiPadron?.documents)) {
-                        const remainingDocs = projectData.enamiPadron.documents.filter(
-                            (ed: any) => String(ed?.casSha256 || '').trim().toLowerCase() !== targetCasSha256
-                        );
-                        if (remainingDocs.length !== projectData.enamiPadron.documents.length) {
-                            pCleanPatch.enamiPadron = {
-                                ...projectData.enamiPadron,
-                                documents: remainingDocs,
-                                ...(String(projectData.enamiPadron.padronCasSha256 || '')
-                                    .trim()
-                                    .toLowerCase() === targetCasSha256
-                                    ? { padronCasSha256: remainingDocs[0]?.casSha256 || null }
-                                    : {}),
-                            };
-                        }
-                    }
-                    if (Object.keys(pCleanPatch).length > 0) {
-                        pCleanPatch.updatedAt = nowIso;
-                        batch.set(projectRef, pCleanPatch, { merge: true });
-                    }
-
                     for (const dDoc of digestsSnap.docs || []) {
                         const dd = dDoc.data() || {};
                         if (String(dd.casSha256 || '').trim().toLowerCase() === targetCasSha256) {
                             batch.delete(projectRef.collection('commercial_offtake_digests').doc(dDoc.id));
                         }
                     }
+                }
+
+                // Si era el último instrumento SERNAGEOMIN, purgar también extracciones P4 remanentes para evitar datos fantasma en P8
+                if (shouldClearAllSernageominMetadata) {
+                    for (const pDoc of allPillarExtSnap.docs || []) {
+                        if (deletedPillarExtIds.has(pDoc.id)) continue;
+                        const pd = pDoc.data() || {};
+                        const pdPillar = String(pd.pillar || '').trim().toUpperCase();
+                        const pdCat = String(pd.documentCategory || '').trim().toUpperCase();
+                        if (
+                            pdPillar === 'P4_INSTRUMENT' ||
+                            pdPillar === 'P4_SERNAGEOMIN' ||
+                            pdCat === 'RES_SERNAGEOMIN_PM' ||
+                            pdCat === 'RES_SERNAGEOMIN_DM'
+                        ) {
+                            batch.delete(projectRef.collection('pillar_extractions').doc(pDoc.id));
+                            deletedPillarExtIds.add(pDoc.id);
+                        }
+                    }
+                }
+
+                const pCleanPatch: Record<string, any> = {};
+                if (shouldClearAllSernageominMetadata) {
+                    let remainingContractExpiry: string | null = null;
+                    for (const tDoc of tenuresSnap.docs || []) {
+                        const td = tDoc.data() || {};
+                        const tpCas = String(td.thirdPartyContract?.contractCasSha256 || '')
+                            .trim()
+                            .toLowerCase();
+                        if (targetCasSha256 && tpCas === targetCasSha256) continue;
+                        remainingContractExpiry = computeEffectiveLegalExpiryDate(
+                            remainingContractExpiry,
+                            td.thirdPartyContract?.endDate ?? null
+                        );
+                    }
+                    pCleanPatch.instrumentDigest = null;
+                    pCleanPatch.instrumentSummary = null;
+                    pCleanPatch.effectiveLegalExpiryDate = remainingContractExpiry;
+                    pCleanPatch.effectiveLegalExpirySource = remainingContractExpiry
+                        ? 'THIRD_PARTY_CONTRACT'
+                        : null;
+                    pCleanPatch.sernageomin = {
+                        ...(projectData.sernageomin && typeof projectData.sernageomin === 'object'
+                            ? projectData.sernageomin
+                            : {}),
+                        resolutionNumber: '',
+                        resolutionDate: null,
+                        expiryDate: null,
+                        notificationDate: null,
+                        usefulLifeYears: null,
+                        closurePlanResolution: '',
+                        closurePlanResolutionDate: null,
+                        closurePlanExpiryDate: null,
+                        closurePlanUsefulLifeYears: null,
+                        closurePlanType: 'PENDING',
+                        closurePlanAuditDueDate: null,
+                        closurePlanFinancialGuaranteeClpOrUf: null,
+                        authorizedMonthlyTpm: null,
+                        amendments: [],
+                        extensions: [],
+                        siteCommuneDeclared: null,
+                        resolutionCasSha256: null,
+                    };
+                } else if (
+                    targetCasSha256 &&
+                    (String(projectData.instrumentDigest?.casSha256 || '')
+                        .trim()
+                        .toLowerCase() === targetCasSha256 ||
+                        String(projectData.sernageomin?.resolutionCasSha256 || '')
+                            .trim()
+                            .toLowerCase() === targetCasSha256)
+                ) {
+                    pCleanPatch.instrumentDigest = null;
+                    if (projectData.sernageomin && typeof projectData.sernageomin === 'object') {
+                        pCleanPatch.sernageomin = {
+                            ...projectData.sernageomin,
+                            resolutionCasSha256: null,
+                        };
+                    }
+                }
+                if (targetCasSha256 && Array.isArray(projectData.enamiPadron?.documents)) {
+                    const remainingDocs = projectData.enamiPadron.documents.filter(
+                        (ed: any) => String(ed?.casSha256 || '').trim().toLowerCase() !== targetCasSha256
+                    );
+                    if (remainingDocs.length !== projectData.enamiPadron.documents.length) {
+                        pCleanPatch.enamiPadron = {
+                            ...projectData.enamiPadron,
+                            documents: remainingDocs,
+                            ...(String(projectData.enamiPadron.padronCasSha256 || '')
+                                .trim()
+                                .toLowerCase() === targetCasSha256
+                                ? { padronCasSha256: remainingDocs[0]?.casSha256 || null }
+                                : {}),
+                        };
+                    }
+                }
+                if (Object.keys(pCleanPatch).length > 0) {
+                    pCleanPatch.updatedAt = nowIso;
+                    batch.set(projectRef, pCleanPatch, { merge: true });
                 }
 
                 await batch.commit();
