@@ -67,9 +67,9 @@ spec:
               value: "2"
             # Sobrescribir en deploy-prod.yml con la URL canónica *.run.app sin slash final
             - name: WORKER_SERVICE_URL
-              value: "https://minreport-api-REPLACE_ON_DEPLOY.southamerica-west1.run.app"
+              value: "https://minreport-api-d7uuryuo4a-tl.a.run.app"
             - name: WORKER_SA_EMAIL
-              value: "minreport-worker@minreport-8f2a8.iam.gserviceaccount.com"
+              value: "minreport-api-sa@minreport-8f2a8.iam.gserviceaccount.com"
             - name: X402_HMAC_SECRET
               valueFrom:
                 secretKeyRef:

@@ -35,7 +35,7 @@ RUN_REGION="${GCP_LOCATION:-southamerica-west1}"
 TASKS_REGION="${CLOUD_TASKS_LOCATION:-southamerica-east1}"
 STORAGE_BUCKET="${STORAGE_BUCKET:-minreport-8f2a8.firebasestorage.app}"
 SERVICE_NAME="${CLOUD_RUN_SERVICE:-minreport-api}"
-WORKER_SA_EMAIL="${WORKER_SA_EMAIL:-minreport-worker@${PROJECT_ID}.iam.gserviceaccount.com}"
+WORKER_SA_EMAIL="${WORKER_SA_EMAIL:-minreport-api-sa@${PROJECT_ID}.iam.gserviceaccount.com}"
 
 if [[ "${TASKS_REGION}" == "southamerica-west1" ]]; then
     echo "[ERROR] CLOUD_TASKS_LOCATION=southamerica-west1 no está soportado por Google Cloud Tasks. Use southamerica-east1." >&2
@@ -119,6 +119,12 @@ fi
 
 VERTEX_SA="service-${RESOLVED_PROJECT_NUMBER}@gcp-sa-aiplatform.iam.gserviceaccount.com"
 
+# 3b. Materializar de forma idempotente el Service Agent de Vertex AI (si aún no existe)
+echo "[IAM] Verificando/creando service identity aiplatform.googleapis.com en ${PROJECT_ID}"
+run_cmd gcloud beta services identity create \
+    --service="aiplatform.googleapis.com" \
+    --project="${PROJECT_ID}"
+
 # 4. IAM mínimo: Vertex AI solo lectura sobre el bucket GCS para gs://tmp/pdf-windows/
 echo "[IAM] Otorgando roles/storage.objectViewer a ${VERTEX_SA} sobre gs://${STORAGE_BUCKET}"
 run_cmd gcloud storage buckets add-iam-policy-binding "gs://${STORAGE_BUCKET}" \
@@ -133,5 +139,20 @@ run_cmd gcloud run services add-iam-policy-binding "${SERVICE_NAME}" \
     --region="${RUN_REGION}" \
     --member="serviceAccount:${WORKER_SA_EMAIL}" \
     --role="roles/run.invoker"
+
+# 6. IAM mínimo: Worker Service Account autorizado a encolar tareas en Cloud Tasks
+echo "[IAM] Otorgando roles/cloudtasks.enqueuer a ${WORKER_SA_EMAIL} en proyecto ${PROJECT_ID}"
+run_cmd gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+    --member="serviceAccount:${WORKER_SA_EMAIL}" \
+    --role="roles/cloudtasks.enqueuer" \
+    --quiet
+
+# 7. IAM mínimo: Worker Service Account autorizado a actuar como sí misma (firma OIDC Cloud Tasks)
+echo "[IAM] Otorgando roles/iam.serviceAccountUser a ${WORKER_SA_EMAIL} sobre sí misma"
+run_cmd gcloud iam service-accounts add-iam-policy-binding "${WORKER_SA_EMAIL}" \
+    --project="${PROJECT_ID}" \
+    --member="serviceAccount:${WORKER_SA_EMAIL}" \
+    --role="roles/iam.serviceAccountUser" \
+    --quiet
 
 echo "[OK] Aprovisionamiento idempotente completado (dry-run=${DRY_RUN})."
