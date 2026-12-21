@@ -13,7 +13,6 @@ import type { TgrUploadSlotHint } from '../FaenaPatenteTab';
 import type { ThirdPartyManualDraft } from '../FaenaTipoUsoTab';
 import {
     formatCasTelemetry,
-    resolveInstrumentCategory,
     type PdfJobProgressView,
     type PendingStepUpAction,
 } from '../faenasFormTypes';
@@ -387,7 +386,6 @@ export function useFaenaDocuments(params: UseFaenaDocumentsParams) {
                         ? 'CONTRACTUAL_PRIVATE'
                         : 'PROJECT_SCOPED';
 
-                const currentInstCat = resolveInstrumentCategory(detail.project);
                 let uploaded: {
                     sha256: string;
                     filename: string;
@@ -441,23 +439,22 @@ export function useFaenaDocuments(params: UseFaenaDocumentsParams) {
                         previewDocumentKind = 'PATENTE_TGR';
                     } else if (kind === 'CONTRATO_TERCERO') {
                         previewDocumentKind = 'CONTRATO_TERCERO';
-                    } else if (currentInstCat === 'DECLARACION_MINERA') {
-                        previewDocumentKind = 'DECLARACION_MINERA';
-                    } else if (currentInstCat === 'PEC') {
-                        previewDocumentKind = 'PEC';
-                    } else if (detail.project.designTargetInstrument === 'DECLARACION_MINERA') {
-                        previewDocumentKind = 'DECLARACION_MINERA';
-                    } else if (detail.project.designTargetInstrument === 'PEC') {
-                        previewDocumentKind = 'PEC';
                     } else {
                         previewDocumentKind = undefined;
                     }
+
+                    const previewSlotHint =
+                        kind === 'PATENTE_TGR' && slotHint
+                            ? slotHint
+                            : kind === 'INSTRUMENTO'
+                              ? 'P4_INSTRUMENT'
+                              : undefined;
 
                     const preview = await b2bProjectsService.extractDocumentPreview(
                         {
                             casSha256: uploaded.sha256,
                             ...(previewDocumentKind ? { documentKind: previewDocumentKind } : {}),
-                            ...(kind === 'PATENTE_TGR' && slotHint ? { slotHint } : {}),
+                            ...(previewSlotHint ? { slotHint: previewSlotHint } : {}),
                             originalFilename: uploaded.filename,
                             originalBytes: uploaded.originalBytes,
                             optimizedBytes: uploaded.optimizedBytes,

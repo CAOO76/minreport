@@ -154,9 +154,9 @@ const DOCUMENT_CATEGORY_CRITERIA: Record<MiningDocumentCategory, string> = {
     CONTRATO_TERCERO:
         'Contrato notariado habilitante de terceros: arriendo, subarriendo, compraventa, promesa de compraventa, cesión, opción de compra Art. 169, pirquén, usufructo, comodato o mandato minero.',
     RES_SERNAGEOMIN_DM:
-        'Resolución Exenta de Declaración Minera SERNAGEOMIN (<= 1.000 tpm, DS 132 Título XV / D.S. 1/2024) o Aviso Art. 21.',
+        'Resolución o formulario que declara EXPLÍCITAMENTE ser una "Declaración Minera" (nueva figura legal D.S. N° 1/2024, <= 1.000 tpm). NO usar para PEC tradicional ni Plan de Explotación y Cierre aunque tenga <= 1.000 tpm.',
     RES_SERNAGEOMIN_PM:
-        'Resolución Exenta SERNAGEOMIN de PEC, Proyecto de Explotación, Proyecto Minero Menor (1.001-5.000 tpm), Método de Explotación, Plan de Cierre (Ley 20.551) o RCA ambiental.',
+        'Resolución Exenta SERNAGEOMIN de PEC tradicional (Plan de Explotación y Cierre), Proyecto de Explotación o Proyecto Minero de cualquier tonelaje (incluidos <= 1.000 tpm, 1.001-5.000 tpm y > 5.000 tpm), Método de Explotación, Plan de Cierre (Ley 20.551), Aviso Art. 21 o RCA ambiental.',
     PATENTE_TGR:
         'Comprobante de pago de Patente Minera en Tesorería General de la República (TGR / Formulario 40) o nómina rebaja art. 142 bis/ter.',
     ENAMI_PADRON:

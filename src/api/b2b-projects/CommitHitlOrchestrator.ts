@@ -759,6 +759,21 @@ export async function executeCommitHitl(req: B2BScopedRequest, res: Response): P
                     });
                 }
             }
+            if (
+                validatedInstrumentDigest?.instrumentCategory === 'PEC' &&
+                (validatedNextRegulatoryStage === 'DECLARACION_MINERA' ||
+                    (!validatedNextRegulatoryStage &&
+                        projectData.regulatoryStage === 'DECLARACION_MINERA'))
+            ) {
+                const resolvedTpm =
+                    nextSernageomin.authorizedMonthlyTpm ??
+                    validatedInstrumentDigest.authorizedMonthlyTpm ??
+                    0;
+                validatedNextRegulatoryStage =
+                    typeof resolvedTpm === 'number' && resolvedTpm > 5000
+                        ? 'REGIMEN_GENERAL_MEDIANA'
+                        : 'PROYECTO_MINERO_PEQUENA';
+            }
             if (validatedNextRegulatoryStage) {
                 projectUpdate.regulatoryStage = validatedNextRegulatoryStage;
             }

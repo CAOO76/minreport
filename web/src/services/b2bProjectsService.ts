@@ -1115,6 +1115,7 @@ export const b2bProjectsService = {
             {
                 method: 'POST',
                 accountId,
+                body: { forceReextract: true },
             }
         );
         if (!raw?.project) {

@@ -16,7 +16,6 @@ import type { TgrUploadSlotHint } from '../FaenaPatenteTab';
 import {
     formatIsoToChileanDate,
     isPrivateEconomicFact,
-    resolveInstrumentCategory,
     resolveTgrDocumentSubtype,
 } from '../faenasFormTypes';
 import {
@@ -81,7 +80,6 @@ export function buildContextualDocumentReview(params: {
 
     const isEnamiKind = isEnamiUploadKind(kind);
     const isOfftakeKind = isOfftakeUploadKind(kind);
-    const currentInstCat = resolveInstrumentCategory(project);
 
     const rawCandidateFacts: DynamicContractFact[] = [
         ...(ext.instrumentDigest?.criticalFacts ||
@@ -209,24 +207,26 @@ export function buildContextualDocumentReview(params: {
     });
 
     const resolveFinalInstrumentDocCategory = (): MiningDocumentCategory => {
-        if (
-            ext.documentCategory === 'RES_SERNAGEOMIN_DM' ||
-            ext.instrumentDigest?.instrumentCategory === 'DECLARACION_MINERA' ||
-            rawSern.regulatoryStage === 'DECLARACION_MINERA'
-        ) {
+        if (ext.instrumentDigest?.instrumentCategory === 'PEC') {
+            return 'RES_SERNAGEOMIN_PM';
+        }
+        if (ext.instrumentDigest?.instrumentCategory === 'DECLARACION_MINERA') {
+            return 'RES_SERNAGEOMIN_DM';
+        }
+        if (rawSern.regulatoryStage === 'DECLARACION_MINERA') {
             return 'RES_SERNAGEOMIN_DM';
         }
         if (
-            ext.documentCategory === 'RES_SERNAGEOMIN_PM' ||
-            ext.instrumentDigest?.instrumentCategory === 'PEC'
+            rawSern.regulatoryStage === 'PROYECTO_MINERO_PEQUENA' ||
+            rawSern.regulatoryStage === 'REGIMEN_GENERAL_MEDIANA'
         ) {
             return 'RES_SERNAGEOMIN_PM';
         }
-        if (
-            currentInstCat === 'DECLARACION_MINERA' ||
-            project.designTargetInstrument === 'DECLARACION_MINERA'
-        ) {
+        if (ext.documentCategory === 'RES_SERNAGEOMIN_DM') {
             return 'RES_SERNAGEOMIN_DM';
+        }
+        if (ext.documentCategory === 'RES_SERNAGEOMIN_PM') {
+            return 'RES_SERNAGEOMIN_PM';
         }
         return 'RES_SERNAGEOMIN_PM';
     };

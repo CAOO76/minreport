@@ -384,7 +384,7 @@ export function normalizeRegulatoryStageEnum(
     if (allowDesign && (norm === 'DESIGN_NO_EXPLOITATION' || norm.includes('DISENO') || norm.includes('SIN EXPLOT'))) {
         return 'DESIGN_NO_EXPLOITATION';
     }
-    if (norm === 'DECLARACION_MINERA' || norm === 'DM' || norm.includes('DECLARACION')) {
+    if (norm === 'DECLARACION_MINERA' || norm === 'DM' || norm.includes('DECLARACION MINERA')) {
         return 'DECLARACION_MINERA';
     }
     if (
@@ -404,7 +404,7 @@ export function normalizeRegulatoryStageEnum(
 export function normalizeInstrumentCategoryEnum(val: unknown): 'PEC' | 'DECLARACION_MINERA' | undefined {
     const norm = stripAccentsUpper(val);
     if (!norm) return undefined;
-    if (norm === 'DECLARACION_MINERA' || norm === 'DM' || norm === 'RES_SERNAGEOMIN_DM' || norm.includes('DECLARACION')) {
+    if (norm === 'DECLARACION_MINERA' || norm === 'DM' || norm === 'RES_SERNAGEOMIN_DM' || norm.includes('DECLARACION MINERA')) {
         return 'DECLARACION_MINERA';
     }
     if (norm === 'PEC' || norm === 'RES_SERNAGEOMIN_PM' || norm.includes('PROYECTO') || norm.includes('EXPLOTACION')) {

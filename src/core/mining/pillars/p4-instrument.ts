@@ -31,6 +31,7 @@ import {
     normalizeIsoDateOrNull,
     rehydrateAndSanitizeLocationHints,
     runSegmentedOrSingleStructuredExtraction,
+    stripAccentsUpper,
 } from './shared';
 
 const FACT_STOPWORDS = new Set([
@@ -148,6 +149,165 @@ export function computeLinkedMediaIdsForFact(
     return scored.slice(0, 5).map((entry) => entry.mediaId);
 }
 
+const EXPLICIT_PEC_REGEX =
+    /\b(?:PLAN\s+DE\s+EXPLOTACION(?:\s+Y\s+CIERRE)?|PROYECTO\s+DE\s+EXPLOTACION(?:\s+Y\s+CIERRE)?|PROYECTO\s+MINERO(?:\s+MENOR)?|METODO\s+DE\s+EXPLOTACION|PLAN\s+DE\s+CIERRE\s+SIMPLIFICADO|PEC|P\.E\.C\.?)\b/;
+
+export function hasPositiveExplicitDeclaracionMinera(rawText: string): boolean {
+    if (!rawText) return false;
+    const normalized = stripAccentsUpper(rawText).replace(
+        /\bNO\s+(?:CORRESPONDE\s+A|CONSTITUYE|ES|SE\s+ACOGE\s+A)\s+(?:UNA\s+)?DECLARACION\s+MINERA\b/g,
+        ' '
+    );
+    return /\bDECLARACION\s+MINERA\b/.test(normalized);
+}
+
+export interface ResolvedDocumentInstrumentClassification {
+    instrumentCategory: 'PEC' | 'DECLARACION_MINERA';
+    regulatoryStage: 'DECLARACION_MINERA' | 'PROYECTO_MINERO_PEQUENA' | 'REGIMEN_GENERAL_MEDIANA';
+    documentCategory: 'RES_SERNAGEOMIN_DM' | 'RES_SERNAGEOMIN_PM';
+    closurePlanType: 'EXEMPT_DM' | 'SIMPLIFIED' | 'GENERAL' | 'PENDING' | null;
+    regulatorySubRegime: string | null;
+}
+
+/**
+ * Clasificación legal determinista PEC tradicional vs Declaración Minera (D.S. N° 1/2024).
+ * Un PEC tradicional aplica a cualquier tonelaje (incluidos <= 1.000 t/mes).
+ * `DECLARACION_MINERA` SOLO se asigna con evidencia textual explícita de "Declaración Minera",
+ * nunca inferida por `authorizedMonthlyTpm <= 1000` ni por un hint previo `RES_SERNAGEOMIN_DM`.
+ */
+export function resolveDocumentInstrumentClassification(params: {
+    originalDocumentTitle?: string | null;
+    summaryTitle?: string | null;
+    originalFilename?: string | null;
+    executiveSummary?: string | null;
+    rawNativeCombined?: string | null;
+    criticalFacts?: Array<{
+        section?: string;
+        label?: string;
+        value?: string;
+        verbatimExcerpt?: string;
+    }>;
+    aiInstrumentCategory?: 'PEC' | 'DECLARACION_MINERA' | null;
+    aiRegulatoryStage?:
+        | 'DECLARACION_MINERA'
+        | 'PROYECTO_MINERO_PEQUENA'
+        | 'REGIMEN_GENERAL_MEDIANA'
+        | null;
+    aiClosurePlanType?: 'EXEMPT_DM' | 'SIMPLIFIED' | 'GENERAL' | 'PENDING' | null;
+    closurePlanResolution?: string | null;
+    regulatorySubRegime?: string | null;
+    authorizedMonthlyTpm?: number | null;
+}): ResolvedDocumentInstrumentClassification {
+    const cleanClosureRes = String(params.closurePlanResolution || '').trim();
+    const cleanSubRegime = String(params.regulatorySubRegime || '').trim() || null;
+
+    const titleCorpus = [
+        params.originalDocumentTitle,
+        params.summaryTitle,
+        params.originalFilename,
+    ]
+        .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+        .join(' ');
+
+    const criticalFactsText = Array.isArray(params.criticalFacts)
+        ? params.criticalFacts
+              .map((f) =>
+                  [f?.section, f?.label, f?.value, f?.verbatimExcerpt]
+                      .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+                      .join(' ')
+              )
+              .filter(Boolean)
+        : [];
+
+    // Excluir explícitamente `regulatorySubRegime` para evitar auto-confirmar alucinaciones del modelo
+    const bodyCorpus = [
+        titleCorpus,
+        params.executiveSummary,
+        params.rawNativeCombined,
+        ...criticalFactsText,
+    ]
+        .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+        .join('\n');
+
+    const titleNorm = stripAccentsUpper(titleCorpus);
+    const bodyNorm = stripAccentsUpper(bodyCorpus);
+
+    const titleHasPec = EXPLICIT_PEC_REGEX.test(titleNorm);
+    const titleHasDm = hasPositiveExplicitDeclaracionMinera(titleCorpus);
+    const bodyHasPec = EXPLICIT_PEC_REGEX.test(bodyNorm);
+    const bodyHasDm = hasPositiveExplicitDeclaracionMinera(bodyCorpus);
+    const hasRealDocText = bodyCorpus.trim().length > 0;
+
+    let instrumentCategory: 'PEC' | 'DECLARACION_MINERA';
+    if (titleHasPec && !titleHasDm) {
+        instrumentCategory = 'PEC';
+    } else if (titleHasDm && !titleHasPec) {
+        instrumentCategory = 'DECLARACION_MINERA';
+    } else if (bodyHasPec && !bodyHasDm) {
+        instrumentCategory = 'PEC';
+    } else if (bodyHasDm && !bodyHasPec) {
+        instrumentCategory = 'DECLARACION_MINERA';
+    } else if (bodyHasDm && bodyHasPec) {
+        if (cleanClosureRes && !titleHasDm) {
+            instrumentCategory = 'PEC';
+        } else {
+            instrumentCategory = params.aiInstrumentCategory || 'PEC';
+        }
+    } else if (
+        params.aiInstrumentCategory === 'DECLARACION_MINERA' &&
+        !cleanClosureRes &&
+        !hasRealDocText
+    ) {
+        instrumentCategory = 'DECLARACION_MINERA';
+    } else {
+        instrumentCategory = 'PEC';
+    }
+
+    const tpm =
+        typeof params.authorizedMonthlyTpm === 'number' && Number.isFinite(params.authorizedMonthlyTpm)
+            ? params.authorizedMonthlyTpm
+            : null;
+
+    const regulatoryStage: ResolvedDocumentInstrumentClassification['regulatoryStage'] =
+        instrumentCategory === 'DECLARACION_MINERA'
+            ? 'DECLARACION_MINERA'
+            : params.aiRegulatoryStage && params.aiRegulatoryStage !== 'DECLARACION_MINERA'
+            ? params.aiRegulatoryStage
+            : tpm !== null && tpm > 5000
+            ? 'REGIMEN_GENERAL_MEDIANA'
+            : 'PROYECTO_MINERO_PEQUENA';
+
+    const documentCategory: ResolvedDocumentInstrumentClassification['documentCategory'] =
+        instrumentCategory === 'DECLARACION_MINERA'
+            ? 'RES_SERNAGEOMIN_DM'
+            : 'RES_SERNAGEOMIN_PM';
+
+    let closurePlanType: ResolvedDocumentInstrumentClassification['closurePlanType'] =
+        params.aiClosurePlanType ?? null;
+    if (instrumentCategory === 'PEC' && closurePlanType === 'EXEMPT_DM') {
+        closurePlanType = cleanClosureRes
+            ? tpm !== null && tpm > 5000
+                ? 'GENERAL'
+                : 'SIMPLIFIED'
+            : 'PENDING';
+    }
+
+    const regulatorySubRegime =
+        instrumentCategory === 'PEC' &&
+        cleanSubRegime &&
+        hasPositiveExplicitDeclaracionMinera(cleanSubRegime)
+            ? null
+            : cleanSubRegime;
+
+    return {
+        instrumentCategory,
+        regulatoryStage,
+        documentCategory,
+        closurePlanType,
+        regulatorySubRegime,
+    };
+}
+
 export async function runP4InstrumentExtractor(params: {
     pdfBuffer: Buffer;
     pages: ExtractedPdfPageText[];
@@ -184,18 +344,18 @@ export async function runP4InstrumentExtractor(params: {
             zodSchema: HybridInstrumentAiSchema,
             buildPrompt: ({ windowHeader, tokenizedNativeText, isPdfMultimodal, isVisualFirst }) =>
                 [
-                    `Actúa como Ingeniero de Minas Senior y Especialista SERNAGEOMIN / SEIA en Chile (DS 132 modificado por D.S. N° 1/2024, Ley 20.551 Cierre, DS 40 RSEIA). Pilar P4: ${effectiveCategory}.`,
+                    'Actúa como Ingeniero de Minas Senior y Especialista SERNAGEOMIN / SEIA en Chile (DS 132 modificado por D.S. N° 1/2024, Ley 20.551 Cierre, DS 40 RSEIA). Pilar P4: Instrumento SERNAGEOMIN (PEC tradicional vs Declaración Minera D.S. N° 1/2024).',
                     'REGLAS INVIOLABLES DE AISLAMIENTO P4 (LECTURA VISUAL-FIRST SERNAGEOMIN):',
                     '1. TOLERANCIA CERO A ALUCINACIONES: extrae ÚNICAMENTE hechos reales presentes en el PDF. IGNORA domicilios institucionales de SERNAGEOMIN en pies de página (ej. "Antonino Toro 956 - Antofagasta").',
                     '2. Conserva EXACTAMENTE los marcadores de tokenización (`<<RUT_1>>`, `<<TEL_1>>`, `<<EMAIL_1>>`, `<<UTM_1>>`, `<<GPS_1>>`, `<<CONTRACT_1>>`).',
-                    '3. Clasifica `instrumentCategory` como "DECLARACION_MINERA" (<= 1.000 t/mes) o "PEC" (> 1.000 t/mes, incluyendo Proyecto Minero Menor 1.001-5.000 tpm, PEC Simplificado y Régimen General). Declara el nombre oficial del instrumento en `originalDocumentTitle` y el sub-régimen en `regulatorySubRegime` (ej. "Proyecto Minero Menor 1.001-5.000 tpm").',
+                    '3. Clasifica `instrumentCategory` ESTRICTAMENTE por la figura jurídica explícita en el documento: "PEC" cubre todo PEC tradicional (Plan de Explotación y Cierre), Proyecto de Explotación, Proyecto Minero o Método de Explotación de CUALQUIER tonelaje, incluidos <= 1.000 t/mes (ej. 880 t/mes). Usa "DECLARACION_MINERA" (nueva figura D.S. N° 1/2024) ÚNICAMENTE cuando el documento diga textualmente "Declaración Minera", NUNCA solo porque `authorizedMonthlyTpm <= 1000`. Para `regulatoryStage`, usa "DECLARACION_MINERA" solo para DM explícita; para PEC usa "PROYECTO_MINERO_PEQUENA" (<= 5.000 t/mes) o "REGIMEN_GENERAL_MEDIANA" (> 5.000 t/mes). Declara el nombre oficial del instrumento en `originalDocumentTitle` y el sub-régimen en `regulatorySubRegime`.',
                     '4. TABLA DE COORDENADAS UTM Y ALTITUD (LECTURA VISUAL EXHAUSTIVA):',
                     '   - Inspecciona visualmente TODAS las páginas y tablas de ubicación/coordenadas: extrae Boca Mina, vértices del polígono de la concesión (`L1..L6`, `V1..Vn`), campamento, polvorín, botadero, acopio.',
                     '   - Reporta cada punto en `concessionVerticesUtm[]` y `locationHints.utmVertices[]` con `{ label, kind ("BOCA_MINA"|"VERTEX"|"CAMPAMENTO"|"POLVORIN"|"BOTADERO"|"ACOPIO"), eastingM (6 dígitos 100000..900000), northingM (7 dígitos 1000000..10000000), zone ("19S"|"18S"), datum ("PSAD56"|"SAD69"|"WGS84"|"SIRGAS-Chile"; mapea "LA CANOA" a "PSAD56"), elevationM, sourcePage }`.',
                     '   - Reporta la altitud media de la faena en `elevationM` y `locationHints.elevationM` (ej. `1350` para `1.350 m.s.n.m.`) y el sector minero en `locationHints.siteSector` (ej. `SIERRA VALENZUELA`).',
                     '   - Reporta la coordenada UTM principal (Boca Mina o centro de faena) en `locationHints.eastingM`, `locationHints.northingM`, `locationHints.utmZone`, `locationHints.datum` y `locationHints.utmCoordinate`.',
                     '5. IDENTIFICACIÓN TÉCNICA Y CONCESIONAL: extrae `rolNacionalMinero` (ej. `02201-7468-9`), `surfaceHa` (hectáreas, ej. `52`), `cantidadPertenencias` (entero, ej. `14`), `concessionsCovered[]` (`{concessionName, rolNacionalMinero, surfaceHa}`), `projectCode` (ej. `RPM-19.1_12315`), `mineralTargets[]` (ej. `["Óxidos de cobre"]`), `authorizedMonthlyTpm`, `extractionMethod`, `resolutionNumber`, `resolutionDate`, `notificationDate`, `expiryDate`, `usefulLifeYears`, `rawExpiryText`, `rcaNumber` y `art21NoticeDate`.',
-                    '6. PLAN DE CIERRE LEY 20.551 (CRÍTICO): busca en Considerandos y Resuelvos toda referencia a Resolución Exenta que aprueba el Plan de Cierre (ej. `Resolución Exenta N° 063/2023`), extrayendo `closurePlanResolution`, `closurePlanResolutionDate` (`YYYY-MM-DD`), `closurePlanUsefulLifeYears` (años de vida útil del Plan de Cierre, ej. `2`), `closurePlanExpiryDate` (`YYYY-MM-DD` si se indica), `closurePlanType` ("EXEMPT_DM"|"SIMPLIFIED"|"GENERAL"|"PENDING"), `closurePlanFinancialGuaranteeClpOrUf` (garantía financiera literal en CLP o UF si existe) y `closurePlanAuditDueDate` (`YYYY-MM-DD` si figura auditoría quinquenal/periódica).',
+                    '6. PLAN DE CIERRE LEY 20.551 (CRÍTICO): busca en Considerandos y Resuelvos toda referencia a Resolución Exenta que aprueba el Plan de Cierre (ej. `Resolución Exenta N° 063/2023`), extrayendo `closurePlanResolution`, `closurePlanResolutionDate` (`YYYY-MM-DD`), `closurePlanUsefulLifeYears` (años de vida útil del Plan de Cierre, ej. `2`), `closurePlanExpiryDate` (`YYYY-MM-DD` si se indica), `closurePlanType` ("EXEMPT_DM"|"SIMPLIFIED"|"GENERAL"|"PENDING" — usa "EXEMPT_DM" ÚNICAMENTE si es una `DECLARACION_MINERA` explícita, nunca para un PEC tradicional), `closurePlanFinancialGuaranteeClpOrUf` (garantía financiera literal en CLP o UF si existe) y `closurePlanAuditDueDate` (`YYYY-MM-DD` si figura auditoría quinquenal/periódica).',
                     '6b. MODIFICACIONES, PRÓRROGAS Y BASE DE VENCIMIENTO: extrae `amendments[]` (`{ resolutionNumber, resolutionDate, summary, newExpiryDate, newMonthlyTpm, sourcePage }`), `extensions[]` (`{ label, extendedUntilDate, resolutionNumber, sourcePage }`) y `expiryBasis` ("EXPLICITA_RESOLUCION" | "NOTIFICACION" | "INDEFINIDA_CONDICIONADA" | "EXPLICIT_DATE" | "COMPUTED_FROM_USEFUL_LIFE" | "RELATIVE_FROM_NOTIFICATION" | "UNVERIFIED").',
                     '7. COMUNA DECLARADA Y CONDICIONES RESOLUTORIAS: reporta en `siteCommuneDeclared` la comuna declarada en tablas técnicas/ubicación (aunque difiera de la cabecera, ej. `Mejillones` vs `Antofagasta`), y en `contractConditionNote` cualquier cláusula que condicione la vigencia del PEC/DM a la duración del contrato de arriendo o título de tercero.',
                     '8. Redacta `executiveSummary` técnico y conciso (máx. 6 líneas, cero marketing) sintetizando resolución, capacidad mensual/anual, método de explotación, vida útil, mineral objetivo, plan de cierre y condiciones operativas clave.',
@@ -303,22 +463,23 @@ export async function runP4InstrumentExtractor(params: {
             : { expiryDate: null, expiryBasis: 'UNVERIFIED' as const };
     const cleanClosureExpDate = derivedClosureExpiry.expiryDate;
 
+    const resolvedClassification = resolveDocumentInstrumentClassification({
+        originalDocumentTitle: hydrated.originalDocumentTitle,
+        summaryTitle: hydrated.summaryTitle,
+        originalFilename: ctx.originalFilename,
+        executiveSummary: hydrated.executiveSummary,
+        rawNativeCombined,
+        criticalFacts: hydrated.criticalFacts,
+        aiInstrumentCategory: hydrated.instrumentCategory,
+        aiRegulatoryStage: hydrated.regulatoryStage,
+        aiClosurePlanType: hydrated.closurePlanType,
+        closurePlanResolution: hydrated.closurePlanResolution,
+        regulatorySubRegime: hydrated.regulatorySubRegime,
+        authorizedMonthlyTpm: hydrated.authorizedMonthlyTpm,
+    });
     const inferredInstrumentCategory: 'PEC' | 'DECLARACION_MINERA' =
-        hydrated.instrumentCategory ||
-        (effectiveCategory === 'RES_SERNAGEOMIN_DM' ||
-        (typeof hydrated.authorizedMonthlyTpm === 'number' &&
-            hydrated.authorizedMonthlyTpm > 0 &&
-            hydrated.authorizedMonthlyTpm <= 1000)
-            ? 'DECLARACION_MINERA'
-            : 'PEC');
-
-    const inferredStage =
-        hydrated.regulatoryStage ||
-        (inferredInstrumentCategory === 'DECLARACION_MINERA'
-            ? 'DECLARACION_MINERA'
-            : typeof hydrated.authorizedMonthlyTpm === 'number' && hydrated.authorizedMonthlyTpm > 5000
-            ? 'REGIMEN_GENERAL_MEDIANA'
-            : 'PROYECTO_MINERO_PEQUENA');
+        resolvedClassification.instrumentCategory;
+    const inferredStage = resolvedClassification.regulatoryStage;
 
     const harvestedVisualMedia = Array.isArray(visualHarvest.media) ? visualHarvest.media : [];
     const visualPagesFailed: number[] = Array.isArray(visualHarvest.visualPagesFailed)
@@ -415,7 +576,7 @@ export async function runP4InstrumentExtractor(params: {
 
     const parsedBaseDigest = InstrumentDigestSchema.parse({
         instrumentCategory: inferredInstrumentCategory,
-        regulatorySubRegime: hydrated.regulatorySubRegime || null,
+        regulatorySubRegime: resolvedClassification.regulatorySubRegime,
         originalDocumentTitle:
             hydrated.originalDocumentTitle || hydrated.summaryTitle || ctx.originalFilename || null,
         resolutionNumber: hydrated.resolutionNumber || null,
@@ -437,7 +598,7 @@ export async function runP4InstrumentExtractor(params: {
         mineralTargets: hydrated.mineralTargets || [],
         projectCode: hydrated.projectCode || null,
         closurePlanResolution: hydrated.closurePlanResolution || null,
-        closurePlanType: hydrated.closurePlanType || null,
+        closurePlanType: resolvedClassification.closurePlanType,
         closurePlanFinancialGuaranteeClpOrUf:
             hydrated.closurePlanFinancialGuaranteeClpOrUf || null,
         closurePlanAuditDueDate: normalizeIsoDateOrNull(hydrated.closurePlanAuditDueDate),
@@ -583,7 +744,7 @@ export async function runP4InstrumentExtractor(params: {
             })
         );
     }
-    if (!hydrated.closurePlanResolution && hydrated.closurePlanType !== 'EXEMPT_DM') {
+    if (!hydrated.closurePlanResolution && resolvedClassification.closurePlanType !== 'EXEMPT_DM') {
         rawFindings.push(
             buildMissingCriticalFinding({
                 pillarId: 'P4_SERNAGEOMIN',
@@ -625,7 +786,7 @@ export async function runP4InstrumentExtractor(params: {
 
     return {
         mode: 'HYBRID_SERNAGEOMIN_INSTRUMENT',
-        documentCategory: effectiveCategory,
+        documentCategory: resolvedClassification.documentCategory,
         classificationConfidence: classification.confidence,
         classificationEngine: classification.engineUsed,
         summaryTitle:
@@ -651,7 +812,7 @@ export async function runP4InstrumentExtractor(params: {
         structuredProposal: {
             sernageomin: {
                 regulatoryStage: inferredStage,
-                regulatorySubRegime: hydrated.regulatorySubRegime,
+                regulatorySubRegime: resolvedClassification.regulatorySubRegime ?? undefined,
                 originalDocumentTitle: hydrated.originalDocumentTitle,
                 resolutionNumber: hydrated.resolutionNumber,
                 resolutionDate: cleanResDate || undefined,
@@ -673,7 +834,7 @@ export async function runP4InstrumentExtractor(params: {
                     typeof hydrated.closurePlanUsefulLifeYears === 'number'
                         ? hydrated.closurePlanUsefulLifeYears
                         : undefined,
-                closurePlanType: hydrated.closurePlanType,
+                closurePlanType: resolvedClassification.closurePlanType ?? undefined,
                 ...(hydrated.closurePlanFinancialGuaranteeClpOrUf
                     ? { closurePlanFinancialGuaranteeClpOrUf: hydrated.closurePlanFinancialGuaranteeClpOrUf }
                     : {}),

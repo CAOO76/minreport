@@ -74,6 +74,7 @@ export function registerReprocessCasRoute(router: Router): void {
 
                 interface ReprocessCandidate {
                     docId?: string;
+                    fromLegalDocuments?: boolean;
                     pillar: string;
                     documentCategory: MiningDocumentCategory | 'ACLARACION_DOCUMENTAL';
                     slotHint?: DocumentSlotHint;
@@ -127,6 +128,7 @@ export function registerReprocessCasRoute(router: Router): void {
                     });
                     registerCandidate({
                         docId: docSnap.id,
+                        fromLegalDocuments: true,
                         pillar,
                         documentCategory: cat as MiningDocumentCategory | 'ACLARACION_DOCUMENTAL',
                         slotHint: explicitSlot || pillar,
@@ -206,11 +208,7 @@ export function registerReprocessCasRoute(router: Router): void {
                     projectData.sernageomin?.resolutionCasSha256 ||
                     null;
                 if (instCas) {
-                    const instCat: MiningDocumentCategory =
-                        projectData.instrumentDigest?.instrumentCategory === 'DECLARACION_MINERA' ||
-                        projectData.regulatoryStage === 'DECLARACION_MINERA'
-                            ? 'RES_SERNAGEOMIN_DM'
-                            : 'RES_SERNAGEOMIN_PM';
+                    const instCat: MiningDocumentCategory = 'RES_SERNAGEOMIN_PM';
                     registerCandidate({
                         pillar: 'P4_INSTRUMENT',
                         documentCategory: instCat,
@@ -336,7 +334,10 @@ export function registerReprocessCasRoute(router: Router): void {
                                 optimizedBytes: item.optimizedBytes ?? registryEntry?.optimizedBytes ?? blob.buffer.length,
                                 savingsPct: item.savingsPct ?? registryEntry?.savingsPct ?? 0,
                                 accessTier: item.accessTier || registryEntry?.accessTier || 'CONTRACTUAL_PRIVATE',
-                                hintCategory: item.documentCategory,
+                                hintCategory:
+                                    item.pillar === 'P4_INSTRUMENT'
+                                        ? 'RES_SERNAGEOMIN_PM'
+                                        : item.documentCategory,
                                 slotHint: item.slotHint,
                                 harvestVisuals: item.pillar === 'P4_INSTRUMENT',
                                 forceReextract: req.body?.forceReextract === true,
@@ -384,6 +385,26 @@ export function registerReprocessCasRoute(router: Router): void {
                             .collection('pillar_extractions')
                             .doc(extractionDocId)
                             .set(pillarDoc, { merge: false });
+
+                        if (
+                            item.fromLegalDocuments &&
+                            item.docId &&
+                            item.pillar === 'P4_INSTRUMENT' &&
+                            extraction.documentCategory &&
+                            extraction.documentCategory !== item.documentCategory
+                        ) {
+                            await projectRef
+                                .collection('legal_documents')
+                                .doc(item.docId)
+                                .set(
+                                    {
+                                        documentCategory: extraction.documentCategory,
+                                        updatedAt: extractedAtIso,
+                                    },
+                                    { merge: true }
+                                )
+                                .catch(() => {});
+                        }
 
                         if (
                             Array.isArray(extraction.privateEconomicFacts) &&

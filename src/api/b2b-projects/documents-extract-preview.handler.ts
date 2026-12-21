@@ -125,11 +125,13 @@ export function registerExtractPreviewRoute(router: Router): void {
                 const resolvedHint: MiningDocumentCategory | 'ACLARACION_DOCUMENTAL' | undefined =
                     (payload.documentKind && kindToHint[payload.documentKind]) ||
                     (rawHintUpper && kindToHint[rawHintUpper]) ||
-                    (payload.hintCategory as MiningDocumentCategory | undefined);
+                    (payload.hintCategory as MiningDocumentCategory | undefined) ||
+                    (payload.slotHint === 'P4_INSTRUMENT' ? 'RES_SERNAGEOMIN_PM' : undefined);
                 const resolvedAccessTier =
                     payload.documentKind === 'PEC' ||
                     payload.documentKind === 'DECLARACION_MINERA' ||
-                    payload.documentKind === 'PATENTE_TGR'
+                    payload.documentKind === 'PATENTE_TGR' ||
+                    payload.slotHint === 'P4_INSTRUMENT'
                         ? 'PROJECT_SCOPED'
                         : 'CONTRACTUAL_PRIVATE';
 
@@ -265,6 +267,7 @@ export function registerExtractPreviewRoute(router: Router): void {
                     !isClarificationPreview &&
                     (payload.documentKind === 'PEC' ||
                         payload.documentKind === 'DECLARACION_MINERA' ||
+                        payload.slotHint === 'P4_INSTRUMENT' ||
                         rawHintUpper === 'RES_SERNAGEOMIN_PM' ||
                         rawHintUpper === 'RES_SERNAGEOMIN_DM' ||
                         extraction.mode === 'HYBRID_SERNAGEOMIN_INSTRUMENT');
@@ -298,7 +301,11 @@ export function registerExtractPreviewRoute(router: Router): void {
                         'Borrador Faena',
                     regulatoryStage:
                         extraction.structuredProposal?.sernageomin?.regulatoryStage ||
-                        (payload.documentKind === 'DECLARACION_MINERA'
+                        (extraction.instrumentDigest?.instrumentCategory === 'PEC'
+                            ? 'PROYECTO_MINERO_PEQUENA'
+                            : extraction.instrumentDigest?.instrumentCategory === 'DECLARACION_MINERA'
+                            ? 'DECLARACION_MINERA'
+                            : payload.documentKind === 'DECLARACION_MINERA'
                             ? 'DECLARACION_MINERA'
                             : payload.documentKind === 'PEC'
                             ? 'PROYECTO_MINERO_PEQUENA'

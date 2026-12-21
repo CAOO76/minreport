@@ -43,6 +43,7 @@ import {
     deduplicatePillarFindings,
     sanitizeFindingTitle,
 } from '../pillars/registry';
+import { resolveDocumentInstrumentClassification } from '../pillars/p4-instrument';
 import {
     DocumentEmbeddingDedupeService,
     type TenantScopedDocumentVector,
@@ -571,12 +572,20 @@ export async function spillResultIfOversized(
 }
 
 async function defaultWindowInferenceRunner(input: PdfWindowRunnerInput): Promise<Record<string, any>> {
+    const isP4InstrumentJob =
+        input.job.slotHint === 'P4_INSTRUMENT' ||
+        input.job.hintCategory === 'RES_SERNAGEOMIN_PM' ||
+        input.job.hintCategory === 'RES_SERNAGEOMIN_DM';
     const visualNotice = input.isVisualFirst
         ? ' MODO VISUAL-FIRST: lee VISUALMENTE tablas, coordenadas UTM, ROL Nacional Minero, resoluciones y firmas.'
+        : '';
+    const p4ClassificationNotice = isP4InstrumentJob
+        ? 'CLASIFICACIÓN INSTRUMENTO: un PEC tradicional (Plan de Explotación y Cierre / Proyecto de Explotación) es "PEC" sin importar si tiene <= 1.000 t/mes; usa "DECLARACION_MINERA" ÚNICAMENTE si el documento dice explícitamente "Declaración Minera" (D.S. N° 1/2024).'
         : '';
     const prompt = [
         `Extrae en formato JSON estructurado el 100% de hechos, plazos, cláusulas, adendas, prórrogas, tablas y referencias de página GLOBALES (${input.windowState.startPage}..${input.windowState.endPage}) presentes en esta ventana segmentada (${input.windowState.windowIndex}/${input.windowState.totalWindows}).`,
         `Conserva todos los tokens de privacidad intactos. Reporta siempre el número de página GLOBAL en sourcePage y evidenceRef.sourcePage.${visualNotice}`,
+        p4ClassificationNotice,
         input.tokenizedNativeText ? `\nTEXTO NATIVO:\n"""\n${input.tokenizedNativeText}\n"""` : '',
     ]
         .filter(Boolean)
@@ -890,6 +899,108 @@ export async function executePdfIngestionWorkerTask(
                 : null;
 
         if (mergedResult) {
+            // Normalización determinista PEC tradicional vs Declaración Minera en jobs P4 multi-ventana
+            const isP4Job =
+                job.slotHint === 'P4_INSTRUMENT' ||
+                job.hintCategory === 'RES_SERNAGEOMIN_PM' ||
+                job.hintCategory === 'RES_SERNAGEOMIN_DM';
+            const mergedDigestObj =
+                mergedResult.instrumentDigest && typeof mergedResult.instrumentDigest === 'object'
+                    ? (mergedResult.instrumentDigest as Record<string, any>)
+                    : null;
+            const mergedSernObj =
+                mergedResult.structuredProposal?.sernageomin &&
+                typeof mergedResult.structuredProposal.sernageomin === 'object'
+                    ? (mergedResult.structuredProposal.sernageomin as Record<string, any>)
+                    : null;
+            if (
+                isP4Job &&
+                (mergedResult.instrumentCategory !== undefined ||
+                    mergedResult.regulatoryStage !== undefined ||
+                    mergedDigestObj !== null ||
+                    mergedSernObj !== null)
+            ) {
+                const resolvedP4 = resolveDocumentInstrumentClassification({
+                    originalDocumentTitle:
+                        mergedDigestObj?.originalDocumentTitle ??
+                        mergedSernObj?.originalDocumentTitle ??
+                        mergedResult.originalDocumentTitle ??
+                        null,
+                    summaryTitle: mergedResult.summaryTitle ?? null,
+                    originalFilename: job.originalFilename ?? mergedDigestObj?.fileName ?? null,
+                    executiveSummary:
+                        mergedDigestObj?.executiveSummary ?? mergedResult.executiveSummary ?? null,
+                    criticalFacts: Array.isArray(mergedDigestObj?.criticalFacts)
+                        ? mergedDigestObj.criticalFacts
+                        : Array.isArray(mergedResult.criticalFacts)
+                        ? mergedResult.criticalFacts
+                        : undefined,
+                    aiInstrumentCategory:
+                        mergedDigestObj?.instrumentCategory ?? mergedResult.instrumentCategory ?? null,
+                    aiRegulatoryStage:
+                        mergedSernObj?.regulatoryStage ?? mergedResult.regulatoryStage ?? null,
+                    aiClosurePlanType:
+                        mergedDigestObj?.closurePlanType ??
+                        mergedSernObj?.closurePlanType ??
+                        mergedResult.closurePlanType ??
+                        null,
+                    closurePlanResolution:
+                        mergedDigestObj?.closurePlanResolution ??
+                        mergedSernObj?.closurePlanResolution ??
+                        mergedResult.closurePlanResolution ??
+                        null,
+                    regulatorySubRegime:
+                        mergedDigestObj?.regulatorySubRegime ??
+                        mergedSernObj?.regulatorySubRegime ??
+                        mergedResult.regulatorySubRegime ??
+                        null,
+                    authorizedMonthlyTpm:
+                        typeof (
+                            mergedDigestObj?.authorizedMonthlyTpm ??
+                            mergedSernObj?.authorizedMonthlyTpm ??
+                            mergedResult.authorizedMonthlyTpm
+                        ) === 'number'
+                            ? mergedDigestObj?.authorizedMonthlyTpm ??
+                              mergedSernObj?.authorizedMonthlyTpm ??
+                              mergedResult.authorizedMonthlyTpm
+                            : null,
+                });
+
+                if (mergedResult.instrumentCategory !== undefined) {
+                    mergedResult.instrumentCategory = resolvedP4.instrumentCategory;
+                }
+                if (mergedResult.regulatoryStage !== undefined) {
+                    mergedResult.regulatoryStage = resolvedP4.regulatoryStage;
+                }
+                if (mergedResult.closurePlanType !== undefined && resolvedP4.closurePlanType !== null) {
+                    mergedResult.closurePlanType = resolvedP4.closurePlanType;
+                }
+                if (mergedResult.regulatorySubRegime !== undefined) {
+                    mergedResult.regulatorySubRegime = resolvedP4.regulatorySubRegime;
+                }
+                if (mergedResult.documentCategory !== undefined) {
+                    mergedResult.documentCategory = resolvedP4.documentCategory;
+                }
+                if (mergedDigestObj) {
+                    mergedDigestObj.instrumentCategory = resolvedP4.instrumentCategory;
+                    mergedDigestObj.regulatorySubRegime = resolvedP4.regulatorySubRegime;
+                    if (resolvedP4.closurePlanType !== null) {
+                        mergedDigestObj.closurePlanType = resolvedP4.closurePlanType;
+                    }
+                }
+                if (mergedSernObj) {
+                    mergedSernObj.regulatoryStage = resolvedP4.regulatoryStage;
+                    if (resolvedP4.regulatorySubRegime === null) {
+                        delete mergedSernObj.regulatorySubRegime;
+                    } else {
+                        mergedSernObj.regulatorySubRegime = resolvedP4.regulatorySubRegime;
+                    }
+                    if (resolvedP4.closurePlanType !== null) {
+                        mergedSernObj.closurePlanType = resolvedP4.closurePlanType;
+                    }
+                }
+            }
+
             // Pasada 1: Deduplicación y afinidad semántica (strict tenantId, degradación graceful offline)
             try {
                 const dedupeService = opts?.dedupeService ?? new DocumentEmbeddingDedupeService();

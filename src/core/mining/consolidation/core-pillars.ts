@@ -2,6 +2,7 @@ import { computeEffectiveLegalExpiryDate } from '../../../contracts/mining-proje
 import type { CanonicalGeoFix } from '../../../contracts/geo.contracts';
 import { buildCanonicalGeoFix } from '../../geo/wgs84UtmProjection';
 import { deriveInstrumentExpiryDate } from '../ChileanLegalDateParser';
+import { resolveDocumentInstrumentClassification } from '../pillars/p4-instrument';
 import { stripAccentsUpper } from '../pillars/shared';
 import { resolveGeoCandidateFromHints } from './geo-resolver';
 import {
@@ -595,32 +596,124 @@ export function consolidateCorePillars(
             setProv('mineralTargets', 'P4_INSTRUMENT', p4Instrument.casSha256);
         }
 
-        if (p4Sern?.regulatoryStage) {
-            projectPatch.regulatoryStage = p4Sern.regulatoryStage;
+        const resolvedP4Class = resolveDocumentInstrumentClassification({
+            originalDocumentTitle:
+                cleanString(
+                    p4Digest?.originalDocumentTitle ||
+                        p4Sern?.originalDocumentTitle ||
+                        nextDigest.originalDocumentTitle
+                ) || null,
+            summaryTitle: cleanString(p4Instrument.raw?.summaryTitle) || null,
+            originalFilename:
+                cleanString(p4Instrument.raw?.originalFilename || nextDigest.fileName) || null,
+            executiveSummary: cleanString(p4Digest?.executiveSummary || nextDigest.executiveSummary) || null,
+            criticalFacts: Array.isArray(p4Digest?.criticalFacts)
+                ? p4Digest.criticalFacts
+                : Array.isArray(nextDigest.criticalFacts)
+                ? nextDigest.criticalFacts
+                : undefined,
+            aiInstrumentCategory: (cleanString(p4Digest?.instrumentCategory || nextDigest.instrumentCategory) || null) as
+                | 'PEC'
+                | 'DECLARACION_MINERA'
+                | null,
+            aiRegulatoryStage: (cleanString(p4Sern?.regulatoryStage || projectData.regulatoryStage) || null) as any,
+            aiClosurePlanType: (cleanString(nextDigest.closurePlanType || nextSern.closurePlanType) || null) as any,
+            closurePlanResolution:
+                cleanString(nextDigest.closurePlanResolution || nextSern.closurePlanResolution) || null,
+            regulatorySubRegime:
+                cleanString(p4Digest?.regulatorySubRegime || nextDigest.regulatorySubRegime) || null,
+            authorizedMonthlyTpm:
+                cleanPositiveNumber(
+                    nextSern.authorizedMonthlyTpm ?? nextDigest.authorizedMonthlyTpm
+                ) ?? null,
+        });
+
+        nextDigest.instrumentCategory = resolvedP4Class.instrumentCategory;
+        nextDigest.regulatorySubRegime = resolvedP4Class.regulatorySubRegime;
+        if (resolvedP4Class.closurePlanType !== null) {
+            nextDigest.closurePlanType = resolvedP4Class.closurePlanType;
+            nextSern.closurePlanType = resolvedP4Class.closurePlanType;
+        }
+        if (resolvedP4Class.instrumentCategory === 'PEC') {
+            projectPatch.regulatoryStage =
+                p4Sern?.regulatoryStage && p4Sern.regulatoryStage !== 'DECLARACION_MINERA'
+                    ? p4Sern.regulatoryStage
+                    : resolvedP4Class.regulatoryStage;
+        } else {
+            projectPatch.regulatoryStage = resolvedP4Class.regulatoryStage;
         }
 
         projectPatch.sernageomin = nextSern;
         if (nextDigest.instrumentCategory) {
             projectPatch.instrumentDigest = nextDigest;
         }
-    } else if (
-        existingSern.closurePlanResolutionDate ||
-        existingSern.closurePlanUsefulLifeYears ||
-        existingDigest.closurePlanResolutionDate ||
-        existingDigest.closurePlanUsefulLifeYears
-    ) {
-        const derivedClosure = deriveInstrumentExpiryDate({
-            explicitExpiryDate: existingSern.closurePlanExpiryDate ?? existingDigest.closurePlanExpiryDate,
-            resolutionDate:
-                existingSern.closurePlanResolutionDate ??
-                existingDigest.closurePlanResolutionDate,
-            usefulLifeYears:
-                existingSern.closurePlanUsefulLifeYears ?? existingDigest.closurePlanUsefulLifeYears,
-        });
-        if (derivedClosure.expiryDate && !existingSern.closurePlanExpiryDate) {
-            nextSern.closurePlanExpiryDate = derivedClosure.expiryDate;
-            projectPatch.sernageomin = nextSern;
-            setProv('sernageomin.closurePlanExpiryDate', 'SYSTEM_DERIVED');
+    } else {
+        if (
+            existingSern.closurePlanResolutionDate ||
+            existingSern.closurePlanUsefulLifeYears ||
+            existingDigest.closurePlanResolutionDate ||
+            existingDigest.closurePlanUsefulLifeYears
+        ) {
+            const derivedClosure = deriveInstrumentExpiryDate({
+                explicitExpiryDate: existingSern.closurePlanExpiryDate ?? existingDigest.closurePlanExpiryDate,
+                resolutionDate:
+                    existingSern.closurePlanResolutionDate ??
+                    existingDigest.closurePlanResolutionDate,
+                usefulLifeYears:
+                    existingSern.closurePlanUsefulLifeYears ?? existingDigest.closurePlanUsefulLifeYears,
+            });
+            if (derivedClosure.expiryDate && !existingSern.closurePlanExpiryDate) {
+                nextSern.closurePlanExpiryDate = derivedClosure.expiryDate;
+                projectPatch.sernageomin = nextSern;
+                setProv('sernageomin.closurePlanExpiryDate', 'SYSTEM_DERIVED');
+            }
+        }
+
+        const hasExistingTextEvidence = Boolean(
+            cleanString(existingDigest.originalDocumentTitle) ||
+                cleanString(existingDigest.executiveSummary) ||
+                (Array.isArray(existingDigest.criticalFacts) && existingDigest.criticalFacts.length > 0) ||
+                cleanString(existingDigest.closurePlanResolution || existingSern.closurePlanResolution) ||
+                cleanString(existingDigest.fileName)
+        );
+        const existingFlaggedAsDm =
+            cleanString(existingDigest.instrumentCategory) === 'DECLARACION_MINERA' ||
+            cleanString(projectData.regulatoryStage) === 'DECLARACION_MINERA';
+        if (hasExistingTextEvidence && existingFlaggedAsDm) {
+            const repairedClass = resolveDocumentInstrumentClassification({
+                originalDocumentTitle: cleanString(existingDigest.originalDocumentTitle) || null,
+                originalFilename: cleanString(existingDigest.fileName) || null,
+                executiveSummary: cleanString(existingDigest.executiveSummary) || null,
+                criticalFacts: Array.isArray(existingDigest.criticalFacts)
+                    ? existingDigest.criticalFacts
+                    : undefined,
+                aiInstrumentCategory: (cleanString(existingDigest.instrumentCategory) || null) as any,
+                aiRegulatoryStage: (cleanString(projectData.regulatoryStage) || null) as any,
+                aiClosurePlanType: (cleanString(
+                    existingDigest.closurePlanType || existingSern.closurePlanType
+                ) || null) as any,
+                closurePlanResolution:
+                    cleanString(
+                        existingDigest.closurePlanResolution || existingSern.closurePlanResolution
+                    ) || null,
+                regulatorySubRegime: cleanString(existingDigest.regulatorySubRegime) || null,
+                authorizedMonthlyTpm:
+                    cleanPositiveNumber(
+                        existingSern.authorizedMonthlyTpm ?? existingDigest.authorizedMonthlyTpm
+                    ) ?? null,
+            });
+            if (repairedClass.instrumentCategory === 'PEC') {
+                nextDigest.instrumentCategory = 'PEC';
+                nextDigest.regulatorySubRegime = repairedClass.regulatorySubRegime;
+                if (repairedClass.closurePlanType !== null) {
+                    nextDigest.closurePlanType = repairedClass.closurePlanType;
+                    nextSern.closurePlanType = repairedClass.closurePlanType;
+                }
+                projectPatch.regulatoryStage = repairedClass.regulatoryStage;
+                projectPatch.instrumentDigest = nextDigest;
+                projectPatch.sernageomin = nextSern;
+                setProv('instrumentDigest.instrumentCategory', 'SYSTEM_DERIVED');
+            }
         }
     }
 

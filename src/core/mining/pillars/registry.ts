@@ -482,7 +482,7 @@ export const PILLAR_AGENT_REGISTRY: Record<
     P4_SERNAGEOMIN: {
         id: 'P4_SERNAGEOMIN',
         legacyAliases: ['P4', 'P4_INSTRUMENT'],
-        version: '5.0.0',
+        version: '5.1.0',
         acceptedCategories: ['RES_SERNAGEOMIN_DM', 'RES_SERNAGEOMIN_PM'],
         extractVisuals: true,
         confidentialityClass: 'TENANT_PRIVATE',
