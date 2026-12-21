@@ -2860,12 +2860,22 @@ async function testGlobalOnboardingAuditAndClarificationRetention(): Promise<voi
     assert.equal(grantorMismatchAlert.severity, 'ATTENTION');
     assert.equal(grantorMismatchAlert.blocking, false);
 
-    // Verificación estática en src/api/b2b-projects.controller.ts
+    // Verificación estática en src/api/b2b-projects.controller.ts + submódulos src/api/b2b-projects/*.ts
     const repoRoot = path.resolve(__dirname, '../../..');
-    const controllerSrc = fs.readFileSync(
+    const b2bModulesDir = path.join(repoRoot, 'src/api/b2b-projects');
+    const b2bModuleFiles = fs.existsSync(b2bModulesDir)
+        ? fs
+              .readdirSync(b2bModulesDir)
+              .filter((f) => f.endsWith('.ts'))
+              .sort()
+              .map((f) => path.join(b2bModulesDir, f))
+        : [];
+    const controllerSrc = [
         path.join(repoRoot, 'src/api/b2b-projects.controller.ts'),
-        'utf8'
-    );
+        ...b2bModuleFiles,
+    ]
+        .map((fp) => fs.readFileSync(fp, 'utf8'))
+        .join('\n');
     assert.ok(
         controllerSrc.includes("'/projects/documents/extract-preview'"),
         'b2b-projects.controller.ts debe exponer POST /api/b2b/projects/documents/extract-preview.'

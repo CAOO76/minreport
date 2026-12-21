@@ -90,6 +90,20 @@ function testRutModulo11AndContext(): void {
         'CL'
     );
     assert.equal(onlyInvalid.redactedCategories.includes('RUT_IDENTIFICADOR'), false);
+
+    // Fail-closed Ley N° 21.719: prefijo explícito `rut ` con DV mal tipeado debe redactarse sin tocar folios/resoluciones
+    const mistypedWithPrefix = ConfidentialityAirlockService.scrubDeterministicPii(
+        'consulta rut 12.345.678-9 | Folio 1234567-8 | Resolución 1234567-8',
+        'CL'
+    );
+    assert.equal(
+        mistypedWithPrefix.scrubbed.includes('12.345.678-9'),
+        false,
+        'RUT mal tipeado con prefijo explícito `rut ` debe redactarse fail-closed'
+    );
+    assert.ok(mistypedWithPrefix.redactedCategories.includes('RUT_IDENTIFICADOR'));
+    assert.ok(mistypedWithPrefix.scrubbed.includes('Folio 1234567-8'));
+    assert.ok(mistypedWithPrefix.scrubbed.includes('Resolución 1234567-8'));
 }
 
 function testNonDestructiveContratoAndSerial(): void {

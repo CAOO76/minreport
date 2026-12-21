@@ -806,11 +806,21 @@ function testContractsKmzAndSecurity(): void {
         'kmzProcessor.ts debe usar estilos oficiales KML ff4683c6 y ffefae00.'
     );
 
-    // 4.4 Auditoría estática de `b2b-projects.controller.ts` y `firestore.rules`
-    const b2bCtrlSrc = fs.readFileSync(
+    // 4.4 Auditoría estática de `b2b-projects.controller.ts` (+ submódulos) y `firestore.rules`
+    const b2bModulesDir = path.join(repoRoot, 'src/api/b2b-projects');
+    const b2bModuleFiles = fs.existsSync(b2bModulesDir)
+        ? fs
+              .readdirSync(b2bModulesDir)
+              .filter((f) => f.endsWith('.ts'))
+              .sort()
+              .map((f) => path.join(b2bModulesDir, f))
+        : [];
+    const b2bCtrlSrc = [
         path.join(repoRoot, 'src/api/b2b-projects.controller.ts'),
-        'utf8'
-    );
+        ...b2bModuleFiles,
+    ]
+        .map((fp) => fs.readFileSync(fp, 'utf8'))
+        .join('\n');
     assert.ok(b2bCtrlSrc.includes('function canMutateOperationalGis('));
     assert.ok(b2bCtrlSrc.includes("actionType: 'GIS_FEATURE_CRITICAL'"));
     assert.ok(b2bCtrlSrc.includes('summarizeGisMetricsForAudit'));

@@ -94,18 +94,20 @@ const EXPLICIT_RUT_PRECEDING_CONTEXT_REGEX =
     /(?:\bR\.?U\.?T\.?|\bR\.?U\.?N\.?|\bC\.?I\.?|C[EÉ]DULA(?:\s+DE\s+IDENTIDAD)?|\bTAX\s*ID|IDENTIFICADOR\s+TRIBUTARIO)\s*(?:N[°º.]?\s*)?[:#-]?\s*$/i;
 
 /**
- * Valida Módulo-11 y contexto antes de tokenizar/redactar un candidato de RUT chileno,
- * evitando destruir folios, resoluciones o números tipo `1234567-8` con DV inválido o sin contexto RUT.
+ * Valida contexto y Módulo-11 antes de tokenizar/redactar un candidato de RUT chileno:
+ * - Con prefijo explícito RUT/RUN/CI/Tax ID protege fail-closed (incluso con DV mal tipeado).
+ * - Con prefijo explícito no-RUT (Folio, Resolución, Res. Ex., Rol, etc.) preserva el identificador.
+ * - Sin prefijo explícito exige DV Módulo-11 válido y separadores de miles para evitar falsos positivos.
  */
 function shouldRedactChileanRutMatch(fullText: string, match: string, offset: number): boolean {
-    if (!validateChileanRut(match).valid) {
-        return false;
-    }
     const preceding = fullText.slice(Math.max(0, offset - 36), offset);
     if (EXPLICIT_RUT_PRECEDING_CONTEXT_REGEX.test(preceding)) {
         return true;
     }
     if (NON_RUT_PRECEDING_CONTEXT_REGEX.test(preceding)) {
+        return false;
+    }
+    if (!validateChileanRut(match).valid) {
         return false;
     }
     // Con separadores de miles chilenos (ej. 76.000.000-0, 12.345.678-5) y DV Módulo-11 válido se trata como RUT.
