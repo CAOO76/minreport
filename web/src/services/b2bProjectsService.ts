@@ -602,6 +602,7 @@ export interface ExtractProjectDocumentOptions {
     pollIntervalMs?: number;
     maxPollAttempts?: number;
     onJobProgress?: (job: PdfIngestionJobResponse) => void;
+    fetchJob?: (jobId: string) => Promise<PdfIngestionJobResponse>;
 }
 
 export interface DocumentExtractionPreviewResponse {
@@ -1320,9 +1321,12 @@ export const b2bProjectsService = {
         }
         const pollMs = Math.max(250, options.pollIntervalMs ?? 1200);
         const maxAttempts = Math.max(1, options.maxPollAttempts ?? 120);
+        const fetchJobFn =
+            options.fetchJob ||
+            ((jobId: string) => this.getPdfIngestionJob(projectId, jobId, options.accountId));
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
             await new Promise((resolve) => setTimeout(resolve, pollMs));
-            current = await this.getPdfIngestionJob(projectId, initialJob.jobId, options.accountId);
+            current = await fetchJobFn(initialJob.jobId);
             options.onJobProgress?.(current);
             if (terminalStatuses.has(String(current.status || '').toUpperCase())) {
                 return current;
@@ -1402,40 +1406,125 @@ export const b2bProjectsService = {
         return extraction;
     },
 
-    async extractDocumentPreview(
-        payload: ExtractDocumentPreviewPayload,
+    async getPreviewPdfIngestionJob(
+        jobId: string,
         accountId?: string
-    ): Promise<DocumentExtractionPreviewResponse> {
-        const validated = parseOutboundPayload(ExtractDocumentPreviewPayloadSchema, payload);
-        const outboundBody: ExtractDocumentPreviewPayload = {
-            ...validated,
-            ...(payload.slotHint !== undefined ? { slotHint: payload.slotHint } : {}),
-        };
-        const res = await requestJson<DocumentExtractionPreviewResponse>(
-            '/api/b2b/projects/documents/extract-preview',
+    ): Promise<PdfIngestionJobResponse> {
+        const res = await requestJson<PdfIngestionJobResponse>(
+            `/api/b2b/projects/documents/extract-preview/jobs/${encodeURIComponent(jobId)}`,
             {
-                method: 'POST',
+                method: 'GET',
                 accountId,
-                body: outboundBody,
             }
         );
-        if (!res?.extraction || typeof res.extraction !== 'object') {
+        if (!res || typeof res.jobId !== 'string') {
+            throw createCodedError('b2b_errors.invalid_response', 'INVALID_RESPONSE');
+        }
+        return {
+            ...res,
+            pagesTotal: Number(res.pagesTotal ?? 0),
+            pagesDigested: Number(res.pagesDigested ?? 0),
+            pagesFailed: Number(res.pagesFailed ?? 0),
+            failedWindowRanges: Array.isArray(res.failedWindowRanges) ? res.failedWindowRanges : [],
+            truncatedCollections: Array.isArray(res.truncatedCollections)
+                ? res.truncatedCollections
+                : [],
+        };
+    },
+
+    async extractDocumentPreview(
+        payload: ExtractDocumentPreviewPayload,
+        accountIdOrOptions?: string | (ExtractProjectDocumentOptions & { projectId?: string })
+    ): Promise<DocumentExtractionPreviewResponse> {
+        const opts: ExtractProjectDocumentOptions & { projectId?: string } =
+            typeof accountIdOrOptions === 'string'
+                ? { accountId: accountIdOrOptions }
+                : accountIdOrOptions || {};
+        const validated = parseOutboundPayload(ExtractDocumentPreviewPayloadSchema, payload);
+        const outboundBody: ExtractDocumentPreviewPayload & { projectId?: string } = {
+            ...validated,
+            ...(payload.slotHint !== undefined ? { slotHint: payload.slotHint } : {}),
+            ...(opts.projectId ? { projectId: opts.projectId } : {}),
+        };
+        const res = await requestJson<
+            Partial<DocumentExtractionPreviewResponse> &
+                Partial<PdfIngestionJobResponse> & {
+                    extraction?: DocumentExtractionResponse;
+                    result?: DocumentExtractionResponse;
+                }
+        >('/api/b2b/projects/documents/extract-preview', {
+            method: 'POST',
+            accountId: opts.accountId,
+            body: outboundBody,
+        });
+
+        let resolvedExtraction = res?.extraction || res?.result;
+
+        if (!resolvedExtraction && typeof res?.jobId === 'string' && res.jobId.trim()) {
+            const resolvedProjectId =
+                typeof res.projectId === 'string' && res.projectId.trim()
+                    ? res.projectId.trim()
+                    : opts.projectId;
+            const initialJob: PdfIngestionJobResponse = {
+                jobId: res.jobId,
+                ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
+                status: String(res.status || 'PENDING'),
+                pagesTotal: Number(res.pagesTotal ?? 0),
+                pagesDigested: Number(res.pagesDigested ?? 0),
+                pagesFailed: Number(res.pagesFailed ?? 0),
+                failedWindowRanges: Array.isArray(res.failedWindowRanges)
+                    ? res.failedWindowRanges
+                    : [],
+                truncatedCollections: Array.isArray(res.truncatedCollections)
+                    ? res.truncatedCollections
+                    : [],
+                result: null,
+            };
+            const settledJob = await this.pollPdfIngestionJobUntilSettled(
+                resolvedProjectId || '',
+                initialJob,
+                {
+                    ...opts,
+                    fetchJob:
+                        opts.fetchJob ||
+                        (resolvedProjectId
+                            ? (jobId) =>
+                                  this.getPdfIngestionJob(resolvedProjectId, jobId, opts.accountId)
+                            : (jobId) => this.getPreviewPdfIngestionJob(jobId, opts.accountId)),
+                }
+            );
+            resolvedExtraction = settledJob.result || settledJob.extraction || undefined;
+            if (!resolvedExtraction) {
+                const err = new Error(
+                    String(
+                        i18n.t(
+                            'b2b_digest.err_extract',
+                            'No fue posible procesar el documento PDF.'
+                        )
+                    )
+                ) as B2BServiceCodedError;
+                err.code = settledJob.status || 'PDF_JOB_INCOMPLETE';
+                throw err;
+            }
+        }
+
+        if (!resolvedExtraction || typeof resolvedExtraction !== 'object') {
             throw createCodedError('b2b_errors.invalid_response', 'INVALID_RESPONSE');
         }
         const parsedOwnership = res.ownershipMatch
             ? OwnershipMatchResultSchema.safeParse(res.ownershipMatch)
             : null;
         const parsedMedia = parseArrayItemsWithSchema(
-            res.extractedMedia ?? res.extraction.extractedMedia ?? [],
+            res.extractedMedia ?? resolvedExtraction.extractedMedia ?? [],
             ExtractedProjectMediaSchema
         );
-        const parsedDigest = res.extraction.instrumentDigest
-            ? InstrumentDigestSchema.safeParse(res.extraction.instrumentDigest)
+        const parsedDigest = resolvedExtraction.instrumentDigest
+            ? InstrumentDigestSchema.safeParse(resolvedExtraction.instrumentDigest)
             : null;
         return {
-            ...res,
+            success: res.success,
             extraction: {
-                ...res.extraction,
+                ...resolvedExtraction,
                 extractedMedia: parsedMedia,
                 ...(parsedDigest?.success ? { instrumentDigest: parsedDigest.data } : {}),
             },

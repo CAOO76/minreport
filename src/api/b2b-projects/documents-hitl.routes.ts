@@ -36,6 +36,219 @@ import {
  * y confirmación HITL (`commit-hitl`).
  */
 
+export async function handleExtractProjectDocumentRequest(
+    req: B2BScopedRequest,
+    res: Response,
+    deps?: {
+        db?: any;
+        casStorage?: Pick<typeof CasStorageService, 'resolveRegistryEntryBySha256' | 'readCasBlob'>;
+        enqueue?: typeof enqueuePillarPdfExtraction;
+        getJob?: typeof getPdfIngestionJob;
+    }
+): Promise<Response> {
+    try {
+        const effectiveDb = deps?.db ?? db;
+        const effectiveCas = deps?.casStorage ?? CasStorageService;
+        const effectiveEnqueue = deps?.enqueue ?? enqueuePillarPdfExtraction;
+        const effectiveGetJob = deps?.getJob ?? getPdfIngestionJob;
+
+        const ctx = req.b2bContext!;
+        const projectId = String(req.params.projectId || '').trim();
+        const parsed = ExtractProjectDocumentRouteSchema.safeParse(req.body || {});
+        if (!parsed.success) {
+            return res.status(400).json({
+                error: 'Parámetros de extracción documental inválidos.',
+                details: parsed.error.format(),
+            });
+        }
+
+        const projectRef = effectiveDb.collection('project_profiles').doc(projectId);
+        const projectSnap = await projectRef.get();
+        if (!projectSnap.exists) {
+            return res.status(404).json({ error: 'Proyecto minero no encontrado.' });
+        }
+        const projectData = projectSnap.data() || {};
+        const resourceTenantId = String(projectData.tenantId || '').trim() || ctx.tenantId;
+        if (resourceTenantId !== ctx.tenantId && !ctx.isSuperAdmin && !ctx.isDevRoot) {
+            return res.status(403).json({ error: 'Acceso denegado.' });
+        }
+
+        const {
+            casSha256,
+            originalFilename,
+            originalBytes,
+            optimizedBytes,
+            savingsPct,
+            hintCategory,
+            slotHint,
+            accessTier,
+            forceReextract,
+            asyncJob,
+            runSync,
+            windowSize,
+            overlap,
+        } = parsed.data;
+
+        const registryEntry = await effectiveCas.resolveRegistryEntryBySha256(casSha256, {
+            scope: 'TENANT_PRIVATE',
+            tenantId: resourceTenantId,
+        });
+        if (!registryEntry) {
+            return res.status(404).json({
+                error: 'Documento PDF no encontrado en el repositorio privado de la cuenta.',
+                code: 'CAS_DOCUMENT_NOT_FOUND',
+            });
+        }
+
+        const shouldRunSync =
+            typeof runSync === 'boolean' ? runSync : asyncJob === true ? false : undefined;
+        const isSyncMode = shouldRunSync === true;
+
+        // En ruta HTTP asíncrona (`!runSync`), NO se descarga el PDF completo desde CAS:
+        // solo se valida `registryEntry` + `tenantId` y se responde `202` inmediato (`< 200 ms`).
+        // El worker lee el blob desde CAS al ejecutar.
+        let pdfBuffer: Buffer | undefined;
+        let resourceAccountTaxId: string | null = null;
+        let existingTenures: Array<Partial<MiningTenure>> = [];
+
+        if (isSyncMode) {
+            const blob = await effectiveCas.readCasBlob(registryEntry.storagePath, {
+                scope: 'TENANT_PRIVATE',
+                tenantId: resourceTenantId,
+            });
+            if (!blob || !blob.buffer.length) {
+                return res.status(404).json({ error: 'Archivo PDF no disponible para procesamiento.' });
+            }
+            pdfBuffer = blob.buffer;
+
+            resourceAccountTaxId = ctx.accountData.taxId || ctx.accountData.rut || null;
+            if (resourceTenantId !== ctx.tenantId) {
+                const resAccSnap = await effectiveDb
+                    .collection('accounts')
+                    .doc(resourceTenantId)
+                    .get()
+                    .catch(() => null);
+                const resAccData = resAccSnap?.exists ? resAccSnap.data() || {} : {};
+                resourceAccountTaxId = resAccData.taxId || resAccData.rut || null;
+            }
+
+            const tenuresSnap = await projectRef.collection('mining_tenures').limit(100).get();
+            existingTenures = tenuresSnap.docs.map((d: any) => d.data() as Partial<MiningTenure>);
+        }
+
+        const enqueued = await effectiveEnqueue({
+            db: effectiveDb,
+            tenantId: resourceTenantId,
+            projectId,
+            actorUid: ctx.uid,
+            ...(isSyncMode
+                ? {
+                      accountTaxId: resourceAccountTaxId,
+                      project: { projectId, ...(projectData as Partial<MiningProjectProfile>) },
+                      existingTenures,
+                  }
+                : {}),
+            casSha256,
+            storagePath: registryEntry.storagePath,
+            downloadUrl: registryEntry.downloadUrl,
+            originalFilename: originalFilename || registryEntry.originalFilename,
+            originalBytes: originalBytes ?? registryEntry.originalBytes,
+            optimizedBytes: optimizedBytes ?? registryEntry.optimizedBytes,
+            savingsPct: savingsPct ?? registryEntry.savingsPct ?? 0,
+            accessTier: accessTier || registryEntry.accessTier || 'CONTRACTUAL_PRIVATE',
+            hintCategory,
+            slotHint: slotHint ?? undefined,
+            harvestVisuals: true,
+            forceReextract: Boolean(forceReextract),
+            windowSize,
+            overlap,
+            ...(pdfBuffer ? { pdfBuffer } : {}),
+            runSync: shouldRunSync,
+        });
+
+        const jobRecord = await effectiveGetJob(enqueued.jobId, {
+            tenantId: resourceTenantId,
+            db: effectiveDb,
+        });
+        const extraction = (jobRecord?.result || null) as any;
+
+        let extractionId: string | undefined;
+        let resolvedPillar: string | undefined;
+        if (extraction && jobRecord?.status === 'COMPLETED') {
+            resolvedPillar = resolveCanonicalPillarForExtraction({
+                documentCategory: extraction.documentCategory || hintCategory,
+                slotHint: slotHint ?? null,
+                documentSubtype: extraction.structuredProposal?.tgrPatent?.documentSubtype ?? null,
+                hasRolOrCert: Boolean(
+                    extraction.structuredProposal?.tgrPatent?.rolNacionalMinero ||
+                        extraction.structuredProposal?.tgrPatent?.certificateNumber
+                ),
+            });
+            extractionId = `pext_${resolvedPillar.toLowerCase()}_${casSha256.toLowerCase().slice(0, 16)}`;
+            const extractedAtIso = new Date().toISOString();
+            const pillarExtractionDoc = buildPillarExtractionFirestoreDoc({
+                extractionId,
+                tenantId: resourceTenantId,
+                projectId,
+                pillar: resolvedPillar,
+                documentCategory: extraction.documentCategory || hintCategory || 'OTRO',
+                slotHint: slotHint ?? null,
+                documentSubtype:
+                    resolvedPillar === 'P2_TGR_RECEIPT'
+                        ? 'COMPROBANTE_TRANSACCION'
+                        : resolvedPillar === 'P2_TGR_CERT'
+                        ? 'CERTIFICADO_PAGO'
+                        : extraction.structuredProposal?.tgrPatent?.documentSubtype ?? null,
+                casSha256,
+                rawInputSha256: registryEntry.rawInputSha256 ?? null,
+                originalFilename: originalFilename || registryEntry.originalFilename || null,
+                extractorVersion: 'v5.0',
+                extractedAtIso,
+                structuredProposal: (extraction.structuredProposal || {}) as Record<string, any>,
+                instrumentDigest: extraction.instrumentDigest ?? null,
+                locationHints: (extraction.locationHints || null) as Record<string, any> | null,
+                deadlines: extraction.extractedDeadlines || [],
+                criticalFacts:
+                    extraction.criticalFacts ||
+                    extraction.additionalFacts ||
+                    extraction.digest?.criticalFacts ||
+                    [],
+                privateEconomicFacts: extraction.privateEconomicFacts || [],
+                extractedMedia:
+                    extraction.extractedMedia || extraction.instrumentDigest?.extractedMedia || [],
+                executiveSummary: extraction.executiveSummary ?? null,
+                findings: Array.isArray(extraction.findings) ? extraction.findings : undefined,
+                deterministicValidations:
+                    (extraction.deterministicValidations as Record<string, any> | undefined) ?? null,
+            });
+            await projectRef
+                .collection('pillar_extractions')
+                .doc(extractionId)
+                .set(pillarExtractionDoc, { merge: false })
+                .catch((pErr: any) => {
+                    console.warn('[B2B-PROJECTS] pillar_extractions write warning:', pErr);
+                });
+        }
+
+        return res.status(202).json({
+            success: true,
+            jobId: enqueued.jobId,
+            status: jobRecord?.status || enqueued.status,
+            dispatchMode: enqueued.dispatchMode,
+            alreadyRunning: Boolean(enqueued.alreadyRunning),
+            pagesTotal: jobRecord?.pagesTotal ?? 0,
+            pagesDigested: jobRecord?.pagesDigested ?? 0,
+            pagesFailed: jobRecord?.pagesFailed ?? 0,
+            failedWindowRanges: jobRecord?.failedWindowRanges || [],
+            truncatedCollections: jobRecord?.truncatedCollections || [],
+            ...(extractionId ? { extractionId, pillar: resolvedPillar } : {}),
+            ...(extraction ? { extraction, result: extraction } : {}),
+        });
+    } catch (err: any) {
+        return sendSafePdfExtractionError(res, 'projects/documents/extract', err);
+    }
+}
+
 export function registerReconcileAndDocumentRoutes(router: Router): void {
     router.post(
         '/projects/:projectId/reconcile',
@@ -360,185 +573,7 @@ export function registerReconcileAndDocumentRoutes(router: Router): void {
         '/projects/:projectId/documents/extract',
         requireContractualAdmin,
         aiRateLimiter,
-        async (req: B2BScopedRequest, res: Response) => {
-            try {
-                const ctx = req.b2bContext!;
-                const projectId = String(req.params.projectId || '').trim();
-                const parsed = ExtractProjectDocumentRouteSchema.safeParse(req.body || {});
-                if (!parsed.success) {
-                    return res.status(400).json({
-                        error: 'Parámetros de extracción documental inválidos.',
-                        details: parsed.error.format(),
-                    });
-                }
-
-                const projectRef = db.collection('project_profiles').doc(projectId);
-                const projectSnap = await projectRef.get();
-                if (!projectSnap.exists) {
-                    return res.status(404).json({ error: 'Proyecto minero no encontrado.' });
-                }
-                const projectData = projectSnap.data() || {};
-                const resourceTenantId = String(projectData.tenantId || '').trim() || ctx.tenantId;
-                if (resourceTenantId !== ctx.tenantId && !ctx.isSuperAdmin && !ctx.isDevRoot) {
-                    return res.status(403).json({ error: 'Acceso denegado.' });
-                }
-
-                const {
-                    casSha256,
-                    originalFilename,
-                    originalBytes,
-                    optimizedBytes,
-                    savingsPct,
-                    hintCategory,
-                    slotHint,
-                    accessTier,
-                    forceReextract,
-                    asyncJob,
-                    runSync,
-                    windowSize,
-                    overlap,
-                } = parsed.data;
-
-                const registryEntry = await CasStorageService.resolveRegistryEntryBySha256(casSha256, {
-                    scope: 'TENANT_PRIVATE',
-                    tenantId: resourceTenantId,
-                });
-                if (!registryEntry) {
-                    return res.status(404).json({
-                        error: 'Documento PDF no encontrado en el repositorio privado de la cuenta.',
-                        code: 'CAS_DOCUMENT_NOT_FOUND',
-                    });
-                }
-
-                const blob = await CasStorageService.readCasBlob(registryEntry.storagePath, {
-                    scope: 'TENANT_PRIVATE',
-                    tenantId: resourceTenantId,
-                });
-                if (!blob || !blob.buffer.length) {
-                    return res.status(404).json({ error: 'Archivo PDF no disponible para procesamiento.' });
-                }
-
-                let resourceAccountTaxId = ctx.accountData.taxId || ctx.accountData.rut || null;
-                if (resourceTenantId !== ctx.tenantId) {
-                    const resAccSnap = await db.collection('accounts').doc(resourceTenantId).get().catch(() => null);
-                    const resAccData = resAccSnap?.exists ? resAccSnap.data() || {} : {};
-                    resourceAccountTaxId = resAccData.taxId || resAccData.rut || null;
-                }
-
-                const tenuresSnap = await projectRef.collection('mining_tenures').limit(100).get();
-                const existingTenures = tenuresSnap.docs.map((d) => d.data() as Partial<MiningTenure>);
-
-                const shouldRunSync =
-                    typeof runSync === 'boolean' ? runSync : asyncJob === true ? false : undefined;
-
-                const enqueued = await enqueuePillarPdfExtraction({
-                    db,
-                    tenantId: resourceTenantId,
-                    projectId,
-                    actorUid: ctx.uid,
-                    accountTaxId: resourceAccountTaxId,
-                    project: { projectId, ...(projectData as Partial<MiningProjectProfile>) },
-                    existingTenures,
-                    casSha256,
-                    storagePath: registryEntry.storagePath,
-                    downloadUrl: registryEntry.downloadUrl,
-                    originalFilename: originalFilename || registryEntry.originalFilename,
-                    originalBytes: originalBytes ?? registryEntry.originalBytes,
-                    optimizedBytes: optimizedBytes ?? registryEntry.optimizedBytes,
-                    savingsPct: savingsPct ?? registryEntry.savingsPct ?? 0,
-                    accessTier: accessTier || registryEntry.accessTier || 'CONTRACTUAL_PRIVATE',
-                    hintCategory,
-                    slotHint: slotHint ?? undefined,
-                    harvestVisuals: true,
-                    forceReextract: Boolean(forceReextract),
-                    windowSize,
-                    overlap,
-                    pdfBuffer: blob.buffer,
-                    runSync: shouldRunSync,
-                });
-
-                const jobRecord = await getPdfIngestionJob(enqueued.jobId, {
-                    tenantId: resourceTenantId,
-                    db,
-                });
-                const extraction = (jobRecord?.result || null) as any;
-
-                let extractionId: string | undefined;
-                let resolvedPillar: string | undefined;
-                if (extraction && jobRecord?.status === 'COMPLETED') {
-                    resolvedPillar = resolveCanonicalPillarForExtraction({
-                        documentCategory: extraction.documentCategory || hintCategory,
-                        slotHint: slotHint ?? null,
-                        documentSubtype: extraction.structuredProposal?.tgrPatent?.documentSubtype ?? null,
-                        hasRolOrCert: Boolean(
-                            extraction.structuredProposal?.tgrPatent?.rolNacionalMinero ||
-                                extraction.structuredProposal?.tgrPatent?.certificateNumber
-                        ),
-                    });
-                    extractionId = `pext_${resolvedPillar.toLowerCase()}_${casSha256.toLowerCase().slice(0, 16)}`;
-                    const extractedAtIso = new Date().toISOString();
-                    const pillarExtractionDoc = buildPillarExtractionFirestoreDoc({
-                        extractionId,
-                        tenantId: resourceTenantId,
-                        projectId,
-                        pillar: resolvedPillar,
-                        documentCategory: extraction.documentCategory || hintCategory || 'OTRO',
-                        slotHint: slotHint ?? null,
-                        documentSubtype:
-                            resolvedPillar === 'P2_TGR_RECEIPT'
-                                ? 'COMPROBANTE_TRANSACCION'
-                                : resolvedPillar === 'P2_TGR_CERT'
-                                ? 'CERTIFICADO_PAGO'
-                                : extraction.structuredProposal?.tgrPatent?.documentSubtype ?? null,
-                        casSha256,
-                        rawInputSha256: registryEntry.rawInputSha256 ?? null,
-                        originalFilename: originalFilename || registryEntry.originalFilename || null,
-                        extractorVersion: 'v5.0',
-                        extractedAtIso,
-                        structuredProposal: (extraction.structuredProposal || {}) as Record<string, any>,
-                        instrumentDigest: extraction.instrumentDigest ?? null,
-                        locationHints: (extraction.locationHints || null) as Record<string, any> | null,
-                        deadlines: extraction.extractedDeadlines || [],
-                        criticalFacts:
-                            extraction.criticalFacts ||
-                            extraction.additionalFacts ||
-                            extraction.digest?.criticalFacts ||
-                            [],
-                        privateEconomicFacts: extraction.privateEconomicFacts || [],
-                        extractedMedia:
-                            extraction.extractedMedia || extraction.instrumentDigest?.extractedMedia || [],
-                        executiveSummary: extraction.executiveSummary ?? null,
-                        findings: Array.isArray(extraction.findings) ? extraction.findings : undefined,
-                        deterministicValidations:
-                            (extraction.deterministicValidations as Record<string, any> | undefined) ?? null,
-                    });
-                    await projectRef
-                        .collection('pillar_extractions')
-                        .doc(extractionId)
-                        .set(pillarExtractionDoc, { merge: false })
-                        .catch((pErr) => {
-                            console.warn('[B2B-PROJECTS] pillar_extractions write warning:', pErr);
-                        });
-                }
-
-                return res.status(202).json({
-                    success: true,
-                    jobId: enqueued.jobId,
-                    status: jobRecord?.status || enqueued.status,
-                    dispatchMode: enqueued.dispatchMode,
-                    alreadyRunning: Boolean(enqueued.alreadyRunning),
-                    pagesTotal: jobRecord?.pagesTotal ?? 0,
-                    pagesDigested: jobRecord?.pagesDigested ?? 0,
-                    pagesFailed: jobRecord?.pagesFailed ?? 0,
-                    failedWindowRanges: jobRecord?.failedWindowRanges || [],
-                    truncatedCollections: jobRecord?.truncatedCollections || [],
-                    ...(extractionId ? { extractionId, pillar: resolvedPillar } : {}),
-                    ...(extraction ? { extraction, result: extraction } : {}),
-                });
-            } catch (err: any) {
-                return sendSafePdfExtractionError(res, 'projects/documents/extract', err);
-            }
-        }
+        (req: B2BScopedRequest, res: Response) => handleExtractProjectDocumentRequest(req, res)
     );
 }
 

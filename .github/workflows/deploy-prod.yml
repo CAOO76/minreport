@@ -1,0 +1,124 @@
+name: Deploy Production (WIF, southamerica-west1)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-prod-minreport
+  cancel-in-progress: false
+
+env:
+  GCP_PROJECT_ID: minreport-8f2a8
+  GCP_REGION: southamerica-west1
+  CLOUD_TASKS_LOCATION: southamerica-east1
+  VERTEX_AI_LOCATION: global
+  STORAGE_BUCKET: minreport-8f2a8.firebasestorage.app
+  CLOUD_RUN_SERVICE: minreport-api
+  ARTIFACT_REGISTRY_REPO: minreport
+  PDF_INGESTION_QUEUE: pdf-ingestion-queue
+
+jobs:
+  deploy-prod:
+    name: Build, Deploy & Verify Parity (Production)
+    runs-on: ubuntu-24.04
+    environment: production
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+
+      - name: Install Root Dependencies & Run Offline Parity Gates
+        run: |
+          npm ci
+          npm run audit:privacy
+          node scripts/compliance/verify-prod-parity.mjs --offline
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation — 0 JSON keys)
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SA_EMAIL }}
+
+      - name: Setup Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+
+      - name: Configure Docker for Artifact Registry (southamerica-west1)
+        run: gcloud auth configure-docker southamerica-west1-docker.pkg.dev --quiet
+
+      - name: Build & Push Backend Image (Artifact Registry)
+        env:
+          IMAGE_URI: southamerica-west1-docker.pkg.dev/minreport-8f2a8/minreport/minreport-api:${{ github.sha }}
+        run: |
+          docker build -t "${IMAGE_URI}" .
+          docker push "${IMAGE_URI}"
+
+      - name: Deploy Cloud Run minreport-api (southamerica-west1)
+        env:
+          IMAGE_URI: southamerica-west1-docker.pkg.dev/minreport-8f2a8/minreport/minreport-api:${{ github.sha }}
+          WORKER_SA_EMAIL: ${{ vars.WORKER_SA_EMAIL || 'minreport-worker@minreport-8f2a8.iam.gserviceaccount.com' }}
+          API_SA_EMAIL: ${{ vars.API_SA_EMAIL || 'minreport-api-sa@minreport-8f2a8.iam.gserviceaccount.com' }}
+          FALLBACK_WORKER_URL: ${{ vars.WORKER_SERVICE_URL || '' }}
+        run: |
+          EXISTING_URL="$(gcloud run services describe "${CLOUD_RUN_SERVICE}" \
+            --project="${GCP_PROJECT_ID}" \
+            --region="${GCP_REGION}" \
+            --format='value(status.url)' 2>/dev/null || true)"
+          WORKER_URL="${EXISTING_URL:-$FALLBACK_WORKER_URL}"
+          WORKER_URL="${WORKER_URL%/}"
+          if [[ -z "${WORKER_URL}" ]]; then
+            echo "[ERROR] No se pudo determinar WORKER_SERVICE_URL; defina la variable de entorno GCP WORKER_SERVICE_URL en el primer deploy." >&2
+            exit 1
+          fi
+
+          gcloud run deploy "${CLOUD_RUN_SERVICE}" \
+            --project="${GCP_PROJECT_ID}" \
+            --region="${GCP_REGION}" \
+            --image="${IMAGE_URI}" \
+            --service-account="${API_SA_EMAIL}" \
+            --execution-environment=gen2 \
+            --cpu=2 \
+            --memory=4Gi \
+            --concurrency=20 \
+            --timeout=900 \
+            --min-instances=1 \
+            --max-instances=20 \
+            --set-env-vars="NODE_ENV=production,NODE_OPTIONS=--max-old-space-size=1536,MINREPORT_RELEASE_STAGE=FULL,GCP_PROJECT_ID=${GCP_PROJECT_ID},GCP_LOCATION=${GCP_REGION},USE_VERTEX_AI=true,VERTEX_AI_LOCATION=${VERTEX_AI_LOCATION},CLOUD_TASKS_LOCATION=${CLOUD_TASKS_LOCATION},PDF_INGESTION_QUEUE=${PDF_INGESTION_QUEUE},CLOUD_TASKS_QUEUE=opermaq-hunt-queue,SUPPLY_CLOUD_TASKS_QUEUE=supply-whatsapp-queue,STORAGE_BUCKET=${STORAGE_BUCKET},TRUST_PROXY_HOPS=2,WORKER_SERVICE_URL=${WORKER_URL},WORKER_SA_EMAIL=${WORKER_SA_EMAIL}" \
+            --set-secrets="X402_HMAC_SECRET=X402_HMAC_SECRET:latest,RESEND_API_KEY=RESEND_API_KEY:latest,GOOGLE_MAPS_API_KEY=GOOGLE_MAPS_API_KEY:latest,WHATSAPP_ACCESS_TOKEN=WHATSAPP_ACCESS_TOKEN:latest,WHATSAPP_APP_SECRET=WHATSAPP_APP_SECRET:latest,WHATSAPP_VERIFY_TOKEN=WHATSAPP_VERIFY_TOKEN:latest,WHATSAPP_PHONE_NUMBER_ID=WHATSAPP_PHONE_NUMBER_ID:latest" \
+            --quiet
+
+      - name: Build Unified Web PWA
+        env:
+          VITE_FIREBASE_API_KEY: ${{ vars.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: 'minreport-8f2a8.firebaseapp.com'
+          VITE_FIREBASE_PROJECT_ID: 'minreport-8f2a8'
+          VITE_FIREBASE_STORAGE_BUCKET: 'minreport-8f2a8.firebasestorage.app'
+          VITE_USE_FIREBASE_EMULATOR: 'false'
+        run: |
+          cd web
+          npm ci
+          npm run build
+
+      - name: Deploy Firestore Indexes, Rules & Firebase Hosting
+        run: npx --yes firebase-tools deploy --only firestore:indexes,firestore:rules,hosting:minreport-web --project "${GCP_PROJECT_ID}" --non-interactive
+
+      - name: Post-Deploy Live Parity Smoke Test
+        run: node scripts/compliance/verify-prod-parity.mjs --live

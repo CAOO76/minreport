@@ -25,11 +25,64 @@ import {
 export const SEGMENTED_PDF_WINDOW_PAGES = 12;
 export const SEGMENTED_PDF_OVERLAP_PAGES = 2;
 export const SEGMENTED_WINDOWING_VERSION = 'w12o2_v2';
+export const EPHEMERAL_PDF_WINDOWS_GCS_PREFIX = 'tmp/pdf-windows';
 export const MAX_INLINE_WINDOW_BYTES = 15 * 1024 * 1024; // 15 MB por ventana inline
 export const DEFAULT_WINDOW_CONCURRENCY = 3;
 const SINGLE_PASS_MAX_PAGES = 12;
 export const SINGLE_PASS_MAX_SCANNED_PAGES = 8;
 const SINGLE_PASS_MAX_NATIVE_CHARS = 90_000;
+
+export interface EphemeralWindowGcsStore {
+    bucketName: string;
+    uploadWindowPdf: (params: {
+        objectPath: string;
+        buffer: Buffer;
+        contentType: 'application/pdf';
+        metadata?: Record<string, string>;
+    }) => Promise<string>;
+    deleteWindowPdf: (objectPath: string) => Promise<void>;
+}
+
+export interface UploadedEphemeralWindowObject {
+    windowIndex: number;
+    objectPath: string;
+    gcsUri: string;
+    byteLength: number;
+}
+
+export function buildEphemeralWindowObjectPath(jobId: string, windowIndex: number): string {
+    const safeJobId = String(jobId || 'adhoc')
+        .trim()
+        .replace(/[^a-zA-Z0-9_-]/g, '_')
+        .slice(0, 128);
+    const safeIdx = Math.max(1, Math.floor(windowIndex));
+    return `${EPHEMERAL_PDF_WINDOWS_GCS_PREFIX}/${safeJobId}/w${safeIdx}.pdf`;
+}
+
+export async function cleanupEphemeralWindowObjects(
+    store: EphemeralWindowGcsStore | null | undefined,
+    objects: UploadedEphemeralWindowObject[] | undefined
+): Promise<{ deletedCount: number; failedCount: number }> {
+    if (!store || !Array.isArray(objects) || objects.length === 0) {
+        return { deletedCount: 0, failedCount: 0 };
+    }
+    const uniquePaths = Array.from(
+        new Set(objects.map((o) => String(o?.objectPath || '').trim()).filter(Boolean))
+    );
+    if (uniquePaths.length === 0) {
+        return { deletedCount: 0, failedCount: 0 };
+    }
+    const results = await Promise.allSettled(
+        uniquePaths.map((objectPath) => store.deleteWindowPdf(objectPath))
+    );
+    let deletedCount = 0;
+    let failedCount = 0;
+    for (const r of results) {
+        if (r.status === 'fulfilled') deletedCount += 1;
+        else failedCount += 1;
+    }
+    return { deletedCount, failedCount };
+}
 
 
 export type PdfPageTextLike = Omit<ExtractedPdfPageText, 'effectiveBodyChars' | 'isVisualFirst'> &
@@ -54,6 +107,7 @@ export interface PdfExtractionWindow {
     splitInlineMediaParts?: InlineMediaPart[];
     fileParts?: FileUriPart[];
     transport?: 'VERTEX_GCS_FILE_URI' | 'INLINE_WINDOW_PDF';
+    ephemeralGcsObject?: UploadedEphemeralWindowObject;
     pngFallbackMedia?: InlineMediaPart[];
 }
 
@@ -355,8 +409,11 @@ export function resolveWindowMediaTransport(params: {
 /**
  * Divide el PDF completo en ventanas de 10–12 páginas con solape (`overlap = 2`) usando `pdf-lib`.
  * Sin tope duro de páginas: `stride = windowSize - overlap`.
- * En modo `USE_VERTEX_AI=true` + `gcsUri` (`gs://`), evita serializar base64 inline.
- * En modo local/emulador, subdivide recursivamente cualquier ventana `> 15 MB` hasta `<= 15 MB` o 1 página.
+ * En producción (`USE_VERTEX_AI=true` + `ephemeralGcsStore` GCS real): recorta cada sub-PDF de ventana
+ * con `copyPages`, lo sube a `tmp/pdf-windows/{jobId}/w{idx}.pdf` y envía ESE `gs://` recortado
+ * (`1×` tokens, NUNCA el PDF maestro completo).
+ * En modo local/emulador (sin Vertex o sin GCS real): usa `inlineData` por ventana y subdivide
+ * recursivamente cualquier ventana `> 15 MB` hasta `<= 15 MB` o 1 página.
  */
 export async function buildSegmentedPdfWindows(params: {
     pdfBuffer: Buffer;
@@ -367,6 +424,10 @@ export async function buildSegmentedPdfWindows(params: {
     gcsUri?: string | null;
     maxInlineBytes?: number;
     useVertexAi?: boolean;
+    jobId?: string;
+    ephemeralGcsStore?: EphemeralWindowGcsStore | null;
+    windowIndices?: number[];
+    onWindowUploaded?: (obj: UploadedEphemeralWindowObject) => void | Promise<void>;
 }): Promise<PdfExtractionWindow[]> {
     const windowSize = Math.max(1, Math.min(12, Math.floor(params.windowSize ?? SEGMENTED_PDF_WINDOW_PAGES)));
     const overlap =
@@ -381,12 +442,21 @@ export async function buildSegmentedPdfWindows(params: {
         typeof params.useVertexAi === 'boolean'
             ? params.useVertexAi
             : process.env.USE_VERTEX_AI === 'true';
-    const hasGcsUri = Boolean(useVertex && params.gcsUri && params.gcsUri.trim().startsWith('gs://'));
+    const ephemeralGcsStore = useVertex ? params.ephemeralGcsStore ?? null : null;
+    const hasBuffer = Buffer.isBuffer(params.pdfBuffer) && params.pdfBuffer.length > 0;
+    const hasMasterGcsUriOnly = Boolean(
+        useVertex && !ephemeralGcsStore && !hasBuffer && params.gcsUri && params.gcsUri.trim().startsWith('gs://')
+    );
+    const ephemeralJobId = String(params.jobId || 'adhoc').trim() || 'adhoc';
+    const allowedIndices =
+        Array.isArray(params.windowIndices) && params.windowIndices.length > 0
+            ? new Set(params.windowIndices.map((n) => Math.floor(n)))
+            : null;
 
     const repeatedLines = detectRepeatedInstitutionalLines(allPages);
 
     let masterPdfDoc: PDFDocument | null = null;
-    if (!hasGcsUri && Buffer.isBuffer(params.pdfBuffer) && params.pdfBuffer.length > 0) {
+    if (hasBuffer && !hasMasterGcsUriOnly) {
         try {
             masterPdfDoc = await PDFDocument.load(params.pdfBuffer, { ignoreEncryption: true });
         } catch {
@@ -399,6 +469,10 @@ export async function buildSegmentedPdfWindows(params: {
     const windows: PdfExtractionWindow[] = [];
 
     for (const range of windowRanges) {
+        if (allowedIndices && !allowedIndices.has(range.windowIndex)) {
+            continue;
+        }
+
         const chunkPages = allPages.slice(range.startPage - 1, range.endPage);
         const startPage = chunkPages[0]?.pageNumber ?? range.startPage;
         const endPage = chunkPages[chunkPages.length - 1]?.pageNumber ?? range.endPage;
@@ -427,9 +501,51 @@ export async function buildSegmentedPdfWindows(params: {
         let pdfMediaPart: InlineMediaPart | undefined;
         let splitInlineMediaParts: InlineMediaPart[] | undefined;
         let fileParts: FileUriPart[] | undefined;
+        let ephemeralGcsObject: UploadedEphemeralWindowObject | undefined;
         let transport: 'VERTEX_GCS_FILE_URI' | 'INLINE_WINDOW_PDF' = 'INLINE_WINDOW_PDF';
 
-        if (hasGcsUri) {
+        if (useVertex && ephemeralGcsStore && masterPdfDoc) {
+            const validZeroBasedIndices: number[] = [];
+            for (const p of chunkPages) {
+                if (p.pageIndex >= 0 && p.pageIndex < totalPdfPages) {
+                    validZeroBasedIndices.push(p.pageIndex);
+                }
+            }
+            if (validZeroBasedIndices.length > 0) {
+                const subPdf = await PDFDocument.create();
+                const copiedPages = await subPdf.copyPages(masterPdfDoc, validZeroBasedIndices);
+                for (const cp of copiedPages) subPdf.addPage(cp);
+                const croppedBuffer = Buffer.from(await subPdf.save({ useObjectStreams: true }));
+                const objectPath = buildEphemeralWindowObjectPath(ephemeralJobId, range.windowIndex);
+                const uploadedUri = await ephemeralGcsStore.uploadWindowPdf({
+                    objectPath,
+                    buffer: croppedBuffer,
+                    contentType: 'application/pdf',
+                    metadata: {
+                        jobId: ephemeralJobId,
+                        windowIndex: String(range.windowIndex),
+                        startPage: String(startPage),
+                        endPage: String(endPage),
+                        ephemeral: 'true',
+                    },
+                });
+                ephemeralGcsObject = {
+                    windowIndex: range.windowIndex,
+                    objectPath,
+                    gcsUri: uploadedUri,
+                    byteLength: croppedBuffer.length,
+                };
+                if (params.onWindowUploaded) {
+                    await params.onWindowUploaded(ephemeralGcsObject);
+                }
+                const resolved = resolveWindowMediaTransport({
+                    useVertexAi: true,
+                    gcsUri: uploadedUri,
+                });
+                transport = resolved.transport;
+                fileParts = resolved.fileParts;
+            }
+        } else if (hasMasterGcsUriOnly) {
             const resolved = resolveWindowMediaTransport({
                 useVertexAi: true,
                 gcsUri: params.gcsUri,
@@ -486,6 +602,7 @@ export async function buildSegmentedPdfWindows(params: {
             isVisualFirst: windowIsVisualFirst,
             transport,
             ...(fileParts ? { fileParts } : {}),
+            ...(ephemeralGcsObject ? { ephemeralGcsObject } : {}),
             ...(pdfMediaPart ? { pdfMediaPart } : {}),
             ...(splitInlineMediaParts ? { splitInlineMediaParts } : {}),
         });
@@ -1075,6 +1192,9 @@ export async function runSegmentedOrSingleStructuredExtraction<T>(params: {
     maxConcurrentWindows?: number;
     allowPartial?: boolean;
     truncatedCollections?: string[];
+    jobId?: string;
+    ephemeralGcsStore?: EphemeralWindowGcsStore | null;
+    useVertexAi?: boolean;
     buildPrompt: (args: {
         windowHeader: string;
         tokenizedNativeText: string;
@@ -1155,6 +1275,7 @@ export async function runSegmentedOrSingleStructuredExtraction<T>(params: {
 
     const effectiveWindowSize = params.windowSize ?? SEGMENTED_PDF_WINDOW_PAGES;
     const effectiveOverlap = params.overlap ?? SEGMENTED_PDF_OVERLAP_PAGES;
+    const uploadedEphemeralObjects: UploadedEphemeralWindowObject[] = [];
 
     const windows = await buildSegmentedPdfWindows({
         pdfBuffer: params.pdfBuffer,
@@ -1163,6 +1284,12 @@ export async function runSegmentedOrSingleStructuredExtraction<T>(params: {
         windowSize: effectiveWindowSize,
         overlap: effectiveOverlap,
         gcsUri: params.gcsUri,
+        jobId: params.jobId,
+        ephemeralGcsStore: params.ephemeralGcsStore,
+        useVertexAi: params.useVertexAi,
+        onWindowUploaded: (obj) => {
+            uploadedEphemeralObjects.push(obj);
+        },
     });
 
     const failedWindowRanges: WindowExecutionStats['failedWindowRanges'] = [];
@@ -1170,80 +1297,86 @@ export async function runSegmentedOrSingleStructuredExtraction<T>(params: {
     const failedPagesSet = new Set<number>();
     const orderedOutputs: Array<Record<string, any> | null> = new Array(windows.length).fill(null);
 
-    await runWithBoundedConcurrency(
-        windows,
-        params.maxConcurrentWindows ?? DEFAULT_WINDOW_CONCURRENCY,
-        async (win, idx) => {
-            const visualNotice = win.isVisualFirst
-                ? ' MODO VISUAL-FIRST ESTRICTO: el texto nativo fue omitido por contener solo pies de página institucionales o glifos sin mapa Unicode. Lee VISUALMENTE cada página del PDF adjunto con foco exhaustivo en tablas de coordenadas UTM (Boca Mina, vértices L1..L6, datum PSAD-56/SAD-69/WGS84, huso, altitud m.s.n.m.), ROL Nacional Minero, hectáreas, cantidad de pertenencias, Plan de Cierre Ley 20.551 y condiciones de vigencia. IGNORA domicilios institucionales en pies de página.'
-                : '';
-            const windowHeader = `\n[VENTANA SEGMENTADA ${win.windowIndex}/${win.totalWindows} (solape ${effectiveOverlap} págs) — PÁGINAS GLOBALES ${win.startPage} A ${win.endPage} DEL DOCUMENTO COMPLETO (INFORME DE FOLIO 1 AL CIERRE/ANEXOS). Reporta el número de página GLOBAL (${win.startPage}..${win.endPage}) en sourcePage.${visualNotice}]`;
+    try {
+        await runWithBoundedConcurrency(
+            windows,
+            params.maxConcurrentWindows ?? DEFAULT_WINDOW_CONCURRENCY,
+            async (win, idx) => {
+                const visualNotice = win.isVisualFirst
+                    ? ' MODO VISUAL-FIRST ESTRICTO: el texto nativo fue omitido por contener solo pies de página institucionales o glifos sin mapa Unicode. Lee VISUALMENTE cada página del PDF adjunto con foco exhaustivo en tablas de coordenadas UTM (Boca Mina, vértices L1..L6, datum PSAD-56/SAD-69/WGS84, huso, altitud m.s.n.m.), ROL Nacional Minero, hectáreas, cantidad de pertenencias, Plan de Cierre Ley 20.551 y condiciones de vigencia. IGNORA domicilios institucionales en pies de página.'
+                    : '';
+                const windowHeader = `\n[VENTANA SEGMENTADA ${win.windowIndex}/${win.totalWindows} (solape ${effectiveOverlap} págs) — PÁGINAS GLOBALES ${win.startPage} A ${win.endPage} DEL DOCUMENTO COMPLETO (INFORME DE FOLIO 1 AL CIERRE/ANEXOS). Reporta el número de página GLOBAL (${win.startPage}..${win.endPage}) en sourcePage.${visualNotice}]`;
 
-            const filePartsPayload = win.fileParts && win.fileParts.length > 0 ? win.fileParts : undefined;
-            const mediaPayload: InlineMediaPart[] | undefined = filePartsPayload
-                ? undefined
-                : win.splitInlineMediaParts && win.splitInlineMediaParts.length > 0
-                ? win.splitInlineMediaParts
-                : win.pdfMediaPart
-                ? [win.pdfMediaPart]
-                : params.singlePassMedia.length > 0
-                ? params.singlePassMedia
-                : undefined;
+                const filePartsPayload = win.fileParts && win.fileParts.length > 0 ? win.fileParts : undefined;
+                const mediaPayload: InlineMediaPart[] | undefined = filePartsPayload
+                    ? undefined
+                    : win.splitInlineMediaParts && win.splitInlineMediaParts.length > 0
+                    ? win.splitInlineMediaParts
+                    : win.pdfMediaPart
+                    ? [win.pdfMediaPart]
+                    : params.singlePassMedia.length > 0
+                    ? params.singlePassMedia
+                    : undefined;
 
-            const prompt = params.buildPrompt({
-                windowHeader,
-                tokenizedNativeText: win.tokenizedNativeText,
-                isPdfMultimodal: Boolean(filePartsPayload || win.pdfMediaPart || win.splitInlineMediaParts?.length),
-                hasImages: Boolean(mediaPayload && mediaPayload.length > 0),
-                isVisualFirst: win.isVisualFirst,
-            });
-
-            try {
-                const { data } = await ResilientAIClient.generateStructured(
-                    {
-                        module: 'core',
-                        tenantId: params.tenantId,
-                        dataClassification: 'TENANT_PRIVATE',
-                        countryCode: 'CL',
-                        preferredTier: 'PRIMARY',
-                        temperature: 0,
-                        useGoogleSearch: false,
-                        bypassCache: true,
-                        requireHITL: true,
-                        fileParts: filePartsPayload,
-                        media: mediaPayload,
-                        prompt,
-                    },
-                    params.zodSchema
-                );
-
-                const remapped = remapExtractionWindowPages(
-                    data as unknown as Record<string, any>,
-                    win.startPage,
-                    win.endPage
-                );
-                remapped._windowStartPage = win.startPage;
-                remapped._windowEndPage = win.endPage;
-                orderedOutputs[idx] = remapped;
-                for (let p = win.startPage; p <= win.endPage; p++) {
-                    digestedPagesSet.add(p);
-                }
-            } catch (err: any) {
-                if (!params.allowPartial) {
-                    throw err;
-                }
-                failedWindowRanges.push({
-                    windowIndex: win.windowIndex,
-                    startPage: win.startPage,
-                    endPage: win.endPage,
-                    error: String(err?.message || err || 'WINDOW_EXTRACTION_FAILED'),
+                const prompt = params.buildPrompt({
+                    windowHeader,
+                    tokenizedNativeText: win.tokenizedNativeText,
+                    isPdfMultimodal: Boolean(filePartsPayload || win.pdfMediaPart || win.splitInlineMediaParts?.length),
+                    hasImages: Boolean(mediaPayload && mediaPayload.length > 0),
+                    isVisualFirst: win.isVisualFirst,
                 });
-                for (let p = win.startPage; p <= win.endPage; p++) {
-                    failedPagesSet.add(p);
+
+                try {
+                    const { data } = await ResilientAIClient.generateStructured(
+                        {
+                            module: 'core',
+                            tenantId: params.tenantId,
+                            dataClassification: 'TENANT_PRIVATE',
+                            countryCode: 'CL',
+                            preferredTier: 'PRIMARY',
+                            temperature: 0,
+                            useGoogleSearch: false,
+                            bypassCache: true,
+                            requireHITL: true,
+                            fileParts: filePartsPayload,
+                            media: mediaPayload,
+                            prompt,
+                        },
+                        params.zodSchema
+                    );
+
+                    const remapped = remapExtractionWindowPages(
+                        data as unknown as Record<string, any>,
+                        win.startPage,
+                        win.endPage
+                    );
+                    remapped._windowStartPage = win.startPage;
+                    remapped._windowEndPage = win.endPage;
+                    orderedOutputs[idx] = remapped;
+                    for (let p = win.startPage; p <= win.endPage; p++) {
+                        digestedPagesSet.add(p);
+                    }
+                } catch (err: any) {
+                    if (!params.allowPartial) {
+                        throw err;
+                    }
+                    failedWindowRanges.push({
+                        windowIndex: win.windowIndex,
+                        startPage: win.startPage,
+                        endPage: win.endPage,
+                        error: String(err?.message || err || 'WINDOW_EXTRACTION_FAILED'),
+                    });
+                    for (let p = win.startPage; p <= win.endPage; p++) {
+                        failedPagesSet.add(p);
+                    }
                 }
             }
+        );
+    } finally {
+        if (uploadedEphemeralObjects.length > 0 && params.ephemeralGcsStore) {
+            await cleanupEphemeralWindowObjects(params.ephemeralGcsStore, uploadedEphemeralObjects);
         }
-    );
+    }
 
     // Páginas que quedaron solo en ventanas fallidas cuentan como failed
     for (const dp of digestedPagesSet) {

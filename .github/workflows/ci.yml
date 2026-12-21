@@ -53,6 +53,14 @@ jobs:
           npx ts-node src/modules/supply/__tests__/supply-conversations-v3-e03.spec.ts
           npx ts-node src/modules/supply/__tests__/supply-warehouse-kardex-v3-e04.spec.ts
           npx ts-node src/modules/supply/__tests__/supply-reconciler-v3-e05.spec.ts
+          npx ts-node src/core/__tests__/faenas-ola1-visuals.test.ts
+          npx ts-node src/core/__tests__/faenas-ola2-digestion.test.ts
+          npx ts-node src/core/__tests__/faenas-ola2-findings.test.ts
+          npx ts-node src/core/__tests__/faenas-ola2-airlock.test.ts
+          npx ts-node src/core/__tests__/faenas-ola5-ai-adhoc.test.ts
+          npx ts-node src/core/__tests__/faenas-p1-vertex-tasks.test.ts
+          npx ts-node src/core/__tests__/faenas-p2-gcs-windows.test.ts
+          node scripts/compliance/verify-prod-parity.mjs --offline
           npm run build
 
       - name: Typecheck & Build Cloud Functions Gen 2 (southamerica-west1)

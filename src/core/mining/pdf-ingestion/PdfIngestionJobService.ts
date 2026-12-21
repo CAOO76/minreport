@@ -4,7 +4,7 @@ import type { NextFunction, Request, Response } from 'express';
 import { OAuth2Client } from 'google-auth-library';
 import { PDFDocument } from 'pdf-lib';
 import { env } from '../../../config/env';
-import { db as adminDb } from '../../../config/firebase';
+import { db as adminDb, storage as adminStorage } from '../../../config/firebase';
 import type { MediaAccessTier } from '../../../contracts/media.contracts';
 import type {
     MiningDocumentCategory,
@@ -32,6 +32,11 @@ import {
     SEGMENTED_PDF_WINDOW_PAGES,
     SEGMENTED_WINDOWING_VERSION,
 } from '../pillars/shared';
+import {
+    cleanupEphemeralWindowObjects,
+    type EphemeralWindowGcsStore,
+    type UploadedEphemeralWindowObject,
+} from '../pillars/pdf-windowing';
 
 /**
  * PDF INGESTION JOB SERVICE — Cola Asíncrona Persistente Sin Límite Duro de Páginas
@@ -121,6 +126,9 @@ export interface PdfIngestionJobRecord {
     failedWindowRanges: PdfFailedWindowRange[];
     truncatedCollections: string[];
     windows: PdfWindowState[];
+    ephemeralWindowObjects?: UploadedEphemeralWindowObject[];
+    ephemeralWindowsCleanedAt?: string | null;
+    ephemeralWindowsDeletedCount?: number;
     result?: Record<string, any> | null;
     resultSpilledToSubcollections?: PdfResultSpillPointer | null;
     error?: string | null;
@@ -191,6 +199,10 @@ export interface EnqueuePillarPdfExtractionParams {
     windowRunner?: PdfWindowRunnerFn;
     /** Override de páginas pre-extraídas (útil en tests para evitar doble pasada mupdf). */
     pagesOverride?: ExtractedPdfPageText[];
+    /** Store GCS efímero opcional (mockeable en tests; en prod usa env.STORAGE_BUCKET). */
+    ephemeralGcsStore?: EphemeralWindowGcsStore | null;
+    /** Override de USE_VERTEX_AI (útil en tests). */
+    useVertexAi?: boolean;
 }
 
 export type PdfOidcTokenVerifierFn = (
@@ -202,6 +214,7 @@ const oauthClient = new OAuth2Client();
 let tasksClient: CloudTasksClient | null = null;
 let customOidcVerifier: PdfOidcTokenVerifierFn | null = null;
 let customDedupDb: any = null;
+let customEphemeralGcsStore: EphemeralWindowGcsStore | null | undefined = undefined;
 const activeLocalJobs = new Set<string>();
 const pendingLocalJobs: Array<{ payload: PdfIngestionWorkerPayload; opts?: WorkerExecutionOptions }> = [];
 let runningLocalJobsCount = 0;
@@ -220,6 +233,7 @@ interface WorkerExecutionOptions {
     maxInlineBytes?: number;
     taskName?: string;
     retryCount?: number;
+    ephemeralGcsStore?: EphemeralWindowGcsStore | null;
 }
 
 export function setPdfTasksClientForTesting(client: any): void {
@@ -232,6 +246,53 @@ export function setPdfOidcVerifierForTesting(verifier: PdfOidcTokenVerifierFn | 
 
 export function setPdfDedupDbForTesting(injectedDb: any): void {
     customDedupDb = injectedDb;
+}
+
+export function setPdfEphemeralGcsStoreForTesting(
+    store: EphemeralWindowGcsStore | null | undefined
+): void {
+    customEphemeralGcsStore = store;
+}
+
+export function createFirebaseEphemeralWindowGcsStore(
+    bucketNameOverride?: string
+): EphemeralWindowGcsStore | null {
+    if (process.env.FIREBASE_STORAGE_EMULATOR_HOST) {
+        return null;
+    }
+    const bucketName = String(bucketNameOverride || env.STORAGE_BUCKET || '').trim();
+    if (!bucketName) {
+        return null;
+    }
+    return {
+        bucketName,
+        async uploadWindowPdf({ objectPath, buffer, contentType, metadata }) {
+            const file = adminStorage.bucket(bucketName).file(objectPath);
+            await file.save(buffer, {
+                resumable: false,
+                contentType,
+                metadata: {
+                    cacheControl: 'private, no-store',
+                    metadata: metadata || {},
+                },
+            });
+            return `gs://${bucketName}/${objectPath}`;
+        },
+        async deleteWindowPdf(objectPath) {
+            const file = adminStorage.bucket(bucketName).file(objectPath);
+            await file.delete({ ignoreNotFound: true });
+        },
+    };
+}
+
+function resolveEphemeralGcsStore(
+    injected: EphemeralWindowGcsStore | null | undefined,
+    useVertex: boolean
+): EphemeralWindowGcsStore | null {
+    if (!useVertex) return null;
+    if (injected !== undefined) return injected;
+    if (customEphemeralGcsStore !== undefined) return customEphemeralGcsStore;
+    return createFirebaseEphemeralWindowGcsStore();
 }
 
 function resolvePdfCloudTasksConfig(): {
@@ -582,11 +643,21 @@ export async function executePdfIngestionWorkerTask(
                 ? opts.useVertexAi
                 : process.env.USE_VERTEX_AI === 'true';
         const effectiveGcsUri = resolveGcsUri(job.storagePath, job.gcsUri);
-        const hasVertexGcs = Boolean(useVertex && effectiveGcsUri);
+        const ephemeralGcsStore = resolveEphemeralGcsStore(opts?.ephemeralGcsStore, useVertex);
+        const hasVertexGcs = Boolean(useVertex && (ephemeralGcsStore || effectiveGcsUri));
 
         let pdfBuffer: Buffer = Buffer.alloc(0);
-        if (!hasVertexGcs || !opts?.pagesOverride) {
+        if (ephemeralGcsStore || !hasVertexGcs || !opts?.pagesOverride) {
             pdfBuffer = await loadPdfBufferForJob(job, opts?.pdfBuffer);
+        }
+
+        const trackedEphemeralObjectsMap = new Map<string, UploadedEphemeralWindowObject>();
+        if (Array.isArray(job.ephemeralWindowObjects)) {
+            for (const obj of job.ephemeralWindowObjects) {
+                if (obj?.objectPath) {
+                    trackedEphemeralObjectsMap.set(obj.objectPath, obj);
+                }
+            }
         }
 
         let pages: ExtractedPdfPageText[];
@@ -661,16 +732,33 @@ export async function executePdfIngestionWorkerTask(
         });
 
         if (windowsToRun.length > 0) {
+            if (pdfBuffer.length === 0 && (ephemeralGcsStore || !hasVertexGcs)) {
+                pdfBuffer = await loadPdfBufferForJob(job, opts?.pdfBuffer);
+            }
+
             const builtWindows = await buildSegmentedPdfWindows({
                 pdfBuffer,
                 pages,
                 tokenizer,
                 windowSize,
                 overlap,
-                gcsUri: hasVertexGcs ? effectiveGcsUri : null,
+                gcsUri: hasVertexGcs && !ephemeralGcsStore ? effectiveGcsUri : null,
                 useVertexAi: useVertex,
+                jobId: job.jobId,
+                ephemeralGcsStore,
+                windowIndices: windowsToRun.map((w) => w.windowIndex),
                 maxInlineBytes: opts?.maxInlineBytes ?? MAX_INLINE_WINDOW_BYTES,
+                onWindowUploaded: (obj) => {
+                    trackedEphemeralObjectsMap.set(obj.objectPath, obj);
+                },
             });
+
+            if (trackedEphemeralObjectsMap.size > 0) {
+                await persistJobPatch(jobRef, {
+                    ephemeralWindowObjects: Array.from(trackedEphemeralObjectsMap.values()),
+                });
+            }
+
             const builtByIndex = new Map(builtWindows.map((bw) => [bw.windowIndex, bw]));
             const runner = opts?.windowRunner ?? defaultWindowInferenceRunner;
             const concurrency = Math.max(
@@ -790,6 +878,21 @@ export async function executePdfIngestionWorkerTask(
         const metrics = computePageCoverageMetrics(windowsState, pagesTotal);
         const nowIso = new Date().toISOString();
         const completedAt = metrics.finalStatus === 'COMPLETED' ? nowIso : job.completedAt ?? null;
+        let persistedEphemeralObjects = Array.from(trackedEphemeralObjectsMap.values());
+        let ephemeralWindowsCleanedAt: string | null = job.ephemeralWindowsCleanedAt ?? null;
+        let ephemeralWindowsDeletedCount = job.ephemeralWindowsDeletedCount ?? 0;
+
+        if (metrics.finalStatus === 'COMPLETED' && persistedEphemeralObjects.length > 0 && ephemeralGcsStore) {
+            const cleanupRes = await cleanupEphemeralWindowObjects(
+                ephemeralGcsStore,
+                persistedEphemeralObjects
+            );
+            ephemeralWindowsDeletedCount += cleanupRes.deletedCount;
+            if (cleanupRes.failedCount === 0) {
+                persistedEphemeralObjects = [];
+                ephemeralWindowsCleanedAt = nowIso;
+            }
+        }
 
         const finalPatch: Partial<PdfIngestionJobRecord> = {
             status: metrics.finalStatus,
@@ -799,6 +902,9 @@ export async function executePdfIngestionWorkerTask(
             failedWindowRanges: metrics.failedWindowRanges,
             truncatedCollections,
             windows: windowsState,
+            ephemeralWindowObjects: persistedEphemeralObjects,
+            ephemeralWindowsCleanedAt,
+            ephemeralWindowsDeletedCount,
             result: compactResult,
             resultSpilledToSubcollections: spillPointer,
             completedAt,
@@ -1057,6 +1163,8 @@ export async function enqueuePillarPdfExtraction(
         windowRunner: params.windowRunner,
         pagesOverride: params.pagesOverride,
         maxConcurrentWindows: params.maxConcurrentWindows,
+        ephemeralGcsStore: params.ephemeralGcsStore,
+        useVertexAi: params.useVertexAi,
     };
 
     if (params.runSync) {
@@ -1110,6 +1218,8 @@ export async function retryFailedWindows(
         pagesOverride?: ExtractedPdfPageText[];
         maxConcurrentWindows?: number;
         runSync?: boolean;
+        ephemeralGcsStore?: EphemeralWindowGcsStore | null;
+        useVertexAi?: boolean;
     }
 ): Promise<{
     jobId: string;
@@ -1154,6 +1264,8 @@ export async function retryFailedWindows(
         windowRunner: opts?.windowRunner,
         pagesOverride: opts?.pagesOverride,
         maxConcurrentWindows: opts?.maxConcurrentWindows,
+        ephemeralGcsStore: opts?.ephemeralGcsStore,
+        useVertexAi: opts?.useVertexAi,
     };
 
     if (opts?.runSync) {
@@ -1241,17 +1353,34 @@ export async function recoverOrphanedPdfIngestionJobs(opts?: {
                 .catch(() => null);
 
             if (!leasedJob) continue;
-            resumed++;
-            await dispatch(
-                {
-                    jobId: leasedJob.jobId,
-                    tenantId: leasedJob.tenantId,
-                    casSha256: leasedJob.casSha256,
-                    windowIndex: 0,
-                    onlyFailedWindows: false,
-                },
-                { retryAttempt: leasedJob.recoveryAttempt }
-            );
+            try {
+                await dispatch(
+                    {
+                        jobId: leasedJob.jobId,
+                        tenantId: leasedJob.tenantId,
+                        casSha256: leasedJob.casSha256,
+                        windowIndex: 0,
+                        onlyFailedWindows: false,
+                    },
+                    { retryAttempt: leasedJob.recoveryAttempt }
+                );
+                resumed++;
+            } catch (dispatchErr: any) {
+                console.warn(
+                    `[PdfIngestionJobService] Fallo re-despachando job huérfano ${leasedJob.jobId}:`,
+                    dispatchErr?.message || dispatchErr
+                );
+                await jobRef
+                    .set(
+                        {
+                            recoveryLeaseUntilMs: 0,
+                            updatedAt: new Date().toISOString(),
+                            updatedAtMs: Date.now(),
+                        },
+                        { merge: true }
+                    )
+                    .catch(() => {});
+            }
         }
     } finally {
         recoveryInFlight = false;

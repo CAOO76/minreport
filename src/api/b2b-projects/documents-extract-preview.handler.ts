@@ -1,4 +1,5 @@
 import type { Response, Router } from 'express';
+import { PDFDocument } from 'pdf-lib';
 import { db } from '../../config/firebase';
 import type {
     ClarificationResolutionStatus,
@@ -11,6 +12,10 @@ import {
     MiningComplianceAlertsEngine,
 } from '../../core/mining/MiningComplianceAlertsEngine';
 import { MiningLegalDocumentExtractorService } from '../../core/mining/MiningLegalDocumentExtractorService';
+import {
+    enqueuePillarPdfExtraction,
+    getPdfIngestionJob,
+} from '../../core/mining/pdf-ingestion/PdfIngestionJobService';
 import { aiRateLimiter } from '../../middleware/rateLimiter';
 import {
     ExtractDocumentPreviewRouteSchema,
@@ -23,13 +28,57 @@ import {
     resolveTenureOwnershipMatch,
 } from './project-helpers';
 
+export const EXTRACT_PREVIEW_MAX_SYNC_PAGES = 12;
+export const EXTRACT_PREVIEW_MAX_SYNC_BYTES = 5 * 1024 * 1024; // 5 MB
+
 /**
  * POST /api/b2b/projects/documents/extract-preview
  * Extracción stateless previa a la creación de `projectId`:
  * CDV (+ auto-cruce de titularidad contra `accounts/{tenantId}`), Título de Tercero ad-hoc,
  * o PEC/Declaración Minera (+ cosecha óptica WebP vía `PdfVisualHarvester`) + alertas preliminares.
+ *
+ * Para PDFs pesados (`> 12` páginas, `> 5 MB` o `req.body.async === true`), responde
+ * `202 { jobId, status, ... }` vía `PdfIngestionJobService` evitando el timeout 60s de Hosting.
  */
 export function registerExtractPreviewRoute(router: Router): void {
+    router.get(
+        '/projects/documents/extract-preview/jobs/:jobId',
+        requireContractualAdmin,
+        async (req: B2BScopedRequest, res: Response) => {
+            try {
+                const ctx = req.b2bContext!;
+                const jobId = String(req.params.jobId || '').trim();
+                if (!jobId || jobId.length > 160) {
+                    return res.status(400).json({ error: 'jobId válido requerido.' });
+                }
+                const job = await getPdfIngestionJob(jobId, { tenantId: ctx.tenantId, db });
+                if (!job) {
+                    return res.status(404).json({
+                        error: 'Trabajo de pre-extracción PDF no encontrado.',
+                        code: 'PDF_JOB_NOT_FOUND',
+                    });
+                }
+                return res.status(200).json({
+                    success: true,
+                    jobId: job.jobId,
+                    ...(job.projectId ? { projectId: job.projectId } : {}),
+                    status: job.status,
+                    pagesTotal: job.pagesTotal,
+                    pagesDigested: job.pagesDigested,
+                    pagesFailed: job.pagesFailed,
+                    failedWindowRanges: job.failedWindowRanges || [],
+                    truncatedCollections: job.truncatedCollections || [],
+                    ...(job.result ? { result: job.result, extraction: job.result } : {}),
+                    createdAt: job.createdAt,
+                    updatedAt: job.updatedAt,
+                    completedAt: job.completedAt ?? null,
+                });
+            } catch (err: any) {
+                return sendSafePdfExtractionError(res, 'extract-preview/jobs/get', err);
+            }
+        }
+    );
+
     router.post(
         '/projects/documents/extract-preview',
         requireContractualAdmin,
@@ -46,6 +95,12 @@ export function registerExtractPreviewRoute(router: Router): void {
                 }
 
                 const payload = parsed.data;
+                const requestedAsync = req.body?.async === true;
+                const optionalProjectId =
+                    typeof req.body?.projectId === 'string' && req.body.projectId.trim()
+                        ? req.body.projectId.trim()
+                        : undefined;
+
                 const registryEntry = await CasStorageService.resolveRegistryEntryBySha256(payload.casSha256, {
                     scope: 'TENANT_PRIVATE',
                     tenantId: ctx.tenantId,
@@ -55,14 +110,6 @@ export function registerExtractPreviewRoute(router: Router): void {
                         error: 'Documento PDF no encontrado en el repositorio privado de la cuenta.',
                         code: 'CAS_DOCUMENT_NOT_FOUND',
                     });
-                }
-
-                const blob = await CasStorageService.readCasBlob(registryEntry.storagePath, {
-                    scope: 'TENANT_PRIVATE',
-                    tenantId: ctx.tenantId,
-                });
-                if (!blob || !blob.buffer.length) {
-                    return res.status(404).json({ error: 'Archivo PDF no disponible para procesamiento.' });
                 }
 
                 const rawHintUpper = String(payload.hintCategory || '').trim().toUpperCase();
@@ -79,6 +126,93 @@ export function registerExtractPreviewRoute(router: Router): void {
                     (payload.documentKind && kindToHint[payload.documentKind]) ||
                     (rawHintUpper && kindToHint[rawHintUpper]) ||
                     (payload.hintCategory as MiningDocumentCategory | undefined);
+                const resolvedAccessTier =
+                    payload.documentKind === 'PEC' ||
+                    payload.documentKind === 'DECLARACION_MINERA' ||
+                    payload.documentKind === 'PATENTE_TGR'
+                        ? 'PROJECT_SCOPED'
+                        : 'CONTRACTUAL_PRIVATE';
+
+                const respondAsyncPreviewJob = async (
+                    knownPageCount: number,
+                    preloadedBuffer?: Buffer
+                ) => {
+                    const enqueued = await enqueuePillarPdfExtraction({
+                        db,
+                        tenantId: ctx.tenantId,
+                        projectId: optionalProjectId,
+                        actorUid: ctx.uid,
+                        casSha256: payload.casSha256,
+                        storagePath: registryEntry.storagePath,
+                        downloadUrl: registryEntry.downloadUrl,
+                        originalFilename: payload.originalFilename || registryEntry.originalFilename,
+                        originalBytes: payload.originalBytes ?? registryEntry.originalBytes,
+                        optimizedBytes: payload.optimizedBytes ?? registryEntry.optimizedBytes,
+                        savingsPct: payload.savingsPct ?? registryEntry.savingsPct ?? 0,
+                        accessTier: resolvedAccessTier,
+                        hintCategory: resolvedHint,
+                        slotHint: payload.slotHint ?? undefined,
+                        harvestVisuals: payload.harvestVisuals,
+                        forceReextract: Boolean(payload.forceReextract),
+                        ...(preloadedBuffer && process.env.NODE_ENV !== 'production'
+                            ? { pdfBuffer: preloadedBuffer }
+                            : {}),
+                        runSync: false,
+                    });
+                    const jobRecord = await getPdfIngestionJob(enqueued.jobId, {
+                        tenantId: ctx.tenantId,
+                        db,
+                    });
+                    return res.status(202).json({
+                        success: true,
+                        async: true,
+                        jobId: enqueued.jobId,
+                        ...(optionalProjectId ? { projectId: optionalProjectId } : {}),
+                        status: jobRecord?.status || enqueued.status,
+                        dispatchMode: enqueued.dispatchMode,
+                        alreadyRunning: Boolean(enqueued.alreadyRunning),
+                        pagesTotal: jobRecord?.pagesTotal || knownPageCount,
+                        pagesDigested: jobRecord?.pagesDigested ?? 0,
+                        pagesFailed: jobRecord?.pagesFailed ?? 0,
+                        failedWindowRanges: jobRecord?.failedWindowRanges || [],
+                        truncatedCollections: jobRecord?.truncatedCollections || [],
+                    });
+                };
+
+                const registryPageCount = Number((registryEntry as any).pageCount || 0);
+                const registryKnownBytes = Math.max(
+                    Number(registryEntry.optimizedBytes || 0),
+                    Number(payload.optimizedBytes || 0)
+                );
+                if (
+                    requestedAsync ||
+                    registryPageCount > EXTRACT_PREVIEW_MAX_SYNC_PAGES ||
+                    registryKnownBytes > EXTRACT_PREVIEW_MAX_SYNC_BYTES
+                ) {
+                    return await respondAsyncPreviewJob(registryPageCount);
+                }
+
+                const blob = await CasStorageService.readCasBlob(registryEntry.storagePath, {
+                    scope: 'TENANT_PRIVATE',
+                    tenantId: ctx.tenantId,
+                });
+                if (!blob || !blob.buffer.length) {
+                    return res.status(404).json({ error: 'Archivo PDF no disponible para procesamiento.' });
+                }
+
+                let detectedPageCount = registryPageCount;
+                if (blob.buffer.length > EXTRACT_PREVIEW_MAX_SYNC_BYTES) {
+                    return await respondAsyncPreviewJob(detectedPageCount, blob.buffer);
+                }
+                try {
+                    const pdfDoc = await PDFDocument.load(blob.buffer, { ignoreEncryption: true });
+                    detectedPageCount = pdfDoc.getPageCount();
+                } catch {
+                    // Continuar con ruta estándar si el PDF no permite conteo rápido
+                }
+                if (detectedPageCount > EXTRACT_PREVIEW_MAX_SYNC_PAGES) {
+                    return await respondAsyncPreviewJob(detectedPageCount, blob.buffer);
+                }
 
                 const extraction = await MiningLegalDocumentExtractorService.extractFromPdfBuffer(
                     blob.buffer,
@@ -93,12 +227,7 @@ export function registerExtractPreviewRoute(router: Router): void {
                         originalBytes: payload.originalBytes ?? registryEntry.originalBytes,
                         optimizedBytes: payload.optimizedBytes ?? registryEntry.optimizedBytes,
                         savingsPct: payload.savingsPct ?? registryEntry.savingsPct ?? 0,
-                        accessTier:
-                            payload.documentKind === 'PEC' ||
-                            payload.documentKind === 'DECLARACION_MINERA' ||
-                            payload.documentKind === 'PATENTE_TGR'
-                                ? 'PROJECT_SCOPED'
-                                : 'CONTRACTUAL_PRIVATE',
+                        accessTier: resolvedAccessTier,
                         hintCategory: resolvedHint,
                         slotHint: payload.slotHint ?? undefined,
                         harvestVisuals: payload.harvestVisuals,
